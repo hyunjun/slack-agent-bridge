@@ -146,6 +146,7 @@ const EVERY_NOTICE: { readonly [Name in keyof typeof notices]: () => Card } = {
   approvalUnshowable: () => notices.approvalUnshowable('npm test'),
   noAnswer: () => notices.noAnswer(),
   retracted: () => notices.retracted(),
+  waitingDropped: () => notices.waitingDropped(2),
   sendAgain: () => notices.sendAgain(),
   policyDenied: () => notices.policyDenied('protected-path', 'Read'),
   arrivedLate: () => notices.arrivedLate(),
@@ -3028,6 +3029,21 @@ describe('notices', () => {
     assertCard(notices.started('<!channel>', '`x`\n<@U0000000001>'), 'started with hostile names');
   });
 
+  it('waiting dropped: says how many accepted messages a stop took back, and that nothing runs', () => {
+    assert.deepEqual(notices.waitingDropped(2).lines, [
+      '받아 둔 메시지 2개를 취소했습니다.',
+      '이 스레드에는 실행 중인 작업이 없습니다.',
+    ]);
+    for (const none of [0, -1, 0.4, Number.NaN, undefined, null, '2']) {
+      assert.deepEqual(
+        notices.waitingDropped(none as number).lines,
+        ['받아 둔 메시지를 취소했습니다.', '이 스레드에는 실행 중인 작업이 없습니다.'],
+        String(none),
+      );
+    }
+    assertCard(notices.waitingDropped(1234), 'waiting dropped');
+  });
+
   it('send again: says that a message did not reach the agent and asks to send it again', () => {
     const card = notices.sendAgain();
     assert.deepEqual(card.lines, ['메시지가 에이전트에 전달되지 않았습니다. 다시 보내 주세요.']);
@@ -4796,6 +4812,7 @@ const STRANGE_NOTICES: { readonly [Name in keyof typeof notices]: (s: Strange) =
   approvalUnshowable: (s) => notices.approvalUnshowable(s.text),
   noAnswer: () => notices.noAnswer(),
   retracted: (s) => notices.retracted(s.number),
+  waitingDropped: (s) => notices.waitingDropped(s.number),
   sendAgain: () => notices.sendAgain(),
   // The rule is a word of the policy for one half of the inputs and any text for the other.
   policyDenied: (s) => notices.policyDenied(s.flag ? s.word : s.text, s.text),

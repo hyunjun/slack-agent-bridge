@@ -59,3 +59,7 @@ bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-dr
 - **명령은 샌드박스를 벗어날 수 없습니다.** macOS에서는 샌드박스 밖 실행을 Slack에서 승인할 수 있지만, Linux에서는 승인해도
   명령이 샌드박스 안에서 실행됩니다. `docker`처럼 샌드박스 밖이 꼭 필요한 작업은 그 서버에서 직접 하거나 Mac에서 시켜야 합니다.
 - **에이전트의 명령은 호스트의 다른 프로세스를 보지 못합니다.** `ps`, `pgrep`, `kill`은 그 명령 자신의 프로세스만 다룹니다.
+- **프로젝트 디렉터리에 빈 파일이 생길 수 있습니다.** Linux 샌드박스는 막아야 하는 경로가 없으면 그 자리에 0바이트 파일을 만들고
+  세션이 끝나도 지우지 않습니다(실측). 프로젝트 최상위에 `.env`, `.env.local` 같은 이름과 `package.json`, `package-lock.json`,
+  `yarn.lock`, `pnpm-lock.yaml`, `bunfig.toml`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.gitmodules`가 빈 파일로 남을 수 있습니다.
+  원래 없던 파일이라면 지워도 됩니다. 브리지가 이 파일들을 스스로 치우는 것은 아직 구현되지 않았습니다.

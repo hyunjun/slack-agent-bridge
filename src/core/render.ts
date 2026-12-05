@@ -1715,6 +1715,20 @@ export const notices = {
     ]);
   },
 
+  /**
+   * The owner stopped a task that was at rest and held messages that had been accepted and not
+   * carried out: they are dropped, and the notice says so, so that a stop is never answered with
+   * "nothing is running" while it takes something back.
+   * @param messages How many were dropped; the number is left out when it is not at least one.
+   */
+  waitingDropped(messages: number): Card {
+    const total = whole(messages);
+    return notice(
+      total > 0 ? `받아 둔 메시지 ${count(total)}개를 취소했습니다.` : '받아 둔 메시지를 취소했습니다.',
+      ['이 스레드에는 실행 중인 작업이 없습니다.'],
+    );
+  },
+
   /** A message did not reach the agent, which ended first. */
   sendAgain(): Card {
     return notice(notDelivered('메시지가'));

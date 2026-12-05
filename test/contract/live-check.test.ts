@@ -125,6 +125,32 @@ describe('liveTurn against the real CLI and a fake model', () => {
     }
   }
 
+  /**
+   * The files the Linux sandbox of Claude Code 2.1.336 leaves in a project that had none of
+   * them: the names the bridge's deny rules close (`.env` and the common `.env.*`) and the
+   * files the binary itself keeps commands from writing. A name that is not listed here fails
+   * the test: that is the signal to measure again.
+   */
+  const SANDBOX_PLACEHOLDERS: readonly string[] = [
+    '/.env',
+    '/.env.development',
+    '/.env.development.local',
+    '/.env.local',
+    '/.env.production',
+    '/.env.production.local',
+    '/.env.test',
+    '/.env.test.local',
+    '/.gitmodules',
+    '/.npmrc',
+    '/.yarnrc',
+    '/.yarnrc.yml',
+    '/bunfig.toml',
+    '/package-lock.json',
+    '/package.json',
+    '/pnpm-lock.yaml',
+    '/yarn.lock',
+  ];
+
   it(
     'makes one turn with the configured model, reports its answer and leaves nothing of the turn',
     REAL,
@@ -172,11 +198,18 @@ describe('liveTurn against the real CLI and a fake model', () => {
         'the agent ran with the instructions of a bridge session',
       );
       assertNothingLeft(run, before);
-      assert.deepEqual(
-        entriesBelow(run.dirs.project).filter((entry) => !entry.endsWith('/')),
-        [],
-        'a turn without a tool writes no file into the project',
-      );
+      const written = entriesBelow(run.dirs.project).filter((entry) => !entry.endsWith('/'));
+      if (process.platform === 'linux') {
+        // Measured on the Ubuntu runner: the Linux sandbox of Claude Code puts an empty file at
+        // every path it closes that does not exist (a place to mount over) and leaves it there.
+        // Nothing else appears in the project, and none of these holds anything.
+        for (const entry of written) {
+          assert.ok(SANDBOX_PLACEHOLDERS.includes(entry), `${entry} is no placeholder of the sandbox`);
+          assert.equal(lstatSync(join(run.dirs.project, entry)).size, 0, `${entry} is not empty`);
+        }
+      } else {
+        assert.deepEqual(written, [], 'a turn without a tool writes no file into the project');
+      }
       assert.equal(JSON.stringify(run.log).includes(SECRET), false);
     },
   );

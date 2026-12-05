@@ -91,8 +91,9 @@ export type OwnerMessage = {
   /**
    * Only on the message a session began with: the choices that message made besides its text
    * (agent, project, mode), written in one fixed form by the bridge. It lets the bridge tell an
-   * edit that changes what was asked for from one that changes nothing. Never shown, never sent
-   * to an agent.
+   * edit that changes what was asked for from one that changes nothing, and it is how the
+   * session knows the message it began with when that message is taken back (any value that is
+   * not undefined marks it). Never shown, never sent to an agent.
    */
   directives?: string;
 };
