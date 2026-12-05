@@ -5,7 +5,14 @@ import { afterEach, describe, it } from 'node:test';
 
 import { createClaudeDriver } from '../../src/adapters/claude.ts';
 import { buildChildEnv } from '../../src/adapters/env.ts';
-import { Bench, call, recordingLogger, say, testBaseEnv } from '../fakes/fake-anthropic.ts';
+import {
+  Bench,
+  call,
+  recordingLogger,
+  sandboxedNoOpRuns,
+  say,
+  testBaseEnv,
+} from '../fakes/fake-anthropic.ts';
 
 // TEMPORARY: prints what a Bash call returns on this operating system, to find out why commands
 // do not run on the Linux CI runner. Remove once that is understood.
@@ -22,8 +29,15 @@ describe('diagnose: what a Bash call returns on this OS', () => {
   const bench = new Bench();
   afterEach(() => bench.teardown());
 
-  for (const command of ['echo hi > out.txt', 'pwd', "sh -c 'echo started > started.txt'", 'cd sub']) {
-    it(`prints the tool result of: ${command}`, { timeout: 60_000 }, async () => {
+  const probe = sandboxedNoOpRuns();
+  console.log(`DIAG sandbox probe: ${JSON.stringify(probe)}`);
+  for (const [command, sandbox] of [
+    ['echo hi > out.txt', false],
+    ['echo hi > out.txt', true],
+    ['ps -ax -o pid,command', false],
+    ['env', true],
+  ] as const) {
+    it(`prints the tool result of: ${command} (sandbox ${sandbox})`, { timeout: 60_000 }, async () => {
       const bash = call('Bash', { command, description: 'diagnostic command' });
       const fake = await bench.fake((view) => (view.resultOf(bash) ? say('done') : bash));
       const logger = recordingLogger();
@@ -32,7 +46,7 @@ describe('diagnose: what a Bash call returns on this OS', () => {
         isProtected: () => false,
         logger,
         claudeConfigDir: dirs.config,
-        sandbox: false,
+        sandbox,
       });
       const env = buildChildEnv(testBaseEnv(dirs), fake.env());
       const running = await bench.open(driver, { dirs, env });
@@ -51,6 +65,8 @@ describe('diagnose: what a Bash call returns on this OS', () => {
       console.log(`DIAG project files: ${readdirSync(dirs.project).join(' ')}`);
       console.log(`DIAG out.txt exists: ${existsSync(join(dirs.project, 'out.txt'))}`);
       console.log(`DIAG driver log: ${JSON.stringify(logger.entries.slice(-8))}`);
+      await running.session.close();
+      console.log(`DIAG project files after close: ${readdirSync(dirs.project).join(' ')}`);
     });
   }
 
