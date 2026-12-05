@@ -28,6 +28,8 @@ export type PolicyRule =
   /** A path of the request or of the fence could not be resolved, so the request cannot be judged. */
   | 'path-unresolvable'
   | 'protected-path'
+  /** The request asks to leave the sandbox on a machine where an approval could not make that happen. */
+  | 'escalation-unavailable'
   | 'escalation'
   | 'unclassified'
   | 'network-allowlisted'
@@ -56,6 +58,11 @@ export type DecideInput = {
   fence: Fence;
   /** The file system as seen now; paths are resolved again at every decision. */
   io: PathIo;
+  /**
+   * Whether a command the owner approves to run outside the sandbox really leaves it on this
+   * machine (`AgentDriver.unsandboxed`). Absent means it does.
+   */
+  unsandboxed?: boolean;
 };
 
 /**
@@ -65,17 +72,22 @@ export type DecideInput = {
  *    Protected paths are plain paths; a pattern would protect nothing, so the fence is not used.
  * 1. a path of the request, or the directory it runs in (`request.cwd`), is protected: deny
  *    (`protected-path`)
- * 2. the request leaves the sandbox boundary: ask (`escalation`), in every mode
- * 3. kind `other`, or a kind this function does not know: ask (`unclassified`)
- * 4. kind `network`: allow when the host is, or is a subdomain of, an allowed domain
+ * 2. the request leaves the sandbox boundary on a machine where an approval cannot make that
+ *    happen (`unsandboxed` is false): deny (`escalation-unavailable`), in every mode. Such an agent
+ *    keeps the command inside the sandbox whatever the owner answers (docs/probes.md, Linux), so a
+ *    question with a warning about leaving the sandbox would describe something that does not
+ *    happen. The agent is told why, and can run the command inside the sandbox instead.
+ * 3. the request leaves the sandbox boundary: ask (`escalation`), in every mode
+ * 4. kind `other`, or a kind this function does not know: ask (`unclassified`)
+ * 5. kind `network`: allow when the host is, or is a subdomain of, an allowed domain
  *    (`network-allowlisted`); otherwise ask (`network`)
- * 5. kind `read`: ask without paths (`read-unknown-paths`); allow when every path is inside the
+ * 6. kind `read`: ask without paths (`read-unknown-paths`); allow when every path is inside the
  *    working directory (`read-in-cwd`); otherwise ask (`read-outside`)
- * 6. kind `edit`: ask without paths (`edit-unknown-paths`); ask when a path is outside the working
+ * 7. kind `edit`: ask without paths (`edit-unknown-paths`); ask when a path is outside the working
  *    directory and every extra write directory (`edit-outside`); ask when a path is
  *    execution-relevant, which includes everything at or below a `.git` (`edit-execution-path`);
  *    then ask in mode `ask` (`edit`) and allow in mode `auto` (`edit-auto`)
- * 7. kind `command`: ask without a command (`command-unknown`); allow a read-only command that runs
+ * 8. kind `command`: ask without a command (`command-unknown`); allow a read-only command that runs
  *    inside the working directory, whose arguments resolve inside the working directory and to
  *    nothing protected, and whose request carries no path outside the working directory
  *    (`command-read-only`), in both modes; then ask in mode `ask` (`command`) and allow in mode
@@ -92,8 +104,10 @@ export type DecideInput = {
  *   `request.cwd` is such a path for every kind of request, also one that has no use for it.
  * - `allow` in mode `ask` is only ever given to reads inside the working directory, read-only
  *   commands and allowlisted hosts.
- * - A mode other than `auto` is treated as `ask`, and an `escalation` flag other than `false` as an
- *   escalation.
+ * - A request that leaves the sandbox boundary is never allowed, in any mode: it is denied or the
+ *   owner is asked. It is asked only where an approval makes it leave the sandbox.
+ * - A mode other than `auto` is treated as `ask`, an `escalation` flag other than `false` as an
+ *   escalation, and an `unsandboxed` that is neither `true` nor absent as `false`.
  */
 export function decide(input: DecideInput): Decision {
   try {
@@ -103,12 +117,16 @@ export function decide(input: DecideInput): Decision {
   }
 }
 
-function evaluate({ mode, request, fence, io }: DecideInput): Decision {
+function evaluate({ mode, request, fence, io, unsandboxed }: DecideInput): Decision {
   assertNoWildcard(fence.protectedPaths);
   const paths = request.paths ?? [];
   const named = request.cwd === undefined ? paths : [...paths, request.cwd];
   if (named.some((path) => isProtected(path, fence, io))) return { verdict: 'deny', rule: 'protected-path' };
-  if (request.escalation !== false) return { verdict: 'ask', rule: 'escalation' };
+  if (request.escalation !== false) {
+    return canLeaveSandbox(unsandboxed)
+      ? { verdict: 'ask', rule: 'escalation' }
+      : { verdict: 'deny', rule: 'escalation-unavailable' };
+  }
   switch (request.kind) {
     case 'network':
       return decideNetwork(request.host, fence);
@@ -121,6 +139,14 @@ function evaluate({ mode, request, fence, io }: DecideInput): Decision {
     default:
       return { verdict: 'ask', rule: 'unclassified' };
   }
+}
+
+/**
+ * Whether an approval lets a command leave the sandbox on this machine: when the driver says so,
+ * and when it does not say. Any other value is read as a machine that cannot, which denies.
+ */
+function canLeaveSandbox(unsandboxed: boolean | undefined): boolean {
+  return unsandboxed === undefined || unsandboxed === true;
 }
 
 // ----------------------------------------------------------------------------- network
@@ -248,7 +274,8 @@ function staysInside(piece: string, base: string, fence: Fence, io: PathIo): boo
  * means "not proven harmless", and the caller then asks or applies the mode.
  *
  * True only when all of these hold:
- * - The text is at most 1,000 characters long. Longer commands are not judged.
+ * - The command is text of at most 1,000 characters. A longer command is not judged, and neither
+ *   is a value that is not text.
  * - No shell metacharacter appears anywhere, quoted or not: `; & | < > $ ( ) { }`, backtick,
  *   newline, any other control or invisible formatting character, any whitespace other than a space.
  * - Quotes are balanced. Inside single quotes everything is literal. Inside double quotes a
@@ -290,9 +317,16 @@ function staysInside(piece: string, base: string, fence: Fence, io: PathIo): boo
  * name runs is decided by the shell (its `PATH`, aliases and functions). `decide` adds the file
  * system: it also requires the directory the command runs in, every argument read from that
  * directory, and every path attached to the request, to resolve inside the working directory.
+ *
+ * Never throws. A fence whose secret names cannot be read proves nothing about an argument, so a
+ * command with arguments is then not read-only.
  */
 export function isReadOnlyCommand(command: string, fence: Fence): boolean {
-  return readOnlyPieces(command, fence) !== undefined;
+  try {
+    return readOnlyPieces(command, fence) !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 /** Longest command that is judged. Keeps the work per decision small whatever an agent sends. */
@@ -428,6 +462,7 @@ function readOnlyPieces(command: string, fence: Fence): string[] | undefined {
  * Undefined when the text contains anything outside that subset.
  */
 function splitWords(command: string): string[] | undefined {
+  if (typeof command !== 'string') return undefined;
   if (command.length > MAX_COMMAND_LENGTH || UNSAFE_ANYWHERE.test(command)) return undefined;
   const words: string[] = [];
   let word = '';

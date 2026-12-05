@@ -67,9 +67,21 @@ export type InboundAction = {
   threadTs?: string;
   actionId: string;
   value: string;
+  /**
+   * When the click happened, as the chat service stamps it. With the message and the action it
+   * tells one click from the next; absent when the service did not say.
+   */
+  actionTs?: string;
 };
 
 export type Inbound = InboundMessage | InboundAction;
+
+/** A message from the owner on its way to an agent. */
+export type OwnerMessage = {
+  /** Unique within its session: the chat timestamp of the message, or a generated id. */
+  id: string;
+  text: string;
+};
 
 // ----------------------------------------------------------------------------- outbound
 
@@ -113,7 +125,8 @@ export type Outgoing =
    * Standard Markdown, at most `MARKDOWN_LIMIT` characters. The chat service acts on what it
    * finds in it (mentions, channel-wide notifications, links with hidden targets), so whoever
    * builds the message has passed text written by an agent through `neutralizeMarkdown` first
-   * and added a mention of the owner, if any, afterwards. The adapter sends it as it is, except
+   * and added a mention of the owner, if any, afterwards, with a blank line between the two
+   * (`present.ts` says why). The adapter sends it as it is, except
    * that it replaces what is not well-formed Unicode (half of a surrogate pair on its own).
    */
   { kind: 'markdown'; text: string } | { kind: 'card'; card: Card };
@@ -127,6 +140,8 @@ export const MARKDOWN_LIMIT = 12_000;
  * Sizes are counted the way `String.length` counts: in UTF-16 code units.
  */
 export const CARD_LIMITS = {
+  /** Characters of the fallback. */
+  fallbackLength: 300,
   /** Characters of the header, before the adapter escapes it. */
   headerLength: 150,
   /** Lines of one card. The header is not one of them. */
@@ -144,6 +159,12 @@ export const CARD_LIMITS = {
   confirmTitleLength: 100,
   confirmTextLength: 300,
   confirmButtonLength: 30,
+  /**
+   * Characters of header, lines and code together. The limits of the parts are the chat service's
+   * documented ones; how large a whole message may be was not measured, so this stays well below
+   * what the parts would add up to.
+   */
+  totalLength: 16_000,
 } as const;
 
 // ----------------------------------------------------------------------------- permissions
@@ -162,14 +183,21 @@ export type PermissionKind =
   | 'other';
 
 export type PermissionRequest = {
-  /** Unique per request; used to cancel and to bind an approval to what was shown. */
+  /**
+   * The driver's own name for the request, for display and audit. Unique only among the open
+   * requests of one agent process; the bridge never uses it as a key.
+   */
   id: string;
   kind: PermissionKind;
   /** Tool name as the agent reports it, for display and audit. */
   tool: string;
   /** One line for notifications. */
   summary: string;
-  /** Full text of what will run or change. Shown to the owner unabridged. */
+  /**
+   * Full text of what will run or change: everything the owner has to see to decide (for a
+   * command the command itself and how it is run, for an edit the paths and the change). Shown
+   * to the owner unabridged.
+   */
   detail: string;
   /**
    * Paths the request touches, when known: absolute, and spelled the way the tool will open them.
@@ -177,7 +205,11 @@ export type PermissionRequest = {
    */
   paths?: string[];
   command?: string;
-  /** The directory a command runs in, when the driver knows it. Defaults to the session's working directory. */
+  /**
+   * The directory a command runs in, when the driver knows it: absolute, and spelled the way the
+   * session's working directory is (symbolic links resolved). Defaults to the session's working
+   * directory.
+   */
   cwd?: string;
   /** A bare host name, lower or mixed case, without scheme, port or path. */
   host?: string;
@@ -245,16 +277,39 @@ export type AgentEvent =
   | { type: 'turn_start' }
   /** One complete block of assistant text. */
   | { type: 'text'; text: string }
-  /** A tool call starting or ending, for the activity display. */
+  /**
+   * A tool call starting or ending, for the activity display. `id` names the call while it is
+   * open: a start whose id is still open is the same call announced again, and an end belongs to
+   * the start with its id. `label` is one short line the driver has already cut to size.
+   */
   | { type: 'step'; id: string; phase: 'start' | 'end'; label: string; ok?: boolean }
   /**
-   * What the turn that is ending used; reported once, just before its `turn_end`. Input tokens
-   * include cached input. `costUsd` is the agent's own estimate for this turn alone and is absent
-   * when the agent cannot tell (for Claude, the first turn after a resume).
+   * What the agent used since the previous `usage` event of the turn, or since the turn began.
+   * Usually one event just before `turn_end`; a driver that learns it more often reports it more
+   * often. `inputTokens` is all input the model processed and `cachedInputTokens` the part of it
+   * that was read from a cache. `costUsd` is the agent's own estimate for the same span and is
+   * absent when the agent cannot tell (for Claude, the first turn after a resume).
    */
-  | { type: 'usage'; inputTokens: number; outputTokens: number; costUsd?: number }
-  /** `error` is present when `outcome` is not `completed`, as far as the driver knows the reason. */
-  | { type: 'turn_end'; outcome: TurnOutcome; error?: { class: ErrorClass; message: string } }
+  | {
+      type: 'usage';
+      inputTokens: number;
+      outputTokens: number;
+      cachedInputTokens?: number;
+      costUsd?: number;
+    }
+  /**
+   * `error` says why a turn did not complete, as far as the driver knows; a driver may name
+   * `interrupted` for a turn that was stopped or leave the error out. `more` is true when the
+   * agent holds input that no turn has taken up: a turn for it starts by itself, and the session
+   * is not idle in between. (Only an interrupt that drops that input first keeps the turn from
+   * coming; nothing reports that but the interrupt itself.)
+   */
+  | {
+      type: 'turn_end';
+      outcome: TurnOutcome;
+      error?: { class: ErrorClass; message: string };
+      more?: boolean;
+    }
   /**
    * The agent process died or the protocol broke. No event follows and the stream ends. When
    * `resumable`, a new session object can continue the conversation: its id is known (the agent
@@ -275,8 +330,13 @@ export type SessionRecord = {
   phase: SessionPhase;
   /** The agent's own session or thread id, known after the first turn starts. */
   agentSessionId?: string;
-  /** First line of the first prompt, for lists and buttons. */
+  /** First line of the first prompt, cut short, for lists. */
   title: string;
+  /**
+   * Messages of the owner that were accepted and not yet handed to an agent, oldest first. They
+   * are kept so that a restart does not lose what the owner was given a receipt for.
+   */
+  waiting: OwnerMessage[];
   /** Message with the session header and controls. */
   controlTs?: string;
   /** Message that shows the turn in progress; absent between turns. */
@@ -300,7 +360,11 @@ export type SessionRecord = {
 
 export type ApprovalState =
   | 'pending'
+  /** The owner approved it. */
   | 'approved'
+  /** The policy allows it since the owner switched the session to automatic mode. */
+  | 'allowed'
+  /** The owner denied it, or the policy refused it when the owner approved. */
   | 'denied'
   /** The owner answered in the thread instead; the answer was passed on as the reason for a denial. */
   | 'superseded'
@@ -309,14 +373,24 @@ export type ApprovalState =
   /** The request no longer exists: the turn was stopped, the session ended or the bridge restarted. */
   | 'cancelled';
 
+/** What the owner can choose on an approval card. */
+export type ApprovalChoice = 'approve' | 'deny' | 'approve_auto';
+
 export type ApprovalRecord = {
   /** Random and unguessable; the only thing a button carries. */
   id: string;
   sessionId: string;
+  /** The driver's own name for the request. For the audit trail; never used to find anything. */
   requestId: string;
-  /** Hash of the request detail the owner was shown. */
-  detailHash: string;
+  /**
+   * Digest of everything in the request that decides what will run (`approvalSubject`). An allow
+   * is handed to the agent only for a request with the same digest.
+   */
+  subjectHash: string;
+  /** The request's one-line summary, cut short. */
   summary: string;
+  /** The buttons the card has. A choice that is not among them does not count. */
+  offers: ApprovalChoice[];
   /** The message with the buttons, once posted. */
   message?: MessageRef;
   state: ApprovalState;

@@ -1,13 +1,13 @@
 /**
- * Whether a message fits into one chat message.
+ * Whether a message fits into one chat message, and whether text can be shared as a file.
  *
  * The limits themselves are in `types.ts` (`MARKDOWN_LIMIT`, `CARD_LIMITS`). The renderer keeps to
  * them, the chat adapter refuses a message that breaks them before it sends anything, and the fake
  * chat of the tests refuses the same messages for the same reasons, so a message that passes in a
  * test is not turned away by the real service for its size.
  *
- * A message is judged as it is at run time, not as its type promises: a field of the wrong kind
- * or a missing one is a problem like any other, and nothing here throws over it.
+ * A message or a file is judged as it is at run time, not as its type promises: a field of the
+ * wrong kind or a missing one is a problem like any other, and nothing here throws over it.
  *
  * Pure: no I/O, no state.
  */
@@ -83,15 +83,27 @@ function linesProblem(lines: readonly string[]): string | undefined {
   return undefined;
 }
 
+/**
+ * The header, the lines and the code counted together, as they are written: a line the adapter
+ * leaves out counts too. Asked once each of the three is known to be text, or absent.
+ */
+function totalProblem(card: Card): string | undefined {
+  let total = (card.header ?? '').length + (card.code ?? '').length;
+  for (const line of card.lines) total += line.length;
+  if (total <= CARD_LIMITS.totalLength) return undefined;
+  return `card header, lines and code have ${total} characters together (limit ${CARD_LIMITS.totalLength})`;
+}
+
 function problemOfCard(card: Card): string | undefined {
   if (typeof card !== 'object' || card === null) return 'card is missing';
-  if (isBlank(card.fallback)) return 'card fallback is empty';
   return (
+    requiredProblem('card fallback', card.fallback, CARD_LIMITS.fallbackLength) ??
     (card.header === undefined
       ? undefined
       : lengthProblem('card header', card.header, CARD_LIMITS.headerLength)) ??
     linesProblem(card.lines) ??
     (card.code === undefined ? undefined : lengthProblem('card code', card.code, CARD_LIMITS.codeLength)) ??
+    totalProblem(card) ??
     (card.buttons === undefined ? undefined : buttonsProblem(card.buttons))
   );
 }
@@ -112,14 +124,18 @@ function problemOfOutgoing(message: Outgoing): string | undefined {
  * What keeps `card` from fitting into one chat message, or undefined when it fits.
  *
  * An empty header, an empty line and an empty code are no problem: the adapter leaves them out.
- * A card needs a fallback that is not blank. A button needs an action id of its own and a label;
+ * A card needs a fallback that is not blank and has at most `CARD_LIMITS.fallbackLength`
+ * characters. Its header, lines and code may each be as long as their own limit says, and
+ * together hold at most `CARD_LIMITS.totalLength` characters: a card of forty full lines has a
+ * problem although none of its lines has one. A button needs an action id of its own and a label;
  * the label may have any length, because the adapter shortens it.
  *
  * The same card always gets the same answer. When several things are wrong, the first in this
- * order is reported: the fallback, the header, the number of lines, the lines from the first to the
- * last, the code, the number of buttons, then the buttons from the first to the last. For one
- * button the order is its action id, label, value, style and confirm dialog (title, text, confirm,
- * deny), and last whether an earlier button has the same action id.
+ * order is reported: the fallback (blank, then too long), the header, the number of lines, the
+ * lines from the first to the last, the code, the size of header, lines and code together, the
+ * number of buttons, then the buttons from the first to the last. For one button the order is its
+ * action id, label, value, style and confirm dialog (title, text, confirm, deny), and last whether
+ * an earlier button has the same action id.
  *
  * Never throws, whatever it is handed: a card whose fields cannot even be read is a problem too.
  */
@@ -141,5 +157,56 @@ export function outgoingProblem(message: Outgoing): string | undefined {
     return problemOfOutgoing(message);
   } catch {
     return 'message cannot be read';
+  }
+}
+
+/** Longest name of a file that is shared as text. */
+export const FILE_NAME_LIMIT = 255;
+
+/**
+ * A path separator of either kind, or a character that controls or breaks a line: the control
+ * characters, tabs and line breaks among them, and the Unicode line and paragraph separators.
+ */
+const NOT_IN_A_FILE_NAME = /[/\\\p{Cc}\p{Zl}\p{Zp}]/u;
+
+function fileNameProblem(name: unknown): string | undefined {
+  if (typeof name !== 'string' || name.trim() === '') return 'file name is empty';
+  if (name.length > FILE_NAME_LIMIT) {
+    return `file name has ${name.length} characters (limit ${FILE_NAME_LIMIT})`;
+  }
+  return NOT_IN_A_FILE_NAME.test(name)
+    ? 'file name holds a path separator or a control character'
+    : undefined;
+}
+
+function problemOfFile(file: { name: string; content: string; title?: string }): string | undefined {
+  if (typeof file !== 'object' || file === null) return 'file is missing';
+  const nameProblem = fileNameProblem(file.name);
+  if (nameProblem !== undefined) return nameProblem;
+  const content: unknown = file.content;
+  if (typeof content !== 'string' || content === '') return 'file content is empty';
+  const title: unknown = file.title;
+  return title === undefined || typeof title === 'string' ? undefined : 'file title is not text';
+}
+
+/**
+ * What keeps text from being shared as a file, or undefined when nothing does.
+ *
+ * The name is text that is not blank, of at most `FILE_NAME_LIMIT` characters, with neither a
+ * path separator (`/`, `\`) nor a control character or line separator in it: a name on one line,
+ * not a path. The content is text and not empty; white space alone is content. The title may be
+ * left out, and one that is given is text.
+ *
+ * The same file always gets the same answer. When several things are wrong, the first in this
+ * order is reported: the file itself, its name (blank, then too long, then a character it must
+ * not hold), its content, its title.
+ *
+ * Never throws, whatever it is handed: a file whose fields cannot even be read is a problem too.
+ */
+export function fileProblem(file: { name: string; content: string; title?: string }): string | undefined {
+  try {
+    return problemOfFile(file);
+  } catch {
+    return 'file cannot be read';
   }
 }

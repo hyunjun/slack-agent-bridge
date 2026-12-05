@@ -3,15 +3,25 @@
  *
  * A test registers a script: an async function that plays the agent. The script receives a
  * `ScriptedSession`, through which it emits events, takes what the owner sends, asks the bridge
- * for permission and learns about interrupts. The bridge sees only the `AgentSession` port.
+ * for permission and learns about interrupts. The bridge sees only the `AgentDriver` and
+ * `AgentSession` ports.
  *
- * The port keeps what `ports.ts` promises:
+ * ## What it promises
  *
+ * The ports as `ports.ts` words them:
+ *
+ * - `open` resolves with a session whose script has started, or rejects (`failNextOpen`). A test
+ *   can keep it pending for as long as it likes, or for ever (`holdNextOpen`). `unsandboxed` is
+ *   what the test says, true by default.
+ * - An event is there to be read as soon as the script emitted it: a consumer that keeps reading
+ *   has seen every event emitted before a `decide` call by the next turn of the event loop.
  * - `send` resolves when the agent has the message. With no turn running the message starts a
  *   turn. While a turn runs it joins that turn: the script can take it during the turn, and it
- *   becomes a turn of its own only when the script asks for that (see `DuringTurn`). A message
- *   sent while an interrupt is under way is held back until the interrupt is over and then starts
- *   the next turn, or joins it when another message started it first; when the session ends
+ *   becomes a turn of its own only when the script asks for that (see `DuringTurn`). The
+ *   `turn_end` in front of such a turn says `more`, and the turn follows without the bridge
+ *   sending anything. A message sent while an interrupt is under way is held back until the
+ *   interrupt is over and then starts the next turn, or joins it when another message started it
+ *   first; the `turn_end` of the turn that was stopped says `more` for it. When the session ends
  *   first, its `send` rejects and the agent never had it.
  * - `interrupt` drops the input the script has not taken, makes the open permission requests void
  *   and resolves when the script has ended the turn with `turn_end`. With no turn running it
@@ -19,23 +29,35 @@
  *   driver gives up on the agent (`ScriptedSession.giveUp`), as a real driver does when its
  *   patience runs out.
  * - The signal of a permission request fires when the request is void: on an interrupt, on
- *   `close()` and when the process dies.
- * - `close()` and a `fatal` event end the session and the event stream. Calls on a session that
- *   has ended do what the port says: `send` rejects, `interrupt`, `close` and `setMode` resolve
- *   and change nothing, `processGroups()` is empty.
+ *   `close()`, when the process dies, and when the agent itself withdraws the request while its
+ *   turn goes on (`ScriptedSession.withdraw`).
+ * - `close()` and a `fatal` event end the session. Calls on a session that has ended do what the
+ *   port says: `send` rejects, `interrupt` and `setMode` resolve and change nothing, and `close`
+ *   changes nothing. The stream of events ends once the driver has removed the processes of the
+ *   session: at once, or, when the test holds the end back (`holdEnd`), when the test releases
+ *   it. Until then `close()` stays pending and `processGroups()` still lists the groups;
+ *   afterwards it lists none.
+ * - `processGroups()` reports the groups and the reading time the script set.
  * - A `decide` that rejects, or answers with something that is not a decision, is a denial for
  *   the script, as it is for a real driver.
  *
- * The fake is strict about how the bridge uses a session. What the bridge must not do is written
- * to `FakeDriver.problems`, so the mistake stays visible when the caller swallows the error:
- * a blank message, a reused message id, a message sent while a permission request is open, a
- * `decide` that rejects, events read twice or not to the end, a session opened twice, an agent
- * session resumed that nobody announced. Call `assertClean()` at the end of a test.
+ * ## Where it is deliberately strict
  *
- * Where `ports.ts` leaves the order of two things open, the fake takes the one that helps the core
- * least: a permission request reaches the bridge before the bridge has read the events emitted
- * just before it (see `AskTiming`), and `interrupt` resolves as soon as the `turn_end` is emitted,
- * which can be before the bridge has read it.
+ * What the bridge must not do is written to `FakeDriver.problems`, so the mistake stays visible
+ * when the caller swallows the error: a blank message, a reused message id, a message sent while
+ * a permission request is open, a `decide` that rejects, events read twice or not to the end, a
+ * session opened twice (also while its first open is still pending), an agent session resumed
+ * that nobody announced. Call `assertClean()` at the end of a test.
+ *
+ * Where `ports.ts` leaves something open, the fake takes what helps the core least:
+ *
+ * - A permission request reaches the bridge before the bridge has read the events emitted just
+ *   before it (see `AskTiming`).
+ * - `interrupt` resolves as soon as the `turn_end` is emitted, which can be before the bridge has
+ *   read it.
+ * - A request id is unique only among the requests that are open. The ready-made approval script
+ *   asks with the same id in every turn, and a script may raise one id twice at the same time,
+ *   which a driver should not do and the bridge has to survive.
  */
 
 import assert from 'node:assert/strict';
@@ -52,6 +74,12 @@ import type { AgentDriver, AgentSession, DriverHost, SessionSpec } from '../../s
 
 /** What `AgentSession.setMode` reports: applied at once, or from the next turn. */
 export type ModeTiming = 'now' | 'next_turn';
+
+/**
+ * What `AgentSession.processGroups()` reports: the process groups of the agent and its commands,
+ * and when the driver read them, in epoch milliseconds. Groups are integers of at least 2.
+ */
+export type GroupsReading = { groups: number[]; readAt: number };
 
 /**
  * When `ScriptedSession.decide` hands a permission request to the bridge.
@@ -73,6 +101,7 @@ export type AskTiming = 'at_once' | 'after_events';
  *
  * `own_turn`: it starts the next turn. An agent does this when it was already ending its turn as
  * the message arrived, so the bridge sees a turn begin that no new message of its own started.
+ * The `turn_end` in front of it says `more` when the script ends its turns with `endTurn`.
  */
 export type DuringTurn = 'join' | 'own_turn';
 
@@ -97,21 +126,23 @@ export type SessionCall =
 export type DecisionRecord = {
   request: PermissionRequest;
   /**
-   * True once the request reached `DriverHost.decide`. It stays false when the turn was interrupted
+   * True once the request reached `DriverHost.decide`. It stays false when the request became void
    * or the session ended first, and while an `after_events` request still waits for the consumer.
    */
   asked: boolean;
   /**
    * The signal handed to `DriverHost.decide`. It aborts when the request is void: the bridge
-   * interrupted, the session was closed or the process died before the bridge answered.
+   * interrupted, the agent withdrew the request, the session was closed or the process died
+   * before the bridge answered.
    */
   signal: AbortSignal;
   /**
-   * What the script saw. `failed` means `decide` rejected or answered with something that is not a
-   * decision, which the script was handed as a denial; `abandoned` means the session ended before
-   * the bridge answered.
+   * What the script saw. `withdrawn` means the agent itself took the request back while its turn
+   * went on; `failed` means `decide` rejected or answered with something that is not a decision,
+   * which the script was handed as a denial; `abandoned` means the session ended before the
+   * bridge answered.
    */
-  outcome: 'pending' | 'allowed' | 'denied' | 'interrupted' | 'failed' | 'abandoned';
+  outcome: 'pending' | 'allowed' | 'denied' | 'interrupted' | 'withdrawn' | 'failed' | 'abandoned';
   /** What the bridge answered, kept even when the answer came after the request was void and was ignored. */
   decision: PermissionDecision | undefined;
 };
@@ -130,22 +161,43 @@ export type Script = (session: ScriptedSession) => Promise<void>;
  */
 export type Turn = (session: ScriptedSession, message: SentMessage, index: number) => Promise<void>;
 
-/** Token counts for a `usage` event. */
-export type Usage = { inputTokens: number; outputTokens: number; costUsd?: number };
+/**
+ * What a `usage` event reports. `cachedInputTokens` is the part of `inputTokens` that was read
+ * from a cache.
+ */
+export type Usage = {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens?: number;
+  costUsd?: number;
+};
 
 /** Settings of a `FakeDriver`. */
 export type FakeDriverOptions = {
   /** Which agent the driver stands for. `claude` by default. */
   agent?: AgentKind;
   /**
+   * What `AgentDriver.unsandboxed` says: whether a command approved to run outside the sandbox
+   * really leaves it on this machine. True by default; false plays Claude Code on Linux.
+   */
+  unsandboxed?: boolean;
+  /**
    * What `setMode` reports. By default `now` for claude, where the bridge decides every request by
    * its current mode, and `next_turn` for codex, where permissions are chosen when a turn starts.
    */
   setModeResult?: ModeTiming;
-  /** What `processGroups()` reports for new sessions until their script says otherwise. Empty by default. */
-  processGroups?: number[];
+  /**
+   * What `processGroups()` reports for new sessions until their script says otherwise. By default
+   * no groups, read at time 0.
+   */
+  processGroups?: GroupsReading;
   /** When permission requests reach the bridge. `at_once` by default, the order that helps the core least. */
   askTiming?: AskTiming;
+  /**
+   * Whether new sessions keep their stream of events open after they ended, until the test
+   * releases it (`ScriptedSession.holdEnd`). False by default.
+   */
+  holdEnd?: boolean;
 };
 
 /**
@@ -168,12 +220,21 @@ type DriverLink = {
   later(check: () => void): void;
 };
 
-type PendingDecision = { record: DecisionRecord; interrupt(): void; abandon(error: Error): void };
+/** What a script is told about a request it raised. */
+type Verdict = PermissionDecision | 'interrupted' | 'withdrawn';
 
-type Answer =
-  | { kind: 'answered'; decision: unknown }
-  | { kind: 'threw'; error: unknown }
-  | { kind: 'interrupted' };
+/** A permission request the script raised that is neither answered nor void. */
+type Raised = {
+  record: DecisionRecord;
+  /** Resolves with what the script is told; rejects with `SessionEnded` when the session ends first. */
+  over: Promise<Verdict>;
+  /** The request is void and the script lives on: the bridge interrupted, or the agent took it back. */
+  cut(how: 'interrupted' | 'withdrawn'): void;
+  /** The session ended. */
+  abandon(error: Error): void;
+  /** `DriverHost.decide` settled with `answer`; anything that is not a decision counts as a denial. */
+  answered(answer: unknown): void;
+};
 
 const DEFAULT_USAGE: Usage = { inputTokens: 100, outputTokens: 20 };
 
@@ -198,14 +259,25 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-/** A copy of `groups`. Throws unless each is a process group a driver can report: an integer of at least 2. */
-function checkedGroups(groups: readonly number[]): number[] {
-  for (const group of groups) {
+/**
+ * A copy of `reading`. Throws unless it is one a driver can report: groups that are integers of at
+ * least 2, read at a time that is a finite number.
+ */
+function checkedReading(reading: GroupsReading): GroupsReading {
+  if (typeof reading !== 'object' || reading === null || !Array.isArray(reading.groups)) {
+    throw new TypeError('FakeDriver: process groups are reported as { groups, readAt }');
+  }
+  for (const group of reading.groups) {
     if (!Number.isInteger(group) || group < 2) {
       throw new RangeError(`FakeDriver: a process group is an integer of at least 2, got ${group}`);
     }
   }
-  return [...groups];
+  if (typeof reading.readAt !== 'number' || !Number.isFinite(reading.readAt)) {
+    throw new RangeError(
+      `FakeDriver: process groups are read at a time in epoch milliseconds, got ${reading.readAt}`,
+    );
+  }
+  return { groups: [...reading.groups], readAt: reading.readAt };
 }
 
 // ----------------------------------------------------------------------------- plumbing
@@ -250,11 +322,21 @@ class EventStream implements AsyncIterable<AgentEvent> {
   #claimed = false;
   #abandoned = false;
   #lossReported = false;
+  /** The session has ended: no event follows, though the stream may stay open for a while. */
+  #sessionOver = false;
   #ended = false;
   #failure: Error | undefined;
 
   constructor(report: (problem: string) => void) {
     this.#report = report;
+  }
+
+  /**
+   * The session has ended and no event follows. A consumer that stops reading from now on loses
+   * nothing it could not do without, also while the end of the stream is held back.
+   */
+  sessionOver(): void {
+    this.#sessionOver = true;
   }
 
   push(event: AgentEvent): void {
@@ -316,7 +398,7 @@ class EventStream implements AsyncIterable<AgentEvent> {
   /** The consumer stopped reading early. Events it has not taken, and later ones, have nowhere to go. */
   #return(): Promise<IteratorResult<AgentEvent>> {
     const unread = this.#buffer.shift();
-    if (unread !== undefined && !this.#ended) this.#lost(unread);
+    if (unread !== undefined && !this.#ended && !this.#sessionOver) this.#lost(unread);
     this.#abandoned = true;
     this.#buffer.length = 0;
     const pull = this.#pull;
@@ -344,10 +426,11 @@ class EventStream implements AsyncIterable<AgentEvent> {
 /**
  * The control object of one scripted session.
  *
- * The script uses `emit`, `announce`, `nextSend`, `takeJoined`, `decide`, `interrupted`,
- * `modeChanged`, `untilEnded`, `die` and `giveUp`, and sets `processGroups` and `duringTurn`.
- * The test reads `spec`, `calls`, `sends`, `held`, `decisions`, `emitted` and the state getters,
- * and may call `die` or `giveUp` itself to end the process from outside.
+ * The script uses `emit`, `announce`, `nextSend`, `takeJoined`, `decide`, `withdraw`,
+ * `interrupted`, `modeChanged`, `untilEnded`, `die` and `giveUp`, reads `moreAhead`, and sets
+ * `processGroups` and `duringTurn`. The test reads `spec`, `calls`, `sends`, `held`, `untaken`,
+ * `decisions`, `emitted` and the state getters, sets `holdEnd` and calls `releaseEnd`, and may
+ * call `die`, `giveUp` or `withdraw` itself to play the process from outside.
  *
  * A turn runs from the moment the script takes the message that starts it or emits `turn_start`,
  * until it emits `turn_end`. A script that waits in the middle of a turn races that wait against
@@ -385,6 +468,19 @@ export class ScriptedSession {
    * chooses, or the test does on its behalf.
    */
   duringTurn: DuringTurn = 'join';
+  /**
+   * Whether the stream of events stays open once the session has ended, by `close()` or by a
+   * `fatal` event, until `releaseEnd()` is called. It plays a driver that needs time to remove
+   * the processes of the session: every `close()` stays pending, a call of the bridge in flight,
+   * and `processGroups()` still lists the groups. What the bridge receives in that window (a
+   * message, a click, a timer) meets a session that `core/session.ts` calls `closing`. Never
+   * released, it plays a driver that does not get done. Set it before the session ends.
+   *
+   * The session has ended all the same. `FakeDriver.open` takes a new open for it, and one that
+   * resumes its agent session, while the old stream is still held: the bridge may open again once
+   * it has given up on the old processes.
+   */
+  holdEnd: boolean;
 
   readonly #host: DriverHost;
   readonly #link: DriverLink;
@@ -396,18 +492,20 @@ export class ScriptedSession {
   readonly #interruptWaiters = new Waiters<void>();
   readonly #modeWaiters = new Waiters<Mode>();
   readonly #endWaiters = new Waiters<never>();
-  /** Requests that reached the bridge and are neither answered nor void. */
-  readonly #deciding = new Set<PendingDecision>();
+  /** Requests the script raised that are neither answered nor void, whether or not they reached the bridge. */
+  readonly #raised = new Set<Raised>();
   /** Requests whose `decide` has settled, whatever became of the answer. */
   readonly #answered = new WeakSet<DecisionRecord>();
   readonly #sendIds = new Set<string>();
-  readonly #requestIds = new Set<string>();
   readonly #announced = new Set<string>();
-  #processGroups: number[];
+  /** Resolves when the stream of events has ended: the driver has removed the processes. */
+  readonly #removed = Promise.withResolvers<void>();
+  #reading: GroupsReading;
   #awaitedSend: Promise<SentMessage> | undefined;
   #mode: Mode;
   #closed = false;
   #dead = false;
+  #streamEnded = false;
   /** `pending`: the message that starts the next turn is with the agent, and the script has not taken it. */
   #turn: 'none' | 'pending' | 'running' = 'none';
   #turnInterrupted = false;
@@ -424,14 +522,16 @@ export class ScriptedSession {
     agentSessionId: string;
     setModeResult: ModeTiming;
     askTiming: AskTiming;
-    processGroups: number[];
+    processGroups: GroupsReading;
+    holdEnd: boolean;
     link: DriverLink;
   }) {
     this.spec = deepFreeze(structuredClone(init.spec));
     this.agentSessionId = init.agentSessionId;
     this.setModeResult = init.setModeResult;
     this.askTiming = init.askTiming;
-    this.#processGroups = checkedGroups(init.processGroups);
+    this.holdEnd = init.holdEnd;
+    this.#reading = checkedReading(init.processGroups);
     this.#host = init.host;
     this.#link = init.link;
     this.#mode = init.spec.mode;
@@ -442,7 +542,11 @@ export class ScriptedSession {
       setMode: (mode) => this.#setMode(mode),
       interrupt: () => this.#interrupt(),
       close: () => this.#close(),
-      processGroups: () => (this.ended ? [] : [...this.#processGroups]),
+      // While the driver is removing the processes they are still listed; afterwards none is.
+      processGroups: () => ({
+        groups: this.#streamEnded ? [] : [...this.#reading.groups],
+        readAt: this.#reading.readAt,
+      }),
     };
   }
 
@@ -466,6 +570,14 @@ export class ScriptedSession {
   /** True once the session has ended, by `close()` or by a `fatal` event. */
   get ended(): boolean {
     return this.#closed || this.#dead;
+  }
+
+  /**
+   * True once the stream of events has ended: the driver has removed the processes of the
+   * session. That is when the session ends, unless the end is held back (`holdEnd`).
+   */
+  get streamEnded(): boolean {
+    return this.#streamEnded;
   }
 
   /** True from the moment a turn starts until the script emits its `turn_end`. */
@@ -494,16 +606,39 @@ export class ScriptedSession {
   }
 
   /**
-   * The process groups `processGroups()` reports while the session is open. A script sets them as
-   * the agent starts and ends commands; they are integers of at least 2. The bridge kills these:
-   * use ids above any real process id unless the test owns the processes.
+   * Messages the agent has and the script has not taken, oldest first: the one that waits to
+   * start a turn, or the ones that joined the running turn.
    */
-  get processGroups(): number[] {
-    return [...this.#processGroups];
+  get untaken(): SentMessage[] {
+    return [...this.#queue];
   }
 
-  set processGroups(groups: readonly number[]) {
-    this.#processGroups = checkedGroups(groups);
+  /**
+   * Whether a `turn_end` emitted now has to say `more`: the agent holds input that no turn has
+   * taken up, and a turn for it starts by itself. That is a message that waits to start a turn,
+   * a message that joined the running turn when `duringTurn` is `own_turn`, and a message that
+   * is held back until the interrupt under way is over. `endTurn` reads this; a script that
+   * emits `turn_end` by hand decides for itself what it reports. False once the session has ended.
+   */
+  get moreAhead(): boolean {
+    if (this.ended) return false;
+    if (this.#turn === 'pending' || this.#held.length > 0) return true;
+    return this.#turn === 'running' && this.duringTurn === 'own_turn' && this.#queue.length > 0;
+  }
+
+  /**
+   * What `processGroups()` reports until the stream of events has ended: the groups and the time
+   * the driver read them. A script sets both together, as the agent starts and ends commands:
+   * `processGroups = { groups: [2_000_000_001], readAt: clock.now() }`. Groups are integers of at
+   * least 2, the time is a finite number. The bridge kills these groups: use ids above any real
+   * process id unless the test owns the processes.
+   */
+  get processGroups(): GroupsReading {
+    return { groups: [...this.#reading.groups], readAt: this.#reading.readAt };
+  }
+
+  set processGroups(reading: GroupsReading) {
+    this.#reading = checkedReading(reading);
   }
 
   /** The error the script failed with, if it failed for any reason other than the session ending. */
@@ -525,6 +660,9 @@ export class ScriptedSession {
 
   /**
    * Hand an event to the bridge. Any sequence is accepted, so recorded traces replay as they are.
+   *
+   * The event is there for the bridge to read at once: a consumer that keeps reading has seen it,
+   * and every event before it, by the next turn of the event loop.
    *
    * `turn_end` ends the running turn: an interrupt that waited for it resolves, and the messages
    * that joined the turn and that the script has not taken are done with (see `duringTurn`).
@@ -615,49 +753,76 @@ export class ScriptedSession {
    *
    * `askTiming` says when the bridge is asked: at once, or after it has consumed every event
    * emitted so far. Returns the decision, or `'interrupted'` when the bridge interrupted before it
-   * answered: the signal passed to the bridge aborts and whatever the bridge answers later is ignored.
-   * When the bridge rejects, or answers with something that is not a decision, the script gets a
-   * denial, as the agent of a real driver does, and the failure is recorded as a problem.
+   * answered, or `'withdrawn'` when the request was taken back (`withdraw`): either way the signal
+   * passed to the bridge aborts and whatever the bridge answers later is ignored. When the bridge
+   * rejects, or answers with something that is not a decision, the script gets a denial, as the
+   * agent of a real driver does, and the failure is recorded as a problem.
+   *
+   * Every call is a request of its own, whatever its id: a script may ask with an id it used
+   * before, and with the id of a request that is still open. The bridge is handed each of them
+   * and has to keep them apart by itself.
    */
-  async decide(request: PermissionRequest): Promise<PermissionDecision | 'interrupted'> {
+  decide(request: PermissionRequest): Promise<PermissionDecision | 'interrupted' | 'withdrawn'> {
+    const verdict = this.#decide(request);
+    // A request the script does not wait for must not turn into an unhandled rejection when the session ends.
+    verdict.catch(() => {});
+    return verdict;
+  }
+
+  async #decide(request: PermissionRequest): Promise<Verdict> {
     this.#requireRunning();
-    if (this.#requestIds.has(request.id)) {
-      throw new Error(`script raised permission request id ${request.id} twice`);
-    }
-    this.#requestIds.add(request.id);
-    const controller = new AbortController();
-    const record: DecisionRecord = {
-      request: structuredClone(request),
-      asked: false,
-      signal: controller.signal,
-      outcome: 'pending',
-      decision: undefined,
-    };
-    this.decisions.push(record);
-    if (this.askTiming === 'after_events' && !this.#turnInterrupted) {
-      await this.#consumerCaughtUp();
-      if (this.ended) {
-        record.outcome = 'abandoned';
-        controller.abort();
-        throw new SessionEnded(this.spec.sessionId);
-      }
-    }
-    if (this.#turnInterrupted) {
-      controller.abort();
-      record.outcome = 'interrupted';
-      return 'interrupted';
-    }
-    record.asked = true;
-    return this.#conclude(record, await this.#ask(record, controller));
+    const raised = this.#raise(request);
+    if (this.#turnInterrupted) raised.cut('interrupted');
+    // The end of the session settles `over` as well, so the wait for the consumer cannot outlive it.
+    else if (this.askTiming === 'after_events') await Promise.race([this.#stream.drained(), raised.over]);
+    if (raised.record.outcome === 'pending') this.#ask(raised);
+    return raised.over;
   }
 
   /**
-   * The agent process dies: a `fatal` event, then the event stream ends. Pending work of the script
-   * is unwound, open permission requests become void and an interrupt under way resolves. From
-   * then on the port answers as it does for every session that has ended.
+   * The agent takes a request back while its turn goes on, as when it finds another way before
+   * the owner has answered. The signal the bridge holds fires, the script's `decide` returns
+   * `'withdrawn'`, and what the bridge answers afterwards is ignored. Nothing else changes: the
+   * turn runs on and no event tells of it.
+   *
+   * @param which The request to take back, from `decisions`. Called without an argument, it
+   *   takes back the only request that is open.
+   * @throws when the request it is handed is not open any more, and without an argument when not
+   *   exactly one request is open. A request that is `undefined` is refused, not taken for none.
+   */
+  withdraw(...which: [] | [record: DecisionRecord]): void {
+    this.#requireRunning();
+    const [record] = which;
+    if (which.length > 0 && record === undefined) {
+      throw new TypeError(this.#label('withdraw(): the request it was handed is undefined'));
+    }
+    const open = [...this.#raised].filter((raised) => record === undefined || raised.record === record);
+    const [only] = open;
+    if (only === undefined || open.length > 1) {
+      const found = record === undefined ? `${open.length} requests are open` : 'that request is not open';
+      throw new Error(this.#label(`withdraw(): ${found}`));
+    }
+    only.cut('withdrawn');
+  }
+
+  /**
+   * The agent process dies: a `fatal` event, then the event stream ends, at once or when the end
+   * that is held back is released (`holdEnd`). Pending work of the script is unwound, open
+   * permission requests become void and an interrupt under way resolves. From then on the port
+   * answers as it does for every session that has ended.
    */
   die(message: string, resumable = true): void {
     this.emit({ type: 'fatal', message, resumable });
+  }
+
+  /**
+   * The driver has removed the processes of the session: the stream of events ends, every
+   * `close()` resolves and `processGroups()` lists nothing. Called before the session has ended,
+   * it means that the end will not be held back. Does nothing when the stream has ended.
+   */
+  releaseEnd(): void {
+    this.holdEnd = false;
+    if (this.ended) this.#endStream();
   }
 
   /**
@@ -739,20 +904,25 @@ export class ScriptedSession {
   /**
    * The requests the bridge has not answered are void: their signals fire and the script is told
    * `interrupted`. That holds with no turn running too, for a request the script raised between
-   * two turns or left open when it ended one.
+   * two turns or left open when it ended one, and for a request that has not reached the bridge.
    */
   #voidRequests(): void {
-    for (const pending of [...this.#deciding]) pending.interrupt();
+    for (const raised of [...this.#raised]) raised.cut('interrupted');
   }
 
-  async #close(): Promise<void> {
+  /**
+   * Not an async function: every call gets the promise that resolves when the driver has removed
+   * the processes of the session, which is when the stream of events ends.
+   */
+  #close(): Promise<void> {
     if (this.ended) {
       this.callsAfterEnd.push('close');
-      return;
+    } else {
+      this.calls.push({ method: 'close' });
+      this.#closed = true;
+      this.#stop();
     }
-    this.calls.push({ method: 'close' });
-    this.#closed = true;
-    this.#stop();
+    return this.#removed.promise;
   }
 
   // --------------------------------------------------------------------------- internals
@@ -771,11 +941,22 @@ export class ScriptedSession {
     }
   }
 
-  /** A script that fails is a broken test. Make it loud: the consumer's read rejects with the error. */
+  /**
+   * A script that fails is a broken test. Make it loud: the consumer's read rejects with the
+   * error, at once, also when the end of the stream was to be held back.
+   */
   #failScript(error: unknown): void {
     this.#scriptError = error instanceof Error ? error : new Error(String(error));
     this.#link.report(this.#label(`script failed: ${this.#scriptError.message}`));
-    this.#stream.end(this.#scriptError);
+    this.#endStream(this.#scriptError);
+  }
+
+  /** The driver is done with the session: the stream ends, with `failure` when a script broke. */
+  #endStream(failure?: Error): void {
+    if (this.#streamEnded) return;
+    this.#streamEnded = true;
+    this.#stream.end(failure);
+    this.#removed.resolve();
   }
 
   /** The agent has the message: it starts a turn or joins the one that runs, and the script can take it. */
@@ -821,7 +1002,7 @@ export class ScriptedSession {
    * first: the fake cannot tell an answer given just before the send from one given just after it.
    */
   #watchOpenRequests(message: SentMessage): void {
-    const open = [...this.#deciding].map((pending) => pending.record);
+    const open = [...this.#raised].map((raised) => raised.record).filter((record) => record.asked);
     if (open.length === 0) return;
     this.#link.later(() => {
       const unanswered = open.filter((record) => !this.#answered.has(record));
@@ -861,46 +1042,74 @@ export class ScriptedSession {
   }
 
   /**
-   * Resolves when the consumer has read every event emitted so far, or when waiting for that has
-   * lost its point: the turn was interrupted or the session ended.
+   * A request of the script: on record from now on, and open until exactly one of three things
+   * closes it. The bridge answers, the request becomes void while the script lives on, or the
+   * session ends. Whatever comes after the first of them changes nothing for the script.
    */
-  #consumerCaughtUp(): Promise<void> {
-    return Promise.race([this.#stream.drained(), this.#interruptWaiters.wait()]).catch(() => {});
+  #raise(request: PermissionRequest): Raised {
+    const controller = new AbortController();
+    const record: DecisionRecord = {
+      request: structuredClone(request),
+      asked: false,
+      signal: controller.signal,
+      outcome: 'pending',
+      decision: undefined,
+    };
+    this.decisions.push(record);
+    const over = Promise.withResolvers<Verdict>();
+    // A request the script does not wait for must not turn into an unhandled rejection.
+    over.promise.catch(() => {});
+    const close = (outcome: DecisionRecord['outcome']): boolean => {
+      if (record.outcome !== 'pending') return false;
+      record.outcome = outcome;
+      this.#raised.delete(raised);
+      return true;
+    };
+    const raised: Raised = {
+      record,
+      over: over.promise,
+      cut: (how) => {
+        if (!close(how)) return;
+        controller.abort();
+        over.resolve(how);
+      },
+      abandon: (error) => {
+        if (!close('abandoned')) return;
+        controller.abort();
+        over.reject(error);
+      },
+      answered: (answer) => {
+        if (!isDecision(answer)) {
+          if (close('failed')) over.resolve({ allow: false, message: UNDECIDED });
+        } else if (close(answer.allow ? 'allowed' : 'denied')) {
+          over.resolve(answer);
+        }
+      },
+    };
+    this.#raised.add(raised);
+    return raised;
   }
 
-  #ask(record: DecisionRecord, controller: AbortController): Promise<Answer> {
-    return new Promise((resolve, reject) => {
-      const pending: PendingDecision = {
-        record,
-        interrupt: () => {
-          this.#deciding.delete(pending);
-          controller.abort();
-          resolve({ kind: 'interrupted' });
-        },
-        abandon: (error) => {
-          this.#deciding.delete(pending);
-          record.outcome = 'abandoned';
-          controller.abort();
-          reject(error);
-        },
-      };
-      this.#deciding.add(pending);
-      this.#callHost(record.request, controller.signal).then(
-        (decision) => {
-          this.#deciding.delete(pending);
-          this.#answered.add(record);
-          if (isDecision(decision)) record.decision = decision;
-          else this.#reportHost(record, 'answered with something that is not a decision');
-          resolve({ kind: 'answered', decision });
-        },
-        (error: unknown) => {
-          this.#deciding.delete(pending);
-          this.#answered.add(record);
-          this.#reportHost(record, `rejected: ${messageOf(error)}`);
-          resolve({ kind: 'threw', error });
-        },
-      );
-    });
+  /**
+   * Hand a request to the bridge. What the bridge makes of it is recorded whenever it comes,
+   * also after the request has become void; the script hears of it only while the request is open.
+   */
+  #ask(raised: Raised): void {
+    const { record } = raised;
+    record.asked = true;
+    this.#callHost(record.request, record.signal).then(
+      (answer) => {
+        this.#answered.add(record);
+        if (isDecision(answer)) record.decision = answer;
+        else this.#reportHost(record, 'answered with something that is not a decision');
+        raised.answered(answer);
+      },
+      (error: unknown) => {
+        this.#answered.add(record);
+        this.#reportHost(record, `rejected: ${messageOf(error)}`);
+        raised.answered(undefined);
+      },
+    );
   }
 
   /** Call the bridge. A synchronous throw counts as a rejection. */
@@ -913,30 +1122,21 @@ export class ScriptedSession {
     this.#link.report(this.#label(`host.decide for request ${record.request.id} ${failure}`));
   }
 
-  #conclude(record: DecisionRecord, answer: Answer): PermissionDecision | 'interrupted' {
-    if (answer.kind === 'interrupted') {
-      record.outcome = 'interrupted';
-      return 'interrupted';
-    }
-    if (answer.kind === 'answered' && isDecision(answer.decision)) {
-      record.outcome = answer.decision.allow ? 'allowed' : 'denied';
-      return answer.decision;
-    }
-    record.outcome = 'failed';
-    return { allow: false, message: UNDECIDED };
-  }
-
-  /** The session has ended: end the stream and unwind whatever the script and the bridge are waiting on. */
+  /**
+   * The session has ended: unwind whatever the script and the bridge are waiting on, and end the
+   * stream unless the test holds its end back.
+   */
   #stop(): void {
     const ended = new SessionEnded(this.spec.sessionId);
     this.#turn = 'none';
     this.#turnInterrupted = false;
-    this.#stream.end();
+    this.#stream.sessionOver();
+    if (!this.holdEnd) this.#endStream();
     this.#sendWaiters.rejectAll(ended);
     this.#interruptWaiters.rejectAll(ended);
     this.#modeWaiters.rejectAll(ended);
     this.#endWaiters.rejectAll(ended);
-    for (const pending of [...this.#deciding]) pending.abandon(ended);
+    for (const raised of [...this.#raised]) raised.abandon(ended);
     this.#interruptOver();
   }
 
@@ -967,13 +1167,20 @@ export class ScriptedSession {
 export class FakeDriver implements AgentDriver {
   /** The agent this driver stands for. `open` refuses a spec for the other one. */
   readonly agent: AgentKind;
+  /** Whether a command approved to run outside the sandbox really leaves it; see `AgentDriver.unsandboxed`. */
+  readonly unsandboxed: boolean;
   /** What `setMode` reports for sessions opened from now on. */
   setModeResult: ModeTiming;
   /** What `processGroups()` reports for sessions opened from now on, until their script says otherwise. */
-  processGroups: number[];
+  processGroups: GroupsReading;
   /** When permission requests reach the bridge, for sessions opened from now on. */
   askTiming: AskTiming;
-  /** The spec of every `open` call, failed ones included, oldest first. */
+  /**
+   * Whether sessions opened from now on keep their stream of events open after they ended, until
+   * the test releases it; see `ScriptedSession.holdEnd`.
+   */
+  holdEnd: boolean;
+  /** The spec of every `open` call, failed and pending ones included, oldest first. */
   readonly opened: SessionSpec[] = [];
   /** The control object of every session that opened, oldest first. */
   readonly sessions: ScriptedSession[] = [];
@@ -991,6 +1198,10 @@ export class FakeDriver implements AgentDriver {
 
   readonly #scriptQueue: Script[] = [];
   readonly #openFailures: Error[] = [];
+  /** What the opens still to come wait for, one entry for each `holdNextOpen`. */
+  readonly #openHolds: Promise<void>[] = [];
+  /** Bridge session ids whose `open` is pending. */
+  readonly #opening: string[] = [];
   /** Checks that wait for their moment; each runs once. */
   readonly #checks = new Set<() => void>();
   #script: Script | undefined;
@@ -998,9 +1209,11 @@ export class FakeDriver implements AgentDriver {
 
   constructor(options: FakeDriverOptions = {}) {
     this.agent = options.agent ?? 'claude';
+    this.unsandboxed = options.unsandboxed ?? true;
     this.setModeResult = options.setModeResult ?? (this.agent === 'claude' ? 'now' : 'next_turn');
-    this.processGroups = checkedGroups(options.processGroups ?? []);
+    this.processGroups = checkedReading(options.processGroups ?? { groups: [], readAt: 0 });
     this.askTiming = options.askTiming ?? 'at_once';
+    this.holdEnd = options.holdEnd ?? false;
   }
 
   /** Use `script` for every session that has no script queued by `scriptNext`. */
@@ -1013,9 +1226,35 @@ export class FakeDriver implements AgentDriver {
     this.#scriptQueue.push(script);
   }
 
-  /** Make the next valid `open` reject with `error`, as when an agent process cannot start or resume. */
+  /**
+   * Make the next valid `open` reject with `error`, as when an agent process cannot start or
+   * resume. It does not use up a script queued with `scriptNext`.
+   */
   failNextOpen(error: Error): void {
     this.#openFailures.push(error);
+  }
+
+  /**
+   * Keep the next valid `open` pending until the returned function is called, as when an agent
+   * process takes its time to start. Never called, it plays an agent that does not start at all:
+   * the open stays pending for ever. Several calls queue up in order.
+   *
+   * While the open is pending it is a call of the bridge in flight, and no session exists:
+   * `opened` has the spec, `opening()` names the session, and `sessions` does not hold it. Once
+   * released the open goes on as any other: it resolves with a session whose script starts then,
+   * or rejects with what `failNextOpen` queued.
+   *
+   * @returns The function that releases the open. Calling it again does nothing.
+   */
+  holdNextOpen(): () => void {
+    const hold = Promise.withResolvers<void>();
+    this.#openHolds.push(hold.promise);
+    return () => hold.resolve();
+  }
+
+  /** The bridge session ids whose `open` is pending, in the order of the calls. */
+  opening(): string[] {
+    return [...this.#opening];
   }
 
   /** The most recent session opened for a bridge session id. Throws when there is none. */
@@ -1038,18 +1277,24 @@ export class FakeDriver implements AgentDriver {
   }
 
   /**
-   * Open a session and start its script. Rejects, and records a problem, when no script is
-   * registered, the spec is for another agent, the session is already open, or `resume` names an
-   * agent session that was never announced or is still running. A failure queued with
-   * `failNextOpen` rejects a valid call without recording a problem.
+   * Open a session and start its script. Rejects at once, and records a problem, when no script
+   * is registered, the spec is for another agent, the session is already open or being opened,
+   * or `resume` names an agent session that was never announced or is still running. A failure
+   * queued with `failNextOpen` rejects a valid call without recording a problem, and
+   * `holdNextOpen` keeps a valid call pending.
    */
   async open(spec: SessionSpec, host: DriverHost): Promise<AgentSession> {
     this.opened.push(deepFreeze(structuredClone(spec)));
     this.#checkSpec(spec);
-    const failure = this.#openFailures.shift();
-    if (failure !== undefined) throw failure;
-    const script = this.#scriptQueue.shift() ?? this.#script;
-    if (script === undefined) this.#misuse(`open(${spec.sessionId}) with no script registered`);
+    // What this call comes to is settled now: the failure it rejects with, or the script it
+    // plays. An open made while this one is pending takes what was queued for the one after it.
+    const plan = this.#openFailures.shift() ?? this.#scriptQueue.shift() ?? this.#script;
+    if (plan === undefined) this.#misuse(`open(${spec.sessionId}) with no script registered`);
+    // Without a hold nothing is awaited: the session exists, and its script has started, before
+    // this call returns its promise.
+    const hold = this.#openHolds.shift();
+    if (hold !== undefined) await this.#released(spec.sessionId, hold);
+    if (plan instanceof Error) throw plan;
     const session = new ScriptedSession({
       spec,
       host,
@@ -1057,6 +1302,7 @@ export class FakeDriver implements AgentDriver {
       setModeResult: this.setModeResult,
       askTiming: this.askTiming,
       processGroups: this.processGroups,
+      holdEnd: this.holdEnd,
       link: {
         report: (problem) => this.problems.push(problem),
         learn: (agentSessionId) => this.agentSessions.add(agentSessionId),
@@ -1064,8 +1310,18 @@ export class FakeDriver implements AgentDriver {
       },
     });
     this.sessions.push(session);
-    session.start(script);
+    session.start(plan);
     return session.port;
+  }
+
+  /** Wait for the test to release an open that `holdNextOpen` holds. */
+  async #released(sessionId: string, hold: Promise<void>): Promise<void> {
+    this.#opening.push(sessionId);
+    try {
+      await hold;
+    } finally {
+      this.#opening.splice(this.#opening.indexOf(sessionId), 1);
+    }
   }
 
   /** Run `check` once: after one trip through the event loop, or in `assertClean()` when that comes first. */
@@ -1084,6 +1340,9 @@ export class FakeDriver implements AgentDriver {
     const running = this.openSessions();
     if (running.some((session) => session.spec.sessionId === spec.sessionId)) {
       this.#misuse(`open(${spec.sessionId}) while that session is still open`);
+    }
+    if (this.#opening.includes(spec.sessionId)) {
+      this.#misuse(`open(${spec.sessionId}) while an open of that session is still pending`);
     }
     if (spec.resume === undefined) return;
     if (!this.agentSessions.has(spec.resume)) {
@@ -1127,14 +1386,18 @@ export function permissionRequest(overrides: Partial<PermissionRequest> = {}): P
   };
 }
 
-/** End the running turn as a driver does: report what it used, once, then `turn_end`. */
+/**
+ * End the running turn as a driver does: report what it used, once, then `turn_end`. The
+ * `turn_end` says `more` exactly when the agent holds input that will start a turn by itself
+ * (`ScriptedSession.moreAhead`); otherwise it carries no `more` at all.
+ */
 export function endTurn(
   session: ScriptedSession,
   outcome: TurnOutcome = 'completed',
   usage: Usage = DEFAULT_USAGE,
 ): void {
   session.emit({ type: 'usage', ...usage });
-  session.emit({ type: 'turn_end', outcome });
+  session.emit(session.moreAhead ? { type: 'turn_end', outcome, more: true } : { type: 'turn_end', outcome });
 }
 
 /**
@@ -1144,7 +1407,9 @@ export function endTurn(
  *
  * A message the bridge sends while `turn` runs joins that turn: `turn` learns of it with
  * `nextSend()` or `takeJoined()` and decides what the agent does about it. A message `turn` has not
- * taken when it ends the turn gets no turn of its own, unless `duringTurn` is `own_turn`.
+ * taken when it ends the turn gets no turn of its own, unless `duringTurn` is `own_turn`: then
+ * `endTurn` says `more`, and the script goes straight on to play a turn for that message, with
+ * nothing sent by the bridge in between.
  *
  * A `nextSend()` wait that `turn` gave up, because it raced it against `interrupted()` and the
  * interrupt won, swallows nothing: the message that arrives in it once the turn has ended starts
@@ -1190,13 +1455,15 @@ export async function answerTurn(
 /**
  * One turn that needs one permission. Allowed: `write` runs and the turn reports success. Denied:
  * the turn reports the refusal with the reason it was given. Interrupted while the bridge decides:
- * the turn ends as interrupted. Returns which of the three happened.
+ * the turn ends as interrupted. Withdrawn while the bridge decides (`ScriptedSession.withdraw`):
+ * the step ends without the write, and the turn goes on and completes with a text that says so.
+ * Returns which of the four happened.
  */
 export async function approvalTurn(
   session: ScriptedSession,
   request: PermissionRequest,
   write: (request: PermissionRequest) => void = () => {},
-): Promise<'allowed' | 'denied' | 'interrupted'> {
+): Promise<'allowed' | 'denied' | 'interrupted' | 'withdrawn'> {
   session.emit({ type: 'turn_start' });
   session.emit({ type: 'step', id: request.id, phase: 'start', label: request.summary });
   const decision = await session.decide(request);
@@ -1204,6 +1471,12 @@ export async function approvalTurn(
     session.emit({ type: 'step', id: request.id, phase: 'end', label: request.summary, ok: false });
     endTurn(session, 'interrupted');
     return 'interrupted';
+  }
+  if (decision === 'withdrawn') {
+    session.emit({ type: 'step', id: request.id, phase: 'end', label: request.summary, ok: false });
+    session.emit({ type: 'text', text: `No longer needed: ${request.summary}` });
+    endTurn(session);
+    return 'withdrawn';
   }
   if (decision.allow) write(request);
   session.emit({ type: 'step', id: request.id, phase: 'end', label: request.summary, ok: decision.allow });
@@ -1255,16 +1528,17 @@ export function plainAnswer(
 
 /**
  * Every message that starts a turn leads to one permission request, then to a write or to a report
- * of the refusal. From the second turn on the request id gets the turn number appended, because
- * ids are unique. A message that joins a turn leads to no request of its own.
+ * of the refusal. Every turn asks with `request` as it is, id included: a request id is unique
+ * only among the requests that are open, so the bridge cannot tell the request of one turn from
+ * that of the next by it. `ScriptedSession.decisions` keeps them apart, in order. A message that
+ * joins a turn leads to no request of its own.
  */
 export function oneApproval(
   request: PermissionRequest = permissionRequest(),
   write?: (request: PermissionRequest) => void,
 ): Script {
-  return eachSend(async (session, _message, index) => {
-    const id = index === 0 ? request.id : `${request.id}-${index + 1}`;
-    await approvalTurn(session, { ...request, id }, write);
+  return eachSend(async (session) => {
+    await approvalTurn(session, request, write);
   });
 }
 

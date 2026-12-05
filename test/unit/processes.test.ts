@@ -218,3 +218,35 @@ describe('createProcessPort, with real processes', () => {
     assert.deepEqual(await port.killGroups([own], Date.now() + 5000), []);
   });
 });
+
+describe('bootId', () => {
+  it('passes on the value the system gives', async () => {
+    const port = createProcessPort({ readBootId: async () => '0f3a9c1e-7b2d-4c55-9e10-aa41c0de5b17' });
+    assert.equal(await port.bootId(), '0f3a9c1e-7b2d-4c55-9e10-aa41c0de5b17');
+  });
+
+  it('is undefined when the system does not tell, tells nonsense or cannot be asked', async () => {
+    const answers: readonly (() => Promise<string | undefined>)[] = [
+      async () => undefined,
+      async () => '',
+      async () => 'two words',
+      async () => 'x'.repeat(101),
+      async () => 7 as never,
+      async () => {
+        throw new Error('not readable');
+      },
+    ];
+    for (const readBootId of answers) {
+      assert.equal(await createProcessPort({ readBootId }).bootId(), undefined);
+    }
+  });
+
+  it('reads the same value twice on this machine', async () => {
+    const port = createProcessPort();
+    const first = await port.bootId();
+    assert.equal(await port.bootId(), first);
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      assert.ok(first !== undefined, 'macOS and Linux tell when the machine was started');
+    }
+  });
+});

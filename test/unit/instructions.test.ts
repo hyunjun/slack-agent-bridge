@@ -18,7 +18,8 @@ describe('agentInstructions', () => {
     for (const expected of [
       'Answer in the language the person writes in.',
       'ask in plain text and end your turn',
-      'A refusal comes with their reason',
+      'the message says which and why',
+      'none can be left running in the background',
       'belongs in your last message of the turn',
     ]) {
       assert.ok(text.includes(expected), expected);
@@ -86,7 +87,9 @@ describe('agentInstructions', () => {
     assert.equal(text.includes('b'.repeat(11)), false);
     assert.ok(text.endsWith(`## C.md\n\n${CUT}`));
     assert.equal(text.includes('ccc'), false);
-    const passedOn = (text.match(/[abc]{3,}/g) ?? []).join('').length;
+    // Counted in the project section only: the chat rules have words made of these letters too.
+    const project = text.slice(text.indexOf('# Instructions of this project'));
+    const passedOn = (project.match(/a{4,}|b{4,}|c{4,}/g) ?? []).join('').length;
     assert.equal(passedOn, PROJECT_INSTRUCTIONS_LIMIT);
   });
 

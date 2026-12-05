@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 
 import { neutralizeMarkdown } from '../../src/core/markdown-safety.ts';
 
@@ -1129,6 +1129,141 @@ describe('neutralizeMarkdown: guarantees', () => {
   });
 });
 
+// ----------------------------------------------------------------------------- lone surrogates
+
+/** The two halves of one surrogate pair, written by their numbers so that neither stands alone in this file. */
+const HIGH_SURROGATE = String.fromCharCode(0xd83d);
+const LOW_SURROGATE = String.fromCharCode(0xde42);
+/** The character the two halves make together. */
+const PAIR = `${HIGH_SURROGATE}${LOW_SURROGATE}`;
+/** What stands in place of a half without its other half. */
+const REPLACEMENT = String.fromCharCode(0xfffd);
+
+describe('neutralizeMarkdown: text that is not well-formed Unicode', () => {
+  const cases: [name: string, input: string, expected: string][] = [
+    ['a leading half in prose', `a${HIGH_SURROGATE}b`, `a${REPLACEMENT}b`],
+    ['a trailing half in prose', `a${LOW_SURROGATE}b`, `a${REPLACEMENT}b`],
+    ['the two halves in the wrong order', `${LOW_SURROGATE}${HIGH_SURROGATE}`, REPLACEMENT.repeat(2)],
+    ['two leading halves and one trailing half', `${HIGH_SURROGATE}${PAIR}`, `${REPLACEMENT}${PAIR}`],
+    ['a half that is the whole text', LOW_SURROGATE, REPLACEMENT],
+    ['a half at the end of the text', `text${HIGH_SURROGATE}`, `text${REPLACEMENT}`],
+    ['a half in front of a line break', `a${HIGH_SURROGATE}\r\nb`, `a${REPLACEMENT}\r\nb`],
+    [
+      'a half on each side of a whole pair',
+      `${HIGH_SURROGATE}${PAIR}${LOW_SURROGATE}`,
+      `${REPLACEMENT}${PAIR}${REPLACEMENT}`,
+    ],
+    ['a half inside a code span', `\`a${HIGH_SURROGATE}b\``, `\`a${REPLACEMENT}b\``],
+    [
+      'a half inside a fenced block',
+      `\`\`\`\n${LOW_SURROGATE}<!here>\n\`\`\``,
+      `\`\`\`\n${REPLACEMENT}<!here>\n\`\`\``,
+    ],
+    ['a half in front of a token in prose', `${HIGH_SURROGATE}<!here>`, `${REPLACEMENT}&lt;!here&gt;`],
+    [
+      'a half behind a token in prose',
+      `<@U0000000001>${LOW_SURROGATE}`,
+      `&lt;@U0000000001&gt;${REPLACEMENT}`,
+    ],
+    ['a half inside a token', `<@U00${HIGH_SURROGATE}00001>`, `&lt;@U00${REPLACEMENT}00001&gt;`],
+    // The bracket and the sign are not next to each other, in the text that is sent either.
+    ['a half between the bracket and the sign', `<${HIGH_SURROGATE}!here>`, `<${REPLACEMENT}!here>`],
+    ['a half inside a link', `[a${LOW_SURROGATE}](https://a.example)`, `a${REPLACEMENT} (https://a.example)`],
+  ];
+
+  for (const [name, input, expected] of cases) {
+    it(`replaces half of a surrogate pair on its own: ${name}`, () => {
+      const result = neutralizeMarkdown(input);
+      assert.equal(result, expected);
+      assert.ok(result.isWellFormed());
+      assert.equal(result.length, input.length + (expected.length - input.toWellFormed().length));
+      assert.equal(neutralizeMarkdown(result), result, 'twice');
+    });
+  }
+
+  it('keeps the backtick behind a lone surrogate, so a token stays inside its code span', () => {
+    // Sent as it was written, the half and the backtick went out as one wrong character
+    // (docs/probes.md): the span had lost its opening backtick, and the token in it was prose.
+    for (const [kind, token] of TOKENS) {
+      for (const half of [HIGH_SURROGATE, LOW_SURROGATE]) {
+        const result = neutralizeMarkdown(`${half}\`${token}\``);
+        assert.equal(result, `${REPLACEMENT}\`${token}\``, kind);
+        assert.ok(result.isWellFormed(), kind);
+        assert.doesNotMatch(proseOf(result), LIVE_TOKEN, `${kind}: the token is outside code`);
+      }
+    }
+  });
+
+  it('keeps the backtick in front of a lone surrogate, at either end of a span', () => {
+    const closing = neutralizeMarkdown(`\`<!here>${HIGH_SURROGATE}\` <!here>`);
+    assert.equal(closing, `\`<!here>${REPLACEMENT}\` &lt;!here&gt;`);
+    const fence = neutralizeMarkdown(`${HIGH_SURROGATE}\`\`\`\n<!here>\n\`\`\``);
+    assert.equal(
+      fence,
+      `${REPLACEMENT}\`\`\`\n&lt;!here&gt;\n\`\`\``,
+      'a fence behind a character is no fence',
+    );
+    assert.ok(closing.isWellFormed() && fence.isWellFormed());
+  });
+
+  it('gives the same text for a text and for that text made well-formed first', () => {
+    const texts = [
+      `${HIGH_SURROGATE}\`<!here>\` <!here> [a](b)`,
+      `> ${LOW_SURROGATE} <@U0000000001>\n\n\`\`\`\n${HIGH_SURROGATE}\n\`\`\`\n[ref]: https://evil.example`,
+      `${HIGH_SURROGATE}${HIGH_SURROGATE}\`\`${LOW_SURROGATE}\`\` \`<#C0000000002>`,
+      `| a | ${HIGH_SURROGATE}\`<!channel>\` |\n|-|-|`,
+    ];
+    for (const text of texts) {
+      assert.ok(!text.isWellFormed(), 'the text holds half a pair');
+      const result = neutralizeMarkdown(text);
+      assert.equal(result, neutralizeMarkdown(text.toWellFormed()), JSON.stringify(text));
+      assert.ok(result.isWellFormed(), JSON.stringify(text));
+      assert.equal(neutralizeMarkdown(result), result, `${JSON.stringify(text)} twice`);
+    }
+  });
+
+  it('gives well-formed text from its last resort too, when judging the structure fails', () => {
+    // No text is known to make the judging fail, so the failure is forced: the lines of a text are
+    // found with `matchAll`, which the last resort does not use.
+    const text = `${HIGH_SURROGATE}\`<!here>\` [a](b)\n[ref]: https://evil.example ${LOW_SURROGATE}`;
+    const failing = mock.method(String.prototype, 'matchAll', () => {
+      throw new Error('forced');
+    });
+    let result: string;
+    try {
+      result = neutralizeMarkdown(text);
+    } finally {
+      failing.mock.restore();
+    }
+    assert.ok(failing.mock.callCount() > 0, 'the judging was made to fail');
+    assert.equal(
+      result,
+      `${REPLACEMENT}\`&lt;!here&gt;\` [a] (b)\n[ref]\\: https://evil.example ${REPLACEMENT}`,
+      'everything is neutralised, code included, and no half of a pair is left',
+    );
+    assert.ok(result.isWellFormed());
+    assert.equal(neutralizeMarkdown(result), result, 'twice');
+  });
+
+  it('leaves whole surrogate pairs and the text around them as they are', () => {
+    const unchanged = [
+      PAIR,
+      `a ${PAIR} b ${String.fromCodePoint(0x10000)} c ${String.fromCodePoint(0x10ffff)} d < e`,
+      `\`${PAIR}<!here>\` ${PAIR}`,
+      `\`\`\`\n${PAIR} <@U0000000001>\n\`\`\``,
+      `${REPLACEMENT} is an ordinary character`,
+    ];
+    for (const text of unchanged) {
+      assert.ok(text.isWellFormed());
+      assert.equal(neutralizeMarkdown(text), text, JSON.stringify(text));
+    }
+    assert.equal(
+      neutralizeMarkdown(`${PAIR}<!here>${PAIR} [a](b)${PAIR}`),
+      `${PAIR}&lt;!here&gt;${PAIR} a (b)${PAIR}`,
+    );
+  });
+});
+
 // ----------------------------------------------------------------------------- property test
 
 /** A bracket that starts a chat token: what must not be left outside code. */
@@ -1447,6 +1582,43 @@ describe('neutralizeMarkdown: generated documents', () => {
       );
       assert.ok(result.length >= document.length - 2 * links, `${label}: lost text`);
     }
+  });
+
+  it('judges a document with halves of surrogate pairs as the well-formed text that is sent (seeded)', () => {
+    const pieces = [
+      ...HOSTILE_PIECES,
+      HIGH_SURROGATE,
+      LOW_SURROGATE,
+      `${HIGH_SURROGATE}\``,
+      `\`${LOW_SURROGATE}`,
+      `${HIGH_SURROGATE}<!here>`,
+      `<@U0000000001>${LOW_SURROGATE}`,
+      `\n${HIGH_SURROGATE}\`\`\`\n`,
+      PAIR,
+    ];
+    let illFormed = 0;
+    for (let seed = 1; seed <= 1000; seed += 1) {
+      const next = random(seed * 104_729);
+      const length = 1 + Math.floor(next() * 40);
+      const document = Array.from({ length }, () => pick(next, pieces)).join('');
+      const result = neutralizeMarkdown(document);
+      const label = `seed ${seed}: ${JSON.stringify(document)}`;
+      if (!document.isWellFormed()) illFormed += 1;
+
+      assert.ok(result.isWellFormed(), `${label}: half a surrogate pair is left`);
+      assert.equal(result, neutralizeMarkdown(document.toWellFormed()), `${label}: judged as another text`);
+      assert.equal(neutralizeMarkdown(result), result, `${label}: not idempotent`);
+      assertInert(result, label);
+
+      const brackets = (document.match(/[<>]/g) ?? []).length;
+      const links = document.split('](').length - 1;
+      const definitions = document.split(']:').length - 1;
+      assert.ok(
+        result.length <= document.length + 3 * brackets + links + definitions,
+        `${label}: grew too much`,
+      );
+    }
+    assert.ok(illFormed > 300, `only ${illFormed} of the documents held half a surrogate pair`);
   });
 
   it('checks with a scanner that can tell the difference', () => {

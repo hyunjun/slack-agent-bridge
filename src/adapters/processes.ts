@@ -11,6 +11,7 @@
  */
 
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 
 import type { ProcessPort } from '../ports.ts';
 
@@ -96,6 +97,32 @@ function readTable(): Promise<string> {
   });
 }
 
+/** Where Linux keeps a value that is made anew at every start of the system. */
+const LINUX_BOOT_ID = '/proc/sys/kernel/random/boot_id';
+
+/**
+ * A value that changes with every restart of the machine: the boot id of the kernel on Linux, the
+ * boot session of the system on macOS. Undefined on other systems and when it cannot be read.
+ */
+async function readBootId(): Promise<string | undefined> {
+  try {
+    if (process.platform === 'linux') return (await readFile(LINUX_BOOT_ID, 'utf8')).trim() || undefined;
+    if (process.platform === 'darwin') {
+      const output = await new Promise<string>((resolveOutput, reject) => {
+        const args = ['-n', 'kern.bootsessionuuid'];
+        execFile('/usr/sbin/sysctl', args, { env: PS_ENV, timeout: 5000 }, (error, stdout) => {
+          if (error === null) resolveOutput(stdout);
+          else reject(error);
+        });
+      });
+      return output.trim() || undefined;
+    }
+  } catch {
+    // Not knowing is an answer the caller handles.
+  }
+  return undefined;
+}
+
 function killGroup(pgid: number): void {
   try {
     process.kill(-pgid, 'SIGKILL');
@@ -114,6 +141,8 @@ export type ProcessPortDeps = {
   ownPid?: number;
   /** How long to wait for killed groups to disappear. */
   settleMs?: number;
+  /** Reads the value that changes with every restart of the machine. */
+  readBootId?: () => Promise<string | undefined>;
 };
 
 /**
@@ -124,6 +153,8 @@ export type ProcessPortDeps = {
  * - Never rejects. When the process table cannot be read nothing is killed and every group that
  *   could have been meant (a whole number of at least 2) is returned, since nothing is known about it.
  * - Returns the groups it killed that still have processes after `settleMs`.
+ *
+ * `bootId` never rejects: a value that cannot be read, or is not a short printable word, is undefined.
  */
 export function createProcessPort(deps: ProcessPortDeps = {}): ProcessPort {
   const read = deps.readTable ?? readTable;
@@ -131,10 +162,20 @@ export function createProcessPort(deps: ProcessPortDeps = {}): ProcessPort {
   const now = deps.now ?? Date.now;
   const ownPid = deps.ownPid ?? process.pid;
   const settleMs = deps.settleMs ?? SETTLE_MS;
+  const bootIdOf = deps.readBootId ?? readBootId;
 
   const table = async (): Promise<ProcessInfo[]> => parseProcesses(await read(), now());
 
   return {
+    async bootId() {
+      try {
+        const value = await bootIdOf();
+        return typeof value === 'string' && /^[\w.:-]{1,100}$/.test(value) ? value : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+
     async killGroups(groups, startedBefore) {
       let before: ProcessInfo[];
       try {

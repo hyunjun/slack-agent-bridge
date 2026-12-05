@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import {
+import fs, {
   chmodSync,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -11,9 +12,10 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 
 import type { Migration } from '../../src/adapters/store-file.ts';
 import {
@@ -23,7 +25,13 @@ import {
   SCHEMA_VERSION,
   StateFileError,
 } from '../../src/adapters/store-file.ts';
-import type { ApprovalRecord, SessionRecord } from '../../src/core/types.ts';
+import type {
+  ApprovalChoice,
+  ApprovalRecord,
+  ApprovalState,
+  OwnerMessage,
+  SessionRecord,
+} from '../../src/core/types.ts';
 import type { Clock, PendingPost, Store } from '../../src/ports.ts';
 
 const T0 = 1_700_000_000_000;
@@ -36,6 +44,7 @@ function fakeClock(start = T0): FakeClock {
   return {
     now: () => now,
     after: () => () => {},
+    soon: () => {},
     advance: (ms) => {
       now += ms;
     },
@@ -53,6 +62,7 @@ function session(overrides: Partial<SessionRecord> = {}): SessionRecord {
     phase: 'idle',
     agentSessionId: 'agent-session-1',
     title: 'first task',
+    waiting: [],
     controlTs: '1700000000.000200',
     createdAt: T0,
     activeAt: T0 + 5,
@@ -64,13 +74,22 @@ function session(overrides: Partial<SessionRecord> = {}): SessionRecord {
   };
 }
 
+/** Two messages that wait for an agent: one named by its chat timestamp, one by a generated id. */
+function waiting(): OwnerMessage[] {
+  return [
+    { id: '1700000001.000200', text: 'add a changelog entry' },
+    { id: 'm-1', text: 'then run the tests\nand say which of them failed' },
+  ];
+}
+
 function approval(overrides: Partial<ApprovalRecord> = {}): ApprovalRecord {
   return {
     id: 'a-1',
     sessionId: 's-1',
     requestId: 'r-1',
-    detailHash: 'hash-1',
+    subjectHash: 'hash-1',
     summary: 'run npm test',
+    offers: ['approve', 'deny', 'approve_auto'],
     message: { channel: 'D0000000001', ts: '1700000000.000300' },
     state: 'pending',
     createdAt: T0 + 10,
@@ -82,8 +101,35 @@ function markdownPost(id: string): PendingPost {
   return {
     id,
     to: { channel: 'D0000000001', threadTs: '1700000000.000100' },
-    message: { kind: 'markdown', text: `answer ${id}` },
+    item: { kind: 'markdown', text: `answer ${id}` },
     createdAt: T0 + 20,
+  };
+}
+
+/** A file with a title, the messages to post when it cannot be shared, and the session it belongs to. */
+function filePost(id: string): PendingPost {
+  return {
+    id,
+    to: { channel: 'D0000000001', threadTs: '1700000000.000100' },
+    item: { kind: 'file', file: { name: 'answer.md', content: `long answer ${id}\n`, title: 'Answer' } },
+    alternatives: [
+      { kind: 'markdown', text: `summary of answer ${id}` },
+      { kind: 'card', card: { fallback: 'answer not posted', lines: ['The answer could not be posted.'] } },
+    ],
+    sessionId: 's-1',
+    createdAt: T0 + 40,
+  };
+}
+
+/** A card that takes the place of a message posted before: the last state of an activity message. */
+function replacementPost(id: string): PendingPost {
+  return {
+    id,
+    to: { channel: 'D0000000001', threadTs: '1700000000.000100' },
+    item: { kind: 'card', card: { fallback: 'task finished', lines: [`Finished ${id} after 3 steps.`] } },
+    replaces: { channel: 'D0000000001', ts: ACTIVITY_TS },
+    sessionId: 's-1',
+    createdAt: T0 + 50,
   };
 }
 
@@ -91,7 +137,7 @@ function cardPost(id: string): PendingPost {
   return {
     id,
     to: { channel: 'C0000000002' },
-    message: {
+    item: {
       kind: 'card',
       card: {
         fallback: 'approval needed',
@@ -130,20 +176,42 @@ const NOT_A_READING_TIME: readonly { name: string; value: unknown }[] = [
   { name: 'null', value: null },
 ];
 
-/** Every state an approval can be stored in. */
-const APPROVAL_STATES: readonly ApprovalRecord['state'][] = [
-  'pending',
-  'approved',
-  'denied',
-  'superseded',
-  'expired',
-  'cancelled',
+/** Every state an approval can be stored in. The type check fails when one is missing here. */
+const APPROVAL_STATES = Object.keys({
+  pending: true,
+  approved: true,
+  allowed: true,
+  denied: true,
+  superseded: true,
+  expired: true,
+  cancelled: true,
+} satisfies Record<ApprovalState, true>) as ApprovalState[];
+
+/** Every choice an approval can offer. The type check fails when one is missing here. */
+const APPROVAL_CHOICES = Object.keys({
+  approve: true,
+  deny: true,
+  approve_auto: true,
+} satisfies Record<ApprovalChoice, true>) as ApprovalChoice[];
+
+/** Lists of choices an approval can be stored with: none, each choice alone, and several in any order. */
+const OFFERS: readonly ApprovalChoice[][] = [
+  [],
+  ...APPROVAL_CHOICES.map((choice) => [choice]),
+  ['approve', 'deny'],
+  ['approve', 'deny', 'approve_auto'],
+  ['approve_auto', 'deny', 'approve'],
 ];
+
+/** The key of the counter in the fixture. */
+const COUNTER = 'tokens:day';
 
 /**
  * A version 1 snapshot with every collection filled. Its sessions hold neither `activityTs` nor
- * `processGroupsAt` and none of its approvals is `cancelled`: files like it are on disk, and they
- * must keep loading. Never edit: a change that stops it from loading needs a migration.
+ * `processGroupsAt`, none of its approvals is `allowed` or `cancelled`, its second session holds
+ * no optional field at all and its second approval no message: a snapshot like it must load. Once
+ * a released build writes this layout the fixture is never edited again: a change that stops it
+ * from loading then needs a migration.
  */
 const VERSION_1_FIXTURE = {
   schemaVersion: 1,
@@ -161,6 +229,7 @@ const VERSION_1_FIXTURE = {
       mode: 'auto',
       phase: 'dormant',
       title: 'second task',
+      waiting: waiting(),
       createdAt: T0 + 100,
       activeAt: T0 + 200,
       processGroups: [],
@@ -175,15 +244,16 @@ const VERSION_1_FIXTURE = {
       id: 'a-2',
       sessionId: 's-2',
       requestId: 'r-2',
-      detailHash: 'hash-2',
+      subjectHash: 'hash-2',
       summary: 'edit README.md',
+      offers: ['approve', 'deny'],
       state: 'denied',
       createdAt: T0 + 40,
       resolvedAt: T0 + 50,
     },
   ],
-  pendingPosts: [markdownPost('p-1'), cardPost('p-2')],
-  values: [{ key: 'tokens:day', value: '12345' }],
+  pendingPosts: [markdownPost('p-1'), cardPost('p-2'), filePost('p-3'), replacementPost('p-4')],
+  values: [{ key: COUNTER, value: '12345' }],
 };
 
 /** Replay the fixture through the public interface. */
@@ -194,6 +264,359 @@ function fill(store: Store): void {
   for (const post of VERSION_1_FIXTURE.pendingPosts) store.putPendingPost(post);
   for (const entry of VERSION_1_FIXTURE.values) store.setValue(entry.key, entry.value);
 }
+
+/** What a store shows to its readers, to compare it with another store or with itself at another moment. */
+function shown(store: Store): Record<string, unknown> {
+  return {
+    sessions: store.listSessions(),
+    approvals: store.listApprovals(),
+    pendingPosts: store.listPendingPosts(),
+    counter: store.getValue(COUNTER),
+  };
+}
+
+/** What a store filled from the fixture shows. */
+const FILLED = {
+  sessions: VERSION_1_FIXTURE.sessions,
+  approvals: VERSION_1_FIXTURE.approvals,
+  pendingPosts: VERSION_1_FIXTURE.pendingPosts,
+  counter: '12345',
+};
+
+// ----------------------------------------------------------------------------- one input
+
+/** The key under which the input of `oneInput` is claimed. */
+const INPUT_KEY = 'message:D0000000001:1700000003.000100';
+
+/** The first session of the fixture with a turn in progress. */
+const RUNNING = session({
+  phase: 'running',
+  activityTs: ACTIVITY_TS,
+  activeAt: T0 + 500,
+  processGroups: [4242, 4343],
+  processGroupsAt: T0 + 501,
+});
+
+/** A third session that waits for a free slot with its first message. */
+const QUEUED = session({
+  id: 's-3',
+  thread: { channel: 'C0000000002', threadTs: '1700000003.000100' },
+  phase: 'queued',
+  title: 'third task',
+  waiting: [{ id: '1700000003.000100', text: 'third task' }],
+  createdAt: T0 + 500,
+  activeAt: T0 + 500,
+  processGroups: [],
+});
+
+/** The first approval of the fixture once the owner approved it. */
+const APPROVED = approval({ state: 'approved', resolvedAt: T0 + 510 });
+
+/** A further request that waits for the owner; its card is not posted yet. */
+const ASKED: ApprovalRecord = {
+  id: 'a-3',
+  sessionId: 's-1',
+  requestId: 'r-3',
+  subjectHash: 'hash-3',
+  summary: 'edit package.json',
+  offers: ['approve', 'deny'],
+  state: 'pending',
+  createdAt: T0 + 520,
+};
+
+/** The file of the fixture, put again with another creation time. */
+const FILE_AGAIN: PendingPost = { ...filePost('p-3'), createdAt: T0 + 530 };
+
+/**
+ * What one input changes at once, step by step: a claim, session records, approvals, pending
+ * posts and a counter. On a store filled from the fixture every step changes something: records
+ * are added, replaced and removed.
+ */
+const ONE_INPUT: readonly ((store: Store, at: number) => void)[] = [
+  (store, at) => assert.equal(store.claim(INPUT_KEY, at), true),
+  (store) => store.putSession(RUNNING),
+  (store) => store.putSession(QUEUED),
+  (store) => store.removeSession('s-2'),
+  (store) => store.putApproval(APPROVED),
+  (store) => store.putApproval(ASKED),
+  (store) => store.removeApproval('a-2'),
+  (store) => store.removePendingPost('p-1'),
+  (store) => store.putPendingPost(markdownPost('p-5')),
+  (store) => store.putPendingPost(FILE_AGAIN),
+  (store) => store.setValue(COUNTER, '13000'),
+];
+
+/** Make the steps of `ONE_INPUT`. `afterStep` is called after each with the number of steps made so far. */
+function oneInput(store: Store, at: number, afterStep: (made: number) => void = () => {}): void {
+  for (const [index, step] of ONE_INPUT.entries()) {
+    step(store, at);
+    afterStep(index + 1);
+  }
+}
+
+/** What a store filled from the fixture shows once `oneInput` was applied to it. */
+const AFTER_ONE_INPUT = {
+  sessions: [RUNNING, QUEUED],
+  approvals: [APPROVED, ASKED],
+  pendingPosts: [cardPost('p-2'), FILE_AGAIN, replacementPost('p-4'), markdownPost('p-5')],
+  counter: '13000',
+};
+
+// ----------------------------------------------------------------------------- malformed records
+
+/** A copy of `record` without the field `key`. */
+function omit(record: object, key: string): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([name]) => name !== key));
+}
+
+type Malformed = {
+  name: string;
+  collection: 'sessions' | 'approvals' | 'pendingPosts';
+  record: Record<string, unknown>;
+  /** What the refusal says: the field it is about, or the key it does not know. */
+  complaint: RegExp;
+};
+
+function badSession(name: string, change: Record<string, unknown>, complaint: RegExp): Malformed {
+  return { name, collection: 'sessions', record: { ...session(), ...change }, complaint };
+}
+
+function badApproval(name: string, change: Record<string, unknown>, complaint: RegExp): Malformed {
+  return { name, collection: 'approvals', record: { ...approval(), ...change }, complaint };
+}
+
+function badPost(name: string, change: Record<string, unknown>, complaint: RegExp): Malformed {
+  return { name, collection: 'pendingPosts', record: { ...markdownPost('p-9'), ...change }, complaint };
+}
+
+/**
+ * Records that are malformed in the messages that wait, in what an approval is bound to and
+ * offers, or in what a pending post sends, replaces and falls back to. Each of them is refused
+ * when it is put and when a file that holds it is loaded: a restart must not hand an agent a
+ * message nobody typed, count a click on a button no card had, or post what is not a message.
+ */
+const MALFORMED: readonly Malformed[] = [
+  {
+    name: 'a session without a list of waiting messages',
+    collection: 'sessions',
+    record: omit(session(), 'waiting'),
+    complaint: /\bwaiting$/m,
+  },
+  badSession('a session whose waiting messages are null', { waiting: null }, /\bwaiting$/m),
+  badSession(
+    'a session whose waiting messages are one message instead of a list',
+    { waiting: { id: 'm-1', text: 'add a changelog entry' } },
+    /\bwaiting$/m,
+  ),
+  badSession(
+    'a session whose waiting messages are a text',
+    { waiting: 'add a changelog entry' },
+    /\bwaiting$/m,
+  ),
+  badSession(
+    'a session with a waiting message that is a bare text',
+    { waiting: ['add a changelog entry'] },
+    /\bwaiting\[0\]$/m,
+  ),
+  badSession('a session with a waiting message that is null', { waiting: [null] }, /\bwaiting\[0\]$/m),
+  badSession(
+    'a session with a waiting message without an id',
+    { waiting: [{ text: 'add a changelog entry' }] },
+    /\bwaiting\[0\]\.id$/m,
+  ),
+  badSession(
+    'a session with a waiting message without a text',
+    { waiting: [{ id: 'm-1' }] },
+    /\bwaiting\[0\]\.text$/m,
+  ),
+  badSession(
+    'a session with a waiting message whose id is a number',
+    { waiting: [{ id: 1_700_000_001.0002, text: 'add a changelog entry' }] },
+    /\bwaiting\[0\]\.id$/m,
+  ),
+  badSession(
+    'a session with a waiting message whose text is null',
+    { waiting: [{ id: 'm-1', text: null }] },
+    /\bwaiting\[0\]\.text$/m,
+  ),
+  badSession(
+    'a session with a waiting message whose text is a list of lines',
+    { waiting: [{ id: 'm-1', text: ['add a changelog entry', 'then run the tests'] }] },
+    /\bwaiting\[0\]\.text$/m,
+  ),
+  badSession(
+    'a session with a waiting message that has an unknown field',
+    { waiting: [{ id: 'm-1', text: 'add a changelog entry', userId: 'U0000000001' }] },
+    /Unrecognized key: "userId"/,
+  ),
+  badSession(
+    'a session with a malformed waiting message behind a well-formed one',
+    { waiting: [{ id: 'm-1', text: 'add a changelog entry' }, { id: 'm-2' }] },
+    /\bwaiting\[1\]\.text$/m,
+  ),
+  {
+    name: 'an approval without the digest of its subject',
+    collection: 'approvals',
+    record: omit(approval(), 'subjectHash'),
+    complaint: /\bsubjectHash$/m,
+  },
+  {
+    name: 'an approval whose digest goes by the name detailHash',
+    collection: 'approvals',
+    record: { ...omit(approval(), 'subjectHash'), detailHash: 'hash-1' },
+    complaint: /Unrecognized key: "detailHash"/,
+  },
+  badApproval('an approval whose digest is not a string', { subjectHash: 42 }, /\bsubjectHash$/m),
+  badApproval('an approval whose digest is null', { subjectHash: null }, /\bsubjectHash$/m),
+  {
+    name: 'an approval without offers',
+    collection: 'approvals',
+    record: omit(approval(), 'offers'),
+    complaint: /\boffers$/m,
+  },
+  badApproval('an approval whose offers are null', { offers: null }, /\boffers$/m),
+  badApproval(
+    'an approval whose offers are one choice instead of a list',
+    { offers: 'approve' },
+    /\boffers$/m,
+  ),
+  ...['always', 'approval.approve', 'approve-auto', 'Approve', ''].map((choice) =>
+    badApproval(
+      `an approval that offers the unknown choice ${JSON.stringify(choice)}`,
+      { offers: ['approve', 'deny', choice] },
+      /\boffers\[2\]$/m,
+    ),
+  ),
+  badApproval('an approval that offers a choice that is not a string', { offers: [true] }, /\boffers\[0\]$/m),
+  badApproval('an approval that offers a list inside its list', { offers: [['approve']] }, /\boffers\[0\]$/m),
+  {
+    name: 'a pending post without an item',
+    collection: 'pendingPosts',
+    record: omit(markdownPost('p-9'), 'item'),
+    complaint: /\bitem$/m,
+  },
+  {
+    name: 'a pending post whose item goes by the name message',
+    collection: 'pendingPosts',
+    record: { ...omit(markdownPost('p-9'), 'item'), message: { kind: 'markdown', text: 'answer' } },
+    complaint: /Unrecognized key: "message"/,
+  },
+  badPost(
+    'a pending post whose item is neither a message nor a file',
+    { item: { kind: 'reaction', emoji: 'eyes' } },
+    /\bitem\.kind$/m,
+  ),
+  badPost('a pending post whose item has no kind', { item: { text: 'answer' } }, /\bitem\.kind$/m),
+  badPost('a pending post whose item is a bare text', { item: 'answer' }, /\bitem$/m),
+  badPost('a pending post whose item is null', { item: null }, /\bitem$/m),
+  badPost(
+    'a pending post whose item is a list of messages',
+    { item: [{ kind: 'markdown', text: 'answer' }] },
+    /\bitem$/m,
+  ),
+  badPost('a pending post whose Markdown has no text', { item: { kind: 'markdown' } }, /\bitem\.text$/m),
+  badPost(
+    'a pending post whose card has no fallback',
+    { item: { kind: 'card', card: { lines: ['line one'] } } },
+    /\bitem\.card\.fallback$/m,
+  ),
+  badPost(
+    'a pending post whose file has no content',
+    { item: { kind: 'file', file: { name: 'answer.md' } } },
+    /\bitem\.file\.content$/m,
+  ),
+  badPost(
+    'a pending post whose file has no name',
+    { item: { kind: 'file', file: { content: 'long answer' } } },
+    /\bitem\.file\.name$/m,
+  ),
+  badPost(
+    'a pending post whose file content is not a text',
+    { item: { kind: 'file', file: { name: 'answer.md', content: 42 } } },
+    /\bitem\.file\.content$/m,
+  ),
+  badPost(
+    'a pending post whose file name is not a text',
+    { item: { kind: 'file', file: { name: 42, content: 'long answer' } } },
+    /\bitem\.file\.name$/m,
+  ),
+  badPost(
+    'a pending post whose file title is not a text',
+    { item: { kind: 'file', file: { name: 'answer.md', content: 'long answer', title: 42 } } },
+    /\bitem\.file\.title$/m,
+  ),
+  badPost(
+    'a pending post whose file title is null',
+    { item: { kind: 'file', file: { name: 'answer.md', content: 'long answer', title: null } } },
+    /\bitem\.file\.title$/m,
+  ),
+  badPost(
+    'a pending post whose file has an unknown field',
+    { item: { kind: 'file', file: { name: 'answer.md', content: 'long answer', encoding: 'utf8' } } },
+    /Unrecognized key: "encoding"/,
+  ),
+  badPost(
+    'a pending post whose file stands beside the kind instead of below it',
+    { item: { kind: 'file', name: 'answer.md', content: 'long answer' } },
+    /\bitem\.file$/m,
+  ),
+  badPost(
+    'a pending post whose item is a message and a file at once',
+    { item: { kind: 'markdown', text: 'answer', file: { name: 'answer.md', content: 'long answer' } } },
+    /Unrecognized key: "file"/,
+  ),
+  badPost(
+    'a pending post whose file comes with a text beside it',
+    { item: { kind: 'file', file: { name: 'answer.md', content: 'long answer' }, text: 'answer' } },
+    /Unrecognized key: "text"/,
+  ),
+  badPost(
+    'a pending post whose card comes with a text beside it',
+    { item: { kind: 'card', card: { fallback: 'answer', lines: ['answer'] }, text: 'answer' } },
+    /Unrecognized key: "text"/,
+  ),
+  badPost(
+    'a pending post that replaces a message without a timestamp',
+    { replaces: { channel: 'D0000000001' } },
+    /\breplaces\.ts$/m,
+  ),
+  badPost(
+    'a pending post that replaces a message named by its timestamp alone',
+    { replaces: ACTIVITY_TS },
+    /\breplaces$/m,
+  ),
+  badPost('a pending post that replaces null', { replaces: null }, /\breplaces$/m),
+  badPost(
+    'a pending post that replaces a thread instead of a message',
+    { replaces: { channel: 'D0000000001', threadTs: '1700000000.000100' } },
+    /Unrecognized key: "threadTs"/,
+  ),
+  badPost(
+    'a pending post with a file among its alternatives',
+    { alternatives: [{ kind: 'file', file: { name: 'answer.md', content: 'long answer' } }] },
+    /\balternatives\[0\]\.kind$/m,
+  ),
+  badPost(
+    'a pending post whose alternatives are one message instead of a list',
+    { alternatives: { kind: 'markdown', text: 'summary' } },
+    /\balternatives$/m,
+  ),
+  badPost('a pending post whose alternatives are null', { alternatives: null }, /\balternatives$/m),
+  badPost(
+    'a pending post with a malformed alternative behind a well-formed one',
+    { alternatives: [{ kind: 'markdown', text: 'summary' }, { kind: 'markdown' }] },
+    /\balternatives\[1\]\.text$/m,
+  ),
+  badPost('a pending post whose session is not named by a string', { sessionId: 7 }, /\bsessionId$/m),
+  badPost('a pending post whose session is null', { sessionId: null }, /\bsessionId$/m),
+];
+
+/** How a record of each collection is put. */
+const PUT: Record<Malformed['collection'], (store: Store, record: Record<string, unknown>) => void> = {
+  sessions: (store, record) => store.putSession(record as SessionRecord),
+  approvals: (store, record) => store.putApproval(record as ApprovalRecord),
+  pendingPosts: (store, record) => store.putPendingPost(record as PendingPost),
+};
 
 function deepFreeze<Value>(value: Value): Value {
   if (typeof value === 'object' && value !== null) {
@@ -299,7 +722,7 @@ for (const variant of variants) {
       for (const broken of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
         it(`throws and forgets nothing when the clock reports ${broken}`, () => {
           let now = T0;
-          const clock: Clock = { now: () => now, after: () => () => {} };
+          const clock: Clock = { now: () => now, after: () => () => {}, soon: () => {} };
           const store = createStore({ file: variant.file(), clock, dedupeTtlMs: 1000 });
           assert.equal(store.claim('seen', T0), true);
 
@@ -403,6 +826,42 @@ for (const variant of variants) {
         for (const key of ['activityTs', 'processGroupsAt']) assert.equal(key in stored, false, key);
       });
 
+      it('stores the messages that wait for an agent, oldest first', () => {
+        const { store } = open();
+        const queued = session({ phase: 'queued', waiting: waiting() });
+        store.putSession(queued);
+
+        assert.deepEqual(store.getSession('s-1')?.waiting, waiting());
+        assert.deepEqual(store.getSession('s-1'), queued);
+        assert.deepEqual(store.listSessions(), [queued]);
+        assert.deepEqual(store.findSessionByThread(queued.thread), queued);
+      });
+
+      it('keeps the waiting messages in the order of the record, whatever their ids are', () => {
+        const { store } = open();
+        const messages = [
+          { id: '1700000009.000100', text: 'third in time, first in the list' },
+          { id: 'm-2', text: 'a generated id' },
+          { id: '1700000001.000100', text: 'first in time, last in the list' },
+        ];
+        store.putSession(session({ waiting: messages }));
+
+        assert.deepEqual(store.getSession('s-1')?.waiting, messages);
+      });
+
+      it('forgets the waiting messages a record is put without', () => {
+        const { store } = open();
+        const [first, second] = waiting();
+        assert.ok(first && second);
+        store.putSession(session({ phase: 'queued', waiting: [first, second] }));
+
+        store.putSession(session({ phase: 'queued', waiting: [second] }));
+        assert.deepEqual(store.getSession('s-1')?.waiting, [second], 'a retracted message is gone');
+
+        store.putSession(session({ phase: 'running', waiting: [] }));
+        assert.deepEqual(store.getSession('s-1')?.waiting, [], 'messages handed to the agent are gone');
+      });
+
       // A clock in a test may start at zero, and a clock may report fractions of a millisecond.
       for (const at of [0, 0.5, T0]) {
         it(`accepts ${at} as the time the process groups were read`, () => {
@@ -491,6 +950,16 @@ for (const variant of variants) {
         });
       }
 
+      for (const offers of OFFERS) {
+        it(`stores an approval that offers ${offers.length === 0 ? 'nothing' : offers.join(', ')}`, () => {
+          const { store } = open();
+          store.putApproval(approval({ offers: [...offers] }));
+
+          assert.deepEqual(store.getApproval('a-1')?.offers, offers);
+          assert.deepEqual(store.listApprovals(), [approval({ offers: [...offers] })]);
+        });
+      }
+
       it('removes a record and keeps the order of the others', () => {
         const { store } = open();
         const ids = () => store.listApprovals().map((record) => record.id);
@@ -540,11 +1009,76 @@ for (const variant of variants) {
         assert.deepEqual(ids(), ['p-1', 'p-2', 'p-3'], 'a post added again goes to the end');
       });
 
-      it('round-trips every message shape', () => {
+      it('lists the posts in the order they were put, whatever their creation times and threads are', () => {
         const { store } = open();
+        // The creation times run backwards: the order of the list is the order of the puts.
+        const posts = [filePost('p-4'), markdownPost('p-2'), replacementPost('p-9'), cardPost('p-1')].map(
+          (post, index) => ({ ...post, createdAt: T0 + 100 - index }),
+        );
+        for (const post of posts) store.putPendingPost(post);
+
+        assert.deepEqual(store.listPendingPosts(), posts);
+      });
+
+      const shapes: { name: string; post: PendingPost }[] = [
+        { name: 'Markdown', post: markdownPost('p-1') },
+        { name: 'a card', post: cardPost('p-1') },
+        { name: 'a file with a title and messages to post in its place', post: filePost('p-1') },
+        {
+          name: 'a file without a title',
+          post: {
+            id: 'p-1',
+            to: { channel: 'C0000000002' },
+            item: { kind: 'file', file: { name: 'answer.md', content: '' } },
+            createdAt: T0 + 40,
+          },
+        },
+        { name: 'a card that replaces a message', post: replacementPost('p-1') },
+        {
+          name: 'Markdown with alternatives',
+          post: {
+            ...markdownPost('p-1'),
+            alternatives: [
+              { kind: 'card', card: { fallback: 'answer', lines: ['answer p-1'] } },
+              { kind: 'markdown', text: 'the answer could not be posted' },
+            ],
+          },
+        },
+        { name: 'Markdown without alternatives left', post: { ...markdownPost('p-1'), alternatives: [] } },
+        { name: 'Markdown of a session', post: { ...markdownPost('p-1'), sessionId: 's-1' } },
+      ];
+
+      for (const { name, post } of shapes) {
+        it(`stores a post that sends ${name} exactly as it was put`, () => {
+          const { store } = open();
+          store.putPendingPost(structuredClone(post));
+          assert.deepEqual(store.listPendingPosts(), [post]);
+        });
+      }
+
+      it('forgets what a post is put again without', () => {
+        const { store } = open();
+        store.putPendingPost({ ...filePost('p-1'), replaces: { channel: 'D0000000001', ts: ACTIVITY_TS } });
         store.putPendingPost(markdownPost('p-1'));
-        store.putPendingPost(cardPost('p-2'));
-        assert.deepEqual(store.listPendingPosts(), [markdownPost('p-1'), cardPost('p-2')]);
+
+        const [stored] = store.listPendingPosts();
+        assert.deepEqual(stored, markdownPost('p-1'));
+        assert.ok(stored);
+        for (const key of ['replaces', 'alternatives', 'sessionId']) assert.equal(key in stored, false, key);
+      });
+
+      it('drops optional fields that are undefined, as a restart would', () => {
+        const { store } = open();
+        store.putPendingPost({
+          ...markdownPost('p-1'),
+          replaces: undefined,
+          alternatives: undefined,
+          sessionId: undefined,
+        });
+
+        const [stored] = store.listPendingPosts();
+        assert.ok(stored);
+        for (const key of ['replaces', 'alternatives', 'sessionId']) assert.equal(key in stored, false, key);
       });
     });
 
@@ -560,27 +1094,243 @@ for (const variant of variants) {
       });
     });
 
+    describe('batch', () => {
+      it('returns what its function returned', () => {
+        const { store } = open();
+        const result = { delivered: true };
+        const promise = Promise.resolve(result);
+
+        assert.equal(
+          store.batch(() => result),
+          result,
+        );
+        assert.equal(
+          store.batch(() => promise),
+          promise,
+          'a promise is handed back as it is',
+        );
+        assert.equal(
+          store.batch(() => undefined),
+          undefined,
+        );
+      });
+
+      it('keeps every change its function made', () => {
+        const { store, clock } = open();
+        fill(store);
+
+        store.batch(() => oneInput(store, clock.now()));
+
+        assert.deepEqual(shown(store), AFTER_ONE_INPUT);
+        assert.equal(store.claim(INPUT_KEY, clock.now()), false, 'the claim of the batch is remembered');
+      });
+
+      it('shows a change to every read from the moment it is made', () => {
+        const { store, clock } = open();
+        fill(store);
+
+        store.batch(() => {
+          store.putSession(RUNNING);
+          assert.deepEqual(store.getSession('s-1'), RUNNING);
+          assert.deepEqual(store.findSessionByThread(RUNNING.thread), RUNNING);
+
+          store.putSession(QUEUED);
+          store.removeSession('s-2');
+          assert.equal(store.getSession('s-2'), undefined);
+          assert.deepEqual(store.listSessions(), [RUNNING, QUEUED]);
+
+          store.putApproval(APPROVED);
+          assert.deepEqual(store.getApproval('a-1'), APPROVED);
+          store.putApproval(ASKED);
+          store.removeApproval('a-2');
+          assert.deepEqual(store.listApprovals(), [APPROVED, ASKED]);
+
+          store.removePendingPost('p-1');
+          store.putPendingPost(markdownPost('p-5'));
+          store.putPendingPost(FILE_AGAIN);
+          assert.deepEqual(store.listPendingPosts(), AFTER_ONE_INPUT.pendingPosts);
+
+          store.setValue(COUNTER, '13000');
+          assert.equal(store.getValue(COUNTER), '13000');
+
+          assert.equal(store.claim(INPUT_KEY, clock.now()), true);
+          assert.equal(
+            store.claim(INPUT_KEY, clock.now()),
+            false,
+            'a claim of the batch is seen in the batch',
+          );
+        });
+
+        assert.deepEqual(shown(store), AFTER_ONE_INPUT);
+      });
+
+      it('keeps nothing when its function throws, and throws the error on', () => {
+        const { store, clock } = open();
+        fill(store);
+        const failure = new Error('the input could not be applied');
+
+        assert.throws(
+          () =>
+            store.batch(() => {
+              oneInput(store, clock.now());
+              assert.deepEqual(
+                shown(store),
+                AFTER_ONE_INPUT,
+                'the changes were made before the function threw',
+              );
+              throw failure;
+            }),
+          (error) => error === failure,
+        );
+
+        assert.deepEqual(shown(store), FILLED);
+        for (const claim of VERSION_1_FIXTURE.claims) {
+          assert.equal(store.claim(claim.key, clock.now()), false, `${claim.key} is still remembered`);
+        }
+        assert.equal(store.claim(INPUT_KEY, clock.now()), true, 'the claim of the batch was not kept');
+      });
+
+      it('throws on what its function threw, whatever that is', () => {
+        const { store } = open();
+        for (const thrown of ['a string', 0, null, undefined, { reason: 'an object' }]) {
+          assert.throws(
+            () =>
+              store.batch(() => {
+                store.setValue('k', 'v');
+                throw thrown;
+              }),
+            (error) => error === thrown,
+          );
+          assert.equal(store.getValue('k'), undefined);
+        }
+      });
+
+      it('keeps the changes of an inner batch only when the outermost batch returns', () => {
+        const { store } = open();
+        const failure = new Error('the input could not be applied');
+
+        assert.throws(
+          () =>
+            store.batch(() => {
+              store.setValue('outer', 'changed');
+              store.batch(() => {
+                store.putSession(QUEUED);
+                store.batch(() => store.putApproval(ASKED));
+              });
+              assert.deepEqual(store.getSession('s-3'), QUEUED, 'seen once the inner batch has returned');
+              assert.deepEqual(store.getApproval('a-3'), ASKED);
+              throw failure;
+            }),
+          (error) => error === failure,
+        );
+
+        assert.deepEqual(store.listSessions(), []);
+        assert.deepEqual(store.listApprovals(), []);
+        assert.equal(store.getValue('outer'), undefined);
+      });
+
+      it('takes back only the inner batch when the outer function catches what it threw', () => {
+        const { store } = open();
+        const failure = new Error('this part could not be applied');
+
+        store.batch(() => {
+          store.setValue('first', 'outer');
+          store.putSession(RUNNING);
+
+          assert.throws(
+            () =>
+              store.batch(() => {
+                store.setValue('first', 'inner');
+                store.putSession(QUEUED);
+                store.removeSession('s-1');
+                throw failure;
+              }),
+            (error) => error === failure,
+          );
+          assert.equal(store.getValue('first'), 'outer', 'as it was when the inner batch began');
+          assert.deepEqual(store.listSessions(), [RUNNING]);
+
+          store.setValue('second', 'outer');
+        });
+
+        assert.equal(store.getValue('first'), 'outer');
+        assert.equal(store.getValue('second'), 'outer');
+        assert.deepEqual(store.listSessions(), [RUNNING]);
+      });
+
+      it('goes on when its function catches the refusal of a record', () => {
+        const { store } = open();
+
+        store.batch(() => {
+          store.setValue(COUNTER, '1');
+          assert.throws(
+            () => store.putPendingPost({ ...markdownPost('p-9'), item: { kind: 'reaction' } } as never),
+            /refusing to store an invalid pending post/,
+          );
+          store.putSession(session());
+        });
+
+        assert.deepEqual(shown(store), {
+          sessions: [session()],
+          approvals: [],
+          pendingPosts: [],
+          counter: '1',
+        });
+      });
+
+      it('keeps the batches that follow one that failed', () => {
+        const { store, clock } = open();
+        fill(store);
+        assert.throws(
+          () =>
+            store.batch(() => {
+              oneInput(store, clock.now());
+              throw new Error('the input could not be applied');
+            }),
+          /could not be applied/,
+        );
+
+        store.batch(() => oneInput(store, clock.now()));
+
+        assert.deepEqual(shown(store), AFTER_ONE_INPUT);
+      });
+    });
+
     describe('copies', () => {
       it('does not keep the object it was given', () => {
         const { store } = open();
-        const givenSession = session();
+        const givenSession = session({ waiting: waiting() });
         const givenApproval = approval();
         const givenPost = cardPost('p-1');
+        const givenFile = filePost('p-2');
+        const givenReplacement = replacementPost('p-3');
         store.putSession(givenSession);
         store.putApproval(givenApproval);
         store.putPendingPost(givenPost);
+        store.putPendingPost(givenFile);
+        store.putPendingPost(givenReplacement);
 
         givenSession.phase = 'failed';
         givenSession.processGroups.push(1);
         givenSession.thread.channel = 'C0000000009';
+        if (givenSession.waiting[0]) givenSession.waiting[0].text = 'changed';
+        givenSession.waiting.push({ id: 'm-9', text: 'added' });
         givenApproval.state = 'approved';
+        givenApproval.offers.pop();
         if (givenApproval.message) givenApproval.message.ts = 'changed';
         givenPost.to.channel = 'C0000000009';
-        if (givenPost.message.kind === 'card') givenPost.message.card.lines.push('changed');
+        if (givenPost.item.kind === 'card') givenPost.item.card.lines.push('changed');
+        if (givenFile.item.kind === 'file') givenFile.item.file.content = 'changed';
+        givenFile.alternatives?.pop();
+        if (givenReplacement.replaces) givenReplacement.replaces.ts = 'changed';
 
-        assert.deepEqual(store.getSession('s-1'), session());
+        assert.deepEqual(store.getSession('s-1'), session({ waiting: waiting() }));
         assert.deepEqual(store.getApproval('a-1'), approval());
-        assert.deepEqual(store.listPendingPosts(), [cardPost('p-1')]);
+        assert.deepEqual(store.listPendingPosts(), [
+          cardPost('p-1'),
+          filePost('p-2'),
+          replacementPost('p-3'),
+        ]);
       });
 
       const readers: { name: string; read: (store: Store) => unknown; damage: (store: Store) => void }[] = [
@@ -593,6 +1343,8 @@ for (const variant of variants) {
             record.phase = 'failed';
             record.processGroups.push(1);
             record.thread.threadTs = 'changed';
+            if (record.waiting[0]) record.waiting[0].text = 'changed';
+            record.waiting.pop();
           },
         },
         {
@@ -603,6 +1355,7 @@ for (const variant of variants) {
             assert.ok(record);
             record.title = 'changed';
             record.processGroups.length = 0;
+            record.waiting.length = 0;
           },
         },
         {
@@ -612,6 +1365,7 @@ for (const variant of variants) {
             const list = store.listSessions();
             assert.ok(list[0]);
             list[0].mode = 'auto';
+            list[0].waiting.push({ id: 'm-9', text: 'added' });
             list.length = 0;
           },
         },
@@ -623,6 +1377,7 @@ for (const variant of variants) {
             assert.ok(record?.message);
             record.state = 'approved';
             record.message.channel = 'changed';
+            record.offers.push('approve_auto');
           },
         },
         {
@@ -632,6 +1387,7 @@ for (const variant of variants) {
             const list = store.listApprovals();
             assert.ok(list[0]);
             list[0].summary = 'changed';
+            list[0].offers.length = 0;
             list.pop();
           },
         },
@@ -640,10 +1396,15 @@ for (const variant of variants) {
           read: (store) => store.listPendingPosts(),
           damage: (store) => {
             const list = store.listPendingPosts();
-            const first = list[0];
-            assert.ok(first && first.message.kind === 'card');
+            const [first, second, third] = list;
+            assert.ok(first && first.item.kind === 'card');
+            assert.ok(second && second.item.kind === 'file');
+            assert.ok(third?.replaces);
             first.to.threadTs = 'changed';
-            first.message.card.buttons?.pop();
+            first.item.card.buttons?.pop();
+            second.item.file.content = 'changed';
+            second.alternatives?.pop();
+            third.replaces.ts = 'changed';
             list.reverse();
           },
         },
@@ -652,10 +1413,11 @@ for (const variant of variants) {
       for (const reader of readers) {
         it(`${reader.name} hands out a copy`, () => {
           const { store } = open();
-          store.putSession(session());
+          store.putSession(session({ waiting: waiting() }));
           store.putApproval(approval());
           store.putPendingPost(cardPost('p-1'));
-          store.putPendingPost(markdownPost('p-2'));
+          store.putPendingPost(filePost('p-2'));
+          store.putPendingPost(replacementPost('p-3'));
 
           const before = reader.read(store);
           reader.damage(store);
@@ -666,7 +1428,7 @@ for (const variant of variants) {
     });
 
     describe('invalid input', () => {
-      const cases: { name: string; put: (store: Store) => void }[] = [
+      const cases: { name: string; put: (store: Store) => void; complaint?: RegExp }[] = [
         {
           name: 'a session with a NaN cost',
           put: (store) => store.putSession(session({ costUsd: Number.NaN })),
@@ -683,10 +1445,11 @@ for (const variant of variants) {
           name: 'an approval with an unknown state',
           put: (store) => store.putApproval(approval({ state: 'maybe' as ApprovalRecord['state'] })),
         },
-        {
-          name: 'a pending post without a message',
-          put: (store) => store.putPendingPost({ ...markdownPost('p-9'), message: undefined } as never),
-        },
+        ...MALFORMED.map(({ name, collection, record, complaint }) => ({
+          name,
+          put: (store: Store) => PUT[collection](store, record),
+          complaint,
+        })),
         ...[0, 1, -4242, 1.5].map((group) => ({
           name: `a session with the process group ${group}`,
           put: (store: Store) => store.putSession(session({ processGroups: [4242, group] })),
@@ -713,12 +1476,20 @@ for (const variant of variants) {
         { name: 'a value that is not a string', put: (store) => store.setValue('k', 1 as never) },
       ];
 
-      for (const { name, put } of cases) {
+      for (const { name, put, complaint } of cases) {
         it(`refuses ${name} and stays unchanged`, () => {
           const { store, clock } = open();
           store.putSession(session({ id: 'kept' }));
 
-          assert.throws(() => put(store), /refusing to store an invalid/);
+          assert.throws(
+            () => put(store),
+            (error) => {
+              assert.ok(error instanceof TypeError, 'a TypeError');
+              assert.match(error.message, /refusing to store an invalid/);
+              if (complaint !== undefined) assert.match(error.message, complaint);
+              return true;
+            },
+          );
 
           assert.deepEqual(
             store.listSessions().map((record) => record.id),
@@ -884,6 +1655,105 @@ describe('store file', () => {
     assert.deepEqual(open().listApprovals(), records);
   });
 
+  it('keeps what every approval offers and is bound to across a restart', () => {
+    const records = OFFERS.map((offers, index) =>
+      approval({ id: `a-${index + 1}`, subjectHash: `hash-${index + 1}`, offers: [...offers] }),
+    );
+    const store = open();
+    for (const record of records) store.putApproval(record);
+
+    assert.deepEqual(
+      onDisk().approvals.map((record: ApprovalRecord) => [record.id, record.subjectHash, record.offers]),
+      records.map((record) => [record.id, record.subjectHash, record.offers]),
+    );
+    assert.deepEqual(open().listApprovals(), records);
+  });
+
+  it('keeps the text of a waiting message exactly as it was typed across a restart', () => {
+    const texts = [
+      'add a changelog entry',
+      '',
+      '  padded with spaces and a tab\t',
+      'line one\nline two\r\nline three\n',
+      '한글과 emoji 🙂 and an accent é',
+      '<@U0000000001> <!channel> &lt;not a tag&gt; "quoted" \\ `code`',
+      'a line separator \u2028, a paragraph separator \u2029 and a null character \u0000',
+      'half of a surrogate pair \ud83d on its own',
+      'x'.repeat(20_000),
+    ];
+    const queued = session({
+      phase: 'queued',
+      waiting: texts.map((text, index) => ({ id: `m-${index + 1}`, text })),
+    });
+    open().putSession(queued);
+
+    const restarted = open().getSession('s-1');
+    assert.deepEqual(
+      restarted?.waiting.map((message) => message.text),
+      texts,
+    );
+    assert.deepEqual(restarted, queued);
+  });
+
+  it('lists the pending posts in the order they were put after a restart', () => {
+    const ids = (store: Store) => store.listPendingPosts().map((post) => post.id);
+    const store = open();
+    // The creation times run backwards: the order of the list is the order of the puts.
+    const posts = [
+      filePost('p-4'),
+      markdownPost('p-2'),
+      replacementPost('p-9'),
+      cardPost('p-1'),
+      markdownPost('p-3'),
+    ].map((post, index) => ({ ...post, createdAt: T0 + 100 - index }));
+    for (const post of posts) store.putPendingPost(post);
+
+    assert.deepEqual(open().listPendingPosts(), posts);
+
+    store.putPendingPost({ ...cardPost('p-2'), createdAt: T0 + 900 });
+    store.removePendingPost('p-9');
+    store.putPendingPost(replacementPost('p-9'));
+    store.batch(() => {
+      store.putPendingPost(markdownPost('p-7'));
+      store.putPendingPost(markdownPost('p-5'));
+      store.removePendingPost('p-1');
+    });
+    const order = ['p-4', 'p-2', 'p-3', 'p-9', 'p-7', 'p-5'];
+    assert.deepEqual(ids(store), order);
+
+    const restarted = open();
+    assert.deepEqual(
+      ids(restarted),
+      order,
+      'a replaced post kept its place, a post put again went to the end',
+    );
+    assert.deepEqual(restarted.listPendingPosts(), store.listPendingPosts());
+
+    restarted.removePendingPost('p-4');
+    restarted.putPendingPost(markdownPost('p-3'));
+    restarted.putPendingPost(markdownPost('p-6'));
+    assert.deepEqual(
+      ids(open()),
+      ['p-2', 'p-3', 'p-9', 'p-7', 'p-5', 'p-6'],
+      'the order survives a second restart',
+    );
+  });
+
+  it('lists the sessions and the approvals in the order they were put after a restart', () => {
+    // The times run backwards: the order of the lists is the order of the puts.
+    const sessions = ['s-3', 's-1', 's-2'].map((id, index) =>
+      session({ id, createdAt: T0 + 100 - index, activeAt: T0 + 200 - index }),
+    );
+    const approvals = ['a-3', 'a-1', 'a-2'].map((id, index) => approval({ id, createdAt: T0 + 100 - index }));
+    const store = open();
+    for (const record of sessions) store.putSession(record);
+    for (const record of approvals) store.putApproval(record);
+
+    const restarted = open();
+    assert.deepEqual(restarted.listSessions(), sessions);
+    assert.deepEqual(restarted.listApprovals(), approvals);
+  });
+
   it('writes pruned claims to disk', () => {
     const clock = fakeClock();
     const store = createStore({ file: stateFile(), clock, dedupeTtlMs: 1000 });
@@ -1046,10 +1916,455 @@ describe('store file', () => {
     assert.equal(open().getValue('k'), 'before');
   });
 
+  describe('batch', () => {
+    const read = () => readFileSync(stateFile(), 'utf8');
+    const isWriteFailure = (error: unknown) => error instanceof StateFileError && error.file === stateFile();
+
+    /**
+     * Put back the functions of `node:fs` that a test replaced. The store imports them by name,
+     * so a replacement and its removal reach the store only once the names are bound again.
+     */
+    function restoreFs(): void {
+      mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+
+    afterEach(restoreFs);
+
+    /**
+     * How many snapshots `run` moves into the place of a state file. Every write ends with one
+     * rename and nothing else here renames, so the renames are the writes.
+     */
+    function writesDuring(run: () => void): number {
+      const rename = mock.method(fs, 'renameSync');
+      syncBuiltinESMExports();
+      try {
+        run();
+        return rename.mock.callCount();
+      } finally {
+        restoreFs();
+      }
+    }
+
+    it('writes nothing while it runs and one snapshot with every change when it returns', () => {
+      const clock = fakeClock();
+      const store = open(stateFile(), clock);
+      fill(store);
+      const before = read();
+
+      store.batch(() => {
+        oneInput(store, clock.now(), (made) => {
+          assert.equal(read(), before, `the file is as it was after ${made} changes`);
+        });
+      });
+
+      assert.deepEqual(onDisk(), {
+        schemaVersion: 1,
+        claims: [...VERSION_1_FIXTURE.claims, { key: INPUT_KEY, at: T0 }],
+        sessions: AFTER_ONE_INPUT.sessions,
+        approvals: AFTER_ONE_INPUT.approvals,
+        pendingPosts: AFTER_ONE_INPUT.pendingPosts,
+        values: [{ key: COUNTER, value: AFTER_ONE_INPUT.counter }],
+      });
+      assert.deepEqual(readdirSync(dir), ['state.json']);
+
+      const restarted = open(stateFile(), clock);
+      assert.deepEqual(shown(restarted), AFTER_ONE_INPUT);
+      assert.equal(restarted.claim(INPUT_KEY, clock.now()), false, 'the claim of the batch is remembered');
+    });
+
+    it('writes nothing until the outermost of nested batches returns', () => {
+      const store = open();
+      fill(store);
+      const before = read();
+
+      store.batch(() => {
+        store.putSession(RUNNING);
+        store.batch(() => {
+          store.putApproval(APPROVED);
+          store.batch(() => store.putPendingPost(markdownPost('p-5')));
+          assert.equal(read(), before, 'the innermost batch has returned');
+          store.setValue(COUNTER, '13000');
+        });
+        assert.equal(read(), before, 'the inner batch has returned');
+        store.removeSession('s-2');
+        assert.equal(read(), before, 'the outermost batch has not returned');
+      });
+
+      assert.deepEqual(onDisk(), {
+        ...VERSION_1_FIXTURE,
+        sessions: [RUNNING],
+        approvals: [APPROVED, VERSION_1_FIXTURE.approvals[1]],
+        pendingPosts: [...VERSION_1_FIXTURE.pendingPosts, markdownPost('p-5')],
+        values: [{ key: COUNTER, value: '13000' }],
+      });
+      assert.deepEqual(readdirSync(dir), ['state.json']);
+    });
+
+    it('writes once for a batch, whatever is nested in it, and once for each change outside a batch', () => {
+      const clock = fakeClock();
+      const store = open(stateFile(), clock);
+      fill(store);
+
+      const batched = writesDuring(() => {
+        store.batch(() => {
+          store.batch(() => oneInput(store, clock.now()));
+          store.batch(() => {
+            store.setValue('k', 'v');
+            store.batch(() => store.removePendingPost('p-2'));
+          });
+        });
+      });
+      assert.equal(batched, 1, 'the batches together');
+
+      const other = open(join(dir, 'other.json'), clock);
+      fill(other);
+      assert.equal(
+        writesDuring(() => oneInput(other, clock.now())),
+        ONE_INPUT.length,
+        'each change alone',
+      );
+    });
+
+    it('flushes the whole snapshot of a batch before it moves it into place, and the directory afterwards', () => {
+      const store = open();
+      store.setValue('k', 'before');
+      const flush = fs.fsyncSync;
+      const rename = fs.renameSync;
+      const steps: string[] = [];
+      let flushed: string | undefined;
+      mock.method(fs, 'fsyncSync', (fd: number) => {
+        if (fstatSync(fd).isDirectory()) {
+          steps.push('the directory is flushed');
+        } else {
+          steps.push('the snapshot is flushed');
+          flushed = readFileSync(`${stateFile()}.tmp`, 'utf8');
+        }
+        flush(fd);
+      });
+      mock.method(fs, 'renameSync', (from: string, to: string) => {
+        steps.push('the snapshot is moved into place');
+        rename(from, to);
+      });
+      syncBuiltinESMExports();
+
+      try {
+        store.batch(() => {
+          store.setValue('k', 'after');
+          store.putSession(session());
+        });
+      } finally {
+        restoreFs();
+      }
+
+      assert.deepEqual(steps, [
+        'the snapshot is flushed',
+        'the snapshot is moved into place',
+        'the directory is flushed',
+      ]);
+      assert.equal(flushed, read(), 'what was flushed is the snapshot that took the place of the file');
+    });
+
+    it('writes a batch that makes one change as that change is written on its own', () => {
+      for (const [index, step] of ONE_INPUT.entries()) {
+        const clock = fakeClock();
+        const aloneFile = join(dir, `alone-${index}.json`);
+        const batchedFile = join(dir, `batched-${index}.json`);
+        // Both stores start from the fixture, so the change is the only thing either of them writes.
+        for (const file of [aloneFile, batchedFile]) writeFileSync(file, JSON.stringify(VERSION_1_FIXTURE));
+        const alone = open(aloneFile, clock);
+        const batched = open(batchedFile, clock);
+
+        step(alone, clock.now());
+        batched.batch(() => step(batched, clock.now()));
+
+        const written = readFileSync(batchedFile, 'utf8');
+        assert.notDeepEqual(
+          JSON.parse(written),
+          VERSION_1_FIXTURE,
+          `change ${index + 1} of the input is written`,
+        );
+        assert.equal(written, readFileSync(aloneFile, 'utf8'), `change ${index + 1} of the input`);
+      }
+    });
+
+    it('writes nothing for a batch that changed nothing', () => {
+      const clock = fakeClock();
+      const store = open(stateFile(), clock);
+
+      store.batch(() => {
+        store.removeSession('never-existed');
+        store.batch(() => store.listSessions());
+      });
+      assert.deepEqual(readdirSync(dir), [], 'no file is created');
+
+      fill(store);
+      const inode = statSync(stateFile()).ino;
+      store.batch(() => {
+        store.setValue(COUNTER, '12345');
+        store.removePendingPost('never-existed');
+        assert.equal(store.claim('action:a-1', clock.now()), false);
+        store.batch(() => {});
+      });
+      assert.equal(statSync(stateFile()).ino, inode, 'the file is not rewritten');
+    });
+
+    it('leaves the file as it was when its function throws', () => {
+      const clock = fakeClock();
+      const store = open(stateFile(), clock);
+      fill(store);
+      const before = read();
+      const inode = statSync(stateFile()).ino;
+
+      assert.throws(
+        () =>
+          store.batch(() => {
+            oneInput(store, clock.now());
+            throw new Error('the input could not be applied');
+          }),
+        /could not be applied/,
+      );
+
+      assert.equal(read(), before);
+      assert.equal(statSync(stateFile()).ino, inode, 'the file was not rewritten');
+      assert.deepEqual(readdirSync(dir), ['state.json']);
+      const restarted = open(stateFile(), clock);
+      assert.deepEqual(shown(restarted), FILLED);
+      assert.equal(restarted.claim(INPUT_KEY, clock.now()), true, 'the claim of the batch is not remembered');
+    });
+
+    /**
+     * Ways to make a write fail. `block` is called half way through a batch, when some of its
+     * changes are made and none is written; `clear` takes the obstacle away again.
+     */
+    const obstacles: {
+      name: string;
+      skip?: boolean | string;
+      /** Whether a snapshot is on disk before the batch. */
+      filled: boolean;
+      block: () => void;
+      clear: () => void;
+    }[] = [
+      {
+        // The write fails before it has written anything: the entry cannot be cleared away.
+        name: 'a directory where the temp file belongs',
+        filled: true,
+        block: () => mkdirSync(join(`${stateFile()}.tmp`, 'in-the-way'), { recursive: true }),
+        clear: () => rmSync(`${stateFile()}.tmp`, { recursive: true }),
+      },
+      {
+        // The write fails when it creates the temp file.
+        name: 'a directory that cannot be written',
+        skip: process.getuid?.() === 0 && 'root ignores directory permissions',
+        filled: true,
+        block: () => chmodSync(dir, 0o500),
+        clear: () => chmodSync(dir, 0o700),
+      },
+      {
+        // The write fails half way: the snapshot is complete in the temp file and the final rename
+        // fails, on every platform. That needs a directory at the place of the file, so no
+        // snapshot can be there before.
+        name: 'a directory where the file belongs',
+        filled: false,
+        block: () => mkdirSync(stateFile()),
+        clear: () => rmdirSync(stateFile()),
+      },
+      {
+        // The write fails half way with an earlier snapshot on disk: the new snapshot is in the
+        // temp file and cannot be flushed, so it must not take the place of the earlier one.
+        name: 'a snapshot that cannot be flushed',
+        filled: true,
+        block: () => {
+          mock.method(fs, 'fsyncSync', () => {
+            throw new Error('the snapshot cannot be flushed');
+          });
+          syncBuiltinESMExports();
+        },
+        clear: restoreFs,
+      },
+      {
+        // The write fails half way with an earlier snapshot on disk: the new snapshot is complete
+        // in the temp file and cannot be moved over the earlier one. No entry a test can make
+        // stops a rename over a regular file on every platform, so the rename itself is made to
+        // fail.
+        name: 'a snapshot that cannot be moved over the one before',
+        filled: true,
+        block: () => {
+          mock.method(fs, 'renameSync', () => {
+            throw new Error('the snapshot cannot be moved into place');
+          });
+          syncBuiltinESMExports();
+        },
+        clear: restoreFs,
+      },
+    ];
+
+    for (const { name, skip, filled, block, clear } of obstacles) {
+      it(`keeps all of a batch or nothing when ${name} makes its write fail`, { skip }, () => {
+        const clock = fakeClock();
+        const store = open(stateFile(), clock);
+        if (filled) fill(store);
+        const before = shown(store);
+        const fileBefore = filled ? read() : undefined;
+        const halfWay = Math.floor(ONE_INPUT.length / 2);
+
+        let blocked = false;
+        try {
+          assert.throws(
+            () =>
+              store.batch(() => {
+                oneInput(store, clock.now(), (made) => {
+                  if (made !== halfWay) return;
+                  block();
+                  blocked = true;
+                });
+              }),
+            isWriteFailure,
+          );
+        } finally {
+          if (blocked) clear();
+        }
+
+        assert.deepEqual(shown(store), before, 'memory is as it was before the batch');
+        assert.equal(filled ? read() : undefined, fileBefore, 'the file is as it was before the batch');
+        assert.deepEqual(readdirSync(dir), filled ? ['state.json'] : [], 'nothing is left behind');
+        assert.deepEqual(shown(open(stateFile(), clock)), before, 'a restart finds none of the changes');
+
+        store.batch(() => oneInput(store, clock.now()));
+
+        assert.notDeepEqual(shown(store), before);
+        const restarted = open(stateFile(), clock);
+        assert.deepEqual(shown(restarted), shown(store), 'a restart finds all of the changes');
+        assert.equal(restarted.claim(INPUT_KEY, clock.now()), false, 'the claim of the batch is remembered');
+      });
+    }
+
+    it('keeps nothing of the inner batches that returned when the write of the outermost fails', () => {
+      const clock = fakeClock();
+      const store = open(stateFile(), clock);
+      fill(store);
+      const before = read();
+      // A directory where the temp file belongs makes the write fail and cannot be cleared away.
+      mkdirSync(join(`${stateFile()}.tmp`, 'in-the-way'), { recursive: true });
+
+      assert.throws(
+        () =>
+          store.batch(() => {
+            store.batch(() => store.putSession(RUNNING));
+            store.batch(() => {
+              store.putApproval(APPROVED);
+              store.batch(() => store.setValue(COUNTER, '13000'));
+            });
+          }),
+        isWriteFailure,
+      );
+
+      assert.deepEqual(shown(store), FILLED);
+      assert.equal(read(), before);
+      assert.deepEqual(shown(open(stateFile(), clock)), FILLED);
+    });
+
+    /** What the store still does with the directory once the snapshot is in its place. */
+    const afterwards: { name: string; method: 'fsyncSync' | 'closeSync' }[] = [
+      { name: 'flushing its directory', method: 'fsyncSync' },
+      { name: 'closing its directory', method: 'closeSync' },
+    ];
+
+    for (const { name, method } of afterwards) {
+      it(`keeps a batch whose snapshot is in place when ${name} fails afterwards`, () => {
+        const clock = fakeClock();
+        const store = open(stateFile(), clock);
+        fill(store);
+        const real = fs[method];
+        let failures = 0;
+        mock.method(fs, method, (fd: number) => {
+          if (!fstatSync(fd).isDirectory()) return real(fd);
+          failures += 1;
+          // The directory is closed all the same, so that no handle is left open.
+          if (method === 'closeSync') real(fd);
+          throw new Error(`${name} failed`);
+        });
+        syncBuiltinESMExports();
+
+        try {
+          store.batch(() => oneInput(store, clock.now()));
+        } finally {
+          restoreFs();
+        }
+
+        assert.equal(failures, 1, 'the failure was raised');
+        assert.deepEqual(shown(store), AFTER_ONE_INPUT, 'memory holds the batch');
+        const restarted = open(stateFile(), clock);
+        assert.deepEqual(shown(restarted), AFTER_ONE_INPUT, 'a restart finds the batch');
+        assert.equal(restarted.claim(INPUT_KEY, clock.now()), false, 'the claim of the batch is remembered');
+      });
+    }
+
+    it('does not wait for a promise: what an async function changes later is written on its own', async () => {
+      const store = open();
+      const failure = new Error('the rest could not be applied');
+
+      const pending = store.batch(async () => {
+        store.setValue('first', 'in the batch');
+        await Promise.resolve();
+        store.setValue('second', 'after the batch');
+        throw failure;
+      });
+
+      const first = { key: 'first', value: 'in the batch' };
+      assert.deepEqual(onDisk().values, [first], 'written when the function handed back its promise');
+
+      await assert.rejects(pending, (error) => error === failure);
+      const second = { key: 'second', value: 'after the batch' };
+      assert.deepEqual(onDisk().values, [first, second], 'the rejection takes nothing back');
+      assert.equal(store.getValue('first'), 'in the batch');
+      assert.equal(store.getValue('second'), 'after the batch');
+    });
+
+    it('writes a mutation on its own again after a batch has failed', () => {
+      const store = open();
+      assert.throws(
+        () =>
+          store.batch(() => {
+            store.batch(() => store.setValue('k', 'lost'));
+            throw new Error('the input could not be applied');
+          }),
+        /could not be applied/,
+      );
+      assert.deepEqual(readdirSync(dir), [], 'the failed batch wrote nothing');
+
+      store.setValue('k', 'kept');
+      assert.deepEqual(onDisk().values, [{ key: 'k', value: 'kept' }]);
+      store.putSession(session());
+      assert.deepEqual(onDisk().sessions, [session()]);
+    });
+
+    it('still writes only when the outer batch returns after an inner batch has failed', () => {
+      const store = open();
+      store.setValue('k', 'before');
+      const before = read();
+
+      store.batch(() => {
+        assert.throws(
+          () =>
+            store.batch(() => {
+              store.setValue('k', 'inner');
+              throw new Error('this part could not be applied');
+            }),
+          /could not be applied/,
+        );
+        store.setValue('k', 'outer');
+        assert.equal(read(), before, 'the outer batch has not returned');
+      });
+
+      assert.deepEqual(onDisk().values, [{ key: 'k', value: 'outer' }]);
+    });
+  });
+
   describe('refuses to start from a file it cannot trust', () => {
     const withFixture = (change: Record<string, unknown>) =>
       JSON.stringify({ ...VERSION_1_FIXTURE, ...change });
-    const cases: { name: string; content: string; message: RegExp }[] = [
+    const cases: { name: string; content: string; message: RegExp; at?: string }[] = [
       {
         name: 'a newer schema version',
         content: withFixture({ schemaVersion: 2 }),
@@ -1120,14 +2435,30 @@ describe('store file', () => {
         content: withFixture({ approvals: [{ ...approval(), state: 'canceled' }] }),
         message: /approvals\[0\]\.state/,
       },
+      ...MALFORMED.map(({ name, collection, record, complaint }) => ({
+        name,
+        content: withFixture({ [collection]: [record] }),
+        message: complaint,
+        at: `${collection}[0]`,
+      })),
       {
         name: 'two records with the same id',
         content: withFixture({ sessions: [session(), session()] }),
         message: /two sessions entries/,
       },
+      {
+        name: 'two approvals with the same id',
+        content: withFixture({ approvals: [approval(), approval({ state: 'approved' })] }),
+        message: /two approvals entries/,
+      },
+      {
+        name: 'two pending posts with the same id',
+        content: withFixture({ pendingPosts: [markdownPost('p-1'), cardPost('p-2'), filePost('p-1')] }),
+        message: /two pendingPosts entries/,
+      },
     ];
 
-    for (const { name, content, message } of cases) {
+    for (const { name, content, message, at } of cases) {
       it(name, () => {
         writeFileSync(stateFile(), content);
 
@@ -1138,6 +2469,7 @@ describe('store file', () => {
             assert.equal(error.file, stateFile());
             assert.ok(error.message.includes(stateFile()), 'the message names the file');
             assert.match(error.message, message);
+            if (at !== undefined) assert.ok(error.message.includes(at), `the message names ${at}`);
             return true;
           },
         );

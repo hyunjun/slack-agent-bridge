@@ -143,11 +143,14 @@ type LiveConnection = FakeConnection & { ws: WebSocket; raw: Duplex };
 
 /** Ready-made scripted answers. */
 export const answers = {
-  /** HTTP 429 with a `Retry-After` header, as the Web API sends it. */
-  rateLimited(seconds: number): FakeResponse {
+  /**
+   * HTTP 429 as the Web API sends it. `retryAfter` is the value of its `Retry-After` header, a
+   * number of seconds on the real service; without it the answer has no such header.
+   */
+  rateLimited(retryAfter?: number | string): FakeResponse {
     return {
       status: 429,
-      headers: { 'retry-after': String(seconds) },
+      headers: retryAfter === undefined ? {} : { 'retry-after': String(retryAfter) },
       json: { ok: false, error: 'ratelimited' },
     };
   },
@@ -808,7 +811,11 @@ export function fileShare(text = ''): Record<string, unknown> {
   };
 }
 
-/** A `block_actions` payload: a click on a button of a message the bot posted. */
+/**
+ * A `block_actions` payload: a click on a button of a message the bot posted. `actionTs` is the
+ * time of the click, a new one for every payload unless it is given: two payloads with the same
+ * one are two deliveries of one click.
+ */
 export function blockActions(
   options: {
     actionId?: string;
@@ -817,6 +824,7 @@ export function blockActions(
     messageTs?: string;
     threadTs?: string;
     user?: string;
+    actionTs?: string;
   } = {},
 ): Record<string, unknown> {
   const {
@@ -826,6 +834,7 @@ export function blockActions(
     messageTs = '1700000000.000001',
     threadTs,
     user = IDS.owner,
+    actionTs = nextTs(),
   } = options;
   const thread = threadTs === undefined ? {} : { thread_ts: threadTs };
   return {
@@ -864,7 +873,7 @@ export function blockActions(
         value,
         style: 'primary',
         type: 'button',
-        action_ts: nextTs(),
+        action_ts: actionTs,
       },
     ],
   };

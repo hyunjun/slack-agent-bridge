@@ -19,9 +19,18 @@
  *    With nothing running there is nothing to stop, and the process is not even asked.
  *  - The process starts turns of its own, when a command it left in the background ends. They are
  *    reported like every other turn.
+ *  - A command is left in the background when its call asks for that, and also when it is still
+ *    running at its timeout, the default one when the call names none: the process moves it
+ *    there instead of stopping it. An interrupt does not stop such a command; a close does.
  *  - The process voids the permission requests of a turn it stops, but not one that a background
  *    command raised between turns. The driver voids what an interrupt leaves open, and every
  *    open request when the session ends.
+ *  - A message that is sent while a turn runs joins that turn where one of its tool calls ends.
+ *    A turn that makes no further call ends without the message, which then starts a turn of
+ *    its own at once, as does a message that was still on its way. The `turn_end` before such a
+ *    turn says `more`.
+ *  - On Linux no command leaves the sandbox, approved or not. The driver says so (`unsandboxed`),
+ *    so that the owner is not asked for something that cannot happen.
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -81,21 +90,40 @@ export type ClaudeDriverDeps = {
    * shorten it.
    */
   interruptGraceMs?: number;
+  /**
+   * How long `close()` waits for the process to exit by itself before the driver kills what is
+   * left of it, and then once more for the SDK to wind up. Default 5 000 ms; tests shorten it.
+   */
+  exitGraceMs?: number;
 };
 
 /** What the driver uses of the SDK's `Query`: the messages of the process, an interrupt and a close. */
 export type ClaudeQuery = AsyncIterable<SDKMessage> & Pick<Query, 'interrupt' | 'close'>;
 
 /**
- * The outside world as a session reaches it. Only tests of the session's own logic pass one: they
- * play the Claude process themselves and start none.
+ * The outside world as the driver reaches it. Only tests pass one. Tests of the session's own
+ * logic play the Claude process themselves and start none.
  */
 export type ClaudeRuntime = {
   /** Starts the Claude process: `query` of the Claude Agent SDK. */
   startQuery(params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }): ClaudeQuery;
   /** Reads the process table: `ps`. */
   readProcessTable(): Promise<ProcessRow[]>;
+  /** The time in epoch milliseconds: `Date.now`. */
+  now(): number;
+  /** The operating system the driver runs on: `process.platform`. */
+  platform: NodeJS.Platform;
 };
+
+/**
+ * Whether a command that was approved to run outside the sandbox really leaves it. Not on Linux:
+ * keeping the credentials of the agent from its commands, which every session of this driver
+ * does, puts the CLI into strict sandbox mode there, and it runs the command inside the sandbox
+ * whatever was approved (measured).
+ */
+function commandsCanLeaveSandbox(platform: NodeJS.Platform): boolean {
+  return platform !== 'linux';
+}
 
 /** Create the `AgentDriver` for Claude Code. */
 export function createClaudeDriver(
@@ -104,6 +132,7 @@ export function createClaudeDriver(
 ): AgentDriver {
   return {
     agent: 'claude',
+    unsandboxed: commandsCanLeaveSandbox(runtime.platform ?? process.platform),
     open: async (spec, host) => openSession(deps, spec, host, runtime),
   };
 }
@@ -329,6 +358,39 @@ function searchDetail(toolName: string, fields: Record<string, unknown>, paths: 
 }
 
 /**
+ * What a Bash call asks for besides its command, one line each: that the command is left running
+ * in the background, and the timeout it carries. They stand in front of the command in the
+ * detail, where the owner sees them even when only the beginning of a long command is shown.
+ *
+ * A timeout does not mean that the command is stopped (measured). A command in the foreground
+ * that is still running at its timeout is moved to the background and runs on there, like one
+ * that was started there. Only a command that begins with `sleep` is stopped, and every command
+ * when the environment of the process switches background commands off
+ * (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`). A command that was started in the background is
+ * stopped at its timeout. The line of a timeout in the foreground therefore says what may
+ * become of the command.
+ *
+ * Undefined when one of the two cannot be read with certainty. (Measured: the CLI turns "true"
+ * and "600000" into a boolean and a number before it asks, and refuses any other type itself.)
+ */
+function commandNotes(fields: Record<string, unknown>): string[] | undefined {
+  const { run_in_background: background, timeout } = fields;
+  if (background !== undefined && typeof background !== 'boolean') return undefined;
+  if (timeout !== undefined && (typeof timeout !== 'number' || !Number.isFinite(timeout))) return undefined;
+  const notes: string[] = [];
+  // An interrupt does not stop a command in the background (measured): a close does, or its timeout.
+  if (background === true) notes.push('# Runs in the background: it keeps running after the turn has ended.');
+  if (timeout !== undefined) {
+    const after =
+      background === true
+        ? ''
+        : '. A command that takes longer may be moved to the background, where it keeps running.';
+    notes.push(`# Timeout: ${timeout} ms${after}`);
+  }
+  return notes;
+}
+
+/**
  * Classify a `canUseTool` call for the bridge's policy. Anything that cannot be classified with
  * certainty becomes kind "other", which the policy always asks about.
  */
@@ -348,14 +410,26 @@ export function describePermission(
   if (paths === undefined) return other;
 
   if (toolName === 'Bash') {
-    if (typeof input.command !== 'string') return other;
+    // The flag that asks to leave the sandbox is a boolean when it is there (measured: the CLI
+    // turns "true" into one before it asks, and refuses any other type itself).
+    const leaves = input.dangerouslyDisableSandbox;
+    const plain = leaves === undefined || typeof leaves === 'boolean';
+    const notes = commandNotes(input);
+    if (typeof input.command !== 'string' || notes === undefined || !plain) {
+      // A call that cannot be read is handed back as it is, and what the CLI makes of it is not
+      // known: it asks to leave the sandbox unless its flag plainly says that it does not.
+      return { ...other, escalation: leaves !== undefined && leaves !== false };
+    }
+    const escalation = leaves === true;
     const blocked = resolveToolPath(context.blockedPath, context);
     return {
       ...base,
       kind: 'command',
-      detail: input.command,
+      // The approval is bound to the detail: a command approved to run in the foreground, or
+      // with one timeout, is not approved to run in the background or with another.
+      detail: [...notes, input.command].join('\n'),
       command: input.command,
-      escalation: input.dangerouslyDisableSandbox === true,
+      escalation,
       // Where the command runs, and the path the CLI stopped it for: the policy judges the
       // command text against the session's working directory, which the shell may have left.
       ...(context.cwd === undefined ? {} : { cwd: context.cwd }),
@@ -493,6 +567,10 @@ export function createPermissionGate(
       const { signal, toolUseID, blockedPath } = options;
       // Without it an interrupt could not be told from an approval that came too late.
       if (!(signal instanceof AbortSignal)) throw new Error('the permission call carries no abort signal');
+      // A request that is void already is not put to the bridge: its signal would never fire there.
+      if (signal.aborted) {
+        return { behavior: 'deny', message: 'The turn ended before this request was decided.' };
+      }
       const id = typeof toolUseID === 'string' && toolUseID !== '' ? toolUseID : randomUUID();
       const request = describePermission(toolName, input, { ...place, id, blockedPath });
       // An interrupt aborts the signal; the bridge's answer no longer matters then.
@@ -719,13 +797,19 @@ export function createNormalizer(profile: NormalizerProfile): ClaudeNormalizer {
       string,
       unknown
     >;
-    // The usage of a result covers every model request of its turn (measured). Cached input is
-    // input the model processed; the API reports it apart from input_tokens.
+    // The usage of a result covers every model request of its turn (measured). The API reports
+    // input in three parts: fresh, written to a cache and read from a cache. All of it is input
+    // the model processed; only what was read from a cache is cached input, so that part is never
+    // more than the whole.
+    const cachedInputTokens = count(usage.cache_read_input_tokens);
     const inputTokens =
-      count(usage.input_tokens) +
-      count(usage.cache_creation_input_tokens) +
-      count(usage.cache_read_input_tokens);
-    const event: AgentEvent = { type: 'usage', inputTokens, outputTokens: count(usage.output_tokens) };
+      count(usage.input_tokens) + count(usage.cache_creation_input_tokens) + cachedInputTokens;
+    const event: AgentEvent = {
+      type: 'usage',
+      inputTokens,
+      outputTokens: count(usage.output_tokens),
+      cachedInputTokens,
+    };
     if (typeof result.total_cost_usd === 'number' && Number.isFinite(result.total_cost_usd)) {
       // Report what this turn added. Without a baseline (first turn after a resume) report nothing.
       if (costSoFar !== undefined) event.costUsd = Math.max(0, result.total_cost_usd - costSoFar);
@@ -821,7 +905,10 @@ type MessageLedger = {
   stop(turnRunning: boolean): Promise<void>;
   /** True while an interrupt waits; the error result of a turn then means "interrupted". */
   readonly stopping: boolean;
-  /** True while a tracked message is waited for: no result or cancellation has accounted for it. */
+  /**
+   * True while a tracked message is accounted for by no ended turn and no cancellation: the
+   * process holds it, or is about to, and starts a turn for it by itself.
+   */
   readonly pending: boolean;
   /** The session is over: pending sends fail with `reason`, a pending interrupt resolves. */
   abandon(reason: Error): void;
@@ -864,15 +951,16 @@ function createMessageLedger(): MessageLedger {
         else received(raw.command_uuid);
       } else if (raw.type === 'result') {
         if (Array.isArray(raw.user_message_uuids)) {
-          // The messages the turn consumed.
+          // The messages the turn consumed: the one that started it and those that joined it.
           for (const id of raw.user_message_uuids.map(String)) settle(id);
-        } else {
-          // A result that names no message is no receipt for any. It ends a start-up failure,
-          // after which nothing sent before it starts a turn any more, or a turn the process
-          // started on its own. A message the process had queued behind such a turn starts the
-          // next one within milliseconds (measured); it is no longer waited for either.
+        } else if (!turnEnded) {
+          // A result that names no message and ends no turn ends a start-up failure, after which
+          // nothing sent before it starts a turn any more.
           unsettled.clear();
         }
+        // The other result that names no message ends a turn the process started on its own and
+        // no message joined (measured). Whatever a result leaves unsettled is queued behind its
+        // turn, or still on its way, and starts the next turn within milliseconds (measured).
       }
       if (turnEnded && stop !== undefined) stop.turn = false;
       check();
@@ -1009,6 +1097,13 @@ const PS_ENV = { PATH: '/usr/bin:/bin', LANG: 'C' } as const;
 const WATCH_BUSY_MS = 1_000;
 /** The longest pause between readings while only left-over processes of earlier calls remain. */
 const WATCH_IDLE_MS = 8_000;
+/** How long `ps` gets before it is killed. */
+const PS_TIMEOUT_MS = 5_000;
+/**
+ * How long one reading of the process table may take before the tracker goes on without it. A
+ * little longer than `ps` gets, so that this only decides when `ps` cannot even be killed.
+ */
+const TABLE_READ_LIMIT_MS = PS_TIMEOUT_MS + 1_000;
 
 /** One living process: its id, its parent and its process group. */
 export type ProcessRow = { pid: number; ppid: number; pgid: number };
@@ -1028,11 +1123,21 @@ function readProcessTable(): Promise<ProcessRow[]> {
   return new Promise((resolveTable, reject) => {
     const args = ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'pgid=', '-o', 'stat='];
     // The environment is fixed: nothing of the bridge's own environment reaches `ps`.
-    execFile('ps', args, { env: PS_ENV, timeout: 5_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
+    const options = { env: PS_ENV, timeout: PS_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 };
+    execFile('ps', args, options, (error, stdout) => {
       if (error === null) resolveTable(parseProcessTable(stdout));
       else reject(error);
     });
   });
+}
+
+/** `promise`, or a rejection after `ms`: for a wait whose end must not depend on somebody else. */
+function orTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} took longer than ${ms} ms`)), ms);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
 }
 
 function killGroup(pgid: number): void {
@@ -1072,25 +1177,43 @@ export type ProcessTracker = {
   setRoot(pid: number): void;
   /** A tool call is running (or no longer). Its command starts some time after the call is seen. */
   setBusy(busy: boolean): void;
-  /** Groups that had a living member when the process table was last read. None after `killAll`. */
-  groups(): number[];
   /**
-   * Kill every tracked group and report the groups that still have members afterwards. That ends
-   * the tracking: what could not be removed is the caller's to report, and is no longer listed.
+   * The groups that had a living member at the newest reading of the process table, and when
+   * that reading began, in epoch milliseconds. The time is taken before the table is asked for,
+   * never after: whoever kills these groups later spares every process that started after it,
+   * and a group whose number the system gave to somebody else has only such processes. The group
+   * of the Claude process is listed from the moment that process was started. No groups after
+   * `killAll`.
+   */
+  groups(): { groups: number[]; readAt: number };
+  /**
+   * Kill every tracked group and report the groups that still have members afterwards. The
+   * groups stay listed while this is under way. It ends within a bounded time, also when a group
+   * does not go away or the table cannot be read, and ends the tracking: what could not be
+   * removed is the caller's to report, and is no longer listed.
    */
   killAll(): Promise<number[]>;
 };
 
-/**
- * Create the tracker of one session.
- * @param readTable Reads the process table; replaced in tests, which have no processes to show.
- */
-export function createProcessTracker(
-  logger: Logger,
-  readTable: () => Promise<ProcessRow[]> = readProcessTable,
-): ProcessTracker {
+/** What a tracker reaches the system through. Tests replace it: they have no processes to show. */
+export type ProcessTrackerOptions = {
+  /** Reads the process table. */
+  readTable?: () => Promise<ProcessRow[]>;
+  /** The time in epoch milliseconds. */
+  now?: () => number;
+  /** How long one reading may take before the tracker goes on without it. */
+  readLimitMs?: number;
+};
+
+/** Create the tracker of one session. */
+export function createProcessTracker(logger: Logger, options: ProcessTrackerOptions = {}): ProcessTracker {
+  const readTable = options.readTable ?? readProcessTable;
+  const now = options.now ?? Date.now;
+  const readLimitMs = options.readLimitMs ?? TABLE_READ_LIMIT_MS;
   let root: number | undefined;
   const tracked = new Set<number>();
+  /** When the reading began that `tracked` comes from. Before the first one: when nothing ran yet. */
+  let readAt = now();
   let reading: Promise<void> | undefined;
   let rereading: Promise<void> | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -1099,7 +1222,7 @@ export function createProcessTracker(
   let stopped = false;
   let warned = false;
 
-  const update = (table: readonly ProcessRow[]): void => {
+  const update = (table: readonly ProcessRow[], at: number): void => {
     // The group of the bridge itself is never tracked: signalling it would kill the bridge.
     const own = table.find((row) => row.pid === process.pid)?.pgid;
     const family = root === undefined ? new Set<number>() : familyOf(root, table);
@@ -1109,13 +1232,20 @@ export function createProcessTracker(
     // Process ids are reused: a group without a living member must never be signalled later.
     const alive = new Set(table.map((row) => row.pgid));
     for (const pgid of tracked) if (!alive.has(pgid)) tracked.delete(pgid);
+    readAt = at;
   };
-  const read = (): Promise<void> =>
-    readTable().then(update, (error: unknown) => {
-      if (!warned)
-        safeLog(logger, 'warn', 'claude driver cannot read the process table', { error: errorText(error) });
-      warned = true;
-    });
+  const read = (): Promise<void> => {
+    // Before the table is asked for: what it shows was there at some moment after this one.
+    const at = now();
+    return orTimeout(readTable(), readLimitMs, 'reading the process table').then(
+      (table) => update(table, at),
+      (error: unknown) => {
+        if (!warned)
+          safeLog(logger, 'warn', 'claude driver cannot read the process table', { error: errorText(error) });
+        warned = true;
+      },
+    );
+  };
   /** Resolves once the table has been read at some time after this call. */
   const sample = (): Promise<void> => {
     if (reading === undefined) {
@@ -1146,6 +1276,9 @@ export function createProcessTracker(
   return {
     setRoot(pid) {
       root = pid;
+      // Known without a reading: the process was started a moment ago and leads this group.
+      // Groups that are listed already keep the time of their reading, which is the earlier one.
+      if (tracked.size === 0) readAt = now();
       tracked.add(pid);
     },
     setBusy(value) {
@@ -1153,7 +1286,7 @@ export function createProcessTracker(
       idleDelay = WATCH_BUSY_MS;
       void sample().then(schedule);
     },
-    groups: () => [...tracked],
+    groups: () => ({ groups: [...tracked], readAt }),
     async killAll() {
       stopped = true;
       clearTimeout(timer);
@@ -1215,7 +1348,10 @@ type CancellingInterrupt = (
   options: { cancelQueued: true },
 ) => Promise<{ still_queued?: string[]; cancelled?: string[] } | undefined>;
 
-/** How long `close` waits for the process to exit by itself, and then for the SDK to wind up. */
+/**
+ * How long `close` waits for the process to exit by itself, and then for the SDK to wind up,
+ * unless the driver was created with another value.
+ */
 const EXIT_GRACE_MS = 5_000;
 
 /** How long `interrupt` waits for the turn to end, unless the driver was created with another value. */
@@ -1278,8 +1414,10 @@ function openSession(
     sandbox: deps.sandbox !== false,
     resumed: spec.resume !== undefined,
   });
-  const tracker = createProcessTracker(logger, runtime.readProcessTable);
+  const tracker = createProcessTracker(logger, { readTable: runtime.readProcessTable, now: runtime.now });
   const nonce = randomUUID();
+  /** How long the process gets to exit by itself when the session ends, and the SDK to wind up. */
+  const exitGrace = deps.exitGraceMs ?? EXIT_GRACE_MS;
 
   /** Bridge message ids already sent: the CLI silently drops a message whose uuid it has seen. */
   const sentIds = new Set<string>();
@@ -1291,6 +1429,8 @@ function openSession(
   let closing: Promise<void> | undefined;
   /** The interrupt under way. Messages sent meanwhile wait for it. */
   let interrupting: Promise<void> | undefined;
+  /** How many sent messages wait for the interrupt under way. Each starts a turn once it is over. */
+  let heldBack = 0;
   let announceOver: () => void = () => {};
   /** Resolves when the session starts to close, for waits that must not outlive it. */
   const over = new Promise<void>((resolveOver) => {
@@ -1369,7 +1509,12 @@ function openSession(
     }
   };
 
-  /** @param exitGraceMs How long the process gets to exit by itself before its groups are killed. */
+  /**
+   * End the session. Every wait in here has a limit of its own (for the process to exit, for each
+   * reading of the process table, for the SDK to wind up), so the end comes within a bounded time
+   * whatever the process and the system do.
+   * @param exitGraceMs How long the process gets to exit by itself before its groups are killed.
+   */
   const shutdown = (exitGraceMs: number): Promise<void> => {
     closing ??= (async () => {
       announceOver();
@@ -1386,7 +1531,7 @@ function openSession(
       if (survivors.length > 0) {
         safeLog(logger, 'error', 'claude processes survived close', { groups: survivors });
       }
-      await within(pumped, EXIT_GRACE_MS);
+      await within(pumped, exitGrace);
       if (normalizer.ignored.size > 0) {
         safeLog(logger, 'info', 'claude session ignored messages', {
           kinds: Object.fromEntries(normalizer.ignored),
@@ -1396,9 +1541,9 @@ function openSession(
     })();
     return closing;
   };
-  const close = (): Promise<void> => shutdown(EXIT_GRACE_MS);
+  const close = (): Promise<void> => shutdown(exitGrace);
 
-  const fail = (message: string, exitGraceMs = EXIT_GRACE_MS): void => {
+  const fail = (message: string, exitGraceMs = exitGrace): void => {
     if (!isOpen()) return;
     safeLog(logger, 'error', 'claude session failed', {
       message: scrubSecrets(message, spec.env),
@@ -1414,11 +1559,13 @@ function openSession(
         if (!isOpen()) continue;
         normalizer.setInterrupting(ledger.stopping);
         const produced = normalizer.accept(message);
+        const end = produced.find((event) => event.type === 'turn_end');
+        ledger.note(message, end !== undefined);
+        // What the session holds and no ended turn consumed starts the next turn by itself,
+        // without another word from the bridge: a message the process queued behind this turn or
+        // has not read yet, and a message that waits for the interrupt under way to be over.
+        if (end !== undefined && (ledger.pending || heldBack > 0)) end.more = true;
         publish(produced);
-        ledger.note(
-          message,
-          produced.some((event) => event.type === 'turn_end'),
-        );
         if (dead) void close();
       }
       fail('The Claude process ended unexpectedly.');
@@ -1482,7 +1629,14 @@ function openSession(
       sentIds.add(id);
       // A message sent while an interrupt is under way belongs to what comes after it. Handed
       // over now, it would be cancelled as queued input or hold the interrupt up for a whole turn.
-      while (interrupting !== undefined) await interrupting;
+      if (interrupting !== undefined) {
+        heldBack += 1;
+        try {
+          while (interrupting !== undefined) await interrupting;
+        } finally {
+          heldBack -= 1;
+        }
+      }
       if (!isOpen()) throw new Error('the Claude session is closed');
       const uuid = messageUuid(nonce, id);
       const received = ledger.track(uuid);

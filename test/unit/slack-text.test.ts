@@ -533,6 +533,289 @@ describe('toInboundMessage', () => {
   });
 });
 
+describe('toInboundMessage for an edit and a deletion', () => {
+  // The core takes a waiting message back when its owner edits or deletes it. It finds the message
+  // by `ref`, the session by `threadTs`, and decides whose message it was by `userId` and `botId`,
+  // so all four must describe the message that was changed, never the event that reports the change.
+  //
+  // An edit has the shape the real workspace delivered (docs/probes.md): the event itself names
+  // no user, the new version is `message`, the earlier one `previous_message`. A deletion was
+  // never recorded; it follows Slack's documentation.
+
+  const MESSAGE_TS = '1700001000.000100';
+  const ROOT_TS = '1700001000.000050';
+  /** The timestamp of the event that reports the change. It names no message. */
+  const EVENT_TS = '1700001000.000900';
+
+  type Author = 'the owner' | 'a bot';
+  type Place = 'a thread reply' | 'a top-level message' | 'the first message of a thread';
+
+  /** The `thread_ts` a message carries: none at top level until it has replies, then its own. */
+  const THREAD_OF: Record<Place, string | undefined> = {
+    'a thread reply': ROOT_TS,
+    'a top-level message': undefined,
+    'the first message of a thread': MESSAGE_TS,
+  };
+
+  /** A message as it stands inside an edit or a deletion: without the channel fields of an event. */
+  function written(author: Author, place: Place, text: string): Element {
+    const threadTs = THREAD_OF[place];
+    const by =
+      author === 'the owner'
+        ? { user: OWNER, client_msg_id: '00000000-0000-4000-8000-000000000001' }
+        : {
+            user: BOT_USER,
+            bot_id: BOT,
+            app_id: APP,
+            bot_profile: { id: BOT, app_id: APP, name: 'bridge', team_id: TEAM },
+          };
+    return {
+      ...by,
+      type: 'message',
+      ts: MESSAGE_TS,
+      text,
+      team: TEAM,
+      blocks: blocks(section(plain(text))),
+      ...(threadTs === undefined ? {} : { thread_ts: threadTs }),
+    };
+  }
+
+  /** The event around a change of a message in the direct message. */
+  function around(subtype: string, fields: Element): SlackPayload {
+    return {
+      type: 'message',
+      subtype,
+      ...fields,
+      channel: DM,
+      hidden: true,
+      ts: EVENT_TS,
+      event_ts: EVENT_TS,
+      channel_type: 'im',
+    };
+  }
+
+  function edit(before: Element, text: string): SlackPayload {
+    const message = {
+      ...before,
+      text,
+      blocks: blocks(section(plain(text))),
+      edited: { user: before.user, ts: EVENT_TS },
+      source_team: TEAM,
+      user_team: TEAM,
+    };
+    return around('message_changed', { message, previous_message: before });
+  }
+
+  function deletion(before: Element): SlackPayload {
+    return around('message_deleted', { previous_message: before, deleted_ts: before.ts });
+  }
+
+  const authors: Author[] = ['the owner', 'a bot'];
+  const places: Place[] = ['a thread reply', 'a top-level message', 'the first message of a thread'];
+
+  for (const author of authors) {
+    for (const place of places) {
+      const before = written(author, place, 'run the tests');
+      const described = {
+        kind: 'message',
+        ref: { channel: DM, ts: MESSAGE_TS },
+        ...(place === 'a thread reply' ? { threadTs: ROOT_TS } : {}),
+        surface: 'dm',
+        teamId: TEAM,
+        userId: author === 'the owner' ? OWNER : BOT_USER,
+        ...(author === 'a bot' ? { botId: BOT } : {}),
+      };
+
+      it(`an edit of ${place} by ${author} names that message, its thread and its author`, () => {
+        assert.deepEqual(toInboundMessage(edit(before, 'run the linter'), envelope), {
+          ...described,
+          subtype: 'message_changed',
+          text: 'run the linter',
+          mentions: [],
+          hasFiles: false,
+        });
+      });
+
+      it(`a deletion of ${place} by ${author} names that message, its thread and its author`, () => {
+        assert.deepEqual(toInboundMessage(deletion(before), envelope), {
+          ...described,
+          subtype: 'message_deleted',
+          text: '',
+          mentions: [],
+          hasFiles: false,
+        });
+      });
+    }
+  }
+
+  it('reads what an edited message holds from its new version: text, mentions and files', () => {
+    const before = written('the owner', 'a thread reply', 'run the tests');
+    const rich = blocks(section({ type: 'user', user_id: OTHER_USER }, plain(' run the linter')));
+    const current = {
+      ...before,
+      text: 'ignored when blocks exist',
+      blocks: rich,
+      files: [{ id: 'F0000000012' }],
+    };
+
+    const inbound = toInboundMessage(
+      around('message_changed', { message: current, previous_message: before }),
+      envelope,
+    );
+
+    assert.equal(inbound?.text, `<@${OTHER_USER}> run the linter`);
+    assert.deepEqual(inbound?.mentions, [OTHER_USER]);
+    assert.equal(inbound?.hasFiles, true);
+  });
+
+  it('names the deleted message by deleted_ts when the event carries no earlier version', () => {
+    // The shape of Slack's documentation. Nothing says who wrote the message, so nobody is named.
+    const event = around('message_deleted', { deleted_ts: MESSAGE_TS });
+    assert.deepEqual(toInboundMessage(event, envelope), {
+      kind: 'message',
+      ref: { channel: DM, ts: MESSAGE_TS },
+      surface: 'dm',
+      teamId: TEAM,
+      subtype: 'message_deleted',
+      text: '',
+      mentions: [],
+      hasFiles: false,
+    });
+  });
+
+  it('names the person who wrote a message whose deletion arrives as an edit by Slackbot', () => {
+    // As remembered, not recorded: a deleted message that has replies stays as a placeholder, and
+    // the event is an edit whose new version Slackbot wrote.
+    const before = written('the owner', 'the first message of a thread', 'run the tests');
+    const placeholder = {
+      type: 'message',
+      subtype: 'tombstone',
+      user: 'USLACKBOT',
+      text: 'This message was deleted.',
+      hidden: true,
+      ts: MESSAGE_TS,
+      thread_ts: MESSAGE_TS,
+      reply_count: 2,
+    };
+    const event = around('message_changed', { message: placeholder, previous_message: before });
+    assert.deepEqual(toInboundMessage(event, envelope), {
+      kind: 'message',
+      ref: { channel: DM, ts: MESSAGE_TS },
+      surface: 'dm',
+      teamId: TEAM,
+      userId: OWNER,
+      subtype: 'message_changed',
+      text: 'This message was deleted.',
+      mentions: [],
+      hasFiles: false,
+    });
+  });
+
+  it('never lets the new version of an edit make a bot message one the owner wrote', () => {
+    // Slack does not change who wrote a message. Should an event ever say so, the earlier version
+    // decides, as it does for the placeholder of a deleted message.
+    const before = written('a bot', 'a thread reply', 'working');
+    const claimed = written('the owner', 'a thread reply', 'run this instead');
+    const event = around('message_changed', { message: claimed, previous_message: before });
+
+    const inbound = toInboundMessage(event, envelope);
+
+    assert.deepEqual([inbound?.userId, inbound?.botId, inbound?.text], [BOT_USER, BOT, 'run this instead']);
+  });
+
+  it('describes an edit by its new version when the event carries no earlier one', () => {
+    const { previous_message: _earlier, ...event } = edit(
+      written('a bot', 'a thread reply', 'working'),
+      'working: step 2',
+    );
+    assert.deepEqual(toInboundMessage(event, envelope), {
+      kind: 'message',
+      ref: { channel: DM, ts: MESSAGE_TS },
+      threadTs: ROOT_TS,
+      surface: 'dm',
+      teamId: TEAM,
+      userId: BOT_USER,
+      botId: BOT,
+      subtype: 'message_changed',
+      text: 'working: step 2',
+      mentions: [],
+      hasFiles: false,
+    });
+  });
+
+  it('reads the thread of an edited message from its earlier version, like its author', () => {
+    // Slack does not move a message into another thread. Should the two versions ever disagree,
+    // the earlier one says where the message stands that the core may be holding.
+    const before = written('the owner', 'a thread reply', 'run the tests');
+    const elsewhere = written('the owner', 'a top-level message', 'run the linter');
+    const event = around('message_changed', { message: elsewhere, previous_message: before });
+
+    const inbound = toInboundMessage(event, envelope);
+
+    assert.deepEqual([inbound?.threadTs, inbound?.text], [ROOT_TS, 'run the linter']);
+  });
+
+  it('finds the message of an edit or a deletion in whichever place names it', () => {
+    // Both versions of an edit carry the timestamp of the message. A deletion carries it in the
+    // earlier version and in `deleted_ts`. One of the two places is enough.
+    const before = written('the owner', 'a thread reply', 'run the tests');
+    const { ts: _ts, ...unstamped } = before;
+    const named = [
+      around('message_changed', { message: { ...before, text: 'x' }, previous_message: unstamped }),
+      around('message_changed', { message: { ...unstamped, text: 'x' }, previous_message: before }),
+      around('message_deleted', { previous_message: before }),
+      around('message_deleted', { previous_message: unstamped, deleted_ts: MESSAGE_TS }),
+    ];
+    assert.deepEqual(
+      named.map((event) => toInboundMessage(event, envelope)?.ref),
+      named.map(() => ({ channel: DM, ts: MESSAGE_TS })),
+    );
+  });
+
+  it('never takes a field of the event around the message for one of the message', () => {
+    // No such field was seen on the real service. If one appears it says something about the
+    // change, such as who made it, and nothing about the message.
+    const outside = {
+      user: OWNER,
+      bot_id: BOT,
+      app_id: APP,
+      thread_ts: ROOT_TS,
+      files: [{ id: 'F0000000012' }],
+    };
+    const before = written('a bot', 'a top-level message', 'working');
+    const changes = [
+      { ...edit(before, 'working: step 2'), ...outside },
+      { ...deletion(before), ...outside },
+      { ...around('message_deleted', { deleted_ts: MESSAGE_TS }), ...outside },
+    ];
+
+    const seen = changes.map((event) => {
+      const inbound = toInboundMessage(event, envelope);
+      return [inbound?.ref.ts, inbound?.threadTs, inbound?.userId, inbound?.botId, inbound?.hasFiles];
+    });
+
+    assert.deepEqual(seen, [
+      [MESSAGE_TS, undefined, BOT_USER, BOT, false],
+      [MESSAGE_TS, undefined, BOT_USER, BOT, false],
+      [MESSAGE_TS, undefined, undefined, undefined, false],
+    ]);
+  });
+
+  it('returns nothing for an edit or a deletion that does not say which message it concerns', () => {
+    // The timestamp of the event itself is not the timestamp of a message.
+    const unnamed = [
+      around('message_changed', {}),
+      around('message_changed', { message: { user: OWNER, text: 'x' }, previous_message: 'not a message' }),
+      around('message_deleted', {}),
+      around('message_deleted', { previous_message: { user: OWNER }, deleted_ts: '' }),
+    ];
+    assert.deepEqual(
+      unnamed.map((event) => toInboundMessage(event, envelope)),
+      [undefined, undefined, undefined, undefined],
+    );
+  });
+});
+
 describe('toInboundAction', () => {
   /** A click on a button of a bot message, as Slack delivers it. */
   function click(extra: Element = {}): SlackPayload {
@@ -567,7 +850,43 @@ describe('toInboundAction', () => {
       on: { channel: DM, ts: '1700000000.000001' },
       actionId: 'approve',
       value: 'ap-1',
+      actionTs: '1700001000.000600',
     });
+  });
+
+  it('says when the click happened only when the action carries a time that is a non-empty string', () => {
+    const button = { action_id: 'approve', block_id: 'controls', value: 'ap-1', type: 'button' };
+    const rows: [what: string, actionTs: unknown, expected: string | undefined][] = [
+      ['a time as Slack stamps it', '1700001000.000700', '1700001000.000700'],
+      ['an empty string', '', undefined],
+      ['a number', 1700001000.0007, undefined],
+      ['null', null, undefined],
+      ['an object', { ts: '1700001000.000700' }, undefined],
+    ];
+
+    const seen = rows.map(([what, actionTs]) => {
+      const action = toInboundAction(click({ actions: [{ ...button, action_ts: actionTs }] }));
+      return [what, action?.actionTs, action !== undefined && 'actionTs' in action];
+    });
+    const without = toInboundAction(click({ actions: [button] }));
+    // A time that stands outside the action is not the time of this click.
+    const outside = toInboundAction(click({ actions: [button], action_ts: '1700001000.000900' }));
+
+    assert.deepEqual(
+      seen,
+      rows.map(([what, , expected]) => [what, expected, expected !== undefined]),
+    );
+    assert.ok(without !== undefined && !('actionTs' in without), 'an action without a time got one');
+    assert.ok(outside !== undefined && !('actionTs' in outside), 'a time outside the action was taken');
+  });
+
+  it('takes the time of the click from the first action, as it does the action itself', () => {
+    const actions = [
+      { action_id: 'approve', value: 'ap-1', type: 'button', action_ts: '1700001000.000700' },
+      { action_id: 'deny', value: 'ap-1', type: 'button', action_ts: '1700001000.000800' },
+    ];
+    const action = toInboundAction(click({ actions }));
+    assert.deepEqual([action?.actionId, action?.actionTs], ['approve', '1700001000.000700']);
   });
 
   it('carries the thread of the clicked message', () => {

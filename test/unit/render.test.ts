@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { posix } from 'node:path';
 import { describe, it } from 'node:test';
 import { cardProblem, outgoingProblem } from '../../src/core/cards.ts';
 import { AVAILABLE_COMMANDS } from '../../src/core/directives.ts';
+import { neutralizeMarkdown } from '../../src/core/markdown-safety.ts';
+import type { PolicyRule } from '../../src/core/policy.ts';
 import * as render from '../../src/core/render.ts';
 import {
   ACTIONS,
@@ -11,10 +14,15 @@ import {
   type ApprovalContext,
   type ApprovalOutcome,
   activityCard,
+  answerAsFile,
+  answerCutNote,
   approvalCard,
   approvalResolved,
   cardMessage,
   controlCard,
+  diedCard,
+  type EndedReason,
+  endedActivity,
   errorCard,
   finishedActivity,
   type HelpOptions,
@@ -23,9 +31,11 @@ import {
   inertLine,
   mentionPrefix,
   notices,
+  openFailedCard,
   type ProjectsView,
   plainTextCard,
   projectsText,
+  restartCard,
   type SessionView,
   type StatusSession,
   type StoppedReason,
@@ -38,6 +48,7 @@ import {
 } from '../../src/core/render.ts';
 import type {
   AgentKind,
+  ApprovalChoice,
   Button,
   Card,
   ErrorClass,
@@ -79,7 +90,7 @@ const HOSTILE = [
 const LABEL_SHOWN_WHOLE = 75;
 
 /** The longest fallback the renderer writes: what a notification has room for. */
-const FALLBACK_LIMIT = 300;
+const FALLBACK_LIMIT = CARD_LIMITS.fallbackLength;
 
 /** Invisible characters, written by their numbers so that none of them stands in this file. */
 const NUL = String.fromCodePoint(0x00);
@@ -129,7 +140,38 @@ const EVERY_NOTICE: { readonly [Name in keyof typeof notices]: () => Card } = {
   projectUnavailable: () => notices.projectUnavailable('bookmarks', 'the directory does not exist'),
   agentUnavailable: () => notices.agentUnavailable('codex', ['claude']),
   attachmentsIgnored: () => notices.attachmentsIgnored(),
+  approvalUnshowable: () => notices.approvalUnshowable('npm test'),
+  noAnswer: () => notices.noAnswer(),
+  retracted: () => notices.retracted(),
+  sendAgain: () => notices.sendAgain(),
+  policyDenied: () => notices.policyDenied('protected-path', 'Read'),
+  arrivedLate: () => notices.arrivedLate(),
+  requestInvalid: () => notices.requestInvalid(),
+  usage: () => notices.usage('!mode ask|auto'),
+  storeFailing: () => notices.storeFailing(),
+  severalBusy: () => notices.severalBusy(3),
 };
+
+/** Every choice an approval card can offer, in the order of its buttons. */
+const EVERY_CHOICE: readonly ApprovalChoice[] = ['approve', 'deny', 'approve_auto'];
+
+/** The action id of the button each choice stands behind. */
+const CHOICE_ACTION: Readonly<Record<ApprovalChoice, string>> = {
+  approve: ACTIONS.approve,
+  deny: ACTIONS.deny,
+  approve_auto: ACTIONS.approveAndAuto,
+};
+
+/** A user id as long as one may be: the longest mention a card has to have room for. */
+const LONGEST_OWNER = `U${'A'.repeat(39)}`;
+
+/**
+ * Rules of the policy as the renderer is handed them: the two whose denial has words of its own,
+ * and one that has none. Typed as rules, so that a rule that is renamed no longer compiles here.
+ */
+const PROTECTED: PolicyRule = 'protected-path';
+const NO_ESCALATION: PolicyRule = 'escalation-unavailable';
+const UNRESOLVABLE: PolicyRule = 'path-unresolvable';
 
 function request(overrides: Partial<PermissionRequest> = {}): PermissionRequest {
   return {
@@ -153,6 +195,7 @@ function context(overrides: Partial<ApprovalContext> = {}): ApprovalContext {
     machine: 'mbp',
     cwd: `${HOME}/programming/bookmarks`,
     home: HOME,
+    offers: EVERY_CHOICE,
     ...overrides,
   };
 }
@@ -221,6 +264,11 @@ function assertCard(card: Card, label: string): void {
   assert.equal(cardProblem(card), undefined, label);
   assert.equal(outgoingProblem(cardMessage(card)), undefined, label);
   assert.equal(cardProblem(withMention(card, OWNER)), undefined, `${label}, with a mention`);
+  assert.equal(
+    cardProblem(withMention(card, LONGEST_OWNER)),
+    undefined,
+    `${label}, with the longest mention`,
+  );
 
   assert.ok(card.fallback.length <= FALLBACK_LIMIT, `${label}: fallback of ${card.fallback.length}`);
   assertInertMarkup(card.fallback, `${label} fallback`);
@@ -242,6 +290,70 @@ function assertCard(card: Card, label: string): void {
   for (const candidate of card.buttons ?? [])
     assertButton(candidate, `${label} button ${candidate.actionId}`);
 }
+
+/**
+ * The switch a card offers, by the mode of the session and by what the caller says of automatic
+ * mode on this machine. Only `ask` offers the switch to automatic, and only where it can be used:
+ * anything the caller says but `true` is a machine where it cannot.
+ */
+const MODE_SWITCHES: readonly (readonly [mode: string, autoAvailable: unknown, buttons: string[]])[] = [
+  ['ask', undefined, [ACTIONS.setAuto]],
+  ['ask', true, [ACTIONS.setAuto]],
+  ['ask', false, []],
+  ['auto', undefined, [ACTIONS.setAsk]],
+  ['auto', true, [ACTIONS.setAsk]],
+  ['auto', false, [ACTIONS.setAsk]],
+  ['surprise', undefined, [ACTIONS.setAsk]],
+  ['surprise', false, [ACTIONS.setAsk]],
+  ['ask', null, []],
+  ['ask', 0, []],
+  ['ask', 1, []],
+  ['ask', 'true', []],
+  ['ask', '', []],
+  ['ask', {}, []],
+];
+
+/** A value as it is written, for the name of a test: `2`, `"2"` and `[2]` are three values. */
+function written(value: unknown): string {
+  return typeof value === 'string' || (typeof value === 'object' && value !== null)
+    ? JSON.stringify(value)
+    : String(value);
+}
+
+/** How a task goes on after it stopped, as the cards with a continue button say it. */
+const REPLY_CONTINUES = '이 스레드에 답글을 달면 이어서 진행합니다.';
+
+/** What becomes of messages that wait: when the task goes on, and when it starts afresh. */
+const GO_FIRST = '이어서 진행하면 그 메시지부터 에이전트에 전달합니다.';
+const START_AFRESH = '새로 시작하면 그 메시지로 새 대화를 시작합니다.';
+
+/** The line of a card about `messages` waiting messages that go to the agent first. */
+function heldToGoFirst(messages: number): string {
+  return `받아 둔 메시지 ${grouped(messages)}개를 아직 처리하지 못했습니다. ${GO_FIRST}`;
+}
+
+/**
+ * A number of waiting messages as a caller can hand it over, and the sentence a card has for it.
+ * There is none where the number, rounded, is not at least one, and where it is no number.
+ */
+const HELD_COUNTS: readonly (readonly [undelivered: unknown, sentence: string | undefined])[] = [
+  [1, '받아 둔 메시지 1개를 아직 처리하지 못했습니다.'],
+  [2, '받아 둔 메시지 2개를 아직 처리하지 못했습니다.'],
+  [1234, '받아 둔 메시지 1,234개를 아직 처리하지 못했습니다.'],
+  [2.4, '받아 둔 메시지 2개를 아직 처리하지 못했습니다.'],
+  [0.5, '받아 둔 메시지 1개를 아직 처리하지 못했습니다.'],
+  [0, undefined],
+  [0.4, undefined],
+  [-3, undefined],
+  [Number.NaN, undefined],
+  [Number.POSITIVE_INFINITY, undefined],
+  [undefined, undefined],
+  [null, undefined],
+  ['2', undefined],
+  [true, undefined],
+  [{}, undefined],
+  [[2], undefined],
+];
 
 // ----------------------------------------------------------------------------- action ids
 
@@ -311,6 +423,20 @@ describe('inertLine', () => {
 
   it('cuts before escaping, so an entity is never cut in half', () => {
     assert.equal(inertLine('<<<<<<', 4), '&lt;&lt;&lt;…');
+  });
+
+  it('takes a limit that is no number for the usual one, and does not throw over it', () => {
+    const long = 'x'.repeat(400);
+    const usual = `${'x'.repeat(299)}…`;
+    assert.equal(inertLine(long), usual);
+    for (const max of [undefined, null, Number.NaN, 'ten', true, {}, [5], 10n, Symbol('max')]) {
+      assert.equal(inertLine(long, max as number), usual, written(max));
+      assert.equal(inertLine('short', max as number), 'short', written(max));
+    }
+    // A number is taken as it is, also one that leaves room for nothing but the ellipsis.
+    assert.equal(inertLine(long, 0), '…');
+    assert.equal(inertLine(long, -5), '…');
+    assert.equal(inertLine(long, Number.POSITIVE_INFINITY), long);
   });
 });
 
@@ -397,6 +523,27 @@ describe('controlCard', () => {
     assert.equal(toAsk.confirm, undefined);
   });
 
+  for (const [mode, autoAvailable, expected] of MODE_SWITCHES) {
+    const said = autoAvailable === undefined ? 'not said' : JSON.stringify(autoAvailable);
+    it(`offers [${expected.join(', ')}] in mode ${mode} with automatic mode available: ${said}`, () => {
+      const card = controlCard(session({ mode: mode as Mode, autoAvailable: autoAvailable as boolean }));
+      assert.deepEqual(actionIds(card), expected);
+      for (const candidate of card.buttons ?? []) assert.equal(candidate.value, SESSION);
+      assertCard(card, `control in mode ${mode}`);
+    });
+  }
+
+  it('changes nothing but the button where automatic mode cannot be used', () => {
+    const { buttons, ...rest } = controlCard(session({ mode: 'ask' }));
+    assert.deepEqual(actionIds({ ...rest, buttons }), [ACTIONS.setAuto]);
+    assert.deepEqual(controlCard(session({ mode: 'ask', autoAvailable: false })), rest);
+    assert.deepEqual(
+      controlCard(session({ mode: 'auto', autoAvailable: false })),
+      controlCard(session({ mode: 'auto' })),
+      'the way back to ask does not depend on the machine',
+    );
+  });
+
   it('says when a mode change waits for the next turn', () => {
     assert.match(text(controlCard(session({ mode: 'auto', modeApplies: 'next_turn' }))), /다음 턴부터 적용/);
     assert.doesNotMatch(text(controlCard(session({ mode: 'auto', modeApplies: 'now' }))), /다음 턴/);
@@ -407,6 +554,17 @@ describe('controlCard', () => {
     assertCard(card, 'hostile control');
     assert.match(text(card), /&lt;!channel&gt;/);
     assert.doesNotMatch(card.header ?? '', /[<>&*_~`]/);
+  });
+
+  it('reduces the machine name in the header to plain characters, sixty of them at most', () => {
+    // The adapter shows the header in bold: a sign of chat markup in it would end the bold or start another.
+    assert.equal(controlCard(session({ machine: '*a* _b_ ~c~ `d` <e> &f' })).header, 'Claude · a b c d e f');
+    const name = 'm'.repeat(60);
+    assert.equal(controlCard(session({ machine: name })).header, `Claude · ${name}`);
+    assert.equal(controlCard(session({ machine: `${name}x` })).header, `Claude · ${'m'.repeat(59)}…`);
+    for (const blank of ['', ' \n', '*_~`<>&', ZERO_WIDTH_SPACE]) {
+      assert.equal(controlCard(session({ machine: blank })).header, 'Claude · ?', JSON.stringify(blank));
+    }
   });
 
   it('prints no broken text and offers only the way back to ask for a mode it does not know', () => {
@@ -590,6 +748,71 @@ describe('activityCard', () => {
       assert.equal(button(card, ACTIONS.setAsk).confirm, undefined, mode);
     }
   });
+
+  for (const [mode, autoAvailable, expected] of MODE_SWITCHES) {
+    const said = autoAvailable === undefined ? 'not said' : JSON.stringify(autoAvailable);
+    it(`offers stop and [${expected.join(', ')}] in mode ${mode} with automatic mode available: ${said}`, () => {
+      const card = activityCard(activity({ mode: mode as Mode, autoAvailable: autoAvailable as boolean }));
+      assert.deepEqual(actionIds(card), [ACTIONS.stop, ...expected]);
+      for (const candidate of card.buttons ?? []) assert.equal(candidate.value, SESSION);
+      assertCard(card, `activity in mode ${mode}`);
+    });
+  }
+
+  it('says that the task is being stopped, and has no buttons, while it is', () => {
+    const list: ActivityStep[] = [
+      { label: 'Read src/a.ts', status: 'ok' },
+      { label: 'Bash npm test', status: 'running' },
+    ];
+    const card = activityCard(activity({ steps: list, note: '테스트를 돌리는 중입니다', stopping: true }));
+    assert.equal(card.lines[0], '⏹️ *중지하는 중* · 1분 5초 경과 · 단계 2개');
+    assert.equal(card.fallback, '중지하는 중 · 1분 5초 경과 · 단계 2개');
+    assert.deepEqual(card.lines.slice(1), [
+      '✅ Read src/a.ts',
+      '▶️ Bash npm test',
+      '💬 테스트를 돌리는 중입니다',
+    ]);
+    assert.equal(card.buttons, undefined);
+    assertCard(card, 'stopping activity');
+
+    const { buttons: _buttons, ...running } = activityCard(activity({ steps: list, stopping: false }));
+    assert.deepEqual(
+      card.lines.slice(1, 3),
+      running.lines.slice(1),
+      'the steps are listed as they are while the task runs',
+    );
+  });
+
+  it('has no buttons while stopping, whatever the phase, the mode and the machine', () => {
+    for (const phase of ['queued', 'starting', 'running', 'waiting_approval', 'idle', 'surprise', '']) {
+      for (const mode of ['ask', 'auto', 'surprise']) {
+        for (const autoAvailable of [undefined, true, false]) {
+          const label = `phase ${phase}, mode ${mode}, automatic ${autoAvailable}`;
+          const card = activityCard(
+            activity({
+              phase: phase as 'running',
+              mode: mode as Mode,
+              autoAvailable,
+              queuedPosition: 2,
+              stopping: true,
+            }),
+          );
+          assert.equal(card.buttons, undefined, label);
+          assert.equal(card.lines[0], '⏹️ *중지하는 중* · 1분 5초 경과', label);
+          assertCard(card, label);
+        }
+      }
+    }
+  });
+
+  it('takes nothing but true for a task that is being stopped', () => {
+    const running = activityCard(activity());
+    for (const stopping of [undefined, false, null, 0, 1, 'true', 'yes', {}, []]) {
+      const card = activityCard(activity({ stopping: stopping as boolean }));
+      assert.deepEqual(card, running, JSON.stringify(stopping));
+    }
+    assert.deepEqual(actionIds(running), [ACTIONS.stop, ACTIONS.setAuto]);
+  });
 });
 
 // ----------------------------------------------------------------------------- finished activity
@@ -620,6 +843,9 @@ describe('finishedActivity', () => {
       /예상 비용 \$0\.01 미만 \(추정치\)/,
     );
     assert.match(finishedActivity({ ...finished, costUsd: 12.5 }).lines[1] ?? '', /약 \$12\.50 \(추정치\)/);
+    // One cent is written out; only less than that is "under one cent".
+    assert.match(finishedActivity({ ...finished, costUsd: 0.01 }).lines[1] ?? '', /약 \$0\.01 \(추정치\)/);
+    assert.match(finishedActivity({ ...finished, costUsd: 0.0099 }).lines[1] ?? '', /\$0\.01 미만/);
   });
 
   it('leaves the cost out when the agent reported none', () => {
@@ -732,7 +958,6 @@ describe('approvalCard', () => {
     assert.match(card.lines[0] ?? '', /^⚠️ \*샌드박스 밖 실행 요청입니다\.\*/);
     assert.match(card.lines[0] ?? '', /샌드박스 밖에서 실행/);
     assert.match(card.lines[0] ?? '', /자격증명을 포함해 이 계정이 접근할 수 있는 모든 것/);
-    assert.deepEqual(actionIds(card), [ACTIONS.approve, ACTIONS.deny]);
     assert.equal(button(card, ACTIONS.approve).style, 'danger');
     assertCard(card, 'escalation claude');
   });
@@ -742,7 +967,7 @@ describe('approvalCard', () => {
     assert.match(card.lines[0] ?? '', /^⚠️ \*경계 밖 쓰기 요청입니다\.\*/);
     assert.match(card.lines[0] ?? '', /보호 경로를 제외한 어디에나 쓸 수 있습니다/);
     assert.doesNotMatch(text(card), /샌드박스 밖에서 실행/);
-    assert.deepEqual(actionIds(card), [ACTIONS.approve, ACTIONS.deny]);
+    assert.equal(button(card, ACTIONS.approve).style, 'danger');
     assert.match(card.lines[2] ?? '', /^Codex · /);
   });
 
@@ -757,8 +982,10 @@ describe('approvalCard', () => {
     for (const flag of [undefined, null, 'false', 0]) {
       const { card } = approvalCard(request({ escalation: flag as unknown as boolean }), context());
       assert.match(card.lines[0] ?? '', /^⚠️/, String(flag));
-      assert.deepEqual(actionIds(card), [ACTIONS.approve, ACTIONS.deny], String(flag));
+      assert.equal(button(card, ACTIONS.approve).style, 'danger', String(flag));
     }
+    const inside = approvalCard(request({ escalation: false }), context()).card;
+    assert.equal(button(inside, ACTIONS.approve).style, 'primary');
   });
 
   it('gives the stronger warning when the agent is not one it knows', () => {
@@ -768,18 +995,76 @@ describe('approvalCard', () => {
       assert.match(card.lines[0] ?? '', /^⚠️ \*샌드박스 밖 실행 요청입니다\.\*/, agent);
       assert.match(card.lines[0] ?? '', /자격증명/, agent);
       assert.match(card.lines[2] ?? '', /^알 수 없는 에이전트 · /, agent);
-      assert.deepEqual(actionIds(card), [ACTIONS.approve, ACTIONS.deny], agent);
       assertCard(card, `agent ${agent}`);
     }
   });
 
-  it('offers no switch to automatic and prints no broken label when the mode is not one it knows', () => {
+  it('prints no broken label when the mode is not one it knows', () => {
     for (const mode of ['AUTO', 'constructor', '']) {
       const { card } = approvalCard(request(), context({ mode: mode as 'ask' }));
-      assert.deepEqual(actionIds(card), [ACTIONS.approve, ACTIONS.deny], mode);
       assert.doesNotMatch(text(card), /undefined|function/, mode);
       assert.match(text(card), /알 수 없는 모드/, mode);
     }
+  });
+
+  /** What the record offers, and the buttons the card has for it. */
+  const offered: readonly (readonly [name: string, offers: unknown, buttons: readonly ApprovalChoice[]])[] = [
+    ['every choice', ['approve', 'deny', 'approve_auto'], ['approve', 'deny', 'approve_auto']],
+    ['approve and deny', ['approve', 'deny'], ['approve', 'deny']],
+    ['deny alone', ['deny'], ['deny']],
+    ['approve alone', ['approve'], ['approve']],
+    ['approve-then-automatic alone', ['approve_auto'], ['approve_auto']],
+    ['approve and approve-then-automatic', ['approve', 'approve_auto'], ['approve', 'approve_auto']],
+    [
+      'the choices in another order',
+      ['approve_auto', 'deny', 'approve'],
+      ['approve', 'deny', 'approve_auto'],
+    ],
+    ['a choice more than once', ['deny', 'approve', 'deny', 'approve'], ['approve', 'deny']],
+    ['nothing', [], []],
+    ['words that are no choice', ['Approve', 'approve ', 'allow', 'approval.approve', '', 'constructor'], []],
+    ['a choice among values that are none', [null, 7, 'deny', {}, ['approve']], ['deny']],
+    ['a word in place of the list', 'approve', []],
+    ['a word that holds a choice', 'approve_auto', []],
+    ['no list at all', undefined, []],
+    ['null', null, []],
+    ['an object with the choices as keys', { approve: true, deny: true }, []],
+  ];
+
+  for (const [name, offers, buttons] of offered) {
+    it(`has exactly the buttons that are offered: ${name}`, () => {
+      const expected = buttons.map((choice) => CHOICE_ACTION[choice]);
+      // Neither the mode of the session nor the escalation of the request adds or removes a button.
+      for (const mode of ['ask', 'auto', 'surprise']) {
+        for (const escalation of [false, true]) {
+          const { card } = approvalCard(
+            request({ escalation }),
+            context({ mode: mode as Mode, offers: offers as ApprovalChoice[] }),
+          );
+          assert.deepEqual(actionIds(card), expected, `mode ${mode}, escalation ${escalation}`);
+          for (const candidate of card.buttons ?? []) assert.equal(candidate.value, APPROVAL);
+          assertCard(card, `offers ${name}, mode ${mode}, escalation ${escalation}`);
+        }
+      }
+    });
+  }
+
+  it('offers every choice there is in the order of the buttons', () => {
+    assert.deepEqual(
+      EVERY_CHOICE.map((choice) => CHOICE_ACTION[choice]),
+      [ACTIONS.approve, ACTIONS.deny, ACTIONS.approveAndAuto],
+    );
+    const { card } = approvalCard(request(), context({ offers: [...EVERY_CHOICE].reverse() }));
+    assert.deepEqual(
+      (card.buttons ?? []).map((candidate) => candidate.label),
+      ['승인', '거부', '승인 + 이후 자동'],
+    );
+  });
+
+  it('still says that a reply denies when the card has no buttons', () => {
+    const { card } = approvalCard(request(), context({ offers: [] }));
+    assert.equal(card.buttons, undefined);
+    assert.ok(card.lines.includes('답글을 달면 그 내용을 사유로 이 요청을 거부합니다.'));
   });
 
   it('shows a request kind it does not know as "other" instead of breaking the card', () => {
@@ -793,10 +1078,220 @@ describe('approvalCard', () => {
     }
   });
 
-  it('does not offer approve-then-automatic when the session is already automatic', () => {
-    const { card } = approvalCard(request(), context({ mode: 'auto' }));
-    assert.deepEqual(actionIds(card), [ACTIONS.approve, ACTIONS.deny]);
-    assert.match(text(card), /자동 모드/);
+  it('names the mode of the session', () => {
+    assert.match(text(approvalCard(request(), context({ mode: 'auto' })).card), / · 자동 모드$/m);
+    assert.match(text(approvalCard(request(), context({ mode: 'ask' })).card), / · 승인 모드$/m);
+  });
+
+  /** A session in `/w/proj` whose home is `/w`, so that paths inside it are shown as `~/proj/...`. */
+  const placed = (cwd: unknown): Card =>
+    approvalCard(request({ cwd: cwd as string }), context({ cwd: '/w/proj', home: '/w', machine: 'mbp' }))
+      .card;
+  const FACTS_SAME = 'Claude · 명령 실행 · 도구 `Bash` · 디렉터리 `~/proj` · 승인 모드';
+  const FACTS_ELSEWHERE = 'Claude · 명령 실행 · 도구 `Bash` · 세션 디렉터리 `~/proj` · 승인 모드';
+  const WARNING = '⚠️ *실행 위치가 세션 디렉터리 밖입니다:*';
+  const within = (path: string): string => `실행 위치: \`${path}\``;
+  const beyond = (path: string): string => `${WARNING} \`${path}\``;
+
+  /** The directory a request runs in, and the line that shows it; no line where it is the session's own. */
+  const places: readonly (readonly [name: string, cwd: unknown, line: string | undefined])[] = [
+    ['a driver that does not say', undefined, undefined],
+    ['the directory of the session', '/w/proj', undefined],
+    ['the directory of the session with a slash behind it', '/w/proj/', undefined],
+    ['the directory of the session with several slashes behind it', '/w/proj///', undefined],
+    ['a subdirectory', '/w/proj/sub', within('~/proj/sub')],
+    ['a deeper subdirectory with a slash behind it', '/w/proj/a/b/', within('~/proj/a/b/')],
+    ['a subdirectory whose name starts with two dots', '/w/proj/..hidden', within('~/proj/..hidden')],
+    ['the parent of the session directory', '/w', beyond('~')],
+    ['a sibling that only shares the prefix', '/w/proj-evil', beyond('~/proj-evil')],
+    ['a directory elsewhere', '/elsewhere/data', beyond('/elsewhere/data')],
+    ['the root', '/', beyond('/')],
+    ['a path that climbs out of the session directory', '/w/proj/../other', beyond('~/proj/../other')],
+    ['a path that climbs out and comes back', '/w/proj/sub/../../proj', beyond('~/proj/sub/../../proj')],
+    ['the same directory spelled in another case', '/W/Proj', beyond('/W/Proj')],
+    ['a relative directory', 'sub', beyond('sub')],
+    ['a directory spelled with the home sign', '~/proj', beyond('~/proj')],
+    ['an empty directory', '', `${WARNING} (비어 있음)`],
+    ['a directory that is not text', 42, `${WARNING} (비어 있음)`],
+    ['a directory that is null', null, `${WARNING} (비어 있음)`],
+  ];
+
+  for (const [name, cwd, line] of places) {
+    it(`shows where the request runs: ${name}`, () => {
+      const card = placed(cwd);
+      const base = placed(undefined);
+      if (line === undefined) {
+        assert.deepEqual(card, base, 'the card is the one of a request that names no directory');
+        assert.equal(card.lines[1], FACTS_SAME);
+      } else {
+        assert.equal(card.lines[1], FACTS_ELSEWHERE, 'the facts name the session directory as such');
+        assert.equal(card.lines[2], line, 'the line stands directly under the facts');
+        assert.deepEqual([card.lines[0], ...card.lines.slice(3)], [base.lines[0], ...base.lines.slice(2)]);
+        assert.deepEqual({ ...card, lines: [] }, { ...base, lines: [] }, 'nothing else changes');
+      }
+      assertCard(card, `runs in ${name}`);
+    });
+  }
+
+  it('shows where the request runs for every kind of request and above its targets', () => {
+    const edit = approvalCard(
+      request({
+        kind: 'edit',
+        tool: 'Edit',
+        cwd: '/elsewhere',
+        paths: ['/w/proj/data/a.txt'],
+        escalation: true,
+      }),
+      context({ cwd: '/w/proj', home: '/w' }),
+    ).card;
+    assert.deepEqual(edit.lines.slice(1, 5), [
+      '요청: npm test',
+      'Claude · 파일 수정 · 도구 `Edit` · 세션 디렉터리 `~/proj` · 승인 모드',
+      '⚠️ *실행 위치가 세션 디렉터리 밖입니다:* `/elsewhere`',
+      '대상: 경로 `~/proj/data/a.txt`',
+    ]);
+  });
+
+  it('makes the directory a request runs in inert and bounded', () => {
+    const card = placed(`/elsewhere/${HOSTILE}${'d/'.repeat(500)}`);
+    const line = card.lines[2] ?? '';
+    assert.match(line, /^⚠️ \*실행 위치가 세션 디렉터리 밖입니다:\* `\/elsewhere\/x &lt;!channel&gt;/);
+    assert.match(line, /…`$/, 'a path that is cut ends in a visible ellipsis');
+    assert.ok(line.length < 1100, String(line.length));
+    assertCard(card, 'hostile directory');
+  });
+
+  it('judges a session directory that is not an absolute path as holding nothing', () => {
+    for (const session of ['', 'proj', 'w/proj']) {
+      const { card } = approvalCard(
+        request({ cwd: `${session}/sub` }),
+        context({ cwd: session, home: undefined }),
+      );
+      assert.match(
+        card.lines[2] ?? '',
+        /^⚠️ \*실행 위치가 세션 디렉터리 밖입니다:\* /,
+        JSON.stringify(session),
+      );
+    }
+    const root = approvalCard(request({ cwd: '/srv' }), context({ cwd: '/', home: undefined })).card;
+    assert.equal(root.lines[2], '실행 위치: `/srv`', 'everything lies inside the root');
+  });
+
+  it('reads a session directory that ends in slashes as the directory it names', () => {
+    const session = { cwd: '/w/proj//', home: undefined };
+    const same = approvalCard(request({ cwd: '/w/proj' }), context(session)).card;
+    assert.deepEqual(same, approvalCard(request(), context(session)).card, 'the same directory: no line');
+    const below = approvalCard(request({ cwd: '/w/proj/sub' }), context(session)).card;
+    assert.equal(below.lines[2], '실행 위치: `/w/proj/sub`');
+    const beside = approvalCard(request({ cwd: '/w/proj-evil' }), context(session)).card;
+    assert.equal(beside.lines[2], '⚠️ *실행 위치가 세션 디렉터리 밖입니다:* `/w/proj-evil`');
+  });
+
+  it('shows a directory of 200 characters whole and cuts a longer one visibly', () => {
+    const directory = `/${'d'.repeat(199)}`;
+    assert.equal(placed(directory).lines[2], beyond(directory));
+    assert.equal(placed(`${directory}e`).lines[2], beyond(`/${'d'.repeat(198)}…`));
+    const below = `/w/proj/${'d'.repeat(193)}`;
+    assert.equal(placed(below).lines[2], within(`~/proj/${'d'.repeat(193)}`));
+    assert.equal(placed(`${below}e`).lines[2], within(`~/proj/${'d'.repeat(192)}…`));
+  });
+
+  /** What the card says of a request that runs in `cwd`, for a session whose directory is `session`. */
+  function saidOf(session: unknown, cwd: unknown): 'nothing' | 'a plain line' | 'a warning' {
+    const { card } = approvalCard(
+      request({ cwd: cwd as string }),
+      context({ cwd: session as string, home: undefined }),
+    );
+    const line = card.lines[2] ?? '';
+    const said = line.startsWith(`${WARNING} `)
+      ? 'a warning'
+      : line.startsWith('실행 위치: ')
+        ? 'a plain line'
+        : 'nothing';
+    const label = `${written(cwd)} for a session in ${written(session)}`;
+    // The facts name the directory of the session as such exactly when a line follows them.
+    assert.equal((card.lines[1] ?? '').includes(' · 세션 디렉터리 '), said !== 'nothing', label);
+    assert.equal(card.lines.length, said === 'nothing' ? 3 : 4, label);
+    return said;
+  }
+
+  /** The directory of a session, the directory a request runs in, and what the card says of it. */
+  const roots: readonly (readonly [session: string, cwd: string, said: ReturnType<typeof saidOf>])[] = [
+    ['/', '/', 'nothing'],
+    ['/', '//', 'nothing'],
+    ['//', '/', 'nothing'],
+    ['/', '/srv', 'a plain line'],
+    ['/', '/srv/', 'a plain line'],
+    ['/', '/srv/..', 'a warning'],
+    ['/', 'srv', 'a warning'],
+    // An empty spelling names no directory: it is not the root, and it is not the directory of any session.
+    ['/', '', 'a warning'],
+    ['//', '', 'a warning'],
+    ['', '/', 'a warning'],
+    ['', '///', 'a warning'],
+    ['', '', 'a warning'],
+  ];
+
+  for (const [session, cwd, said] of roots) {
+    it(`takes the root for a directory and an empty spelling for none: ${written(cwd)} for a session in ${written(session)} gets ${said}`, () => {
+      assert.equal(saidOf(session, cwd), said);
+    });
+  }
+
+  it('gives the warning to every directory when the directory of the session is not known', () => {
+    for (const session of ['', undefined, null, 42, {}, ['/w/proj']]) {
+      for (const cwd of ['/', '//', '/w/proj', '/w/proj/sub', 'sub', '', 42, null, {}]) {
+        assert.equal(saidOf(session, cwd), 'a warning');
+      }
+      assert.equal(saidOf(session, undefined), 'nothing', 'a driver that does not say where it runs');
+    }
+  });
+
+  /**
+   * The directory an absolute spelling names once steps up, steps that go nowhere and doubled
+   * slashes are resolved; undefined for a spelling that is not absolute, which names no place.
+   */
+  function resolved(path: string): string | undefined {
+    if (!path.startsWith('/')) return undefined;
+    const plain = posix.normalize(path);
+    return plain === '/' ? plain : plain.replace(/\/$/, '');
+  }
+
+  it('never passes over a directory outside the session directory without the warning (seeded)', () => {
+    const sessions = ['/w/proj', '/w/proj/', '/w', '/', '//'];
+    const parts = ['w', 'w', 'proj', 'proj', 'sub', 'proj-evil', '..hidden', 'W', '..', '.', ''];
+    const seen = { nothing: 0, 'a plain line': 0, 'a warning': 0 };
+    for (let seed = 1; seed <= 5000; seed += 1) {
+      const next = random(seed * 7919);
+      const session = draw(next, sessions);
+      const spelled = Array.from({ length: Math.floor(next() * 5) }, () => draw(next, parts)).join('/');
+      const cwd = `${next() < 0.85 ? '/' : ''}${spelled}${next() < 0.2 ? '/' : ''}`;
+      const said = saidOf(session, cwd);
+      seen[said] += 1;
+
+      const label = `seed ${seed}: ${JSON.stringify(cwd)} for a session in ${JSON.stringify(session)} gets ${said}`;
+      const home = resolved(session);
+      const place = resolved(cwd);
+      const inside = place !== undefined && (home === '/' || place.startsWith(`${home}/`));
+      // What the card passes over is the directory of the session, and what it does not warn of lies in it.
+      if (said === 'nothing') assert.equal(place, home, label);
+      if (said === 'a plain line') assert.ok(place === home || inside, label);
+      // A spelling without steps up, steps that go nowhere and doubled slashes is judged exactly.
+      if (place !== undefined && (cwd === place || cwd === `${place}/`)) {
+        const expected = place === home ? 'nothing' : inside ? 'a plain line' : 'a warning';
+        assert.equal(said, expected, label);
+      }
+    }
+    for (const [said, times] of Object.entries(seen)) assert.ok(times > 300, `${said}: ${times} times`);
+  });
+
+  it('names no host when the host of a request is no text', () => {
+    for (const host of [42, null, true, {}, ['registry.npmjs.org']]) {
+      const { card } = approvalCard(request({ kind: 'network', host: host as unknown as string }), context());
+      assert.ok(!card.lines.some((line) => line.startsWith('대상: ')), written(host));
+    }
+    const named = approvalCard(request({ kind: 'network', host: 'registry.npmjs.org' }), context()).card;
+    assert.ok(named.lines.includes('대상: 호스트 `registry.npmjs.org`'));
   });
 
   it('posts a long detail as a file and shows a marked excerpt', () => {
@@ -822,7 +1317,12 @@ describe('approvalCard', () => {
 
     const note = card.lines.find((line) => line.includes('첨부 파일'));
     assert.ok(note, 'the card must say the full text is attached');
-    assert.match(note, /전체 내용\(.+자\)은 바로 위에 올린 첨부 파일 `approval-command\.txt`에 있습니다/);
+    assert.equal(
+      note,
+      `📎 전체 내용(${grouped(detail.length)}자)은 이 스레드에 올린 첨부 파일 \`approval-command.txt\`에 있습니다. 아래는 앞부분 발췌이니 승인하기 전에 파일을 확인하세요.`,
+    );
+    // Whether a file that is shared lands above the card was never measured, so the card does not say so.
+    assert.doesNotMatch(text(card), /바로 위|위에 올린|아래에 올린/);
     assert.match(note, /발췌/);
     assertCard(card, 'long approval');
   });
@@ -887,6 +1387,15 @@ describe('approvalCard', () => {
     assert.equal(excerptOf(withBreakAt(half)), 'x'.repeat(half), 'a break in the second half ends it');
     assert.equal(excerptOf(withBreakAt(half - 1)).length, longest, 'a break just before the middle does not');
     assert.equal(excerptOf(withBreakAt(10)).length, longest, 'and neither does a short first line');
+  });
+
+  it('drops the white space an excerpt would end in, and counts what is left', () => {
+    const detail = `${'x'.repeat(1490)}${' '.repeat(100)}${'y'.repeat(3000)}`;
+    const code = approvalCard(request({ detail }), context()).card.code ?? '';
+    assert.equal(
+      code,
+      `${'x'.repeat(1490)}\n… [발췌 끝: 전체 ${grouped(detail.length)}자 가운데 앞 1,490자만 표시]`,
+    );
   });
 
   it('sizes an excerpt as the chat service counts it, so escaping cannot push it over a block', () => {
@@ -1029,12 +1538,16 @@ describe('approvalCard', () => {
       detail: huge,
       host: huge,
       paths: Array.from({ length: 50 }, () => `/${'&'.repeat(900)}`),
+      cwd: `/${'&'.repeat(5000)}`,
       escalation: true,
     });
     for (const agent of ['claude', 'codex'] as const) {
       const { card, attachment } = approvalCard(hostile, context({ agent, machine: huge, cwd: huge }));
       assertCard(card, `huge approval for ${agent}`);
-      assert.ok(card.lines.length <= 8);
+      // The warning, the request, the facts, where it runs, the targets, two notes on the detail, the reply.
+      assert.equal(card.lines.length, 8);
+      const size = [card.header ?? '', ...card.lines, card.code ?? ''].join('').length;
+      assert.ok(size < (CARD_LIMITS.totalLength * 3) / 4, `a card of ${size} characters`);
       assert.ok(attachment);
       assert.ok((card.code ?? '').length < INLINE_DETAIL_LIMIT);
       assert.ok(card.fallback.length <= 300);
@@ -1047,6 +1560,7 @@ describe('approvalResolved', () => {
   /** The line for every way an approval can end. A way without a line does not compile. */
   const outcomes: Readonly<Record<ApprovalOutcome, string>> = {
     approved: '✅ 승인함 · npm test',
+    allowed: '✅ 자동 모드 전환으로 허용함 · npm test',
     denied: '🚫 거부함 · npm test',
     superseded: '↩️ 답글을 받아 거부함 · npm test',
     expired: '⌛ 만료됨 · npm test',
@@ -1060,6 +1574,68 @@ describe('approvalResolved', () => {
       assertCard(card, outcome);
     });
   }
+
+  it('says of a request the policy allows since a mode switch that nobody approved it', () => {
+    const line = approvalResolved('allowed', 'npm test').lines[0] ?? '';
+    assert.match(line, /자동 모드 전환으로 허용함/);
+    assert.doesNotMatch(line, /승인함|거부함/);
+  });
+
+  /** A denial with the rule that made it, and the line: the policy refused, with the reason where the rule has one. */
+  const denials: readonly (readonly [rule: unknown, line: string])[] = [
+    [PROTECTED, '🚫 브리지 정책이 거부함 (보호 경로) · npm test'],
+    [NO_ESCALATION, '🚫 브리지 정책이 거부함 (샌드박스 밖 실행 불가) · npm test'],
+    [UNRESOLVABLE, '🚫 브리지 정책이 거부함 · npm test'],
+    ['escalation', '🚫 브리지 정책이 거부함 · npm test'],
+    ['a rule this version does not know', '🚫 브리지 정책이 거부함 · npm test'],
+    ['constructor', '🚫 브리지 정책이 거부함 · npm test'],
+    ['__proto__', '🚫 브리지 정책이 거부함 · npm test'],
+    // No rule: the owner denied.
+    [undefined, '🚫 거부함 · npm test'],
+    ['', '🚫 거부함 · npm test'],
+    [' \n', '🚫 거부함 · npm test'],
+    [null, '🚫 거부함 · npm test'],
+    [7, '🚫 거부함 · npm test'],
+    [true, '🚫 거부함 · npm test'],
+    [{ rule: 'protected-path' }, '🚫 거부함 · npm test'],
+    [['protected-path'], '🚫 거부함 · npm test'],
+  ];
+
+  for (const [rule, line] of denials) {
+    it(`says who denied: the rule ${JSON.stringify(rule)}`, () => {
+      const card = approvalResolved('denied', 'npm test', rule as string);
+      assert.deepEqual(card, { fallback: line, lines: [line] });
+      assertCard(card, `denied by ${JSON.stringify(rule)}`);
+    });
+  }
+
+  it('says that the policy refused only of a denial: any other outcome reads as it does without a rule', () => {
+    const rules: readonly string[] = [PROTECTED, NO_ESCALATION, UNRESOLVABLE, 'command-auto', 'surprise'];
+    for (const [outcome, line] of Object.entries(outcomes)) {
+      if (outcome === 'denied') continue;
+      for (const named of rules) {
+        const card = approvalResolved(outcome as ApprovalOutcome, 'npm test', named);
+        assert.deepEqual(card, { fallback: line, lines: [line] }, `${outcome} with ${named}`);
+      }
+    }
+    // A request that was allowed or approved has run: the card must not say that it was refused.
+    for (const ran of ['approved', 'allowed'] as const) {
+      assert.doesNotMatch(text(approvalResolved(ran, 'npm test', PROTECTED)), /거부|정책/, ran);
+    }
+    const strange = approvalResolved('surprise' as ApprovalOutcome, 'npm test', PROTECTED);
+    assert.equal(strange.lines[0], '❔ 처리 결과를 알 수 없음 · npm test');
+  });
+
+  it('keeps the line of a denial by the policy short, whatever the rule is', () => {
+    const card = approvalResolved(
+      'denied',
+      `${HOSTILE}${'가'.repeat(1000)}`,
+      `${HOSTILE}${'x'.repeat(5000)}`,
+    );
+    assert.match(card.lines[0] ?? '', /^🚫 브리지 정책이 거부함 · x &lt;!channel&gt;/);
+    assert.ok((card.lines[0] ?? '').length < 300, String((card.lines[0] ?? '').length));
+    assertCard(card, 'hostile rule');
+  });
 
   it('says of a cancelled request why nobody decided it, and never that it was approved or denied', () => {
     const line = approvalResolved('cancelled', 'rm -rf build').lines[0] ?? '';
@@ -1081,6 +1657,15 @@ describe('approvalResolved', () => {
     assert.equal(approvalResolved('denied', ' ').lines[0], '🚫 거부함 · 요청');
   });
 
+  it('shows a summary of 200 characters whole and cuts a longer one visibly', () => {
+    const whole = '가'.repeat(200);
+    assert.equal(approvalResolved('approved', whole).lines[0], `✅ 승인함 · ${whole}`);
+    assert.equal(
+      approvalResolved('denied', `${whole}나`, PROTECTED).lines[0],
+      `🚫 브리지 정책이 거부함 (보호 경로) · ${'가'.repeat(199)}…`,
+    );
+  });
+
   it('never reads as approved for a state that is not an outcome', () => {
     for (const state of ['pending', 'surprise', 'constructor', 'toString', '__proto__']) {
       const card = approvalResolved(state as 'approved', 'npm test');
@@ -1097,7 +1682,7 @@ describe('approvalResolved', () => {
 describe('errorCard', () => {
   /** The sentence and the buttons of every error class. A class without a row does not compile. */
   const expected: Readonly<Record<ErrorClass, readonly [sentence: RegExp, buttons: string[]]>> = {
-    credentials: [/자격증명 문제로 작업을 진행할 수 없습니다/, []],
+    credentials: [/자격증명 또는 모델을 거부해 작업을 진행할 수 없습니다/, []],
     throttled: [/요청을 제한하고 있어/, [ACTIONS.resume]],
     server: [/모델 서비스 쪽 오류로 턴을 마치지 못했습니다/, [ACTIONS.resume]],
     network: [/네트워크 오류로/, [ACTIONS.resume]],
@@ -1151,6 +1736,16 @@ describe('errorCard', () => {
     }
   });
 
+  it('names the credentials and the model for the class that stands for a refusal of either', () => {
+    const card = errorCard('credentials', 'model_not_found: no such model', SESSION);
+    assert.equal(
+      card.fallback,
+      '모델 서비스가 자격증명 또는 모델을 거부해 작업을 진행할 수 없습니다. 이 머신의 Bedrock 자격증명과 모델 설정을 확인해 주세요.',
+    );
+    assert.equal(card.buttons, undefined, 'nothing the owner can press repairs the machine');
+    assert.equal(card.code, 'model_not_found: no such model');
+  });
+
   it('treats an unknown class as unknown rather than failing', () => {
     const unknown = errorCard('unknown', 'boom', SESSION);
     // The last four are names every object inherits; a plain table lookup answers them with a function.
@@ -1178,33 +1773,93 @@ describe('errorCard', () => {
       `${'x'.repeat(999)}…\n[오류 메시지가 길어 뒷부분을 생략했습니다]`,
     );
   });
+
+  it('drops the white space around a message and keeps the white space inside it', () => {
+    const message = '\n\n  first line\n\tsecond  line  \n\n';
+    const shown = 'first line\n\tsecond  line';
+    assert.equal(errorCard('unknown', message, SESSION).code, shown);
+    assert.equal(diedCard(message, SESSION, { lost: false, undelivered: 0 }).code, shown);
+    assert.equal(openFailedCard(message, SESSION, 0).code, shown);
+    // The white space around a message does not count towards its 1,000 characters.
+    assert.equal(errorCard('unknown', `  ${'x'.repeat(1000)}\n`, SESSION).code, 'x'.repeat(1000));
+  });
 });
 
 // ----------------------------------------------------------------------------- stopped card
 
 describe('stoppedCard', () => {
-  const REPLY_CONTINUES = '이 스레드에 답글을 달면 이어서 진행합니다.';
-
-  /** The sentence and the buttons of every reason. A reason without a row does not compile. */
-  const expected: Readonly<Record<StoppedReason, readonly [sentence: string, buttons: string[]]>> = {
-    owner: ['요청에 따라 작업을 중지했습니다.', [ACTIONS.resume, ACTIONS.startFresh]],
-    timeout: ['턴이 제한 시간을 넘겨 작업을 중지했습니다.', [ACTIONS.resume, ACTIONS.startFresh]],
-    approval_expired: ['승인 요청에 제때 답이 없어 작업을 중지했습니다.', [ACTIONS.resume]],
-    shutdown: ['브리지가 다시 시작되어 진행 중이던 턴이 중단되었습니다.', []],
+  /** The sentence of every reason, how the task goes on, and the buttons. A reason without a row does not compile. */
+  const expected: Readonly<
+    Record<StoppedReason, readonly [sentence: string, next: string, buttons: string[]]>
+  > = {
+    owner: ['요청에 따라 작업을 중지했습니다.', REPLY_CONTINUES, [ACTIONS.resume, ACTIONS.startFresh]],
+    timeout: [
+      '턴이 제한 시간을 넘겨 작업을 중지했습니다.',
+      REPLY_CONTINUES,
+      [ACTIONS.resume, ACTIONS.startFresh],
+    ],
+    approval_expired: ['승인 요청에 제때 답이 없어 작업을 중지했습니다.', REPLY_CONTINUES, [ACTIONS.resume]],
+    shutdown: [
+      '브리지가 다시 시작되는 중이어서 작업을 중지했습니다.',
+      '브리지가 다시 켜진 뒤 계속 버튼을 누르거나 이 스레드에 답글을 달면 이어서 진행합니다.',
+      [ACTIONS.resume],
+    ],
   };
 
-  for (const [reason, [sentence, buttons]] of Object.entries(expected)) {
+  for (const [reason, [sentence, next, buttons]] of Object.entries(expected)) {
     it(`says why the task stopped and offers the right buttons: ${reason}`, () => {
       const card = stoppedCard(reason as StoppedReason, SESSION);
       assert.equal(card.fallback, sentence);
-      assert.deepEqual(card.lines, [`⏹️ ${sentence}`, REPLY_CONTINUES]);
+      assert.deepEqual(card.lines, [`⏹️ ${sentence}`, next]);
       assert.deepEqual(actionIds(card), buttons);
       for (const candidate of card.buttons ?? []) assert.equal(candidate.value, SESSION);
       assert.equal(card.code, undefined);
       assert.equal(card.header, undefined);
       assertCard(card, reason);
     });
+
+    it(`says how many messages wait, and that continuing hands them over first: ${reason}`, () => {
+      const card = stoppedCard(reason as StoppedReason, SESSION, 2);
+      assert.deepEqual(card.lines, [`⏹️ ${sentence}`, heldToGoFirst(2), next]);
+      assert.equal(card.fallback, sentence);
+      assert.deepEqual(actionIds(card), buttons, 'the buttons do not depend on what waits');
+      assertCard(card, `${reason} with messages waiting`);
+    });
   }
+
+  it('offers to continue after every stop', () => {
+    for (const reason of [...Object.keys(expected), 'surprise']) {
+      assert.equal(actionIds(stoppedCard(reason as StoppedReason, SESSION))[0], ACTIONS.resume, reason);
+    }
+  });
+
+  it('never says that the bridge has restarted while it is still going down', () => {
+    for (const undelivered of [0, 3]) {
+      const card = stoppedCard('shutdown', SESSION, undelivered);
+      assert.doesNotMatch(text(card), /다시 시작되어|다시 시작되었|다시 시작했/, String(undelivered));
+      assert.match(card.lines[0] ?? '', /다시 시작되는 중/);
+      assert.match(
+        card.lines.at(-1) ?? '',
+        /브리지가 다시 켜진 뒤 계속 버튼을 누르거나 이 스레드에 답글을 달면/,
+      );
+    }
+    assert.notDeepEqual(stoppedCard('shutdown', SESSION).lines.slice(1), notices.restarted().lines.slice(1));
+  });
+
+  for (const [undelivered, sentence] of HELD_COUNTS) {
+    it(`says of ${written(undelivered)} waiting messages: ${sentence ?? 'nothing'}`, () => {
+      const card = stoppedCard('timeout', SESSION, undelivered as number);
+      const lines = ['⏹️ 턴이 제한 시간을 넘겨 작업을 중지했습니다.', REPLY_CONTINUES];
+      if (sentence !== undefined) lines.splice(1, 0, `${sentence} ${GO_FIRST}`);
+      assert.deepEqual(card.lines, lines);
+      assertCard(card, `stopped with ${written(undelivered)} waiting`);
+    });
+  }
+
+  it('says nothing of waiting messages when it is not told of any', () => {
+    assert.deepEqual(stoppedCard('owner', SESSION), stoppedCard('owner', SESSION, 0));
+    assert.equal(stoppedCard('owner', SESSION).lines.length, 2);
+  });
 
   it('labels the buttons continue and start afresh, as the error card does', () => {
     const stopped = stoppedCard('owner', SESSION);
@@ -1237,6 +1892,266 @@ describe('stoppedCard', () => {
       ['sess_0000000002', 'sess_0000000002'],
     );
     assert.deepEqual(other.lines, stoppedCard('timeout', SESSION).lines);
+  });
+});
+
+// ----------------------------------------------------------------------------- died card
+
+describe('diedCard', () => {
+  const DIED = '에이전트 프로세스가 예기치 않게 종료되었습니다.';
+  const DIED_AND_LOST = '에이전트 프로세스가 예기치 않게 종료되었고, 이 대화는 더 이어갈 수 없습니다.';
+  const NEW_CONVERSATION = '새로 시작 버튼이나 `!new`로 새 대화를 시작해 주세요.';
+
+  it('says that the agent ended unexpectedly, shows what the driver said and offers to continue', () => {
+    const card = diedCard('the agent process exited with code 137', SESSION, { lost: false, undelivered: 0 });
+    assert.deepEqual(card, {
+      fallback: DIED,
+      lines: [`⚠️ ${DIED}`, REPLY_CONTINUES],
+      code: 'the agent process exited with code 137',
+      buttons: [{ actionId: ACTIONS.resume, value: SESSION, label: '계속', style: 'primary' }],
+    });
+    assertCard(card, 'died');
+  });
+
+  it('says that the conversation is lost and offers to start afresh, never to continue', () => {
+    const card = diedCard('the conversation could not be resumed', SESSION, { lost: true, undelivered: 0 });
+    assert.deepEqual(card, {
+      fallback: DIED_AND_LOST,
+      lines: [`⚠️ ${DIED_AND_LOST}`, NEW_CONVERSATION],
+      code: 'the conversation could not be resumed',
+      buttons: [{ actionId: ACTIONS.startFresh, value: SESSION, label: '새로 시작' }],
+    });
+    assertCard(card, 'died and lost');
+  });
+
+  /** Whether the conversation is lost, how many messages wait, and the lines and the button of the card. */
+  const table: readonly (readonly [lost: boolean, undelivered: number, lines: string[], button: string])[] = [
+    [false, 0, [`⚠️ ${DIED}`, REPLY_CONTINUES], ACTIONS.resume],
+    [false, 1, [`⚠️ ${DIED}`, heldToGoFirst(1), REPLY_CONTINUES], ACTIONS.resume],
+    [false, 12, [`⚠️ ${DIED}`, heldToGoFirst(12), REPLY_CONTINUES], ACTIONS.resume],
+    [true, 0, [`⚠️ ${DIED_AND_LOST}`, NEW_CONVERSATION], ACTIONS.startFresh],
+    [
+      true,
+      1,
+      [
+        `⚠️ ${DIED_AND_LOST}`,
+        `받아 둔 메시지 1개를 아직 처리하지 못했습니다. ${START_AFRESH}`,
+        NEW_CONVERSATION,
+      ],
+      ACTIONS.startFresh,
+    ],
+    [
+      true,
+      12,
+      [
+        `⚠️ ${DIED_AND_LOST}`,
+        `받아 둔 메시지 12개를 아직 처리하지 못했습니다. ${START_AFRESH}`,
+        NEW_CONVERSATION,
+      ],
+      ACTIONS.startFresh,
+    ],
+  ];
+
+  for (const [lost, undelivered, lines, action] of table) {
+    it(`has the right lines and one button: lost ${lost}, ${undelivered} messages waiting`, () => {
+      const card = diedCard('boom', SESSION, { lost, undelivered });
+      assert.deepEqual(card.lines, lines);
+      assert.deepEqual(actionIds(card), [action]);
+      assert.equal(button(card, action).value, SESSION);
+      assert.equal(card.code, 'boom');
+      assertCard(card, `died, lost ${lost}, ${undelivered} waiting`);
+    });
+  }
+
+  it('takes a conversation for lost only when it is told exactly that', () => {
+    // Starting afresh drops a conversation, so a card offers it only for one that cannot go on.
+    const resumable = diedCard('boom', SESSION, { lost: false, undelivered: 2 });
+    for (const lost of [undefined, null, 0, 1, 'true', 'yes', {}, []]) {
+      const card = diedCard('boom', SESSION, { lost: lost as boolean, undelivered: 2 });
+      assert.deepEqual(card, resumable, written(lost));
+    }
+    for (const options of [undefined, null, 7, 'lost', {}]) {
+      const card = diedCard('boom', SESSION, options as { lost: boolean; undelivered: number });
+      assert.deepEqual(card, diedCard('boom', SESSION, { lost: false, undelivered: 0 }), written(options));
+    }
+  });
+
+  for (const [undelivered, sentence] of HELD_COUNTS) {
+    it(`says of ${written(undelivered)} waiting messages: ${sentence ?? 'nothing'}`, () => {
+      const going = diedCard('boom', SESSION, { lost: false, undelivered: undelivered as number });
+      const lost = diedCard('boom', SESSION, { lost: true, undelivered: undelivered as number });
+      assert.equal(going.lines.length, sentence === undefined ? 2 : 3);
+      assert.equal(lost.lines.length, sentence === undefined ? 2 : 3);
+      if (sentence !== undefined) {
+        assert.equal(going.lines[1], `${sentence} ${GO_FIRST}`);
+        assert.equal(lost.lines[1], `${sentence} ${START_AFRESH}`);
+      }
+    });
+  }
+
+  it('shows the message of the driver as preformatted text, cut like the message of an error', () => {
+    const message = `${HOSTILE}\n${'stack frame\n'.repeat(500)}`;
+    for (const lost of [false, true]) {
+      const card = diedCard(message, SESSION, { lost, undelivered: 3 });
+      assert.equal(card.code, errorCard('unknown', message, SESSION).code);
+      assert.ok(card.code?.endsWith('…\n[오류 메시지가 길어 뒷부분을 생략했습니다]'));
+      assert.ok(card.code?.startsWith('x <!channel> <!here>'), 'raw, as preformatted text');
+      assert.equal(card.lines.length, 3, 'nothing of the message is in the lines');
+      assertCard(card, `hostile died, lost ${lost}`);
+    }
+    assert.equal(diedCard(' \n', SESSION, { lost: false, undelivered: 0 }).code, undefined);
+    const whole = 'x'.repeat(1000);
+    assert.equal(diedCard(whole, SESSION, { lost: false, undelivered: 0 }).code, whole);
+  });
+});
+
+// ----------------------------------------------------------------------------- open failed card
+
+describe('openFailedCard', () => {
+  const NOT_STARTED = '에이전트를 시작하지 못했습니다.';
+
+  it('says that the agent could not be started, shows why and offers to continue', () => {
+    const card = openFailedCard('the project directory does not exist', SESSION, 0);
+    assert.deepEqual(card, {
+      fallback: NOT_STARTED,
+      lines: [`⚠️ ${NOT_STARTED}`, REPLY_CONTINUES],
+      code: 'the project directory does not exist',
+      buttons: [{ actionId: ACTIONS.resume, value: SESSION, label: '계속', style: 'primary' }],
+    });
+    assertCard(card, 'open failed');
+  });
+
+  for (const [undelivered, sentence] of HELD_COUNTS) {
+    it(`says of ${written(undelivered)} waiting messages: ${sentence ?? 'nothing'}`, () => {
+      const card = openFailedCard('boom', SESSION, undelivered as number);
+      const lines = [`⚠️ ${NOT_STARTED}`, REPLY_CONTINUES];
+      if (sentence !== undefined) lines.splice(1, 0, `${sentence} ${GO_FIRST}`);
+      assert.deepEqual(card.lines, lines);
+      assert.deepEqual(actionIds(card), [ACTIONS.resume], 'never a start afresh: nothing was lost');
+      assertCard(card, `open failed with ${written(undelivered)} waiting`);
+    });
+  }
+
+  it('shows the reason as preformatted text, cut like the message of an error', () => {
+    const message = `${HOSTILE}\n${'stack frame\n'.repeat(500)}`;
+    const card = openFailedCard(message, SESSION, 1);
+    assert.equal(card.code, errorCard('unknown', message, SESSION).code);
+    assert.equal(card.lines.length, 3, 'nothing of the reason is in the lines');
+    assertCard(card, 'hostile open failed');
+    assert.equal(openFailedCard('', SESSION, 1).code, undefined);
+  });
+});
+
+// ----------------------------------------------------------------------------- restart card
+
+describe('restartCard', () => {
+  const CUT = '브리지가 다시 시작되어 진행 중이던 턴이 중단되었습니다.';
+  const BACK = '브리지가 다시 시작되었습니다.';
+
+  /** Whether a turn was cut, how many messages wait, and the lines of the card. */
+  const table: readonly (readonly [cut: boolean, undelivered: number, fallback: string, lines: string[]])[] =
+    [
+      [true, 0, CUT, [`🔄 ${CUT}`, REPLY_CONTINUES]],
+      [true, 2, CUT, [`🔄 ${CUT}`, heldToGoFirst(2), REPLY_CONTINUES]],
+      [false, 1, BACK, [`🔄 ${BACK}`, heldToGoFirst(1), REPLY_CONTINUES]],
+      [false, 0, BACK, [`🔄 ${BACK}`, REPLY_CONTINUES]],
+    ];
+
+  for (const [cut, undelivered, fallback, lines] of table) {
+    it(`says what the restart did and offers to continue: cut ${cut}, ${undelivered} messages waiting`, () => {
+      const card = restartCard(SESSION, { cut, undelivered });
+      assert.deepEqual(card, {
+        fallback,
+        lines,
+        buttons: [{ actionId: ACTIONS.resume, value: SESSION, label: '계속', style: 'primary' }],
+      });
+      assertCard(card, `restart, cut ${cut}, ${undelivered} waiting`);
+    });
+  }
+
+  it('passes over a turn that was cut only when it is told that none was', () => {
+    const cut = restartCard(SESSION, { cut: true, undelivered: 1 });
+    for (const flag of [undefined, null, 0, 1, 'false', 'no', {}, []]) {
+      assert.deepEqual(restartCard(SESSION, { cut: flag as boolean, undelivered: 1 }), cut, written(flag));
+    }
+    for (const what of [undefined, null, 7, 'cut', {}]) {
+      const card = restartCard(SESSION, what as { cut: boolean; undelivered: number });
+      assert.deepEqual(card, restartCard(SESSION, { cut: true, undelivered: 0 }), written(what));
+    }
+  });
+
+  for (const [undelivered, sentence] of HELD_COUNTS) {
+    it(`says of ${written(undelivered)} waiting messages: ${sentence ?? 'nothing'}`, () => {
+      const card = restartCard(SESSION, { cut: true, undelivered: undelivered as number });
+      const lines = [`🔄 ${CUT}`, REPLY_CONTINUES];
+      if (sentence !== undefined) lines.splice(1, 0, `${sentence} ${GO_FIRST}`);
+      assert.deepEqual(card.lines, lines);
+    });
+  }
+
+  it('opens with the sentence of the notice for a restart, and adds the way on as a button', () => {
+    const card = restartCard(SESSION, { cut: true, undelivered: 0 });
+    assert.deepEqual([card.fallback, ...card.lines.slice(1)], notices.restarted().lines);
+    assert.deepEqual(actionIds(card), [ACTIONS.resume]);
+  });
+});
+
+// ----------------------------------------------------------------------------- ended activity
+
+describe('endedActivity', () => {
+  /** The one line for every way an activity ends without a turn. A way without a line does not compile. */
+  const expected: Readonly<Record<EndedReason, readonly [line: string, fallback: string]>> = {
+    cancelled: ['⏹️ *시작 전에 중지됨*', '시작 전에 중지됨'],
+    interrupted: ['⏹️ *브리지 재시작으로 중단됨*', '브리지 재시작으로 중단됨'],
+    failed: ['❌ *시작하지 못함*', '시작하지 못함'],
+  };
+
+  for (const [reason, [line, fallback]] of Object.entries(expected)) {
+    it(`is one line without buttons: ${reason}`, () => {
+      const card = endedActivity(reason as EndedReason);
+      assert.deepEqual(card, { fallback, lines: [line] });
+      assertCard(card, `ended ${reason}`);
+    });
+  }
+
+  it('gives every reason a line of its own, and none the line of a completed turn', () => {
+    const lines = Object.values(expected).map(([line]) => line);
+    assert.equal(new Set(lines).size, lines.length);
+    for (const line of lines) assert.doesNotMatch(line, /완료/);
+  });
+
+  it('never reads as completed for a reason it does not know', () => {
+    for (const reason of [
+      'completed',
+      'surprise',
+      'constructor',
+      'toString',
+      '__proto__',
+      '',
+      undefined,
+      null,
+      7,
+    ]) {
+      const card = endedActivity(reason as EndedReason);
+      assert.deepEqual(
+        card,
+        { fallback: '결과를 알 수 없음', lines: ['❔ *결과를 알 수 없음*'] },
+        written(reason),
+      );
+      assertCard(card, `ended ${written(reason)}`);
+    }
+  });
+
+  it('marks its line as the last state of a finished turn is marked', () => {
+    const finished = finishedActivity({
+      outcome: 'interrupted',
+      durationMs: 0,
+      stepCount: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+    });
+    assert.match(finished.lines[0] ?? '', /^⏹️ \*중단됨\* · /);
+    assert.match(endedActivity('interrupted').lines[0] ?? '', /^⏹️ \*.*중단됨\*$/);
   });
 });
 
@@ -1371,6 +2286,29 @@ describe('plainTextCard', () => {
     }
   });
 
+  it('leaves room in the whole card for its lines and for the longest mention', () => {
+    const mention = mentionPrefix(LONGEST_OWNER);
+    assert.equal(mention.length, 43, 'the longest mention there is');
+    const sizeOf = (card: Card): number =>
+      [card.header ?? '', ...card.lines, card.code ?? ''].join('').length;
+
+    for (const length of [CARD_LIMITS.codeLength, CARD_LIMITS.codeLength + 1, 1_000_000]) {
+      const card = plainTextCard('x'.repeat(length));
+      const mentioned = withMention(card, LONGEST_OWNER);
+      assert.equal(mentioned.lines[0], mention, String(length));
+      assert.equal(cardProblem(mentioned), undefined, String(length));
+      assert.ok(sizeOf(mentioned) <= CARD_LIMITS.totalLength, `${length}: ${sizeOf(mentioned)} characters`);
+    }
+
+    // The text may fill the code only as far as the card as a whole has room for the rest.
+    const largest = plainTextCard('x'.repeat(1_000_000));
+    const beside = sizeOf(largest) - (largest.code ?? '').length + mention.length;
+    assert.equal(
+      (largest.code ?? '').length,
+      Math.min(CARD_LIMITS.codeLength, CARD_LIMITS.totalLength - beside),
+    );
+  });
+
   it('fits into one card however long the text is', () => {
     for (const length of [CARD_LIMITS.codeLength + 2, 99_999, 1_000_000, 12_345_678]) {
       const card = plainTextCard('가'.repeat(length));
@@ -1445,6 +2383,11 @@ describe('a button', () => {
       approval: approvalCard(request(), context({ approvalId: id })).card,
       error: errorCard('unknown', 'boom', id),
       stopped: stoppedCard('owner', id),
+      'stopped by a shutdown': stoppedCard('shutdown', id, 2),
+      died: diedCard('boom', id, { lost: false, undelivered: 0 }),
+      'died and lost': diedCard('boom', id, { lost: true, undelivered: 0 }),
+      'open failed': openFailedCard('boom', id, 0),
+      restart: restartCard(id, { cut: true, undelivered: 0 }),
       'cannot continue': notices.cannotContinue(id),
     };
   }
@@ -1561,6 +2504,10 @@ describe('notices', () => {
     assert.equal(card.buttons, undefined);
     assertCard(card, 'unknown command');
     assert.equal(notices.unknownCommand('').fallback, '모르는 명령입니다: `!`');
+    // Sixty characters of what was typed are shown, the exclamation mark among them.
+    const word = 'w'.repeat(59);
+    assert.equal(notices.unknownCommand(word).fallback, `모르는 명령입니다: \`!${word}\``);
+    assert.equal(notices.unknownCommand(`${word}x`).fallback, `모르는 명령입니다: \`!${'w'.repeat(58)}…\``);
   });
 
   it('unknown command: lists only the commands the caller says are available', () => {
@@ -1831,6 +2778,31 @@ describe('notices', () => {
     assertCard(card, 'cannot continue');
   });
 
+  it('cannot continue: says that starting afresh begins the new conversation with the messages that wait', () => {
+    const card = notices.cannotContinue(SESSION, 3);
+    assert.deepEqual(card.lines, [
+      '이 대화는 더 이어갈 수 없습니다.',
+      '새로 시작 버튼이나 `!new`를 쓰면 받아 둔 메시지 3개로 새 대화를 시작합니다.',
+    ]);
+    assert.doesNotMatch(text(card), /다시 보내/, 'the messages are kept, so nothing has to be sent again');
+    assert.deepEqual(card.buttons, [{ actionId: ACTIONS.startFresh, value: SESSION, label: '새로 시작' }]);
+    assertCard(card, 'cannot continue with messages waiting');
+  });
+
+  for (const [undelivered, sentence] of HELD_COUNTS) {
+    it(`cannot continue: with ${written(undelivered)} waiting messages ${sentence === undefined ? 'asks to send again' : 'says they start the new conversation'}`, () => {
+      const card = notices.cannotContinue(SESSION, undelivered as number);
+      const kept = /받아 둔 메시지 [\d,]+개로 새 대화를 시작합니다\.$/;
+      if (sentence === undefined) {
+        assert.deepEqual(card, notices.cannotContinue(SESSION));
+      } else {
+        assert.match(card.lines[1] ?? '', kept);
+        assert.ok(sentence.startsWith((card.lines[1] ?? '').match(/받아 둔 메시지 [\d,]+개/)?.[0] ?? '-'));
+      }
+      assert.equal(card.lines.length, 2);
+    });
+  }
+
   it('undelivered: says how many messages did not reach the agent and asks to send them again', () => {
     const cases: readonly (readonly [messages: number, shown: string])[] = [
       [1, '메시지 1개가 에이전트에 전달되지 않았습니다. 다시 보내 주세요.'],
@@ -1912,9 +2884,251 @@ describe('notices', () => {
     assertCard(card, 'attachments ignored');
   });
 
-  it('shows the same two lines for a restart as the card for a task stopped by a shutdown', () => {
-    const [mark, ...rest] = stoppedCard('shutdown', SESSION).lines;
-    assert.deepEqual([mark?.replace(/^⏹️ /, ''), ...rest], notices.restarted().lines);
+  it('approval unshowable: says that the card could not be posted and that the request was denied', () => {
+    const card = notices.approvalUnshowable('npm test');
+    assert.deepEqual(card.lines, ['승인 카드를 게시하지 못해 요청을 거부했습니다.', '요청: npm test']);
+    assert.equal(card.buttons, undefined, 'there is nothing left to decide');
+    assertCard(card, 'approval unshowable');
+    assert.deepEqual(notices.approvalUnshowable(' \n').lines, [
+      '승인 카드를 게시하지 못해 요청을 거부했습니다.',
+    ]);
+  });
+
+  it('approval unshowable: makes the summary inert and bounded', () => {
+    const card = notices.approvalUnshowable(`${HOSTILE}${'가'.repeat(1000)}`);
+    assertCard(card, 'hostile unshowable');
+    assert.match(card.lines[1] ?? '', /^요청: x &lt;!channel&gt; &lt;!here&gt; &lt;@U0000000001&gt;/);
+    assert.ok((card.lines[1] ?? '').endsWith('…'));
+    assert.ok((card.lines[1] ?? '').length < 300);
+  });
+
+  it('approval unshowable: shows a summary of 200 characters whole and cuts a longer one visibly', () => {
+    const whole = '가'.repeat(200);
+    assert.equal(notices.approvalUnshowable(whole).lines[1], `요청: ${whole}`);
+    assert.equal(notices.approvalUnshowable(`${whole}나`).lines[1], `요청: ${'가'.repeat(199)}…`);
+  });
+
+  it('no answer: says that the turn ended without one', () => {
+    const card = notices.noAnswer();
+    assert.deepEqual(card.lines, ['에이전트가 답변 없이 턴을 마쳤습니다.']);
+    assertCard(card, 'no answer');
+  });
+
+  it('retracted: says that the changed or deleted message will not be carried out, and how to send it after all', () => {
+    const card = notices.retracted();
+    assert.deepEqual(card.lines, [
+      '대기 중이던 메시지가 수정되거나 삭제되어 처리하지 않습니다.',
+      '아직 필요하면 새 메시지로 다시 보내 주세요.',
+    ]);
+    assertCard(card, 'retracted');
+  });
+
+  it('send again: says that a message did not reach the agent and asks to send it again', () => {
+    const card = notices.sendAgain();
+    assert.deepEqual(card.lines, ['메시지가 에이전트에 전달되지 않았습니다. 다시 보내 주세요.']);
+    assert.deepEqual(card, notices.undelivered(0), 'the words of the notice that counts the messages');
+    assertCard(card, 'send again');
+  });
+
+  /** The rule that refused, the tool, and the lines of the notice. */
+  const refusals: readonly (readonly [rule: unknown, tool: unknown, lines: string[]])[] = [
+    [
+      PROTECTED,
+      'Read',
+      [
+        '에이전트가 보호 경로에 접근하려고 해서 요청을 거부했습니다.',
+        '도구: `Read`',
+        '보호 경로는 어떤 모드에서도 읽거나 쓸 수 없습니다.',
+      ],
+    ],
+    [
+      NO_ESCALATION,
+      'Bash',
+      [
+        '이 머신에서는 샌드박스 밖에서 명령을 실행할 수 없어 요청을 거부했습니다.',
+        '도구: `Bash`',
+        '에이전트는 같은 명령을 샌드박스 안에서 다시 시도할 수 있습니다.',
+      ],
+    ],
+    [
+      UNRESOLVABLE,
+      'Edit',
+      ['브리지 정책에 따라 에이전트의 요청을 거부했습니다.', '도구: `Edit` · 규칙: `path-unresolvable`'],
+    ],
+    [
+      'a rule of a later version',
+      'Bash',
+      [
+        '브리지 정책에 따라 에이전트의 요청을 거부했습니다.',
+        '도구: `Bash` · 규칙: `a rule of a later version`',
+      ],
+    ],
+    // Names every object inherits are rules like any other the notice does not know.
+    [
+      'constructor',
+      'Bash',
+      ['브리지 정책에 따라 에이전트의 요청을 거부했습니다.', '도구: `Bash` · 규칙: `constructor`'],
+    ],
+    [
+      '__proto__',
+      'Bash',
+      ['브리지 정책에 따라 에이전트의 요청을 거부했습니다.', '도구: `Bash` · 규칙: `__proto__`'],
+    ],
+    // A tool or a rule that is blank or no text is left out.
+    [
+      PROTECTED,
+      '',
+      [
+        '에이전트가 보호 경로에 접근하려고 해서 요청을 거부했습니다.',
+        '보호 경로는 어떤 모드에서도 읽거나 쓸 수 없습니다.',
+      ],
+    ],
+    [
+      NO_ESCALATION,
+      undefined,
+      [
+        '이 머신에서는 샌드박스 밖에서 명령을 실행할 수 없어 요청을 거부했습니다.',
+        '에이전트는 같은 명령을 샌드박스 안에서 다시 시도할 수 있습니다.',
+      ],
+    ],
+    [
+      UNRESOLVABLE,
+      ' \n',
+      ['브리지 정책에 따라 에이전트의 요청을 거부했습니다.', '규칙: `path-unresolvable`'],
+    ],
+    ['', 'Bash', ['브리지 정책에 따라 에이전트의 요청을 거부했습니다.', '도구: `Bash`']],
+    [undefined, 'Bash', ['브리지 정책에 따라 에이전트의 요청을 거부했습니다.', '도구: `Bash`']],
+    [7, 7, ['브리지 정책에 따라 에이전트의 요청을 거부했습니다.']],
+    [null, null, ['브리지 정책에 따라 에이전트의 요청을 거부했습니다.']],
+    [['protected-path'], { name: 'Bash' }, ['브리지 정책에 따라 에이전트의 요청을 거부했습니다.']],
+  ];
+
+  for (const [rule, tool, lines] of refusals) {
+    it(`policy denied: the rule ${written(rule)} and the tool ${written(tool)}`, () => {
+      const card = notices.policyDenied(rule as string, tool as string);
+      assert.deepEqual(card.lines, lines);
+      assert.equal(card.fallback, lines[0]);
+      assert.equal(card.buttons, undefined, 'nobody is asked: the policy has decided');
+      assertCard(card, `policy denied ${written(rule)}`);
+    });
+  }
+
+  it('policy denied: shows a tool and a rule that are not its own as inert code, cut short', () => {
+    const card = notices.policyDenied(`${HOSTILE}${'r'.repeat(500)}`, `${HOSTILE}${'t'.repeat(500)}`);
+    assertCard(card, 'hostile policy denial');
+    assert.equal(card.lines.length, 2);
+    assert.match(card.lines[1] ?? '', /^도구: `x &lt;!channel&gt; .*…` · 규칙: `x &lt;!channel&gt; .*…`$/);
+    assert.ok((card.lines[1] ?? '').length < 400, String((card.lines[1] ?? '').length));
+    const backticks = notices.policyDenied('a`b', 'c`d').lines[1];
+    assert.equal(backticks, '도구: `cˋd` · 규칙: `aˋb`');
+  });
+
+  it('policy denied: shows a tool and a rule of 60 characters whole and cuts longer ones visibly', () => {
+    const tool = 't'.repeat(60);
+    const rule = 'r'.repeat(60);
+    assert.equal(notices.policyDenied(rule, tool).lines[1], `도구: \`${tool}\` · 규칙: \`${rule}\``);
+    assert.equal(
+      notices.policyDenied(`${rule}x`, `${tool}x`).lines[1],
+      `도구: \`${'t'.repeat(59)}…\` · 규칙: \`${'r'.repeat(59)}…\``,
+    );
+    assert.equal(notices.policyDenied(PROTECTED, `${tool}x`).lines[1], `도구: \`${'t'.repeat(59)}…\``);
+  });
+
+  it('policy denied: tells the two rules it has words for apart, and from every other rule', () => {
+    const sentences = [PROTECTED, NO_ESCALATION, UNRESOLVABLE].map(
+      (rule) => notices.policyDenied(rule, 'Bash').fallback,
+    );
+    assert.equal(new Set(sentences).size, 3);
+    assert.match(sentences[0] ?? '', /보호 경로/);
+    assert.match(sentences[1] ?? '', /샌드박스 밖에서 명령을 실행할 수 없어/);
+    assert.doesNotMatch(sentences[2] ?? '', /보호 경로|샌드박스/);
+  });
+
+  it('arrived late: says that the message came too late to be carried out, and asks to send it again', () => {
+    const card = notices.arrivedLate();
+    assert.deepEqual(card.lines, [
+      '메시지가 너무 늦게 도착해 처리하지 않았습니다.',
+      '아직 필요하면 다시 보내 주세요.',
+    ]);
+    assertCard(card, 'arrived late');
+  });
+
+  it('request invalid: says that the approval is no longer valid, and has nothing to press', () => {
+    const card = notices.requestInvalid();
+    assert.deepEqual(card, {
+      fallback: '이 승인 요청은 더 이상 유효하지 않습니다.',
+      lines: ['이 승인 요청은 더 이상 유효하지 않습니다.'],
+    });
+    assertCard(card, 'request invalid');
+  });
+
+  it('usage: shows how the command is used and points at the help', () => {
+    const card = notices.usage('!mode ask|auto');
+    assert.deepEqual(card.lines, ['사용법: `!mode ask|auto`', '자세한 설명은 `!help`로 볼 수 있습니다.']);
+    assert.equal(card.buttons, undefined);
+    assertCard(card, 'usage');
+  });
+
+  it('usage: shows what it is handed as inert code, cut short', () => {
+    const card = notices.usage(`${HOSTILE}${'x'.repeat(500)}`);
+    assertCard(card, 'hostile usage');
+    assert.match(card.lines[0] ?? '', /^사용법: `x &lt;!channel&gt; .*…`$/);
+    assert.ok((card.lines[0] ?? '').length < 200, String((card.lines[0] ?? '').length));
+    assert.equal(notices.usage('').lines[0], '사용법: (비어 있음)');
+    assert.equal(notices.usage('a`b').lines[0], '사용법: `aˋb`');
+    const sixty = 'x'.repeat(60);
+    assert.equal(notices.usage(sixty).lines[0], `사용법: \`${sixty}\``);
+    assert.equal(notices.usage(`${sixty}y`).lines[0], `사용법: \`${'x'.repeat(59)}…\``);
+  });
+
+  it('store failing: says that the state is not being saved, what that risks and what to check', () => {
+    const card = notices.storeFailing();
+    assert.deepEqual(card.lines, [
+      '브리지가 상태 파일을 저장하지 못하고 있습니다.',
+      '작업은 계속 진행하지만, 지금 브리지가 다시 시작되면 진행 중인 내용을 잃을 수 있습니다.',
+      '이 머신의 디스크 공간과 파일 권한을 확인해 주세요.',
+    ]);
+    assert.equal(card.buttons, undefined);
+    assertCard(card, 'store failing');
+  });
+
+  it('several busy: says how many tasks run, and how to stop one of them or all', () => {
+    const card = notices.severalBusy(3);
+    assert.deepEqual(card.lines, [
+      '실행 중인 작업이 3개 있어 어느 작업을 중지할지 알 수 없습니다.',
+      '중지할 작업의 스레드에서 `!stop`을 보내거나, `!stop all`로 모두 중지해 주세요.',
+      '실행 중인 작업은 `!status`로 볼 수 있습니다.',
+    ]);
+    assert.equal(card.buttons, undefined);
+    assertCard(card, 'several busy');
+  });
+
+  it('several busy: leaves the number out when it is not at least two', () => {
+    const cases: readonly (readonly [tasks: unknown, shown: string])[] = [
+      [2, '실행 중인 작업이 2개 있어'],
+      [1234, '실행 중인 작업이 1,234개 있어'],
+      [2.4, '실행 중인 작업이 2개 있어'],
+      [1, '실행 중인 작업이 여러 개 있어'],
+      [0, '실행 중인 작업이 여러 개 있어'],
+      [-5, '실행 중인 작업이 여러 개 있어'],
+      [Number.NaN, '실행 중인 작업이 여러 개 있어'],
+      [Number.POSITIVE_INFINITY, '실행 중인 작업이 여러 개 있어'],
+      [undefined, '실행 중인 작업이 여러 개 있어'],
+      ['3', '실행 중인 작업이 여러 개 있어'],
+    ];
+    for (const [tasks, start] of cases) {
+      const card = notices.severalBusy(tasks as number);
+      assert.ok(card.fallback.startsWith(start), `${written(tasks)}: ${card.fallback}`);
+      assertCard(card, `several busy ${written(tasks)}`);
+    }
+  });
+
+  it('restarted: says that the bridge has restarted, which the card for a task stopped by a shutdown does not', () => {
+    assert.deepEqual(notices.restarted().lines, [
+      '브리지가 다시 시작되어 진행 중이던 턴이 중단되었습니다.',
+      REPLY_CONTINUES,
+    ]);
+    assert.notEqual(stoppedCard('shutdown', SESSION).fallback, notices.restarted().fallback);
   });
 
   it('keeps every notice short, with its first line as the fallback', () => {
@@ -2016,6 +3230,14 @@ describe('mentionPrefix', () => {
       assert.match(mentionPrefix(id), /^<@[UW][A-Z0-9]+>$/);
     }
   });
+
+  it('takes an id of up to 40 characters and no longer one, so that no mention is longer than 43', () => {
+    assert.equal(LONGEST_OWNER.length, 40);
+    assert.equal(mentionPrefix(LONGEST_OWNER), `<@${LONGEST_OWNER}>`);
+    assert.equal(mentionPrefix(LONGEST_OWNER).length, 43);
+    assert.throws(() => mentionPrefix(`${LONGEST_OWNER}A`), /user id/);
+    assert.throws(() => withMention(notices.restarted(), `${LONGEST_OWNER}A`), /user id/);
+  });
 });
 
 describe('withMention', () => {
@@ -2113,9 +3335,9 @@ describe('withMention', () => {
     // With the mention in front, the longest line a card may hold ends two characters into the entity.
     const head = '가'.repeat(CARD_LIMITS.lineLength - '<@U0000000001> '.length - 3);
     const first = `${head}&amp;`.padEnd(CARD_LIMITS.lineLength, 'x');
-    const rest = Array.from({ length: CARD_LIMITS.lines - 1 }, () => 'x'.repeat(CARD_LIMITS.lineLength));
+    const rest = Array.from({ length: CARD_LIMITS.lines - 1 }, (_, index) => `line ${index + 2}`);
     const full: Card = { fallback: 'notice', lines: [first, ...rest] };
-    assert.equal(cardProblem(full), undefined, 'the card sits exactly on the limits');
+    assert.equal(cardProblem(full), undefined, 'the card has as many lines and as long a line as it may');
 
     const mentioned = withMention(full, OWNER);
     assert.equal(mentioned.lines[0], `<@U0000000001> ${head}…`, 'cut visibly, and not inside the entity');
@@ -2127,6 +3349,30 @@ describe('withMention', () => {
   it('adds its line to a card without lines', () => {
     const mentioned = withMention({ fallback: 'notice', lines: [] }, OWNER);
     assert.deepEqual(mentioned, { fallback: 'notice', lines: ['<@U0000000001>'] });
+  });
+
+  it('keeps a card inside the size of a whole card when the card leaves room for the mention and a space', () => {
+    const mention = mentionPrefix(LONGEST_OWNER);
+    /** A card whose lines and code hold `size` characters together, each within its own limit. */
+    const cardOf = (size: number): Card => ({
+      fallback: 'notice',
+      lines: [
+        'x'.repeat(CARD_LIMITS.lineLength),
+        'x'.repeat(size - CARD_LIMITS.codeLength - CARD_LIMITS.lineLength),
+      ],
+      code: 'x'.repeat(CARD_LIMITS.codeLength),
+    });
+
+    const roomy = cardOf(CARD_LIMITS.totalLength - mention.length - 1);
+    assert.equal(cardProblem(roomy), undefined);
+    assert.equal(cardProblem(withMention(roomy, LONGEST_OWNER)), undefined);
+
+    // A card that fills the whole size keeps its mention all the same: the size is then reported, not hidden.
+    const full = cardOf(CARD_LIMITS.totalLength);
+    assert.equal(cardProblem(full), undefined);
+    const mentioned = withMention(full, LONGEST_OWNER);
+    assert.equal(mentioned.lines[0], mention);
+    assert.match(cardProblem(mentioned) ?? '', /^card header, lines and code have \d+ characters together/);
   });
 
   it('does not take a line that merely starts like the mention for the mention', () => {
@@ -2181,6 +3427,16 @@ describe('helpText', () => {
       assert.ok(help.includes(expected), `missing: ${expected}`);
     }
     assert.ok(help.length < 4000);
+  });
+
+  it('says of the mode command that it shows the current mode when it is typed without an argument', () => {
+    const line = helpText()
+      .split('\n')
+      .find((candidate) => candidate.startsWith('- `!mode'));
+    assert.equal(
+      line,
+      '- `!mode ask|auto` `!승인` `!자동`: 승인 모드와 자동 모드를 전환합니다 (인자 없이 쓰면 현재 모드를 보여 줍니다)',
+    );
   });
 
   it('lists only the commands and agents that are available', () => {
@@ -2308,6 +3564,13 @@ describe('statusText', () => {
     assert.ok(status.length < 700);
   });
 
+  it('says so when a session has no title to show', () => {
+    for (const title of ['', ' \n', ZERO_WIDTH_SPACE]) {
+      const status = statusText({ machine: 'mbp', sessions: [{ ...running, title }] });
+      assert.equal(status.split('\n')[3], '   (제목 없음)', JSON.stringify(title));
+    }
+  });
+
   it('leaves no live mention, broadcast or masked link in a title', () => {
     // Measured on the real service (docs/probes.md): inside Markdown text a backslash does not stop
     // `<@U…>` or `<!here>`; only the entities do. So no raw angle bracket may survive in a title.
@@ -2338,6 +3601,60 @@ describe('statusText', () => {
     // Whether or not the service honours backslash escapes, no `](` pair is left to make a link.
     assert.ok(!line.includes(']('), line);
     assert.ok(!line.includes(']['), line);
+  });
+
+  /** A title with a sign of Markdown in it, and the title line: every such sign has a backslash in front. */
+  const signs: readonly (readonly [title: string, shown: string])[] = [
+    ['run `npm test` now', 'run \\`npm test\\` now'],
+    ['```', '\\`\\`\\`'],
+    ['*bold* and **strong**', '\\*bold\\* and \\*\\*strong\\*\\*'],
+    ['snake_case and _it_', 'snake\\_case and \\_it\\_'],
+    ['~~gone~~', '\\~\\~gone\\~\\~'],
+    ['a | b', 'a \\| b'],
+    ['(paren) [bracket]', '\\(paren\\) \\[bracket\\]'],
+    // A backslash of the title is one more sign: escaped, it cannot take the escape of the next one away.
+    ['back\\slash and \\*', 'back\\\\slash and \\\\\\*'],
+    ['ends in a backslash\\', 'ends in a backslash\\\\'],
+  ];
+
+  for (const [title, shown] of signs) {
+    it(`escapes the signs of Markdown in a title: ${title}`, () => {
+      const status = statusText({ machine: 'mbp', sessions: [{ ...running, title }] });
+      assert.equal(status.split('\n')[3], `   ${shown}`);
+      assert.equal(neutralizeMarkdown(status), status, 'the neutraliser finds nothing to rewrite');
+    });
+  }
+
+  /** A title with a colon behind a bracket, which the neutraliser breaks apart, and the title line as posted. */
+  const colons: readonly (readonly [title: string, shown: string])[] = [
+    ['TypeError: arr[0]: undefined', 'TypeError: arr\\[0\\]\\: undefined'],
+    ['[WIP]: refactor the reader', '\\[WIP\\]\\: refactor the reader'],
+    ['[ref]: https://evil.example', '\\[ref\\]\\: https://evil.example'],
+    ['a ]: b', 'a \\]\\: b'],
+    ['a \\]: b', 'a \\\\\\]\\: b'],
+    // A colon that stands behind no bracket is left as it is.
+    ['fix: the reader (see notes): done', 'fix: the reader \\(see notes\\): done'],
+  ];
+
+  for (const [title, shown] of colons) {
+    it(`leaves the neutraliser nothing to rewrite in a title with a colon behind a bracket: ${title}`, () => {
+      const status = statusText({ machine: 'mbp', sessions: [{ ...running, title }] });
+      assert.equal(status.split('\n')[3], `   ${shown}`);
+      assert.equal(neutralizeMarkdown(status), status);
+    });
+  }
+
+  it('shows a name in a code span as written, and with entities where the neutraliser takes nothing for code', () => {
+    const named = { ...running, project: undefined, cwd: '/srv/<!here>' };
+    const plain = statusText({ machine: 'mbp', sessions: [{ ...named, title: 'plain title' }] });
+    assert.equal(plain.split('\n')[2], '1. **실행 중** · Claude · `/srv/<!here>` · 자동 모드');
+    // With an escaped backtick in the same run of lines, which backticks pair up depends on the parser.
+    const ticked = statusText({ machine: 'mbp', sessions: [{ ...named, title: 'fix `parse`' }] });
+    assert.deepEqual(ticked.split('\n').slice(2, 4), [
+      '1. **실행 중** · Claude · `/srv/&lt;!here&gt;` · 자동 모드',
+      '   fix \\`parse\\`',
+    ]);
+    for (const status of [plain, ticked]) assert.equal(neutralizeMarkdown(status), status);
   });
 
   it('names an agent, a mode or a phase it does not know instead of printing a broken value', () => {
@@ -2479,6 +3796,13 @@ describe('projectsText', () => {
       assert.ok(text.startsWith('**머신 `mbp` 프로젝트** · 3개\n'), text.slice(0, 60));
       assert.ok(!text.includes('기본'), JSON.stringify(defaultAlias));
       assert.ok(text.endsWith(`\n\n${HOW_TO_CHOOSE}`));
+      // A project whose alias is as blank as the default that was not named is not the default either.
+      const blank = projectsText({
+        ...view,
+        defaultAlias,
+        projects: [...view.projects, { alias: defaultAlias, cwd: '/srv/blank' }],
+      });
+      assert.ok(!blank.includes('기본'), JSON.stringify(defaultAlias));
     }
   });
 
@@ -2601,9 +3925,18 @@ describe('every card', () => {
         'approval with a file',
         approvalCard(request({ detail: 'x'.repeat(9000), escalation: true }), context()).card,
       ],
+      ['an approval that runs elsewhere', approvalCard(request({ cwd: '/elsewhere' }), context()).card],
       ['resolved', approvalResolved('expired', 'npm test')],
+      ['resolved by the policy', approvalResolved('denied', 'npm test', 'protected-path')],
       ['error', errorCard('limit', 'limit reached', SESSION)],
       ['stopped', stoppedCard('owner', SESSION)],
+      ['stopped by a shutdown', stoppedCard('shutdown', SESSION, 2)],
+      ['died', diedCard('exit code 137', SESSION, { lost: false, undelivered: 1 })],
+      ['died and lost', diedCard('exit code 137', SESSION, { lost: true, undelivered: 1 })],
+      ['open failed', openFailedCard('no such directory', SESSION, 1)],
+      ['restart', restartCard(SESSION, { cut: true, undelivered: 1 })],
+      ['ended', endedActivity('cancelled')],
+      ['stopping activity', activityCard(activity({ steps: steps(2), stopping: true }))],
       ['unpostable', unpostableCard(SESSION)],
       ['queued', notices.queued(2)],
     ];
@@ -2626,18 +3959,142 @@ describe('every card', () => {
       activityCard(activity({ steps: steps(7) })),
     );
   });
+
+  it('neither changes what it is handed nor hands out anything two cards share', () => {
+    const deepFrozen = <Value>(value: Value): Value => {
+      if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+        Object.freeze(value);
+        for (const part of Object.values(value)) deepFrozen(part);
+      }
+      return value;
+    };
+    const asked = deepFrozen(
+      request({ paths: ['/a', '/b', '/c', '/d'], cwd: '/elsewhere', detail: 'x'.repeat(5000) }),
+    );
+    const where = deepFrozen(context({ offers: ['approve_auto', 'deny', 'approve'] }));
+    const view = deepFrozen(activity({ steps: steps(9), totals: { steps: 9, failed: 0 } }));
+    // A change to a frozen value throws in a module, so building is the whole assertion.
+    const first = approvalCard(asked, where).card;
+    activityCard(view);
+    controlCard(deepFrozen(session()));
+    diedCard('boom', SESSION, deepFrozen({ lost: true, undelivered: 2 }));
+    notices.unknownProject('x', deepFrozen(['scratch']));
+    statusText(deepFrozen({ machine: 'mbp', sessions: [] }));
+
+    const dialogs = [
+      button(first, ACTIONS.approveAndAuto).confirm,
+      button(controlCard(session()), ACTIONS.setAuto).confirm,
+    ];
+    for (const dialog of dialogs) {
+      assert.ok(dialog);
+      dialog.text = 'changed';
+    }
+    first.lines.push('changed');
+    first.buttons?.pop();
+    const second = approvalCard(asked, where).card;
+    assert.equal(second.lines.includes('changed'), false);
+    assert.deepEqual(actionIds(second), [ACTIONS.approve, ACTIONS.deny, ACTIONS.approveAndAuto]);
+    assert.match(button(second, ACTIONS.approveAndAuto).confirm?.text ?? '', /묻지 않고/);
+    assert.match(button(controlCard(session()), ACTIONS.setAuto).confirm?.text ?? '', /묻지 않고/);
+  });
+
+  /** Where a card or a text shows text it did not write, how much of it, and the place it is shown in. */
+  const shownWhole: readonly (readonly [what: string, limit: number, show: (shown: string) => string])[] = [
+    [
+      'the label of a step',
+      120,
+      (shown) => activityCard(activity({ steps: [{ label: shown, status: 'ok' }] })).lines[1] ?? '',
+    ],
+    ['the narration of a turn', 300, (shown) => activityCard(activity({ note: shown })).lines[1] ?? ''],
+    [
+      'the tool of a request',
+      60,
+      (shown) => approvalCard(request({ tool: shown }), context()).card.lines[1] ?? '',
+    ],
+    [
+      'the summary of a request',
+      300,
+      (shown) => approvalCard(request({ summary: shown }), context()).card.lines[0] ?? '',
+    ],
+    [
+      'the machine in the fallback of an approval',
+      60,
+      (shown) => approvalCard(request(), context({ machine: shown })).card.fallback,
+    ],
+    ['the project of a session', 60, (shown) => controlCard(session({ project: shown })).lines[0] ?? ''],
+    [
+      'the directory of a session',
+      200,
+      (shown) => controlCard(session({ cwd: shown, project: undefined, home: undefined })).lines[0] ?? '',
+    ],
+    [
+      'the machine in the fallback of a session',
+      60,
+      (shown) => controlCard(session({ machine: shown })).fallback,
+    ],
+    [
+      'the directory in the fallback of a session',
+      120,
+      (shown) => controlCard(session({ cwd: shown, home: undefined })).fallback,
+    ],
+    [
+      'the title of a session',
+      80,
+      (shown) =>
+        statusText({
+          machine: 'mbp',
+          sessions: [
+            {
+              agent: 'claude',
+              cwd: '/w',
+              mode: 'ask',
+              phase: 'running',
+              title: shown,
+              inputTokens: 1,
+              outputTokens: 1,
+            },
+          ],
+        }),
+    ],
+    [
+      'the version in the status',
+      40,
+      (shown) => statusText({ machine: 'mbp', version: shown, sessions: [] }),
+    ],
+    ['the version of the bridge', 40, (shown) => versionText({ machine: 'mbp', version: shown })],
+  ];
+
+  for (const [what, limit, show] of shownWhole) {
+    it(`shows ${what} whole up to ${limit} characters and cuts a longer one visibly`, () => {
+      const whole = 'k'.repeat(limit);
+      assert.ok(show(whole).includes(whole), 'as long as it may be: shown whole');
+      assert.ok(!show(whole).includes('…'), 'and nothing is marked as cut');
+      const longer = show(`${whole}k`);
+      assert.ok(longer.includes(`${'k'.repeat(limit - 1)}…`), 'one character longer: cut, with an ellipsis');
+      assert.ok(!longer.includes(whole), 'and not shown whole');
+    });
+  }
 });
 
 // ----------------------------------------------------------------------------- every builder, strange input
 
 /**
  * One set of inputs for a builder. Every text it takes (a summary, a detail, a path, a machine
- * name) is `text`, every number is `number`, every state, kind, mode, agent and reason is `word`,
- * every id is `id`, and every list holds `entries` entries.
+ * name) is `text`, every number is `number`, every state, kind, mode, agent, rule and reason is
+ * `word`, every id is `id`, every flag is `flag`, and every list holds `entries` entries.
  */
-type Strange = { text: string; number: number; word: string; id: string; entries: number };
+type Strange = {
+  text: string;
+  number: number;
+  word: string;
+  id: string;
+  flag: boolean;
+  entries: number;
+  /** When present, what a builder is handed in place of every list: a value that is no list of its entries. */
+  notAList?: unknown;
+};
 
-const ORDINARY: Strange = { text: 'npm test', number: 3, word: 'ask', id: SESSION, entries: 2 };
+const ORDINARY: Strange = { text: 'npm test', number: 3, word: 'ask', id: SESSION, flag: true, entries: 2 };
 
 /** Longer than anything a card may hold, also once every character is escaped to five. */
 const LONG = 20_000;
@@ -2701,9 +4158,11 @@ const WORDS: readonly string[] = [
   ...['queued', 'starting', 'running', 'waiting_approval', 'idle', 'dormant', 'failed'],
   ...['completed', 'interrupted', 'limit', 'ok'],
   ...['credentials', 'throttled', 'server', 'network', 'unknown'],
-  ...['pending', 'approved', 'denied', 'superseded', 'expired', 'cancelled'],
+  ...['pending', 'approved', 'allowed', 'denied', 'superseded', 'expired', 'cancelled'],
+  ...['approve', 'deny', 'approve_auto'],
   ...['command', 'edit', 'read', 'other'],
   ...['owner', 'shutdown', 'timeout', 'approval_expired', 'thread_gone'],
+  ...['protected-path', 'escalation-unavailable', 'path-unresolvable', 'escalation', 'command-auto'],
   ...['', ' ', 'surprise', 'ASK', 'constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf'],
 ];
 
@@ -2731,6 +4190,7 @@ function strangeInputs(): (readonly [label: string, input: Strange])[] {
   for (const number of STRANGE_NUMBERS) inputs.push([`the number ${number}`, { ...ORDINARY, number }]);
   for (const word of WORDS) inputs.push([`the word ${JSON.stringify(word)}`, { ...ORDINARY, word }]);
   for (const id of STRANGE_IDS) inputs.push([`an id of ${id.length} characters`, { ...ORDINARY, id }]);
+  for (const flag of [true, false]) inputs.push([`the flag ${flag}`, { ...ORDINARY, flag }]);
   for (const entries of LIST_SIZES) inputs.push([`lists of ${entries}`, { ...ORDINARY, entries }]);
   // Everything strange at once. The two strides pair each word with other texts, numbers and ids.
   for (const stride of [1, 7]) {
@@ -2739,14 +4199,95 @@ function strangeInputs(): (readonly [label: string, input: Strange])[] {
       const number = pick(STRANGE_NUMBERS, index * stride);
       const id = pick(STRANGE_IDS, index * stride);
       const entries = pick(LIST_SIZES, index * stride);
-      const label = `${name}, the number ${number}, the word ${JSON.stringify(word)}, an id of ${id.length} characters and lists of ${entries}`;
-      inputs.push([label, { text, number, word, id, entries }]);
+      const flag = (index + stride) % 2 === 0;
+      const label = `${name}, the number ${number}, the word ${JSON.stringify(word)}, an id of ${id.length} characters, the flag ${flag} and lists of ${entries}`;
+      inputs.push([label, { text, number, word, id, flag, entries }]);
     }
   }
   return inputs;
 }
 
+/**
+ * Values of another type than a builder declares, as data read from behind an adapter can hold
+ * them where a text, a number, a word, an id or a flag belongs.
+ */
+const UNTYPED: readonly (readonly [name: string, value: unknown])[] = [
+  ['nothing', undefined],
+  ['null', null],
+  ['zero', 0],
+  ['a number', 42],
+  ['a number that is none', Number.NaN],
+  ['true', true],
+  ['false', false],
+  ['a text', 'npm test'],
+  ['an empty text', ''],
+  ['a big integer', 10n],
+  ['a symbol', Symbol('strange')],
+  ['a function', () => 'npm test'],
+  ['an empty object', {}],
+  ['an object that looks like a text', { length: 8, toString: () => 'npm test', trim: () => 'npm test' }],
+  ['an object without a prototype', Object.create(null)],
+  ['an empty list', []],
+  ['a list with a word in it', ['ask']],
+  ['a list of lists', [[], ['approve']]],
+  ['a date', new Date(0)],
+];
+
+/** What can stand where a list belongs and is none, or holds none of its entries. */
+const NOT_LISTS: readonly (readonly [name: string, value: unknown])[] = [
+  ['nothing', undefined],
+  ['null', null],
+  ['a number', 42],
+  ['true', true],
+  ['a text', 'approve'],
+  ['an empty object', {}],
+  ['an object with a length', { length: 2, 0: 'approve', 1: 'deny' }],
+  ['a list of values that are no entries', [undefined, null, 42, true, 'x', {}, [], Symbol('entry')]],
+];
+
+/** Whether a value is of the type the named field of a `Strange` declares: such a value is no untyped one. */
+function isTyped(field: 'text' | 'number' | 'word' | 'id' | 'flag', value: unknown): boolean {
+  if (field === 'number') return typeof value === 'number';
+  return typeof value === (field === 'flag' ? 'boolean' : 'string');
+}
+
+/**
+ * Every set of inputs with a value of the wrong type in it: each field alone with each such value,
+ * each thing that is no list in place of every list, and then everything wrong at once.
+ */
+function untypedInputs(): (readonly [label: string, input: Strange])[] {
+  const inputs: (readonly [string, Strange])[] = [];
+  for (const field of ['text', 'number', 'word', 'id', 'flag'] as const) {
+    for (const [name, value] of UNTYPED) {
+      if (isTyped(field, value)) continue;
+      inputs.push([`${name} for every ${field}`, { ...ORDINARY, [field]: value } as Strange]);
+    }
+  }
+  for (const [name, value] of NOT_LISTS) {
+    inputs.push([`${name} for every list`, { ...ORDINARY, notAList: value }]);
+  }
+  for (const [index, [name, value]] of UNTYPED.entries()) {
+    const [, other] = pick(UNTYPED, index + 7);
+    const [, list] = pick(NOT_LISTS, index);
+    const wrong = (field: 'text' | 'number' | 'word' | 'id' | 'flag', candidate: unknown): unknown =>
+      isTyped(field, candidate) ? undefined : candidate;
+    const input = {
+      text: wrong('text', value),
+      number: wrong('number', other),
+      word: wrong('word', value),
+      id: wrong('id', other),
+      flag: wrong('flag', value),
+      entries: 2,
+      notAList: list,
+    };
+    inputs.push([`${name} and more of the wrong type everywhere`, input as Strange]);
+  }
+  return inputs;
+}
+
+/** A list of `entries` copies of `entry`, or what stands in place of every list when the input says so. */
 function listOf<Entry>(strange: Strange, entry: Entry): Entry[] {
+  if ('notAList' in strange) return strange.notAList as Entry[];
   return Array.from({ length: strange.entries }, () => entry);
 }
 
@@ -2763,6 +4304,7 @@ const STRANGE_CARDS: Readonly<Record<string, readonly ((s: Strange) => Card)[]>>
         home: s.text,
         mode: s.word as Mode,
         modeApplies: s.word as 'now',
+        autoAvailable: s.flag,
       }),
     (s) =>
       controlCard({
@@ -2784,6 +4326,7 @@ const STRANGE_CARDS: Readonly<Record<string, readonly ((s: Strange) => Card)[]>>
         elapsedMs: s.number,
         queuedPosition: s.number,
         note: s.text,
+        autoAvailable: s.flag,
       }),
     (s) =>
       activityCard({
@@ -2793,6 +4336,7 @@ const STRANGE_CARDS: Readonly<Record<string, readonly ((s: Strange) => Card)[]>>
         steps: listOf(s, { label: s.text, status: 'failed' as const }),
         elapsedMs: s.number,
         queuedPosition: s.number,
+        stopping: s.flag,
       }),
   ],
   finishedActivity: [
@@ -2806,6 +4350,7 @@ const STRANGE_CARDS: Readonly<Record<string, readonly ((s: Strange) => Card)[]>>
         costUsd: s.number,
       }),
   ],
+  endedActivity: [(s) => endedActivity(s.word as EndedReason)],
   approvalCard: [
     (s) =>
       approvalCard(
@@ -2819,7 +4364,7 @@ const STRANGE_CARDS: Readonly<Record<string, readonly ((s: Strange) => Card)[]>>
           command: s.text,
           cwd: s.text,
           host: s.text,
-          escalation: s.entries % 2 === 0,
+          escalation: s.flag,
         },
         {
           agent: s.word as AgentKind,
@@ -2829,17 +4374,42 @@ const STRANGE_CARDS: Readonly<Record<string, readonly ((s: Strange) => Card)[]>>
           machine: s.text,
           cwd: s.text,
           home: s.text,
+          offers: listOf(s, s.word as ApprovalChoice),
         },
       ).card,
+    // The request runs in another directory than its session, so the card says where.
     (s) =>
       approvalCard(
-        { id: s.id, kind: 'edit', tool: s.text, summary: s.text, detail: s.text, escalation: false },
-        { agent: 'codex', sessionId: s.id, approvalId: s.id, mode: 'ask', machine: s.text, cwd: s.text },
+        {
+          id: s.id,
+          kind: 'edit',
+          tool: s.text,
+          summary: s.text,
+          detail: s.text,
+          cwd: s.text,
+          escalation: false,
+        },
+        {
+          agent: 'codex',
+          sessionId: s.id,
+          approvalId: s.id,
+          mode: 'ask',
+          machine: s.text,
+          cwd: '/srv/session',
+          offers: EVERY_CHOICE,
+        },
       ).card,
   ],
-  approvalResolved: [(s) => approvalResolved(s.word as ApprovalOutcome, s.text)],
+  approvalResolved: [
+    (s) => approvalResolved(s.word as ApprovalOutcome, s.text, s.word),
+    (s) => approvalResolved('denied', s.text, s.text),
+    (s) => approvalResolved(s.word as ApprovalOutcome, s.text),
+  ],
   errorCard: [(s) => errorCard(s.word as ErrorClass, s.text, s.id)],
-  stoppedCard: [(s) => stoppedCard(s.word as StoppedReason, s.id)],
+  stoppedCard: [(s) => stoppedCard(s.word as StoppedReason, s.id, s.number)],
+  diedCard: [(s) => diedCard(s.text, s.id, { lost: s.flag, undelivered: s.number })],
+  openFailedCard: [(s) => openFailedCard(s.text, s.id, s.number)],
+  restartCard: [(s) => restartCard(s.id, { cut: s.flag, undelivered: s.number })],
   plainTextCard: [(s) => plainTextCard(s.text)],
   unpostableCard: [(s) => unpostableCard(s.id)],
 };
@@ -2865,48 +4435,69 @@ const STRANGE_NOTICES: { readonly [Name in keyof typeof notices]: (s: Strange) =
   commandUnavailable: (s) => notices.commandUnavailable(s.text),
   freshStart: () => notices.freshStart(),
   busy: () => notices.busy(),
-  cannotContinue: (s) => notices.cannotContinue(s.id),
+  cannotContinue: (s) => notices.cannotContinue(s.id, s.number),
   undelivered: (s) => notices.undelivered(s.number),
   dailyCapReached: (s) => notices.dailyCapReached(s.number, s.number),
   projectUnavailable: (s) => notices.projectUnavailable(s.text, s.text),
   agentUnavailable: (s) => notices.agentUnavailable(s.text, listOf(s, s.text as AgentKind)),
   attachmentsIgnored: () => notices.attachmentsIgnored(),
+  approvalUnshowable: (s) => notices.approvalUnshowable(s.text),
+  noAnswer: () => notices.noAnswer(),
+  retracted: () => notices.retracted(),
+  sendAgain: () => notices.sendAgain(),
+  // The rule is a word of the policy for one half of the inputs and any text for the other.
+  policyDenied: (s) => notices.policyDenied(s.flag ? s.word : s.text, s.text),
+  arrivedLate: () => notices.arrivedLate(),
+  requestInvalid: () => notices.requestInvalid(),
+  usage: (s) => notices.usage(s.text),
+  storeFailing: () => notices.storeFailing(),
+  severalBusy: (s) => notices.severalBusy(s.number),
 };
 
 /** Every exported function that writes a Markdown text, each with every input drawn from a `Strange`. */
-const STRANGE_MARKDOWN: Readonly<Record<string, (s: Strange) => string>> = {
-  helpText: (s) =>
-    helpText({
-      machine: s.text,
-      agents: listOf(s, s.word as AgentKind),
-      commands: ['help', ...listOf(s, s.word), ...listOf(s, s.text)],
-    }),
-  statusText: (s) =>
-    statusText({
-      machine: s.text,
-      home: s.text,
-      version: s.text,
-      maxRunningTurns: s.number,
-      sessions: listOf(s, {
-        agent: s.word as AgentKind,
-        cwd: s.text,
-        project: s.text,
-        mode: s.word as Mode,
-        phase: s.word as 'running',
-        title: s.text,
-        inputTokens: s.number,
-        outputTokens: s.number,
-        costUsd: s.number,
+const STRANGE_MARKDOWN: Readonly<Record<string, readonly ((s: Strange) => string)[]>> = {
+  helpText: [
+    (s) =>
+      helpText({
+        machine: s.text,
+        agents: listOf(s, s.word as AgentKind),
+        // `concat` takes a value that is no list as one more entry, so nothing here throws over it.
+        commands: ['help'].concat(listOf(s, s.word), listOf(s, s.text)),
       }),
-    }),
-  projectsText: (s) =>
-    projectsText({
-      machine: s.text,
-      home: s.text,
-      defaultAlias: s.text,
-      projects: listOf(s, { alias: s.text, cwd: s.text }),
-    }),
-  versionText: (s) => versionText({ machine: s.text, version: s.text }),
+    (s) => helpText({ machine: s.text, agents: listOf(s, s.word as AgentKind), commands: listOf(s, s.word) }),
+  ],
+  statusText: [
+    (s) =>
+      statusText({
+        machine: s.text,
+        home: s.text,
+        version: s.text,
+        maxRunningTurns: s.number,
+        sessions: listOf(s, {
+          agent: s.word as AgentKind,
+          cwd: s.text,
+          project: s.text,
+          mode: s.word as Mode,
+          phase: s.word as 'running',
+          title: s.text,
+          inputTokens: s.number,
+          outputTokens: s.number,
+          costUsd: s.number,
+        }),
+      }),
+  ],
+  projectsText: [
+    (s) =>
+      projectsText({
+        machine: s.text,
+        home: s.text,
+        defaultAlias: s.text,
+        projects: listOf(s, { alias: s.text, cwd: s.text }),
+      }),
+  ],
+  versionText: [(s) => versionText({ machine: s.text, version: s.text })],
+  answerCutNote: [(s) => answerCutNote(s.number)],
+  answerAsFile: [() => answerAsFile()],
 };
 
 /** Exported functions that take a card; `assertCard` applies both to every card it is handed. */
@@ -2927,6 +4518,129 @@ function assertBounded(card: Card, label: string): void {
   const shown = [card.fallback, card.header ?? '', ...card.lines, card.code ?? ''];
   const size = shown.reduce((sum, part) => sum + part.length, 0);
   assert.ok(size <= CARD_LIMITS.codeLength + 1000, `${label}: a card of ${size} characters`);
+}
+
+/** What must hold for a notice besides: it is short, and it is text of the bridge with a name or two in it. */
+function assertNotice(card: Card, label: string): void {
+  assertBounded(card, label);
+  assert.ok(card.lines.length <= 3, `${label}: ${card.lines.length} lines`);
+  assert.equal(card.code, undefined, label);
+  assert.equal(card.header, undefined, label);
+}
+
+/** What must hold for a Markdown text whatever it was built from: it fits, and nothing in it acts. */
+function assertMarkdown(markdown: string, label: string): void {
+  assert.equal(outgoingProblem({ kind: 'markdown', text: markdown }), undefined, label);
+  assert.doesNotMatch(markdown, INVISIBLE_EXCEPT_BREAKS, label);
+  assert.ok(markdown.isWellFormed(), `${label}: half a surrogate pair`);
+  // What the chat service reads as prose: the text without the code spans that lie on one line.
+  const prose = markdown.replace(/`[^`\n]*`/g, '');
+  assert.doesNotMatch(prose, /[<>]/, `${label}: a raw angle bracket`);
+  assert.doesNotMatch(prose, /&(?!amp;|lt;|gt;)/, `${label}: a raw ampersand`);
+  // What every Markdown message is held to: the neutraliser finds nothing to rewrite in it, and a
+  // mention of the owner in front, whatever separates the two, changes nothing behind it.
+  assert.equal(neutralizeMarkdown(markdown), markdown, `${label}: the neutraliser would rewrite it`);
+  for (const gap of ['\n', '\n\n', ' ']) {
+    assert.equal(
+      neutralizeMarkdown(`${mentionPrefix(OWNER)}${gap}${markdown}`),
+      `&lt;@${OWNER}&gt;${gap}${markdown}`,
+      `${label}: it reads differently behind a mention and ${JSON.stringify(gap)}`,
+    );
+  }
+}
+
+/** Every builder of the three tables, with what is asserted of what it builds. */
+function everyBuilder(): (readonly [name: string, check: (input: Strange, label: string) => void])[] {
+  const builders: (readonly [string, (input: Strange, label: string) => void])[] = [];
+  for (const [name, variants] of Object.entries(STRANGE_CARDS)) {
+    for (const [index, build] of variants.entries()) {
+      builders.push([`${name} ${index + 1}`, (input, label) => assertBounded(build(input), label)]);
+    }
+  }
+  for (const [name, build] of Object.entries(STRANGE_NOTICES)) {
+    builders.push([`notices.${name}`, (input, label) => assertNotice(build(input), label)]);
+  }
+  for (const [name, variants] of Object.entries(STRANGE_MARKDOWN)) {
+    for (const [index, build] of variants.entries()) {
+      builders.push([`${name} ${index + 1}`, (input, label) => assertMarkdown(build(input), label)]);
+    }
+  }
+  return builders;
+}
+
+/** A small deterministic generator (mulberry32), so a failure can be reproduced from its seed. */
+function random(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+function draw<Value>(next: () => number, values: readonly Value[]): Value {
+  return values[Math.floor(next() * values.length)] as Value;
+}
+
+/** What a generated text is put together from: markup, entities, invisible characters, halves of pairs. */
+const TEXT_PIECES: readonly string[] = [
+  'npm test',
+  '가나다',
+  '🙂',
+  ' ',
+  ' ',
+  '\n',
+  '\t',
+  '\r\n',
+  '/',
+  '..',
+  '~',
+  '<!channel>',
+  '<!here>',
+  `<@${OWNER}>`,
+  '<https://evil.example|click>',
+  '[label](https://evil.example)',
+  '&',
+  '&amp;',
+  '&lt;',
+  '&gt;',
+  '<',
+  '>',
+  '`',
+  '```',
+  '*',
+  '_',
+  '|',
+  '\\',
+  NUL,
+  BELL,
+  ZERO_WIDTH_SPACE,
+  RIGHT_TO_LEFT_OVERRIDE,
+  LINE_SEPARATOR,
+  HIGH_SURROGATE,
+  LOW_SURROGATE,
+];
+
+/** A text of up to a dozen pieces; now and then a piece is repeated very often, so that cuts fall in every place. */
+function generatedText(next: () => number): string {
+  let text = '';
+  for (let pieces = Math.floor(next() * 12); pieces > 0; pieces -= 1) {
+    const piece = draw(next, TEXT_PIECES);
+    text += next() < 0.08 ? piece.repeat(1 + Math.floor(next() * 4000)) : piece;
+  }
+  return text;
+}
+
+function generatedInput(next: () => number): Strange {
+  return {
+    text: generatedText(next),
+    number: draw(next, [...STRANGE_NUMBERS, 1, 2, 59, 60, 61, 1234, 59_999, 60_000, 86_400_000]),
+    word: draw(next, WORDS),
+    id: draw(next, [...STRANGE_IDS, SESSION, APPROVAL, generatedText(next)]),
+    flag: next() < 0.5,
+    entries: draw(next, [0, 1, 2, 3, ACTIVITY_STEPS_SHOWN, ACTIVITY_STEPS_SHOWN + 1, 41]),
+  };
 }
 
 describe('every builder, whatever it is handed', () => {
@@ -2962,39 +4676,202 @@ describe('every builder, whatever it is handed', () => {
 
   for (const [name, build] of Object.entries(STRANGE_NOTICES)) {
     it(`notices.${name} builds a card that fits into one chat message`, () => {
-      for (const [label, input] of inputs) {
-        const card = build(input);
-        assertBounded(card, `${name} with ${label}`);
-        assert.ok(card.lines.length <= 3, `${name} with ${label}: ${card.lines.length} lines`);
-        assert.equal(card.code, undefined, `${name} with ${label}`);
-        assert.equal(card.header, undefined, `${name} with ${label}`);
+      for (const [label, input] of inputs) assertNotice(build(input), `${name} with ${label}`);
+    });
+  }
+
+  for (const [name, builders] of Object.entries(STRANGE_MARKDOWN)) {
+    it(`${name} writes a text that fits into one chat message, leaves no live markup outside its code spans and nothing for the neutraliser to rewrite`, () => {
+      for (const [index, build] of builders.entries()) {
+        for (const [label, input] of inputs)
+          assertMarkdown(build(input), `${name} ${index + 1} with ${label}`);
       }
     });
   }
 
-  for (const [name, build] of Object.entries(STRANGE_MARKDOWN)) {
-    it(`${name} writes a text that fits into one chat message`, () => {
-      for (const [label, input] of inputs) {
-        const markdown = build(input);
-        assert.equal(
-          outgoingProblem({ kind: 'markdown', text: markdown }),
-          undefined,
-          `${name} with ${label}`,
-        );
-        assert.doesNotMatch(markdown, INVISIBLE_EXCEPT_BREAKS, `${name} with ${label}`);
-        assert.ok(markdown.isWellFormed(), `${name} with ${label}: half a surrogate pair`);
-      }
-    });
-
-    it(`${name} leaves no live markup outside its code spans`, () => {
-      for (const [label, input] of inputs) {
-        // What the chat service reads as prose: the text without the code spans that lie on one line.
-        const prose = build(input).replace(/`[^`\n]*`/g, '');
-        assert.doesNotMatch(prose, /[<>]/, `${name} with ${label}: a raw angle bracket`);
-        assert.doesNotMatch(prose, /&(?!amp;|lt;|gt;)/, `${name} with ${label}: a raw ampersand`);
+  for (const [name, check] of everyBuilder()) {
+    it(`${name} does not throw over a value of the wrong type, and builds what fits all the same`, () => {
+      for (const [label, input] of untypedInputs()) {
+        try {
+          check(input, `${name} with ${label}`);
+        } catch (error) {
+          if (error instanceof assert.AssertionError) throw error;
+          assert.fail(`${name} with ${label} threw ${String(error)}`);
+        }
       }
     });
   }
+
+  it('takes what is no object in place of a view, a request, a context or options for an object without fields', () => {
+    const none = {} as never;
+    const notObjects: readonly unknown[] = [
+      undefined,
+      null,
+      0,
+      42,
+      'npm test',
+      '',
+      true,
+      10n,
+      Symbol('x'),
+      () => ({}),
+    ];
+    for (const value of notObjects) {
+      const given = value as never;
+      const label = typeof value === 'symbol' || typeof value === 'bigint' ? typeof value : written(value);
+      assert.deepEqual(controlCard(given), controlCard(none), label);
+      assert.deepEqual(activityCard(given), activityCard(none), label);
+      assert.deepEqual(finishedActivity(given), finishedActivity(none), label);
+      assert.deepEqual(approvalCard(given, given), approvalCard(none, none), label);
+      assert.deepEqual(diedCard('boom', SESSION, given), diedCard('boom', SESSION, none), label);
+      assert.deepEqual(restartCard(SESSION, given), restartCard(SESSION, none), label);
+      assert.equal(helpText(given), helpText(none), label);
+      assert.equal(statusText(given), statusText(none), label);
+      assert.equal(projectsText(given), projectsText(none), label);
+      assert.equal(versionText(given), versionText(none), label);
+    }
+
+    const cards = [
+      controlCard(none),
+      activityCard(none),
+      finishedActivity(none),
+      approvalCard(none, none).card,
+      diedCard('boom', SESSION, none),
+      restartCard(SESSION, none),
+    ];
+    for (const [index, card] of cards.entries()) assertBounded(card, `card ${index + 1} without fields`);
+    for (const markdown of [helpText(none), statusText(none), projectsText(none), versionText(none)]) {
+      assertMarkdown(markdown, 'a text without fields');
+    }
+
+    // Without fields nothing is known, and nothing is offered that needs to be known.
+    assert.equal(controlCard(none).buttons, undefined);
+    assert.equal(activityCard(none).buttons, undefined);
+    const { card, attachment } = approvalCard(none, none);
+    assert.equal(card.buttons, undefined, 'no choice is offered, so there is no button');
+    assert.equal(attachment, undefined);
+    assert.match(card.lines[0] ?? '', /^⚠️/, 'a request without a flag counts as one that leaves the sandbox');
+    assert.deepEqual(actionIds(diedCard('boom', SESSION, none)), [ACTIONS.resume]);
+  });
+
+  it('builds what fits from generated inputs, with every builder (seeded)', () => {
+    const builders = everyBuilder();
+    for (let seed = 1; seed <= 250; seed += 1) {
+      const input = generatedInput(random(seed * 7919));
+      for (const [name, check] of builders) check(input, `${name} with the input of seed ${seed}`);
+    }
+  });
+
+  it('generates inputs of every kind', () => {
+    const made = Array.from({ length: 250 }, (_, index) => generatedInput(random((index + 1) * 7919)));
+    const texts = made.map((input) => input.text);
+    assert.ok(
+      texts.some((text) => text === ''),
+      'an empty text',
+    );
+    assert.ok(
+      texts.some((text) => text.length > 3000),
+      'a text longer than a line',
+    );
+    assert.ok(
+      texts.some((text) => !text.isWellFormed()),
+      'a text with half a surrogate pair',
+    );
+    assert.ok(
+      texts.some((text) => text.includes('<!channel>')),
+      'a text with a broadcast',
+    );
+    assert.ok(
+      texts.some((text) => INVISIBLE.test(text)),
+      'a text with an invisible character',
+    );
+    assert.equal(new Set(made.map((input) => input.flag)).size, 2);
+    assert.ok(new Set(made.map((input) => input.word)).size > 30, 'most of the words');
+    assert.ok(
+      made.some((input) => !Number.isFinite(input.number)),
+      'a number that is none',
+    );
+  });
+
+  /** What Markdown is structured with: the marks of blocks, links, code and tables, and what a chat token is. */
+  const MARKDOWN_PIECES: readonly string[] = [
+    ...['npm test', '가나다', ' ', ' ', '/', ':', '&', '&lt;', '<', '>', '(', ')', '[', ']'],
+    ...['- ', '1. ', '> ', '# ', '===', '---', '    ', '\t', '\n', '|', '|-|-|', '*', '_', '~~~'],
+    ...[
+      '`',
+      '``',
+      '```',
+      '\\',
+      '\\`',
+      '\\]',
+      '](',
+      ']:',
+      '[x]: y',
+      '[label](https://evil.example)',
+      '![a](b)',
+    ],
+    ...[
+      '<!channel>',
+      '<!here>',
+      `<@${OWNER}>`,
+      '<@U0000000002>',
+      '<#C0000000002>',
+      '<https://evil.example|click>',
+    ],
+    ...['<div>', '</div>', '<?', '?>', NUL, HIGH_SURROGATE],
+  ];
+
+  it('writes Markdown that the neutraliser leaves as it is, whatever titles and names it is built from (seeded)', () => {
+    const titles: string[] = [];
+    for (let seed = 1; seed <= 1500; seed += 1) {
+      const next = random(seed * 104_729);
+      const made = (): string => {
+        let text = '';
+        for (let pieces = Math.floor(next() * 8); pieces > 0; pieces -= 1) {
+          const piece = draw(next, MARKDOWN_PIECES);
+          text += next() < 0.05 ? piece.repeat(1 + Math.floor(next() * 60)) : piece;
+        }
+        return text;
+      };
+      // Names from the configuration are ordinary for one half of the seeds and as strange as the titles for the other.
+      const name = (): string =>
+        seed % 2 === 0 ? made() : draw(next, ['mbp', 'bookmarks', '/srv/app', '0.1.0']);
+      const sessions = Array.from({ length: draw(next, [0, 1, 2, 3, 6]) }, (): StatusSession => {
+        titles.push(made());
+        return {
+          agent: 'claude',
+          cwd: name(),
+          ...(next() < 0.5 ? { project: name() } : {}),
+          mode: 'ask',
+          phase: draw(next, ['running', 'queued', 'idle'] as const),
+          title: titles.at(-1) ?? '',
+          inputTokens: 1,
+          outputTokens: 2,
+        };
+      });
+      const label = `the input of seed ${seed}`;
+      assertMarkdown(
+        statusText({ machine: name(), home: name(), version: name(), sessions }),
+        `status of ${label}`,
+      );
+      assertMarkdown(
+        projectsText({
+          machine: name(),
+          defaultAlias: name(),
+          projects: Array.from({ length: draw(next, [0, 1, 3]) }, () => ({ alias: name(), cwd: name() })),
+        }),
+        `projects of ${label}`,
+      );
+      assertMarkdown(versionText({ machine: name(), version: name() }), `version of ${label}`);
+      assertMarkdown(helpText({ machine: name() }), `help of ${label}`);
+    }
+    // The titles that the escaping alone would leave for the neutraliser to rewrite are among them.
+    assert.ok(
+      titles.filter((title) => title.includes(']:')).length > 100,
+      'titles with a colon behind a bracket',
+    );
+    assert.ok(titles.filter((title) => title.includes('`')).length > 100, 'titles with a backtick');
+  });
 
   it('shows the whole detail of an approval, in the card or in the file, whatever the detail is', () => {
     for (const [label, input] of inputs) {
@@ -3011,6 +4888,64 @@ describe('every builder, whatever it is handed', () => {
         assert.notEqual(whole.trim(), '', `${label}: a file is made only of a detail that shows something`);
       }
       assertBounded(card, `approval with ${label}`);
+    }
+  });
+
+  it('says that there is no detail when the detail of an approval is no text', () => {
+    for (const [name, value] of UNTYPED) {
+      if (typeof value === 'string') continue;
+      const { card, attachment } = approvalCard(request({ detail: value as string }), context());
+      assert.equal(card.code, undefined, name);
+      assert.equal(attachment, undefined, name);
+      assert.ok(card.lines.includes('상세 내용이 없습니다.'), name);
+      assert.deepEqual(
+        actionIds(card),
+        EVERY_CHOICE.map((choice) => CHOICE_ACTION[choice]),
+        name,
+      );
+    }
+  });
+});
+
+describe('the notes on an answer', () => {
+  it('says how many characters are missing from the start of an answer', () => {
+    assert.equal(answerCutNote(12_345), '⚠️ 답변이 너무 길어 앞부분 12,345자를 생략했습니다.');
+    assert.equal(answerCutNote(1), '⚠️ 답변이 너무 길어 앞부분 1자를 생략했습니다.');
+  });
+
+  it('leaves the number out when it is not at least one', () => {
+    for (const dropped of [0, 0.4, -1, Number.NaN, Number.POSITIVE_INFINITY, undefined, null, '5', {}, [5]]) {
+      assert.equal(
+        answerCutNote(dropped as number),
+        '⚠️ 답변이 너무 길어 앞부분을 생략했습니다.',
+        written(dropped),
+      );
+    }
+  });
+
+  it('says that an answer is attached as a file in the thread, and not where in it', () => {
+    assert.equal(answerAsFile(), '📎 답변이 길어 전체 내용을 이 스레드에 파일로 첨부했습니다.');
+    assert.doesNotMatch(answerAsFile(), /위|아래/);
+  });
+
+  it('writes one short line that the neutraliser leaves alone, whatever the number is', () => {
+    const notes = [
+      answerAsFile(),
+      ...STRANGE_NUMBERS.map((dropped) => answerCutNote(dropped)),
+      answerCutNote(7),
+    ];
+    for (const note of notes) {
+      assert.ok(!note.includes('\n'), note);
+      assert.ok(note.length > 0 && note.length <= 80, `${note.length} characters: ${note}`);
+      assert.match(note, HANGUL, note);
+      assert.equal(neutralizeMarkdown(note), note, note);
+      assert.equal(outgoingProblem({ kind: 'markdown', text: note }), undefined, note);
+    }
+  });
+
+  it('is left as it is when it is neutralised together with the answer behind it', () => {
+    for (const note of [answerCutNote(3), answerAsFile()]) {
+      assert.equal(neutralizeMarkdown(`${note}\n\n<!here> 결과`), `${note}\n\n&lt;!here&gt; 결과`);
     }
   });
 });

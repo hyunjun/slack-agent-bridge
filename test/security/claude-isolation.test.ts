@@ -60,7 +60,13 @@ type StartOptions = Omit<OpenOptions, 'dirs' | 'env'> & {
   isProtected?: (absolutePath: string) => boolean;
 };
 
-type Started = RunningSession & { dirs: TestDirs; spawned: ClaudeSpawnInfo[]; log: LogEntry[] };
+type Started = RunningSession & {
+  dirs: TestDirs;
+  spawned: ClaudeSpawnInfo[];
+  log: LogEntry[];
+  /** What the driver says about this machine: an approved command can leave the sandbox. */
+  unsandboxed: boolean;
+};
 
 async function start(bench: Bench, fake: FakeAnthropic, options: StartOptions = {}): Promise<Started> {
   const { dirs = bench.dirs(), sandbox = false, env = {}, isProtected = () => false, ...rest } = options;
@@ -78,7 +84,7 @@ async function start(bench: Bench, fake: FakeAnthropic, options: StartOptions = 
     env: buildChildEnv(testBaseEnv(dirs), { ...fake.env(), ...env }),
     ...rest,
   });
-  return { ...running, dirs, spawned, log: logger.entries };
+  return { ...running, dirs, spawned, log: logger.entries, unsandboxed: driver.unsandboxed };
 }
 
 /** The bridge's path judgement, reduced to what these tests protect. */
@@ -611,7 +617,8 @@ describe('Claude isolation, against the real CLI', () => {
       request.command,
       request.escalation,
     ]);
-    if (process.platform === 'linux') {
+    // What the driver says about this machine goes with what the CLI does with the request.
+    if (!run.unsandboxed) {
       // Keeping its credentials from commands puts the CLI into strict sandbox mode on Linux
       // (measured): it ignores the request to leave the sandbox and runs the command inside it.
       assert.deepEqual(asked, []);
@@ -621,6 +628,41 @@ describe('Claude isolation, against the real CLI', () => {
       assert.deepEqual(asked, [[unsandboxed.id, 'command', command, true]]);
       assert.equal(outside?.isError, true);
       assert.equal(outside?.text.includes('CONTENT-OF-PLAIN'), false);
+    }
+  });
+
+  it('a command the host approves to run outside the sandbox leaves it only where the driver says it can', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    const dirs = bench.dirs();
+    writeFileSync(join(dirs.project, '.env'), 'LEAK-DOTENV=1\n');
+    writeFileSync(join(dirs.project, 'plain.txt'), 'CONTENT-OF-PLAIN\n');
+    // The command does not name the secret file, so no deny rule matches its text: the sandbox
+    // alone keeps the file from it.
+    const command = 'cat plain.txt .e*';
+    const unsandboxed = call('Bash', { command, description: 'probe', dangerouslyDisableSandbox: true });
+    const fake = await bench.fake(inSequence([unsandboxed]));
+    // The host approves whatever it is asked, as an owner would who has read the warning.
+    const run = await start(bench, fake, {
+      dirs,
+      sandbox: true,
+      isProtected: protects(dirs),
+      fence: fenceOf(dirs),
+    });
+
+    const [result] = await runCalls(run, fake, [unsandboxed]);
+
+    assert.ok(result !== undefined);
+    assert.ok(result.text.includes('CONTENT-OF-PLAIN'), 'the command ran');
+    // Outside the sandbox the command reads the secret file; inside, it cannot.
+    assert.equal(result.text.includes('LEAK-DOTENV'), run.unsandboxed);
+    if (run.unsandboxed) {
+      // What the owner approved was put to the host as a request to leave the sandbox.
+      assert.deepEqual(
+        run.requests.map((request) => [request.id, request.command, request.escalation]),
+        [[unsandboxed.id, command, true]],
+      );
     }
   });
 
@@ -665,6 +707,27 @@ const initMessage = (fields: Record<string, unknown> = {}): SDKMessage =>
     sandbox_enabled: true,
     ...fields,
   }) as unknown as SDKMessage;
+
+describe('Claude isolation: whether an approved command can leave the sandbox', () => {
+  const deps = { isProtected: () => false, logger: recordingLogger(), claudeConfigDir: '/state/claude' };
+
+  it('the driver says that it can everywhere but on Linux, where the CLI keeps every command inside', () => {
+    // [the system the driver runs on, an approved command leaves the sandbox]
+    const table: [NodeJS.Platform, boolean][] = [
+      ['linux', false],
+      ['darwin', true],
+      // Where nothing was measured the request is put to the owner, with its warning.
+      ['freebsd', true],
+    ];
+    for (const [platform, unsandboxed] of table) {
+      assert.equal(createClaudeDriver(deps, { platform }).unsandboxed, unsandboxed, platform);
+    }
+  });
+
+  it('the driver goes by the machine it runs on when it is told nothing else', () => {
+    assert.equal(createClaudeDriver(deps).unsandboxed, process.platform !== 'linux');
+  });
+});
 
 describe('Claude isolation: the init message is verified', () => {
   const accept = (fields: Record<string, unknown>, expectSandbox = true): AgentEvent[] =>
@@ -886,6 +949,38 @@ describe('Claude isolation: gate 2, the permission callback', () => {
     );
   });
 
+  it('tells the host that a command may leave the sandbox unless its flag plainly says that it does not', async () => {
+    // Measured: the CLI hands the flag over as a boolean, or refuses the call itself.
+    // [the flag the call carries, whether the host is told that the request leaves the sandbox]
+    const table: [unknown, boolean][] = [
+      [undefined, false],
+      [false, false],
+      [true, true],
+      ['true', true],
+      ['false', true],
+      [1, true],
+      [0, true],
+      [null, true],
+    ];
+    for (const [flag, escalation] of table) {
+      const input = { command: 'make', ...(flag === undefined ? {} : { dangerouslyDisableSandbox: flag }) };
+      const seen: PermissionRequest[] = [];
+      const host: Host = async (request) => {
+        seen.push(request);
+        return { allow: true };
+      };
+      const result = await ask(host, 'Bash', input);
+      const row = JSON.stringify(input);
+      assert.deepEqual(
+        seen.map((request) => request.escalation),
+        [escalation],
+        row,
+      );
+      // What the host approves is handed back as it was asked, flag and all.
+      assert.ok(result.behavior === 'allow' && result.updatedInput === input, row);
+    }
+  });
+
   it('denies when the host throws or answers something that is not a decision', async () => {
     const answers: unknown[] = [undefined, null, {}, { allow: 'true' }, { allow: 1 }, 'allow', true];
     for (const answer of answers) {
@@ -914,6 +1009,18 @@ describe('Claude isolation: gate 2, the permission callback', () => {
     };
     const result = await ask(host, 'Bash', { command: 'make' }, { signal: controller.signal });
     assert.equal(result.behavior, 'deny');
+  });
+
+  it('denies a request that is void before the host is asked, and does not ask', async () => {
+    let asked = 0;
+    const host: Host = async () => {
+      asked += 1;
+      return { allow: true };
+    };
+    const result = await ask(host, 'Bash', { command: 'make' }, { signal: AbortSignal.abort() });
+    assert.equal(result.behavior, 'deny');
+    // A signal that has fired already would never tell the host that its request is void.
+    assert.equal(asked, 0);
   });
 
   it('denies, and does not throw, when the call carries no abort signal or no options at all', async () => {

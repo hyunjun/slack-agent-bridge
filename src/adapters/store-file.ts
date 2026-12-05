@@ -2,9 +2,10 @@
  * Durable state behind the `Store` port: one JSON snapshot per machine.
  *
  * State lives in memory. With a file, every mutation writes the whole snapshot to a temporary file in
- * the same directory, flushes it and renames it over the target before the call returns. A crash
- * therefore loses at most the mutation in flight and never leaves a half-written file. Without a file
- * the same class is the in-memory store that tests use.
+ * the same directory, flushes it and renames it over the target before the call returns. The
+ * mutations of a `batch` are written together instead, as one snapshot, when the outermost batch
+ * returns. A crash therefore loses at most the mutation or the batch in flight, as a whole, and never
+ * leaves a half-written file. Without a file the same class is the in-memory store that tests use.
  */
 
 import {
@@ -27,8 +28,9 @@ import type { Clock, PendingPost, Store } from '../ports.ts';
 
 /**
  * Version of the snapshot layout this build reads and writes. Raise it together with a migration
- * whenever a snapshot of the current version would no longer load. A field that may be absent and
- * a further value of a state need neither: every snapshot of the version stays valid.
+ * whenever a snapshot that a released build wrote under the current version would no longer load.
+ * A field that may be absent and a further value of a state need neither: every snapshot of the
+ * version stays valid.
  */
 export const SCHEMA_VERSION = 1;
 
@@ -90,10 +92,23 @@ const cardSchema = z.strictObject({
   buttons: z.array(buttonSchema).optional(),
 });
 
-const outgoingSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('markdown'), text: z.string() }),
-  z.strictObject({ kind: z.literal('card'), card: cardSchema }),
-]);
+const markdownSchema = z.strictObject({ kind: z.literal('markdown'), text: z.string() });
+const cardMessageSchema = z.strictObject({ kind: z.literal('card'), card: cardSchema });
+
+/** Text shared as a file. */
+const fileSchema = z.strictObject({
+  kind: z.literal('file'),
+  file: z.strictObject({ name: z.string(), content: z.string(), title: z.string().optional() }),
+});
+
+/** A message. The alternatives of a pending post are messages, never a file. */
+const outgoingSchema = z.discriminatedUnion('kind', [markdownSchema, cardMessageSchema]);
+
+/** What a pending post sends: a message, or text shared as a file. */
+const sendableSchema = z.discriminatedUnion('kind', [markdownSchema, cardMessageSchema, fileSchema]);
+
+/** A message of the owner that was accepted and waits for an agent. */
+const ownerMessageSchema = z.strictObject({ id: z.string(), text: z.string() });
 
 /**
  * A process group the bridge may later signal. Signalling group 0 hits the daemon's own group and
@@ -118,6 +133,7 @@ const sessionSchema = z.strictObject({
   phase: z.enum(['queued', 'starting', 'running', 'waiting_approval', 'idle', 'dormant', 'failed']),
   agentSessionId: z.string().optional(),
   title: z.string(),
+  waiting: z.array(ownerMessageSchema),
   controlTs: z.string().optional(),
   activityTs: z.string().optional(),
   createdAt: z.number(),
@@ -133,10 +149,11 @@ const approvalSchema = z.strictObject({
   id: z.string(),
   sessionId: z.string(),
   requestId: z.string(),
-  detailHash: z.string(),
+  subjectHash: z.string(),
   summary: z.string(),
+  offers: z.array(z.enum(['approve', 'deny', 'approve_auto'])),
   message: messageRefSchema.optional(),
-  state: z.enum(['pending', 'approved', 'denied', 'superseded', 'expired', 'cancelled']),
+  state: z.enum(['pending', 'approved', 'allowed', 'denied', 'superseded', 'expired', 'cancelled']),
   createdAt: z.number(),
   resolvedAt: z.number().optional(),
 });
@@ -144,7 +161,10 @@ const approvalSchema = z.strictObject({
 const pendingPostSchema = z.strictObject({
   id: z.string(),
   to: postTargetSchema,
-  message: outgoingSchema,
+  item: sendableSchema,
+  replaces: messageRefSchema.optional(),
+  alternatives: z.array(outgoingSchema).optional(),
+  sessionId: z.string().optional(),
   createdAt: z.number(),
 });
 
@@ -180,8 +200,9 @@ type Mirrors<Schema extends z.ZodType, Shared> = [DeepRequired<z.output<Schema>>
 type Assert<Proof extends true> = Proof;
 
 /**
- * Compile-time guard: a field added to a shared record type without a matching schema change (and a
- * migration) fails `tsc` here instead of producing a snapshot the next start cannot load.
+ * Compile-time guard: a field added to a shared record type without a matching schema change fails
+ * `tsc` here instead of producing a snapshot the next start cannot load. `SCHEMA_VERSION` says when
+ * such a change also needs a migration.
  */
 type _SnapshotMirrorsSharedTypes = [
   Assert<Mirrors<typeof sessionSchema, SessionRecord>>,
@@ -369,20 +390,27 @@ function writeFlushed(path: string, text: string): void {
   }
 }
 
-/** Flush a directory entry so a completed rename survives a power loss. */
+/**
+ * Flush a directory entry so a completed rename survives a power loss. Never throws: the new file
+ * is in place when this is called, and a caller that saw an error would take the write for failed.
+ */
 function flushDirectory(directory: string): void {
-  let fd: number | undefined;
   try {
-    fd = openSync(directory, 'r');
-    fsyncSync(fd);
+    const fd = openSync(directory, 'r');
+    try {
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     // Some file systems cannot flush a directory. The new file is complete either way.
-  } finally {
-    if (fd !== undefined) closeSync(fd);
   }
 }
 
-/** Replace the snapshot file atomically. On failure the old file is untouched and no temp file remains. */
+/**
+ * Replace the snapshot file atomically. On failure the old file is untouched and no temp file
+ * remains; nothing fails once the new file is in place.
+ */
 function writeState(file: string, state: State): void {
   const directory = dirname(file);
   const temp = `${file}.tmp`;
@@ -421,8 +449,14 @@ class SnapshotStore implements Store {
   readonly #file: string | undefined;
   readonly #clock: Clock;
   readonly #dedupeTtlMs: number;
-  /** Replaced as a whole, and only after the new snapshot is on disk. Never edited in place. */
+  /**
+   * What every read sees. Replaced as a whole and never edited in place, so an earlier state can be
+   * put back by keeping a reference to it. Outside a batch it is what the file holds; inside one it
+   * is ahead of the file by the changes the batch has made so far.
+   */
   #state: State;
+  /** How many `batch` calls are running, one inside the other. */
+  #batches = 0;
 
   constructor(options: StoreOptions) {
     const ttl = options.dedupeTtlMs ?? DEFAULT_DEDUPE_TTL_MS;
@@ -435,11 +469,36 @@ class SnapshotStore implements Store {
     this.#state = options.file === undefined ? emptyState() : loadState(options.file);
   }
 
-  /** Persist, then adopt. A failed write throws and leaves memory exactly as it was. */
+  batch<T>(fn: () => T): T {
+    const before = this.#state;
+    this.#batches += 1;
+    try {
+      const result = fn();
+      // Only the outermost batch writes, and only when something changed.
+      if (this.#batches === 1 && this.#state !== before) this.#persist(this.#state);
+      return result;
+    } catch (error) {
+      // Whether `fn` threw or the write failed: nothing this batch changed is kept.
+      this.#state = before;
+      throw error;
+    } finally {
+      this.#batches -= 1;
+    }
+  }
+
+  /**
+   * Adopt a change. Outside a batch it is persisted first, and a failed write throws and leaves
+   * memory exactly as it was. Inside a batch it stays in memory until the outermost batch returns.
+   */
   #commit(change: Partial<State>): void {
     const next: State = { ...this.#state, ...change };
-    if (this.#file !== undefined) writeState(this.#file, next);
+    if (this.#batches === 0) this.#persist(next);
     this.#state = next;
+  }
+
+  /** Put `state` on disk as one snapshot. Nothing to do for a store without a file. */
+  #persist(state: State): void {
+    if (this.#file !== undefined) writeState(this.#file, state);
   }
 
   claim(key: string, at: number): boolean {
@@ -540,11 +599,21 @@ class SnapshotStore implements Store {
  * Open the bridge's durable state.
  *
  * With `file`, the snapshot is loaded now and rewritten atomically (temp file, flush, rename; mode
- * 0600, parent directory created with 0700) before each mutating call returns; a failed write throws
- * and changes nothing. A missing file is empty state. A file that is damaged, fails validation or was
- * written by a newer version throws `StateFileError` instead of starting empty.
+ * 0600, parent directory created with 0700) before each mutating call returns, or once for all the
+ * mutations of a batch; a failed write throws and changes nothing. A missing file is empty state. A
+ * file that is damaged, fails validation or was written by a newer version throws `StateFileError`
+ * instead of starting empty.
  *
  * Guarantees of the returned store:
+ * - `batch` runs its function at once and returns what the function returned. What the function
+ *   changes is seen by every read from the moment of the change and reaches the file as one
+ *   snapshot, written once, when the outermost batch returns: after a crash the file holds all of
+ *   it or none. A batch in which no call changed anything writes nothing. Only what the function
+ *   changes before it returns belongs to the batch; the store does not wait for a promise.
+ * - When the function of a batch throws, the store is put back as it was when that batch began and
+ *   the error is thrown on. A function that catches the error of a batch it called goes on without
+ *   the changes of that batch and keeps its own. When the write fails, the store is as it was
+ *   before the outermost batch, in memory and in the file, and the `StateFileError` is thrown.
  * - `claim` is true once per key and false for at least `dedupeTtlMs` afterwards. A key is dated
  *   `at` or the clock's present, whichever is later, and forgotten on a later call once that lies
  *   more than `dedupeTtlMs` in the past, so the set stays bounded. `at` is meant to be epoch
@@ -552,12 +621,16 @@ class SnapshotStore implements Store {
  *   and one ahead of the clock lengthens it by that much. A clock that reports no finite time makes
  *   `claim` throw without forgetting anything.
  * - Records go in and come out as deep copies, identical to what a restart would read back. A
- *   record a restart would refuse (a non-finite number, an unknown key, a process group below 2)
- *   is refused with a `TypeError` and changes nothing.
- * - Lists keep insertion order; replacing a record keeps its position.
+ *   record a restart would refuse (a non-finite number, an unknown key, a process group below 2,
+ *   a waiting message without a text, an offer that is not a choice, a pending post that sends
+ *   neither a message nor a file) is refused with a `TypeError` and changes nothing, inside a
+ *   batch as outside one.
+ * - Lists keep insertion order, also across a restart; replacing a record keeps its position. For
+ *   the pending posts this is the order in which they are sent again after a restart.
  * - `removeSession`, `removeApproval` and `removePendingPost` delete one record by id and are on disk
- *   before they return, like every other mutation. Removing an id the store does not hold does
- *   nothing and writes nothing. A record put again after its removal goes to the end of its list.
+ *   before they return, like every other mutation outside a batch. Removing an id the store does
+ *   not hold does nothing and writes nothing. A record put again after its removal goes to the end
+ *   of its list.
  * - `findSessionByThread` returns the most recently created session of that thread that is still
  *   stored.
  */

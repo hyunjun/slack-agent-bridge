@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { cardProblem, outgoingProblem } from '../../src/core/cards.ts';
+import { cardProblem, FILE_NAME_LIMIT, fileProblem, outgoingProblem } from '../../src/core/cards.ts';
 import type { Button, Card, Outgoing } from '../../src/core/types.ts';
 import { CARD_LIMITS, MARKDOWN_LIMIT } from '../../src/core/types.ts';
 
@@ -61,6 +61,33 @@ function tooLong(what: string, limit: number): string {
   return `${what} has ${limit + 1} characters (limit ${limit})`;
 }
 
+/** What is reported for a card whose header, lines and code hold `size` characters together. */
+function tooLarge(size: number): string {
+  return `card header, lines and code have ${size} characters together (limit ${CARD_LIMITS.totalLength})`;
+}
+
+/** As many lines as it takes to hold `size` characters of `fill`, each as long as a line may be but the last. */
+function linesOf(size: number, fill: string = 'x'): string[] {
+  const lines: string[] = [];
+  for (let left = size; left > 0; left -= CARD_LIMITS.lineLength) {
+    lines.push(fill.repeat(Math.min(left, CARD_LIMITS.lineLength)));
+  }
+  return lines;
+}
+
+/** A card whose code and lines hold `size` characters together, each part within its own limit. */
+function cardOfCodeAndLines(size: number): Card {
+  const code = long(Math.min(size, CARD_LIMITS.codeLength));
+  return card({ lines: linesOf(size - code.length), code });
+}
+
+/** A card without code whose header and lines hold `size` characters together; its last lines are blank. */
+function cardOfHeaderAndLines(size: number): Card {
+  const header = long(Math.min(size, CARD_LIMITS.headerLength));
+  const blank = Math.min(size - header.length, 2 * CARD_LIMITS.lineLength);
+  return card({ header, lines: [...linesOf(size - header.length - blank), ...linesOf(blank, ' ')] });
+}
+
 // ----------------------------------------------------------------------------- limits
 
 type LimitName = keyof typeof CARD_LIMITS | 'markdown';
@@ -86,6 +113,12 @@ const boundaries: Boundary[] = [
     key: 'markdown',
     problemAt: (size) => outgoingProblem(markdown(long(size))),
     over: tooLong('markdown text', MARKDOWN_LIMIT),
+  },
+  {
+    name: 'the characters of the fallback',
+    key: 'fallbackLength',
+    problemAt: (size) => cardProblem(card({ fallback: long(size) })),
+    over: tooLong('card fallback', CARD_LIMITS.fallbackLength),
   },
   {
     name: 'the characters of the header',
@@ -125,6 +158,18 @@ const boundaries: Boundary[] = [
     key: 'codeLength',
     problemAt: (size) => cardProblem(card({ code: long(size) })),
     over: tooLong('card code', CARD_LIMITS.codeLength),
+  },
+  {
+    name: 'the characters of code and lines together',
+    key: 'totalLength',
+    problemAt: (size) => cardProblem(cardOfCodeAndLines(size)),
+    over: tooLarge(CARD_LIMITS.totalLength + 1),
+  },
+  {
+    name: 'the characters of header and lines together, blank lines included',
+    key: 'totalLength',
+    problemAt: (size) => cardProblem(cardOfHeaderAndLines(size)),
+    over: tooLarge(CARD_LIMITS.totalLength + 1),
   },
   {
     name: 'the buttons of a card',
@@ -202,9 +247,24 @@ describe('limits', () => {
   });
 
   it('accepts a card that sits exactly on every limit at once', () => {
+    // Forty full lines are far more than a card holds in all. One line is full, and the others
+    // share what the header, the code and that line leave of the total.
+    const left =
+      CARD_LIMITS.totalLength - CARD_LIMITS.headerLength - CARD_LIMITS.codeLength - CARD_LIMITS.lineLength;
+    const others = CARD_LIMITS.lines - 1;
+    const share = Math.floor(left / others);
+    const lines = [
+      long(CARD_LIMITS.lineLength),
+      long(left - share * (others - 1)),
+      ...Array.from({ length: others - 1 }, () => long(share)),
+    ];
+    assert.equal(lines.length, CARD_LIMITS.lines);
+    assert.ok(share > 0, 'every line holds something');
+
     const full = card({
+      fallback: long(CARD_LIMITS.fallbackLength),
       header: long(CARD_LIMITS.headerLength),
-      lines: Array.from({ length: CARD_LIMITS.lines }, () => long(CARD_LIMITS.lineLength)),
+      lines,
       code: long(CARD_LIMITS.codeLength),
       buttons: Array.from({ length: CARD_LIMITS.buttons }, (_, index) =>
         button({
@@ -221,6 +281,21 @@ describe('limits', () => {
     });
     assert.equal(cardProblem(full), undefined);
     assert.equal(outgoingProblem(asMessage(full)), undefined);
+
+    // The fallback and the buttons are not part of the total; one more character in a line is.
+    const over = tooLarge(CARD_LIMITS.totalLength + 1);
+    assert.equal(cardProblem({ ...full, lines: [...lines.slice(0, -1), long(share + 1)] }), over);
+    assert.equal(
+      cardProblem({ ...full, lines: [...lines, ''] }),
+      `card has ${CARD_LIMITS.lines + 1} lines (limit ${CARD_LIMITS.lines})`,
+    );
+  });
+
+  it('counts a card of forty full lines as too large, though none of its lines is too long', () => {
+    const lines = Array.from({ length: CARD_LIMITS.lines }, () => long(CARD_LIMITS.lineLength));
+    assert.equal(cardProblem(card({ lines })), tooLarge(CARD_LIMITS.lines * CARD_LIMITS.lineLength));
+    assert.equal(cardProblem(card({ lines: lines.slice(0, 5) })), undefined, 'five such lines fit');
+    assert.equal(cardProblem(card({ lines: lines.slice(0, 6) })), tooLarge(6 * CARD_LIMITS.lineLength));
   });
 
   it('counts characters as the length of the string', () => {
@@ -503,12 +578,16 @@ describe('a message that does not fit', () => {
 describe('the first problem', () => {
   it('is reported in a fixed order when a card has several', () => {
     const overLine = CARD_LIMITS.lineLength + 1;
+    /** Lines that are as long as a line may be: no problem each, too much for one card together. */
+    const fullLines = [10, 11, 12, 13, 14, 15];
+    const shortLine = (index: number): string => `line ${index + 1}`;
     const broken = {
       fallback: ' ',
       header: long(CARD_LIMITS.headerLength + 1),
-      lines: Array.from({ length: CARD_LIMITS.lines + 1 }, (_, index) =>
-        index === 1 || index === 6 ? long(overLine) : `line ${index + 1}`,
-      ),
+      lines: Array.from({ length: CARD_LIMITS.lines + 1 }, (_, index) => {
+        if (index === 1 || index === 6) return long(overLine);
+        return fullLines.includes(index) ? long(CARD_LIMITS.lineLength) : shortLine(index);
+      }),
       code: long(CARD_LIMITS.codeLength + 1),
       buttons: [
         {
@@ -533,14 +612,29 @@ describe('the first problem', () => {
     const dialog = first.confirm;
     assert.ok(dialog);
 
+    /** What header, lines and code hold together once each of them is repaired and the full lines are still there. */
+    const sizeWithFullLines =
+      'Approval'.length +
+      'npm test'.length +
+      Array.from({ length: CARD_LIMITS.lines }, (_, index) =>
+        fullLines.includes(index) ? CARD_LIMITS.lineLength : shortLine(index).length,
+      ).reduce((sum, length) => sum + length, 0);
+
     /** Each problem in the order it must surface, with the repair that makes room for the next. */
     const steps: readonly (readonly [problem: string, repair: () => void])[] = [
-      ['card fallback is empty', () => (broken.fallback = 'approval needed')],
+      ['card fallback is empty', () => (broken.fallback = long(CARD_LIMITS.fallbackLength + 1))],
+      [tooLong('card fallback', CARD_LIMITS.fallbackLength), () => (broken.fallback = 'approval needed')],
       [tooLong('card header', CARD_LIMITS.headerLength), () => (broken.header = 'Approval')],
       [`card has ${CARD_LIMITS.lines + 1} lines (limit ${CARD_LIMITS.lines})`, () => broken.lines.pop()],
-      [tooLong('card line 2', CARD_LIMITS.lineLength), () => (broken.lines[1] = 'line 2')],
-      [tooLong('card line 7', CARD_LIMITS.lineLength), () => (broken.lines[6] = 'line 7')],
+      [tooLong('card line 2', CARD_LIMITS.lineLength), () => (broken.lines[1] = shortLine(1))],
+      [tooLong('card line 7', CARD_LIMITS.lineLength), () => (broken.lines[6] = shortLine(6))],
       [tooLong('card code', CARD_LIMITS.codeLength), () => (broken.code = 'npm test')],
+      [
+        tooLarge(sizeWithFullLines),
+        () => {
+          for (const index of fullLines) broken.lines[index] = shortLine(index);
+        },
+      ],
       [
         `card has ${CARD_LIMITS.buttons + 1} buttons (limit ${CARD_LIMITS.buttons})`,
         () => broken.buttons.pop(),
@@ -579,6 +673,26 @@ describe('the first problem', () => {
     const laterBackwards = { buttons: 'none', code: 5, lines: 'none', header: 'x', fallback: 'x' };
     assert.equal(cardProblem(untyped(laterForwards)), 'card lines are missing');
     assert.equal(cardProblem(untyped(laterBackwards)), 'card lines are missing');
+  });
+
+  it('reports an earlier problem before it reads a field that cannot be read', () => {
+    const blankFallback = {
+      fallback: ' ',
+      lines: [],
+      get buttons(): Button[] {
+        throw new Error('this field cannot be read');
+      },
+    };
+    assert.equal(cardProblem(untyped(blankFallback)), 'card fallback is empty');
+
+    const nothingElseWrong = {
+      fallback: 'approval needed',
+      lines: ['line one'],
+      get buttons(): Button[] {
+        throw new Error('this field cannot be read');
+      },
+    };
+    assert.equal(cardProblem(untyped(nothingElseWrong)), 'card cannot be read');
   });
 
   it('is the same however often the same message is judged, and judging changes nothing', () => {
@@ -746,5 +860,544 @@ describe('malformed input', () => {
         `button 2 repeats actionId ${name}`,
       );
     }
+  });
+});
+
+// ----------------------------------------------------------------------------- files
+
+type FileToShare = Parameters<typeof fileProblem>[0];
+
+function file(over: Partial<FileToShare> = {}): FileToShare {
+  return { name: 'answer.md', content: '# Result', ...over };
+}
+
+const BAD_CHARACTER = 'file name holds a path separator or a control character';
+
+/**
+ * Characters that control or break a line, written by their numbers so that none of them stands
+ * in this file.
+ */
+const CONTROLS: readonly (readonly [name: string, character: string])[] = [
+  ['a line feed', '\n'],
+  ['a carriage return', '\r'],
+  ['a tab', '\t'],
+  ['a NUL character', String.fromCodePoint(0x00)],
+  ['an escape character', String.fromCodePoint(0x1b)],
+  ['a delete character', String.fromCodePoint(0x7f)],
+  ['a next-line character', String.fromCodePoint(0x85)],
+  ['a control character of the upper range', String.fromCodePoint(0x9b)],
+  ['a line separator', String.fromCodePoint(0x2028)],
+  ['a paragraph separator', String.fromCodePoint(0x2029)],
+];
+
+/** One character of two code units. */
+const TWO_UNITS = String.fromCodePoint(0x1f642);
+
+describe('a file that can be shared', () => {
+  const fitting: readonly (readonly [name: string, file: unknown])[] = [
+    ['a file with a name and content', file()],
+    ['a file with a title as well', file({ title: 'The whole answer' })],
+    ['a file whose name is as long as a name may be', file({ name: long(FILE_NAME_LIMIT) })],
+    ['a file whose name is one character', file({ name: 'a' })],
+    ['a file whose name holds spaces, brackets and dots', file({ name: 'approval command (2).final.txt' })],
+    ['a file whose name has a space at either end', file({ name: ' answer.md ' })],
+    ['a file whose name starts with a dot', file({ name: '.gitignore' })],
+    ['a file whose name has no ending', file({ name: 'answer' })],
+    ['a file whose name is in another script', file({ name: `${String.fromCodePoint(0xb2f5, 0xbcc0)}.md` })],
+    ['a file whose name holds signs that separate no path', file({ name: 'a:b*c?d|e<f>g"h.txt' })],
+    ['a file whose content is one character', file({ content: 'x' })],
+    ['a file whose content is white space only', file({ content: ' \n\t ' })],
+    ['a file whose content is a hundred thousand characters', file({ content: long(100_000) })],
+    ['a file whose content holds chat markup', file({ content: '<!channel> <@U0000000001>' })],
+    ['a file whose content holds control characters', file({ content: `a${String.fromCodePoint(0x00)}b` })],
+    ['a file whose title is empty', file({ title: '' })],
+    ['a file whose title is very long', file({ title: long(5000) })],
+    ['a file with a field it does not know', { ...file(), surprise: true }],
+  ];
+
+  for (const [name, candidate] of fitting) {
+    it(`finds no problem in ${name}`, () => {
+      assert.equal(fileProblem(untyped(candidate)), undefined);
+    });
+  }
+
+  it(`accepts a name of up to ${FILE_NAME_LIMIT} characters, and not one more`, () => {
+    assert.equal(fileProblem(file({ name: long(FILE_NAME_LIMIT - 1) })), undefined);
+    assert.equal(fileProblem(file({ name: long(FILE_NAME_LIMIT) })), undefined);
+    assert.equal(
+      fileProblem(file({ name: long(FILE_NAME_LIMIT + 1) })),
+      tooLong('file name', FILE_NAME_LIMIT),
+    );
+    assert.notEqual(fileProblem(file({ name: long(FILE_NAME_LIMIT * 3) })), undefined);
+  });
+
+  it('counts the characters of a name as the length of the string', () => {
+    const pairs = TWO_UNITS.repeat((FILE_NAME_LIMIT - 1) / 2);
+    assert.equal(fileProblem(file({ name: `${pairs}x` })), undefined);
+    assert.equal(
+      fileProblem(file({ name: `${pairs}${TWO_UNITS}` })),
+      `file name has ${FILE_NAME_LIMIT + 1} characters (limit ${FILE_NAME_LIMIT})`,
+    );
+  });
+});
+
+/** A file and the one problem it is refused for. */
+type FileRefusal = readonly [name: string, file: unknown, problem: string];
+
+const fileRefusals: FileRefusal[] = [
+  // ------------------------------------------------------------------ the file itself
+  ...notAnObject.map(([name, value]): FileRefusal => [`a file that is ${name}`, value, 'file is missing']),
+  ['a file that is a list', [], 'file name is empty'],
+  ['a file without fields', {}, 'file name is empty'],
+
+  // ------------------------------------------------------------------ the name
+  ...blanks.map(
+    ([name, value]): FileRefusal => [
+      `a file whose name is ${name}`,
+      { ...file(), name: value },
+      'file name is empty',
+    ],
+  ),
+  [
+    'a name of nothing but spaces, however many',
+    file({ name: ' '.repeat(FILE_NAME_LIMIT * 2) }),
+    'file name is empty',
+  ],
+  [
+    'a name that is one character too long',
+    file({ name: long(FILE_NAME_LIMIT + 1) }),
+    tooLong('file name', FILE_NAME_LIMIT),
+  ],
+  ['a name that is a path', file({ name: 'notes/answer.md' }), BAD_CHARACTER],
+  ['a name that starts at the root', file({ name: '/answer.md' }), BAD_CHARACTER],
+  ['a name that ends in a slash', file({ name: 'answer.md/' }), BAD_CHARACTER],
+  ['a name that climbs out of its directory', file({ name: '../answer.md' }), BAD_CHARACTER],
+  ['a name that is a slash and nothing else', file({ name: '/' }), BAD_CHARACTER],
+  ['a name with a backslash', file({ name: 'notes\\answer.md' }), BAD_CHARACTER],
+  ...CONTROLS.flatMap(([name, character]): FileRefusal[] => [
+    [`a name with ${name} in it`, file({ name: `ans${character}wer.md` }), BAD_CHARACTER],
+    [`a name that ends in ${name}`, file({ name: `answer.md${character}` }), BAD_CHARACTER],
+  ]),
+
+  // ------------------------------------------------------------------ the content
+  ...[
+    ['missing', undefined] as const,
+    ['empty', ''] as const,
+    ['null', null] as const,
+    ['a number', 5] as const,
+    ['true', true] as const,
+    ['a list', ['text']] as const,
+    ['an object', { text: 'text' }] as const,
+  ].map(
+    ([name, value]): FileRefusal => [
+      `a file whose content is ${name}`,
+      { ...file(), content: value },
+      'file content is empty',
+    ],
+  ),
+
+  // ------------------------------------------------------------------ the title
+  ...notText.map(
+    ([name, value]): FileRefusal => [
+      `a file whose title is ${name}`,
+      { ...file(), title: value },
+      'file title is not text',
+    ],
+  ),
+];
+
+describe('a file that cannot be shared', () => {
+  for (const [name, candidate, problem] of fileRefusals) {
+    it(`refuses ${name}`, () => {
+      assert.equal(fileProblem(untyped(candidate)), problem);
+    });
+  }
+
+  it('reports the first problem in a fixed order when a file has several', () => {
+    const broken: { name: unknown; content: unknown; title: unknown } = {
+      name: ' \t',
+      content: '',
+      title: 5,
+    };
+
+    /** Each problem in the order it must surface, with the repair that makes room for the next. */
+    const steps: readonly (readonly [problem: string, repair: () => void])[] = [
+      ['file name is empty', () => (broken.name = `${long(FILE_NAME_LIMIT)}/`)],
+      [tooLong('file name', FILE_NAME_LIMIT), () => (broken.name = 'notes/answer.md')],
+      [BAD_CHARACTER, () => (broken.name = 'answer.md')],
+      ['file content is empty', () => (broken.content = '# Result')],
+      ['file title is not text', () => (broken.title = 'The whole answer')],
+    ];
+    for (const [problem, repair] of steps) {
+      assert.equal(fileProblem(untyped(broken)), problem);
+      repair();
+    }
+    assert.equal(fileProblem(untyped(broken)), undefined, 'nothing is left to repair');
+  });
+
+  it('does not depend on the order in which the fields of a file were written', () => {
+    assert.equal(fileProblem(untyped({ name: '', content: '', title: 5 })), 'file name is empty');
+    assert.equal(fileProblem(untyped({ title: 5, content: '', name: '' })), 'file name is empty');
+    assert.equal(fileProblem(untyped({ title: 5, content: '', name: 'answer.md' })), 'file content is empty');
+  });
+
+  it('is the same however often the same file is judged, and judging changes nothing', () => {
+    for (const [name, candidate, problem] of fileRefusals) {
+      const before = JSON.stringify(candidate);
+      assert.equal(fileProblem(untyped(candidate)), problem, name);
+      assert.equal(fileProblem(untyped(candidate)), problem, `${name}, judged again`);
+      assert.equal(JSON.stringify(candidate), before, `${name} was changed`);
+    }
+  });
+
+  it('does not take a value for text because it can be turned into text', () => {
+    const wordy = { toString: () => 'answer.md', trim: () => 'answer.md', length: 9 };
+    assert.equal(fileProblem(untyped({ ...file(), name: wordy })), 'file name is empty');
+    assert.equal(fileProblem(untyped({ ...file(), name: new String('answer.md') })), 'file name is empty');
+    assert.equal(fileProblem(untyped({ ...file(), content: wordy })), 'file content is empty');
+    assert.equal(fileProblem(untyped({ ...file(), title: wordy })), 'file title is not text');
+  });
+});
+
+/** Every place of a file, each as a function that builds the file with `value` in that place. */
+const filePlaces: readonly (readonly [name: string, put: (value: unknown) => unknown])[] = [
+  ['the file', (value) => value],
+  ['the name', (value) => ({ ...file(), name: value })],
+  ['the content', (value) => ({ ...file(), content: value })],
+  ['the title', (value) => ({ ...file(), title: value })],
+];
+
+describe('a malformed file', () => {
+  for (const [name, put] of filePlaces) {
+    it(`never throws over what ${name} holds, and answers with a problem or with none`, () => {
+      for (const value of strangeValues()) {
+        const label = `${name} holding ${describeValue(value)}`;
+        let problem: string | undefined;
+        assert.doesNotThrow(() => {
+          problem = fileProblem(untyped(put(value)));
+        }, label);
+        assert.ok(problem === undefined || (typeof problem === 'string' && problem !== ''), label);
+        assert.equal(fileProblem(untyped(put(value))), problem, `${label}, judged again`);
+      }
+    });
+  }
+
+  it('finds a problem in everything that is not text where text has to be', () => {
+    for (const value of strangeValues()) {
+      if (typeof value === 'string') continue;
+      const label = describeValue(value);
+      assert.equal(fileProblem(untyped({ ...file(), name: value })), 'file name is empty', label);
+      assert.equal(fileProblem(untyped({ ...file(), content: value })), 'file content is empty', label);
+      if (value !== undefined) {
+        assert.equal(fileProblem(untyped({ ...file(), title: value })), 'file title is not text', label);
+      }
+      assert.equal(typeof fileProblem(untyped(value)), 'string', `${label} is no file, so it has a problem`);
+    }
+  });
+
+  it('reports a file whose fields cannot be read', () => {
+    assert.equal(fileProblem(untyped(unreadable())), 'file cannot be read');
+    const failing = {
+      name: 'answer.md',
+      get content(): string {
+        throw new Error('this field cannot be read');
+      },
+    };
+    assert.equal(fileProblem(untyped(failing)), 'file cannot be read');
+  });
+
+  it('reports an earlier problem before it reads a field that cannot be read', () => {
+    const failing = {
+      name: ' ',
+      get content(): string {
+        throw new Error('this field cannot be read');
+      },
+      get title(): string {
+        throw new Error('this field cannot be read');
+      },
+    };
+    assert.equal(fileProblem(untyped(failing)), 'file name is empty');
+  });
+});
+
+// ----------------------------------------------------------------------------- generated cards and files
+
+/** A small deterministic generator (mulberry32), so a failure can be reproduced from its seed. */
+function random(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+function pick<Item>(next: () => number, items: readonly Item[]): Item {
+  return items[Math.floor(next() * items.length)] as Item;
+}
+
+/** `usual` most of the time, and now and then one of `rare`: a part that is mostly in order. */
+function mostly<Item>(next: () => number, usual: readonly Item[], rare: readonly Item[]): Item {
+  return next() < 0.07 ? pick(next, rare) : pick(next, usual);
+}
+
+/**
+ * Every problem of a card whose fields are of the right types, in the order `cardProblem`
+ * documents. Written from that comment, not from the code it describes.
+ */
+function everyProblem(candidate: Card): string[] {
+  const problems: string[] = [];
+  const sized = (what: string, value: string, limit: number): void => {
+    if (value.length > limit) problems.push(`${what} has ${value.length} characters (limit ${limit})`);
+  };
+  const required = (what: string, value: string, limit: number): void => {
+    if (value.trim() === '') problems.push(`${what} is empty`);
+    else sized(what, value, limit);
+  };
+
+  required('card fallback', candidate.fallback, CARD_LIMITS.fallbackLength);
+  sized('card header', candidate.header ?? '', CARD_LIMITS.headerLength);
+  if (candidate.lines.length > CARD_LIMITS.lines) {
+    problems.push(`card has ${candidate.lines.length} lines (limit ${CARD_LIMITS.lines})`);
+  }
+  for (const [index, line] of candidate.lines.entries()) {
+    sized(`card line ${index + 1}`, line, CARD_LIMITS.lineLength);
+  }
+  sized('card code', candidate.code ?? '', CARD_LIMITS.codeLength);
+  const together = [candidate.header ?? '', ...candidate.lines, candidate.code ?? ''].join('').length;
+  if (together > CARD_LIMITS.totalLength) problems.push(tooLarge(together));
+
+  const all = candidate.buttons ?? [];
+  if (all.length > CARD_LIMITS.buttons) {
+    problems.push(`card has ${all.length} buttons (limit ${CARD_LIMITS.buttons})`);
+  }
+  const earlier: string[] = [];
+  for (const [index, one] of all.entries()) {
+    const what = `button ${index + 1}`;
+    required(`${what} actionId`, one.actionId, CARD_LIMITS.actionIdLength);
+    if (one.label.trim() === '') problems.push(`${what} label is empty`);
+    sized(`${what} value`, one.value, CARD_LIMITS.buttonValueLength);
+    if (one.style !== undefined && one.style !== 'primary' && one.style !== 'danger') {
+      problems.push(`${what} has an unknown style`);
+    }
+    if (one.confirm !== undefined) {
+      required(`${what} confirm title`, one.confirm.title, CARD_LIMITS.confirmTitleLength);
+      required(`${what} confirm text`, one.confirm.text, CARD_LIMITS.confirmTextLength);
+      required(`${what} confirm button`, one.confirm.confirm, CARD_LIMITS.confirmButtonLength);
+      required(`${what} deny button`, one.confirm.deny, CARD_LIMITS.confirmButtonLength);
+    }
+    if (earlier.includes(one.actionId)) problems.push(`${what} repeats actionId ${one.actionId}`);
+    earlier.push(one.actionId);
+  }
+  return problems;
+}
+
+/** A problem without its numbers and names, so that problems of one kind can be counted together. */
+function kindOf(problem: string): string {
+  return problem.replace(/actionId \S+$/, 'actionId X').replace(/\d+/g, 'N');
+}
+
+function generatedConfirm(next: () => number): Confirm {
+  return {
+    title: mostly(
+      next,
+      [CONFIRM.title, long(CARD_LIMITS.confirmTitleLength)],
+      ['', long(CARD_LIMITS.confirmTitleLength + 1)],
+    ),
+    text: mostly(
+      next,
+      [CONFIRM.text, long(CARD_LIMITS.confirmTextLength)],
+      [' ', long(CARD_LIMITS.confirmTextLength + 1)],
+    ),
+    confirm: mostly(
+      next,
+      [CONFIRM.confirm, long(CARD_LIMITS.confirmButtonLength)],
+      ['', long(CARD_LIMITS.confirmButtonLength + 1)],
+    ),
+    deny: mostly(
+      next,
+      [CONFIRM.deny, long(CARD_LIMITS.confirmButtonLength)],
+      ['\n', long(CARD_LIMITS.confirmButtonLength + 1)],
+    ),
+  };
+}
+
+function generatedButton(next: () => number, index: number): Button {
+  const made: Button = {
+    // Now and then the action id of the first button again, which only one button may have.
+    actionId: mostly(
+      next,
+      [`action.${index + 1}`, `${long(CARD_LIMITS.actionIdLength - 1)}${index}`],
+      ['', ' ', long(CARD_LIMITS.actionIdLength + 1), 'action.1'],
+    ),
+    value: mostly(
+      next,
+      ['appr_0000000001', '', long(CARD_LIMITS.buttonValueLength)],
+      [long(CARD_LIMITS.buttonValueLength + 1)],
+    ),
+    label: mostly(next, ['Approve', long(500)], ['', ' \t']),
+  };
+  const style = mostly(next, [undefined, 'primary', 'danger'], ['loud', '']);
+  if (style !== undefined) made.style = style as 'primary';
+  if (next() < 0.4) made.confirm = generatedConfirm(next);
+  return made;
+}
+
+/** A card of the right types whose parts sit on, under and now and then over their limits. */
+function generatedCard(next: () => number): Card {
+  const made: Card = {
+    fallback: mostly(
+      next,
+      ['approval needed', long(CARD_LIMITS.fallbackLength)],
+      ['', ' \n', long(CARD_LIMITS.fallbackLength + 1)],
+    ),
+    lines: [],
+  };
+  const header = mostly(
+    next,
+    [undefined, '', 'Approval', long(CARD_LIMITS.headerLength)],
+    [long(CARD_LIMITS.headerLength + 1)],
+  );
+  if (header !== undefined) made.header = header;
+  if (next() < 0.25) {
+    // Parts that are each as long as they may be, or nearly, and come to about the size of a whole card together.
+    made.code = long(CARD_LIMITS.codeLength - (header ?? '').length);
+    const left = CARD_LIMITS.totalLength - CARD_LIMITS.codeLength - CARD_LIMITS.lineLength;
+    made.lines = [long(CARD_LIMITS.lineLength), long(left + pick(next, [-1, 0, 0, 1, 2]))];
+  } else {
+    const count = mostly(next, [0, 1, 2, 3, 7, CARD_LIMITS.lines], [CARD_LIMITS.lines + 1]);
+    made.lines = Array.from({ length: count }, () =>
+      long(mostly(next, [0, 1, 20, 300, CARD_LIMITS.lineLength], [CARD_LIMITS.lineLength + 1])),
+    );
+    const code = mostly(
+      next,
+      [undefined, '', 'npm test', long(CARD_LIMITS.codeLength)],
+      [long(CARD_LIMITS.codeLength + 1)],
+    );
+    if (code !== undefined) made.code = code;
+  }
+  const buttonCount = mostly(next, [-1, 0, 1, 2, 3, CARD_LIMITS.buttons], [CARD_LIMITS.buttons + 1]);
+  if (buttonCount >= 0) {
+    made.buttons = Array.from({ length: buttonCount }, (_, index) => generatedButton(next, index));
+  }
+  return made;
+}
+
+/** What a generated file name is put together from: plain parts, and what a name must not hold. */
+const NAME_PARTS: readonly string[] = [
+  'answer',
+  'approval-command',
+  '.md',
+  '.txt',
+  ' ',
+  ' ',
+  '(2)',
+  '..',
+  '-',
+  String.fromCodePoint(0xb2f5),
+  TWO_UNITS,
+  ':',
+  '*',
+  '/',
+  '\\',
+  '\n',
+  '\t',
+  ...[0x00, 0x7f, 0x85, 0x9f, 0x2028, 0x2029].map((code) => String.fromCodePoint(code)),
+];
+
+/** Whether a character controls or breaks a line, or separates the parts of a path. */
+function isForbiddenInName(character: string): boolean {
+  const code = character.codePointAt(0) ?? 0;
+  const control = code < 0x20 || (code >= 0x7f && code <= 0x9f);
+  return control || code === 0x2028 || code === 0x2029 || character === '/' || character === '\\';
+}
+
+describe('generated cards and files', () => {
+  it('reports of a generated card the first problem in the documented order, and none when it has none (seeded)', () => {
+    const firsts = new Map<string, number>();
+    let fitting = 0;
+    for (let seed = 1; seed <= 4000; seed += 1) {
+      const made = generatedCard(random(seed * 7919));
+      const expected = everyProblem(made)[0];
+      const label = `seed ${seed}`;
+      assert.equal(cardProblem(made), expected, label);
+      assert.equal(outgoingProblem(asMessage(made)), expected, label);
+      if (expected === undefined) fitting += 1;
+      else firsts.set(kindOf(expected), (firsts.get(kindOf(expected)) ?? 0) + 1);
+    }
+    assert.ok(fitting > 500, `only ${fitting} of the generated cards fit`);
+    // Every kind of problem a card of the right types can have comes first for some card.
+    const kinds = [
+      'card fallback is empty',
+      'card fallback has N characters (limit N)',
+      'card header has N characters (limit N)',
+      'card has N lines (limit N)',
+      'card line N has N characters (limit N)',
+      'card code has N characters (limit N)',
+      'card header, lines and code have N characters together (limit N)',
+      'card has N buttons (limit N)',
+      'button N actionId is empty',
+      'button N actionId has N characters (limit N)',
+      'button N label is empty',
+      'button N value has N characters (limit N)',
+      'button N has an unknown style',
+      'button N confirm title is empty',
+      'button N confirm title has N characters (limit N)',
+      'button N confirm text is empty',
+      'button N confirm text has N characters (limit N)',
+      'button N confirm button is empty',
+      'button N confirm button has N characters (limit N)',
+      'button N deny button is empty',
+      'button N deny button has N characters (limit N)',
+      'button N repeats actionId X',
+    ];
+    assert.deepEqual([...firsts.keys()].sort(), [...kinds].sort());
+  });
+
+  it('judges a generated card that fits as one that fits with any one line taken away (seeded)', () => {
+    let judged = 0;
+    for (let seed = 1; seed <= 4000; seed += 1) {
+      const next = random(seed * 7919);
+      const made = generatedCard(next);
+      if (cardProblem(made) !== undefined || made.lines.length === 0) continue;
+      const without = Math.floor(next() * made.lines.length);
+      const smaller = { ...made, lines: made.lines.filter((_, index) => index !== without) };
+      assert.equal(cardProblem(smaller), undefined, `seed ${seed}, without line ${without + 1}`);
+      judged += 1;
+    }
+    assert.ok(judged > 300, `only ${judged} cards were judged`);
+  });
+
+  it('accepts a generated file exactly when its name is one plain line and its content is not empty (seeded)', () => {
+    const seen = new Map<string, number>();
+    for (let seed = 1; seed <= 4000; seed += 1) {
+      const next = random(seed * 104_729);
+      let name = Array.from({ length: Math.floor(next() * 5) }, () => pick(next, NAME_PARTS)).join('');
+      // Now and then a name about as long as a name may be.
+      if (next() < 0.15) name = name.padEnd(FILE_NAME_LIMIT + pick(next, [-1, 0, 0, 1, 2]), 'x');
+      const content = mostly(next, ['# Result', ' ', '\n', long(50_000)], ['']);
+      const title = pick(next, [undefined, '', 'The whole answer', long(5000)]);
+      const candidate = title === undefined ? { name, content } : { name, content, title };
+
+      let expected: string | undefined;
+      if (name.trim() === '') expected = 'file name is empty';
+      else if (name.length > FILE_NAME_LIMIT) {
+        expected = `file name has ${name.length} characters (limit ${FILE_NAME_LIMIT})`;
+      } else if ([...name].some(isForbiddenInName)) expected = BAD_CHARACTER;
+      else if (content === '') expected = 'file content is empty';
+
+      assert.equal(fileProblem(candidate), expected, `seed ${seed}: ${JSON.stringify(name)}`);
+      const kind = expected === undefined ? 'none' : kindOf(expected);
+      seen.set(kind, (seen.get(kind) ?? 0) + 1);
+    }
+    assert.deepEqual([...seen.keys()].sort(), [
+      'file content is empty',
+      'file name has N characters (limit N)',
+      'file name holds a path separator or a control character',
+      'file name is empty',
+      'none',
+    ]);
+    assert.ok((seen.get('none') ?? 0) > 500, `only ${seen.get('none')} of the generated files can be shared`);
   });
 });

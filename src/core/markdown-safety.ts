@@ -14,8 +14,14 @@
  * and inside a fenced code block the tokens do nothing in the first place and entities are NOT
  * decoded, so code has to stay exactly as it is.
  *
- * What `neutralizeMarkdown` changes, outside code only (the text behind an opening fence, its info
- * string, is not code: it is rewritten like prose, on its own):
+ * Before anything is judged the text is made well-formed Unicode: half of a surrogate pair on its
+ * own becomes U+FFFD, in code as anywhere else. The chat adapter replaces such a character anyway,
+ * so the text that is judged here is the text that is sent. Measured with the real client
+ * (docs/probes.md): a lone surrogate in front of a backtick went out as one wrong character in
+ * place of the two, and the token behind it was no longer inside a code span.
+ *
+ * What `neutralizeMarkdown` changes after that, outside code only (the text behind an opening
+ * fence, its info string, is not code: it is rewritten like prose, on its own):
  *
  * 1. Every `<` that is directly followed by `@`, `!`, `#` or a URI scheme and its colon (`https:`,
  *    `mailto:`, any `letters:`) becomes `&lt;`, and the next `>` on that line becomes `&gt;`. The
@@ -92,23 +98,27 @@
  * Make agent-written Markdown inert; see the top of this file for the rules.
  *
  * Guarantees:
+ * - The result is well-formed Unicode: half of a surrogate pair on its own is replaced by U+FFFD
+ *   wherever it stands, and what is judged is the text with those replacements made. Text that is
+ *   well-formed already is not changed by this step. A value that is not a string gives an empty
+ *   text.
  * - Outside code the result holds no `<` followed by `@`, `!`, `#` or `letters:`, directly or
  *   behind backslashes, no `](` except in a link whose label is its address, and no line that
  *   starts with `[label]:`. "Outside code" is judged on the result itself:
  *   the text is processed until a pass changes nothing, so a rewrite that moves a later line into
  *   or out of a code block is seen.
- * - Code (a fenced block, a code span on one line) is returned byte for byte, except in the last
- *   resort described below.
- * - Nothing but `<`, `>`, `[`, `![`, `](` and `]:` in the places described is changed; no other
- *   character is added, removed or moved, and line endings are kept as they are.
+ * - Code (a fenced block, a code span on one line) is returned as it is, apart from a lone
+ *   surrogate in it and the last resort described below.
+ * - Nothing else is changed but `<`, `>`, `[`, `![`, `](` and `]:` in the places described; no
+ *   other character is added, removed or moved, and line endings are kept as they are.
  * - Idempotent: `neutralizeMarkdown(neutralizeMarkdown(x)) === neutralizeMarkdown(x)`.
  * - Never throws. If judging the structure fails or does not settle, every such `<`, every `](`
  *   and every `]:` in the text is neutralised, code included.
  * - The result is longer than the input by at most three characters for each `<` and `>` and one
- *   for each `](` and `]:`.
+ *   for each `](` and `]:`. Replacing a lone surrogate does not change the length.
  */
 export function neutralizeMarkdown(text: string): string {
-  const source = typeof text === 'string' ? text : '';
+  const source = typeof text === 'string' ? text.toWellFormed() : '';
   try {
     let current = source;
     for (let pass = 0; pass < MAX_PASSES; pass += 1) {

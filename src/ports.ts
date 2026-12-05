@@ -23,8 +23,9 @@ export type ChatErrorCode =
   /** The chat service asked the caller to slow down; `retryAfterMs` says for how long, when it said. */
   | 'rate_limited'
   /**
-   * The service refused this message as it is (too long, malformed). Sending it again cannot
-   * work; a shorter or plainer message may.
+   * The service refused this message as it is (too long, malformed), or the adapter did before
+   * it sent anything: a message that does not fit, a file without a name, a place that is not
+   * the id of a conversation. Sending it again cannot work; a shorter or plainer message may.
    */
   | 'rejected'
   /**
@@ -38,12 +39,20 @@ export type ChatErrorCode =
    * Nothing can be sent until a person repairs the installation.
    */
   | 'unauthorized'
-  /** The service could not be reached or failed; the same call may succeed later. */
+  /**
+   * The service gave no answer (network, timeout), failed on its own side, or answered with
+   * something that is no answer of the service at all (the page of a proxy); the same call may
+   * succeed later. An error code the service answered with that the adapter does not know is not
+   * this: it is `rejected`, because repeating it for ever would help nobody.
+   */
   | 'unavailable';
 
 export class ChatError extends Error {
   readonly code: ChatErrorCode;
-  /** Only with `rate_limited`, and not always then. Zero is possible. */
+  /**
+   * Only with `rate_limited`, and not always then: a finite number of at least zero, or
+   * undefined when the service named no delay. It can be very large.
+   */
   readonly retryAfterMs: number | undefined;
 
   constructor(code: ChatErrorCode, message: string, retryAfterMs?: number) {
@@ -137,22 +146,25 @@ export interface DriverHost {
 export interface AgentSession {
   /**
    * What the agent does, in order. One consumer, which reads until the stream ends: a consumer
-   * that stops early loses events. The stream ends after `close()` and after a `fatal` event,
-   * once the driver has removed the processes of the session.
+   * that stops early loses events. An event is there to be read as soon as it was emitted: a
+   * consumer that keeps reading has seen every event emitted before a `decide` call by the next
+   * turn of the event loop. The stream ends after `close()` and after a `fatal` event, once the
+   * driver has removed the processes of the session.
    */
   readonly events: AsyncIterable<AgentEvent>;
   /**
    * Send text from the owner.
    *
-   * Resolves when the agent process has the message, which is before the agent acts on it.
-   * Rejects when the session ends first; the message was then not delivered and the caller still
-   * owns it. With no turn running the message starts one. While a turn runs it normally joins
-   * that turn; when the turn was already ending, or is one the agent started by itself, the
-   * message gets a turn of its own right after it. The bridge does not send while a permission
-   * request is open: it answers the request instead. A message sent while `interrupt()` is under
-   * way is held back until that is over; in which order it and a message sent just afterwards
-   * reach the agent is not defined. A message an interrupt drops before the agent took it up is
-   * gone, although its `send` resolved.
+   * Resolves when the agent process has acknowledged the message, which is before the agent
+   * acts on it. Rejects when the session ends before that; the caller then still owns the
+   * message (the agent may or may not have read it). With no turn running the message starts
+   * one. While a turn runs, the agent takes the message into that turn where one of its tool
+   * calls ends; a turn that makes no further call ends without it, and the message gets a turn
+   * of its own right after (that turn's `turn_end` says `more`). The bridge does not send while
+   * a permission request is open: it answers the request instead. A message sent while
+   * `interrupt()` is under way is held back until that is over; in which order it and a message
+   * sent just afterwards reach the agent is not defined. A message an interrupt drops before
+   * the agent took it up is gone, although its `send` resolved.
    *
    * @param text Must not be blank.
    * @param id Identifies the message. Unique among the messages sent to this session object.
@@ -166,8 +178,9 @@ export interface AgentSession {
   /**
    * Stop the running turn and drop input that was sent but not yet taken up. Open permission
    * requests become void. Resolves when the turn has ended (its `turn_end` says `interrupted`,
-   * unless the turn had ended by itself just before); with no turn running it resolves at once.
-   * The session stays open.
+   * unless the turn had ended by itself just before). With no turn running and nothing sent
+   * that waits for one, it resolves at once; input that waits for its turn is dropped first, and
+   * a turn that a `turn_end` announced with `more` then never comes. The session stays open.
    *
    * A driver does not wait for ever: an agent process that does not end its turn in time is
    * killed, and the session ends with a `fatal` event that is resumable when the agent session
@@ -176,43 +189,81 @@ export interface AgentSession {
    */
   interrupt(): Promise<void>;
   /**
-   * End the agent process and everything it started. Resolves when nothing of it is running any
-   * more. Can be called at any time and more than once. The conversation can be continued later
-   * by a new session object, from the agent session id.
+   * End the agent process and everything the driver saw it start. Resolves within a bounded
+   * time, normally when none of that is running any more; what a driver could not remove it
+   * logs. A command that detached a process and ended before the driver looked can leave that
+   * process behind. Can be called at any time and more than once; a call made while the session
+   * is ending resolves when it has ended. The conversation can be continued later by a new
+   * session object, from the agent session id.
    */
   close(): Promise<void>;
   /**
-   * Process groups of the agent process and of the commands it is running, as last observed. A
-   * command's group shows up to about a second after the step that started it. The bridge stores
-   * them so that the next start can remove what a crash left behind.
+   * Process groups of the agent process and of the commands it is running, and when the driver
+   * read them (epoch milliseconds). A command's group shows up to about a second after the step
+   * that started it. `readAt` is never later than the reading itself. The bridge stores them so
+   * that the next start can remove what a crash left behind: a group is only removed when it
+   * has a process that started before `readAt`. While the driver is removing them they are
+   * still listed; once the stream of events has ended the list is empty.
    */
-  processGroups(): number[];
+  processGroups(): { groups: number[]; readAt: number };
 }
 
 export interface AgentDriver {
   readonly agent: AgentKind;
   /**
-   * Start a new session or resume one. The agent process may start lazily on the first `send`,
-   * so a session that cannot be resumed may only say so then, with a `fatal` event.
+   * Whether a command the owner approves to run outside the sandbox really leaves it on this
+   * machine. Where it cannot (Claude Code on Linux keeps every command inside), such a request is
+   * refused instead of being put to the owner with a warning that would not be true.
+   */
+  readonly unsandboxed: boolean;
+  /**
+   * Start a new session or resume one. Settles within a bounded time. The agent process may
+   * start lazily on the first `send`, so a session that cannot be resumed may only say so then,
+   * with a `fatal` event.
    */
   open(spec: SessionSpec, host: DriverHost): Promise<AgentSession>;
 }
 
 // ----------------------------------------------------------------------------- persistence
 
-/** A message that must reach the owner even if the daemon restarts first. */
+/** Something the outbox sends: a message, or text shared as a file. */
+export type Sendable = Outgoing | { kind: 'file'; file: { name: string; content: string; title?: string } };
+
+/** Something that must reach the owner even if the daemon restarts first. */
 export type PendingPost = {
   id: string;
   to: PostTarget;
-  message: Outgoing;
+  item: Sendable;
+  /** Present when `item` replaces this message instead of being posted as a new one. Only with a message, never with a file. */
+  replaces?: MessageRef;
+  /**
+   * What to send instead when the chat service refuses `item`: for a message, tried in order in
+   * its place; for a file, posted in order as messages.
+   */
+  alternatives?: Outgoing[];
+  /** The session it belongs to, when it belongs to one. */
+  sessionId?: string;
+  /** For logs. The order in which pending posts are sent is the order the store lists them in. */
   createdAt: number;
 };
 
 /**
- * Durable state of one machine's bridge. Calls are synchronous and each mutation is on disk
- * before it returns.
+ * Durable state of one machine's bridge. Calls are synchronous. A mutation outside a batch is
+ * on disk before it returns; the mutations of a batch are on disk when the outermost batch
+ * returns.
  */
 export interface Store {
+  /**
+   * Run `fn` and write every change it makes to the store as one: after a crash either all of
+   * them are there or none. Calls can be nested; the write happens when the outermost returns.
+   * When `fn` throws, or the write fails, none of the changes is kept and the error is thrown
+   * on. A batch nested in another takes back only its own changes when its `fn` throws; if the
+   * outer function catches that error, the outer batch goes on and is written. `fn` is not
+   * awaited: what an asynchronous function changes after its first await is not part of the batch.
+   * @returns What `fn` returned.
+   */
+  batch<T>(fn: () => T): T;
+
   /**
    * Record that an inbound message or click was seen. False when it was seen before.
    * @param at Epoch milliseconds on the Clock's timeline, normally `clock.now()`.
@@ -230,6 +281,7 @@ export interface Store {
   putApproval(record: ApprovalRecord): void;
   removeApproval(id: string): void;
 
+  /** In the order they were put. */
   listPendingPosts(): PendingPost[];
   putPendingPost(post: PendingPost): void;
   removePendingPost(id: string): void;
@@ -252,6 +304,21 @@ export interface ProcessPort {
    *   the system cannot be read, nothing is killed and every group is returned.
    */
   killGroups(groups: readonly number[], startedBefore: number): Promise<number[]>;
+  /**
+   * A value that changes whenever the machine is restarted and stays the same in between;
+   * undefined when the system does not tell. Process groups recorded under another value cannot
+   * be alive.
+   */
+  bootId(): Promise<string | undefined>;
+}
+
+/** Keeps the machine from going to sleep by itself. */
+export interface AwakePort {
+  /**
+   * Keep the machine awake from now on. Holds can overlap.
+   * @returns A function that ends this hold; calling it again does nothing.
+   */
+  hold(): () => void;
 }
 
 export interface Clock {
@@ -259,6 +326,11 @@ export interface Clock {
   now(): number;
   /** Run `fn` once after `ms`. Returns a function that cancels it. */
   after(ms: number, fn: () => void): () => void;
+  /**
+   * Run `fn` on the next turn of the event loop: after everything that is already waiting to
+   * run, promises that are already settled included. Not tied to the time of `now`.
+   */
+  soon(fn: () => void): void;
 }
 
 export interface IdGen {

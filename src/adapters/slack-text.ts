@@ -282,51 +282,84 @@ export function mentionsOf(message: SlackPayload): string[] {
   return [...new Set(found)];
 }
 
-/** The message an event is about: the new version for an edit, the removed one for a deletion. */
-function subjectOf(event: SlackPayload): SlackPayload {
-  if (event.subtype === 'message_changed' && isRecord(event.message)) return event.message;
-  if (event.subtype === 'message_deleted' && isRecord(event.previous_message)) return event.previous_message;
-  return event;
+/**
+ * What a message event says about the message it concerns. An edit and a deletion are events of
+ * their own around that message: the timestamp of such an event, and every other field on its
+ * outside, belongs to the event and says nothing about the message.
+ */
+type Subject = {
+  /** The timestamp of the message; undefined when the event does not say which message it concerns. */
+  ts: string | undefined;
+  /**
+   * The message as it was written: the event itself for a new message, the version before the
+   * change for an edit or a deletion. It says who wrote the message and in which thread it stands.
+   */
+  written: SlackPayload;
+  /** The message as it reads after the event; undefined after a deletion, which leaves nothing. */
+  current: SlackPayload | undefined;
+};
+
+function subjectOf(event: SlackPayload): Subject {
+  if (event.subtype === 'message_changed') {
+    const current = record(event.message);
+    const written = isRecord(event.previous_message) ? event.previous_message : current;
+    return { ts: id(written.ts) ?? id(current.ts), written, current };
+  }
+  if (event.subtype === 'message_deleted') {
+    const written = record(event.previous_message);
+    return { ts: id(written.ts) ?? id(event.deleted_ts), written, current: undefined };
+  }
+  return { ts: id(event.ts), written: event, current: event };
 }
 
 /**
  * Normalise a `message` event for the core. Every message event is converted, whoever wrote it and
  * whatever its subtype: deciding what to ignore is the core's job.
  *
- * - `ref` names the message the event is about. An edit (`message_changed`) or a deletion
- *   (`message_deleted`) therefore carries the ref of the message that changed, and `userId`, `botId`
- *   and `threadTs` describe that message. A deletion has no text.
+ * - `ref` names the message the event is about. For an edit (`message_changed`) and a deletion
+ *   (`message_deleted`) that is the message that was changed or removed, never the event around it.
+ * - `userId`, `botId` and `threadTs` say who wrote that message and in which thread it stands. For
+ *   an edit and a deletion they are read from the version before the change (`previous_message`),
+ *   which is the message the core may be holding. An edit that carries no earlier version is
+ *   described by its new one; a deletion that carries none names no author.
+ * - `text`, `mentions` and `hasFiles` are what the message holds after the event: those of the new
+ *   version for an edit, nothing for a deletion.
  * - `botId` is the bot that posted the message: `bot_id`, else the id in `bot_profile`, else the
  *   `app_id` of a message that names an app but no bot.
  * - `threadTs` is set only for a reply: `thread_ts` present and different from the message's own ts.
  * - `teamId` is the workspace the event was delivered for; it is empty when the payload names none.
  *
+ * Why the author of an edit is read from the earlier version: Slack is remembered to report the
+ * deletion of a message that has replies as an edit whose new version is a placeholder written by
+ * Slackbot. Read from the earlier version, such an event still names the person who wrote the
+ * message. The real service was observed to send both versions with an edit (docs/probes.md). A
+ * deletion of either kind was never observed; its shape here follows Slack's documentation.
+ *
  * @param event The inner event of an `event_callback`.
  * @param envelope The `event_callback` body around it.
- * @returns undefined when the event names no channel or no timestamp, so no message can be identified.
+ * @returns undefined when the event names no channel, or does not say which message it concerns,
+ *   so no message can be identified.
  */
 export function toInboundMessage(event: SlackPayload, envelope: SlackPayload): InboundMessage | undefined {
-  const subject = subjectOf(event);
+  const { ts, written, current } = subjectOf(event);
   const channel = id(event.channel);
-  const ts = id(subject.ts) ?? id(event.deleted_ts) ?? id(event.ts);
   if (channel === undefined || ts === undefined) return undefined;
-  const deleted = event.subtype === 'message_deleted';
   const message: InboundMessage = {
     kind: 'message',
     ref: { channel, ts },
     surface: event.channel_type === 'im' ? 'dm' : 'channel',
     teamId: id(envelope.team_id) ?? id(event.team) ?? '',
-    text: deleted ? '' : decodeText(subject),
-    mentions: deleted ? [] : mentionsOf(subject),
-    hasFiles: !deleted && Array.isArray(subject.files) && subject.files.length > 0,
+    text: current === undefined ? '' : decodeText(current),
+    mentions: current === undefined ? [] : mentionsOf(current),
+    hasFiles: current !== undefined && Array.isArray(current.files) && current.files.length > 0,
   };
-  const threadTs = id(subject.thread_ts);
+  const threadTs = id(written.thread_ts);
   if (threadTs !== undefined && threadTs !== ts) message.threadTs = threadTs;
-  const userId = id(subject.user);
+  const userId = id(written.user);
   if (userId !== undefined) message.userId = userId;
   // A message that names an app was posted through the API, also when a person's token was used
   // for it and no bot is named. It counts as authored by that app, so it is never taken for typed.
-  const botId = id(subject.bot_id) ?? id(record(subject.bot_profile).id) ?? id(subject.app_id);
+  const botId = id(written.bot_id) ?? id(record(written.bot_profile).id) ?? id(written.app_id);
   if (botId !== undefined) message.botId = botId;
   const subtype = id(event.subtype);
   if (subtype !== undefined) message.subtype = subtype;
@@ -337,7 +370,9 @@ export function toInboundMessage(event: SlackPayload, envelope: SlackPayload): I
  * Normalise a `block_actions` payload: a click on a button of a message.
  *
  * Only the first action is read; a button click carries exactly one. `teamId` and `appId` are empty
- * when the payload names none, which authorization treats as missing.
+ * when the payload names none, which authorization treats as missing. `actionTs` is the
+ * `action_ts` of that action, the time of the click as Slack stamps it; it is left out when the
+ * action has none or it is not a non-empty string.
  *
  * @returns undefined when the payload has no action id or does not say which message was clicked.
  */
@@ -364,5 +399,7 @@ export function toInboundAction(body: SlackPayload): InboundAction | undefined {
   if (userId !== undefined) action.userId = userId;
   const threadTs = id(container.thread_ts) ?? id(message.thread_ts);
   if (threadTs !== undefined) action.threadTs = threadTs;
+  const actionTs = id(first.action_ts);
+  if (actionTs !== undefined) action.actionTs = actionTs;
   return action;
 }

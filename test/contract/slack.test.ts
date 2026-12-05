@@ -11,11 +11,12 @@ import { pathToFileURL } from 'node:url';
 import { buildChildEnv } from '../../src/adapters/env.ts';
 import type { ConnectionState, SlackAdapter, SlackAdapterOptions } from '../../src/adapters/slack.ts';
 import { createSlackAdapter, SLACK_ERROR_CODES } from '../../src/adapters/slack.ts';
-import { outgoingProblem } from '../../src/core/cards.ts';
+import { FILE_NAME_LIMIT, fileProblem, outgoingProblem } from '../../src/core/cards.ts';
 import type { Button, Card, Inbound, Outgoing } from '../../src/core/types.ts';
 import { CARD_LIMITS, MARKDOWN_LIMIT } from '../../src/core/types.ts';
 import type { ChatErrorCode, Logger } from '../../src/ports.ts';
 import { ChatError } from '../../src/ports.ts';
+import type { FakeResponse } from '../fakes/fake-slack.ts';
 import {
   APP_TOKEN,
   answers,
@@ -391,9 +392,11 @@ describe('Slack adapter: inbound', () => {
       assert.ok((await fake.waitForAck(envelopeId)) !== undefined, 'never acknowledged');
     }
 
+    // An edit and a deletion name the message they are about, not the event that reports them.
+    const named = (ts: string) => (ts === own.ts ? 'own' : ts === typed.ts ? 'typed' : 'other');
     const seen = inbound.map((event) =>
       event.kind === 'message'
-        ? [event.ref.ts === own.ts ? 'own' : 'other', event.userId, event.botId, event.subtype, event.text]
+        ? [named(event.ref.ts), event.userId, event.botId, event.subtype, event.text]
         : [event.kind],
     );
     assert.deepEqual(seen, [
@@ -401,12 +404,51 @@ describe('Slack adapter: inbound', () => {
       ['other', IDS.otherBotUser, IDS.otherBot, undefined, 'reply from a bot'],
       ['other', undefined, IDS.otherBot, 'bot_message', 'legacy bot message'],
       ['own', IDS.botUser, IDS.bot, 'message_changed', 'working on it: step 2'],
-      ['other', IDS.owner, undefined, 'message_deleted', ''],
+      ['typed', IDS.owner, undefined, 'message_deleted', ''],
       ['other', IDS.owner, undefined, 'file_share', 'see the attachment'],
       ['other', IDS.owner, undefined, undefined, 'and one more thing'],
     ]);
     assert.equal(inbound.at(-1)?.threadTs, own.ts);
   });
+
+  it(
+    'drops a message event that identifies no message: warned about, acknowledged, never handed over',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter, inbound, log } = await setup(t);
+      await adapter.start();
+      // An edit and a deletion that do not say which message they concern, and a message that
+      // names no channel. The timestamp of an edit or a deletion is its own, not that of a message.
+      const { message: _new, previous_message: _earlier, ...edit } = messageChanged(userMessage('first'));
+      const {
+        previous_message: _removed,
+        deleted_ts: _deleted,
+        ...deletion
+      } = messageDeleted(userMessage('second'));
+      const { channel: _channel, ...nowhere } = userMessage('third');
+      const acknowledged: boolean[] = [];
+
+      for (const event of [edit, deletion, nowhere, userMessage('this one names its message')]) {
+        const envelopeId = fake.sendEnvelope('events_api', eventCallback(event));
+        acknowledged.push((await fake.waitForAck(envelopeId)) !== undefined);
+      }
+
+      // Slack delivers an event again until it is acknowledged, so an event nobody can act on is
+      // acknowledged like any other.
+      assert.deepEqual(acknowledged, [true, true, true, true]);
+      assert.deepEqual(
+        inbound.map((event) => (event.kind === 'message' ? event.text : event.kind)),
+        ['this one names its message'],
+      );
+      assert.deepEqual(
+        log.lines.filter((line) => line.message.includes('dropped a message event')),
+        Array.from({ length: 3 }, () => ({
+          level: 'warn',
+          message: 'slack: dropped a message event that identifies no message',
+        })),
+      );
+    },
+  );
 
   it('acknowledges and delivers a button click, also for an unknown action id', LIMIT, async (t) => {
     const { fake, adapter, inbound } = await setup(t);
@@ -415,11 +457,11 @@ describe('Slack adapter: inbound', () => {
 
     const known = fake.sendEnvelope(
       'interactive',
-      blockActions({ ...click, actionId: 'approve', value: 'ap-1' }),
+      blockActions({ ...click, actionId: 'approve', value: 'ap-1', actionTs: '1700000100.000001' }),
     );
     const unknown = fake.sendEnvelope(
       'interactive',
-      blockActions({ ...click, actionId: 'retired_button', value: 'x' }),
+      blockActions({ ...click, actionId: 'retired_button', value: 'x', actionTs: '1700000100.000002' }),
     );
     const acks = [await fake.waitForAck(known), await fake.waitForAck(unknown)];
     await fake.barrier();
@@ -434,10 +476,35 @@ describe('Slack adapter: inbound', () => {
       threadTs: THREAD.threadTs,
     };
     assert.deepEqual(inbound, [
-      { ...base, actionId: 'approve', value: 'ap-1' },
-      { ...base, actionId: 'retired_button', value: 'x' },
+      { ...base, actionId: 'approve', value: 'ap-1', actionTs: '1700000100.000001' },
+      { ...base, actionId: 'retired_button', value: 'x', actionTs: '1700000100.000002' },
     ]);
   });
+
+  it(
+    'hands over a click each time Slack delivers it, with the time that tells it from the next',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter, inbound } = await setup(t);
+      await adapter.start();
+      const first = blockActions({ actionId: 'approve', value: 'ap-1' });
+      const second = blockActions({ actionId: 'approve', value: 'ap-1' });
+
+      for (const delivery of [first, first, second]) {
+        const envelopeId = fake.sendEnvelope('interactive', delivery);
+        assert.ok((await fake.waitForAck(envelopeId)) !== undefined, 'a click was not acknowledged');
+      }
+      await fake.barrier();
+
+      // The same button of the same message three times: only the time of the click differs.
+      const times = inbound.map((event) => (event.kind === 'action' ? event.actionTs : undefined));
+      const stamped = [first, second].map(
+        (payload) => (payload.actions as { action_ts: string }[])[0]?.action_ts,
+      );
+      assert.deepEqual(times, [stamped[0], stamped[0], stamped[1]]);
+      assert.ok(typeof stamped[0] === 'string' && stamped[0] !== stamped[1]);
+    },
+  );
 
   it('acknowledges a click and logs it when the core fails to take it', LIMIT, async (t) => {
     const { fake, adapter, log } = await setup(t, {
@@ -723,16 +790,24 @@ describe('Slack adapter: outbound', () => {
     // A line break just past the middle of what one block holds makes the adapter cut there, which
     // is as early as it ever cuts: this code becomes as many blocks as code can.
     const codeLine = `${'x'.repeat(1500)}\n`;
+    // Header, lines and code together may not pass `totalLength`. Beside a header and a code of
+    // full length, one line is as long as a line may be and the others share what is left.
+    const forLines = CARD_LIMITS.totalLength - CARD_LIMITS.headerLength - CARD_LIMITS.codeLength;
+    const others = CARD_LIMITS.lines - 1;
+    const short = Math.floor((forLines - CARD_LIMITS.lineLength) / others);
+    const last = forLines - CARD_LIMITS.lineLength - short * (others - 1);
+    const lineLengths = [CARD_LIMITS.lineLength, ...Array.from({ length: others - 1 }, () => short), last];
+    // Escaping makes five characters of each of these.
+    const header = '&'.repeat(CARD_LIMITS.headerLength);
+    const lines = lineLengths.map((length, index) => filled(`line ${index + 1} `, length, '가'));
+    const command = codeLine
+      .repeat(Math.ceil(CARD_LIMITS.codeLength / codeLine.length))
+      .slice(0, CARD_LIMITS.codeLength);
     const largest: Card = {
-      fallback: 'the largest card',
-      // Escaping makes five characters of each of these.
-      header: '&'.repeat(CARD_LIMITS.headerLength),
-      lines: Array.from({ length: CARD_LIMITS.lines }, (_, index) =>
-        filled(`line ${index + 1} `, CARD_LIMITS.lineLength, '가'),
-      ),
-      code: codeLine
-        .repeat(Math.ceil(CARD_LIMITS.codeLength / codeLine.length))
-        .slice(0, CARD_LIMITS.codeLength),
+      fallback: filled('the largest card ', CARD_LIMITS.fallbackLength, '가'),
+      header,
+      lines,
+      code: command,
       buttons: Array.from(
         { length: CARD_LIMITS.buttons },
         (_, index): Button => ({
@@ -753,6 +828,9 @@ describe('Slack adapter: outbound', () => {
     const ref = await adapter.chat.post(THREAD, card(largest));
     await adapter.chat.update(ref, card(largest));
 
+    assert.equal(header.length + lines.join('').length + command.length, CARD_LIMITS.totalLength);
+    assert.equal(lines.length, CARD_LIMITS.lines);
+    assert.equal(fake.calls('chat.postMessage')[0]?.params.text, largest.fallback);
     const blocks = blocksOf(fake, 'chat.postMessage');
     const sections = sectionTexts(blocks);
     const code = codeTexts(blocks);
@@ -771,8 +849,8 @@ describe('Slack adapter: outbound', () => {
     );
     assert.equal(blocks.length, 49);
     // Nothing of the card was lost or cut, except the labels.
-    assert.deepEqual(sections, [`*${'&amp;'.repeat(CARD_LIMITS.headerLength)}*`, ...largest.lines]);
-    assert.equal(code.join(''), largest.code);
+    assert.deepEqual(sections, [`*${'&amp;'.repeat(CARD_LIMITS.headerLength)}*`, ...lines]);
+    assert.equal(code.join(''), command);
     assert.equal(buttons.length, CARD_LIMITS.buttons);
     const measured: Record<keyof typeof DOCUMENTED, number> = {
       blocks: blocks.length,
@@ -813,37 +891,57 @@ describe('Slack adapter: outbound', () => {
     );
   });
 
-  it('leaves out an empty header, blank lines, empty code and an empty list of buttons', LIMIT, async (t) => {
-    const { fake, adapter } = await setup(t);
-    const ref = { channel: IDS.dm, ts: '1700000000.000009' };
-    const hollow: Card = {
-      fallback: 'nothing to show',
-      header: '',
-      lines: ['', ' \t'],
-      code: '',
-      buttons: [],
-    };
+  it(
+    'leaves out a header, lines and code that are empty or blank, and an empty list of buttons',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter } = await setup(t);
+      const ref = { channel: IDS.dm, ts: '1700000000.000009' };
+      const empty: Card = { fallback: 'nothing to show', header: '', lines: ['', ''], code: '', buttons: [] };
+      // Whitespace of several kinds and nothing else: Slack may refuse a block that looks empty.
+      const blank: Card = {
+        fallback: 'nothing to show',
+        header: ' \t',
+        lines: [' \t', '\n'],
+        code: ' \n\t\n\u00a0',
+        buttons: [],
+      };
 
-    await adapter.chat.post(THREAD, card(hollow));
-    await adapter.chat.update(ref, card(hollow));
-    await adapter.chat.post(THREAD, card({ ...hollow, lines: ['', 'one line', ' '] }));
+      for (const hollow of [empty, blank]) {
+        // The check before sending lets such a card through because none of these parts is sent.
+        assert.equal(outgoingProblem(card(hollow)), undefined);
+        await adapter.chat.post(THREAD, card(hollow));
+        await adapter.chat.update(ref, card(hollow));
+      }
+      await adapter.chat.post(THREAD, card({ ...blank, lines: ['', 'one line', ' '] }));
+      await adapter.chat.post(THREAD, card({ ...blank, code: '\n  indented\n' }));
 
-    // The check before sending lets such a card through because none of these parts is sent.
-    assert.equal(outgoingProblem(card(hollow)), undefined);
-    const [bare, oneLine] = fake.calls('chat.postMessage');
-    assert.deepEqual(bare?.params, {
-      channel: IDS.dm,
-      thread_ts: THREAD.threadTs,
-      text: 'nothing to show',
-      unfurl_links: 'false',
-      unfurl_media: 'false',
-    });
-    assert.deepEqual(
-      fake.calls('chat.update').map((request) => request.params),
-      [{ channel: IDS.dm, ts: ref.ts, text: 'nothing to show', blocks: '[]' }],
-    );
-    assert.deepEqual(oneLine?.decoded.blocks, [section('one line')]);
-  });
+      const bare = {
+        channel: IDS.dm,
+        thread_ts: THREAD.threadTs,
+        text: 'nothing to show',
+        unfurl_links: 'false',
+        unfurl_media: 'false',
+      };
+      const replaced = { channel: IDS.dm, ts: ref.ts, text: 'nothing to show', blocks: '[]' };
+      const [first, second, oneLine, indented] = fake.calls('chat.postMessage');
+      assert.deepEqual([first?.params, second?.params], [bare, bare]);
+      assert.deepEqual(
+        fake.calls('chat.update').map((request) => request.params),
+        [replaced, replaced],
+      );
+      assert.deepEqual(oneLine?.decoded.blocks, [section('one line')]);
+      // Code that holds more than whitespace is sent whole, with the whitespace around it.
+      assert.deepEqual(indented?.decoded.blocks, [
+        {
+          type: 'rich_text',
+          elements: [
+            { type: 'rich_text_preformatted', elements: [{ type: 'text', text: '\n  indented\n' }] },
+          ],
+        },
+      ]);
+    },
+  );
 
   it(
     'rejects a message that does not fit into one chat message before anything is sent',
@@ -917,32 +1015,38 @@ describe('Slack adapter: outbound', () => {
     assert.ok(error.message.length <= 320, `the message has ${error.message.length} characters`);
   });
 
-  it('never reports a negative delay for a rate limit', LIMIT, async (t) => {
+  it('reports a 429 as rate_limited whatever it says about the delay', LIMIT, async (t) => {
     const { fake, adapter } = await setup(t);
-    fake.script('chat.postMessage', () => answers.rateLimited(-5));
+    // What the Retry-After header holds, and the delay passed on: the whole seconds the header
+    // starts with, never negative, and none when it starts with no number or is not there.
+    const rows: [retryAfter: string | undefined, retryAfterMs: number | undefined][] = [
+      ['30', 30_000],
+      ['0', 0],
+      ['-5', 0],
+      ['1.5', 1000],
+      [undefined, undefined],
+      ['', undefined],
+      ['soon', undefined],
+      ['Sat, 05 Dec 2026 07:28:00 GMT', undefined],
+    ];
+    const seen: [string | undefined, ChatErrorCode, string, number | undefined][] = [];
 
-    const error = await chatFailure(adapter.chat.post(THREAD, markdown('hello')));
-
-    assert.equal(error.code, 'rate_limited');
-    assert.equal(error.retryAfterMs, 0);
-  });
-
-  it('turns a reset, a server error and an unanswered request into unavailable', LIMIT, async (t) => {
-    const { fake, adapter } = await setup(t, { requestTimeoutMs: 200 });
-    const codes: string[] = [];
-
-    for (const failure of [
-      answers.reset(),
-      answers.status(503),
-      answers.error('fatal_error'),
-      answers.hang(),
-    ]) {
-      fake.script('chat.postMessage', () => failure);
-      codes.push((await chatFailure(adapter.chat.post(THREAD, markdown('hello')))).code);
+    for (const [retryAfter] of rows) {
+      fake.script('chat.postMessage', () => answers.rateLimited(retryAfter));
+      const error = await chatFailure(adapter.chat.post(THREAD, markdown('hello')));
+      seen.push([retryAfter, error.code, error.message, error.retryAfterMs]);
     }
 
-    assert.deepEqual(codes, ['unavailable', 'unavailable', 'unavailable', 'unavailable']);
-    assert.equal(fake.calls('chat.postMessage').length, 4, 'a failed call was retried inside the adapter');
+    assert.deepEqual(
+      seen,
+      rows.map(([retryAfter, retryAfterMs]) => [
+        retryAfter,
+        'rate_limited',
+        'chat.postMessage: rate limited',
+        retryAfterMs,
+      ]),
+    );
+    assert.equal(fake.calls('chat.postMessage').length, rows.length, 'a call was retried inside the adapter');
   });
 
   it('keeps the tokens out of log lines and error messages', LIMIT, async (t) => {
@@ -1042,7 +1146,6 @@ describe('Slack adapter: outbound', () => {
 // ----------------------------------------------------------------------------- error codes
 
 type Operation = 'post' | 'update' | 'react' | 'upload';
-type ListedCode = Exclude<ChatErrorCode, 'unavailable'>;
 
 const EVERY: Operation[] = ['post', 'update', 'react', 'upload'];
 /** The operations that carry a message. */
@@ -1053,10 +1156,11 @@ const MESSAGE: Operation[] = ['post', 'update'];
  * tried in. Like the lists of the adapter, the codes and where they can occur are written from
  * memory of the error lists Slack publishes; none of them was observed on the real service.
  */
-const ERROR_TABLE: Record<ListedCode, [slackCode: string, operations: Operation[]][]> = {
+const ERROR_TABLE: Record<ChatErrorCode, [slackCode: string, operations: Operation[]][]> = {
   rate_limited: [
     ['ratelimited', EVERY],
     ['rate_limited', ['post']],
+    ['message_limit_exceeded', ['post']],
   ],
   rejected: [
     ['msg_too_long', MESSAGE],
@@ -1081,6 +1185,7 @@ const ERROR_TABLE: Record<ListedCode, [slackCode: string, operations: Operation[
     ['invalid_name', ['react']],
     ['too_many_emoji', ['react']],
     ['too_many_reactions', ['react']],
+    ['file_not_found', ['upload']],
   ],
   gone: [
     ['channel_not_found', EVERY],
@@ -1099,7 +1204,6 @@ const ERROR_TABLE: Record<ListedCode, [slackCode: string, operations: Operation[
     ['bad_timestamp', ['react']],
     ['cant_update_message', ['update']],
     ['edit_window_closed', ['update']],
-    ['file_not_found', ['upload']],
   ],
   unauthorized: [
     ['not_authed', EVERY],
@@ -1117,6 +1221,17 @@ const ERROR_TABLE: Record<ListedCode, [slackCode: string, operations: Operation[
     ['ekm_access_denied', EVERY],
     ['restricted_action', ['post', 'upload']],
     ['messages_tab_disabled', ['post']],
+    ['accesslimited', EVERY],
+  ],
+  unavailable: [
+    ['internal_error', EVERY],
+    ['fatal_error', EVERY],
+    ['service_unavailable', EVERY],
+    ['request_timeout', EVERY],
+    ['update_failed', ['update']],
+    ['team_added_to_org', EVERY],
+    ['org_login_required', EVERY],
+    ['external_channel_migrating', ['update', 'react']],
   ],
 };
 
@@ -1131,23 +1246,59 @@ const WEB_API: Record<Operation, { name: string; methods: string[] }> = {
   upload: { name: 'files.upload', methods: ['files.getUploadURLExternal', 'files.completeUploadExternal'] },
 };
 
-/** One call of `operation` that Slack would accept. */
+/** One call of `operation` that Slack would accept, in the direct message. */
 function attempt(adapter: SlackAdapter, operation: Operation): Promise<unknown> {
-  const ref = { channel: IDS.dm, ts: THREAD.threadTs };
+  return attemptIn(adapter, operation, IDS.dm);
+}
+
+/** One call of `operation` that names `channel` as its conversation and is in order otherwise. */
+function attemptIn(adapter: SlackAdapter, operation: Operation, channel: string): Promise<unknown> {
+  const to = { channel, threadTs: THREAD.threadTs };
+  const ref = { channel, ts: THREAD.threadTs };
   switch (operation) {
     case 'post':
-      return adapter.chat.post(THREAD, markdown('the answer'));
+      return adapter.chat.post(to, markdown('the answer'));
     case 'update':
       return adapter.chat.update(ref, markdown('the answer'));
     case 'react':
       return adapter.chat.react(ref, 'eyes');
     case 'upload':
-      return adapter.chat.upload(THREAD, { name: 'answer.md', content: 'the answer' });
+      return adapter.chat.upload(to, { name: 'answer.md', content: 'the answer' });
   }
 }
 
+/**
+ * What a failure means that comes without an error code: no answer at all, or an HTTP status other
+ * than 200. None of the statuses was observed on the real service; each is read as HTTP defines it.
+ */
+const WITHOUT_ERROR_CODE: [what: string, answer: FakeResponse, code: ChatErrorCode][] = [
+  ['the connection is reset', answers.reset(), 'unavailable'],
+  ['the request is never answered', answers.hang(), 'unavailable'],
+  // The server failed.
+  ['HTTP 500', answers.status(500), 'unavailable'],
+  ['HTTP 502', answers.status(502), 'unavailable'],
+  ['HTTP 503', answers.status(503), 'unavailable'],
+  ['HTTP 504', answers.status(504), 'unavailable'],
+  ['HTTP 599', answers.status(599), 'unavailable'],
+  // The request is refused as it is, and would be refused again.
+  ['HTTP 400', answers.status(400), 'rejected'],
+  ['HTTP 401', answers.status(401), 'rejected'],
+  ['HTTP 403', answers.status(403), 'rejected'],
+  ['HTTP 404', answers.status(404), 'rejected'],
+  ['HTTP 413', answers.status(413), 'rejected'],
+  ['HTTP 414', answers.status(414), 'rejected'],
+  ['HTTP 499', answers.status(499), 'rejected'],
+  // The server gave up waiting for the request: a timeout, not a refusal.
+  ['HTTP 408', answers.status(408), 'unavailable'],
+  // A rate limit that names no delay.
+  ['HTTP 429', answers.rateLimited(), 'rate_limited'],
+  // No error, and no answer of the Web API either.
+  ['HTTP 204', answers.status(204), 'unavailable'],
+  ['HTTP 302', answers.status(302), 'unavailable'],
+];
+
 describe('Slack adapter: error codes', () => {
-  const listed = Object.keys(ERROR_TABLE) as ListedCode[];
+  const listed = Object.keys(ERROR_TABLE) as ChatErrorCode[];
 
   it('has a row in the table for every error code the adapter lists, and lists none twice', LIMIT, () => {
     assert.deepEqual(Object.keys(SLACK_ERROR_CODES).sort(), [...listed].sort());
@@ -1206,36 +1357,307 @@ describe('Slack adapter: error codes', () => {
     );
   });
 
-  it('reports an error code it does not know as unavailable', LIMIT, async (t) => {
+  it(
+    'names no delay for a rate limit whose answer holds no number where the delay belongs',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter } = await setup(t);
+      // Without a Retry-After header the client hands over what the body of the answer holds where
+      // it keeps the delay: `retryAfter` in `response_metadata`, in seconds.
+      const rows: [what: string, held: string, retryAfterMs: number | undefined][] = [
+        ['a number of seconds', '7', 7000],
+        ['a negative number', '-3', 0],
+        ['a number too large to be one', '1e999', undefined],
+        ['a word', '"soon"', undefined],
+        ['a number written as text', '"7"', undefined],
+        ['nothing', 'null', undefined],
+        ['an object', '{}', undefined],
+        ['a truth value', 'true', undefined],
+      ];
+      const seen: [string, ChatErrorCode, number | undefined][] = [];
+
+      for (const [what, held] of rows) {
+        const body = `{"ok":false,"error":"ratelimited","response_metadata":{"retryAfter":${held}}}`;
+        fake.script('chat.update', () => ({ text: body }));
+        const error = await chatFailure(attempt(adapter, 'update'));
+        seen.push([what, error.code, error.retryAfterMs]);
+      }
+
+      assert.deepEqual(
+        seen,
+        rows.map(([what, , retryAfterMs]) => [what, 'rate_limited', retryAfterMs]),
+      );
+    },
+  );
+
+  it('reports an error code it does not know as rejected', LIMIT, async (t) => {
     const { fake, adapter } = await setup(t);
-    // Codes that say Slack failed or is busy for a while, one nobody has heard of, and three names
-    // that every JavaScript object answers to.
+    // One nobody has heard of, two that say a method is being retired, and two names that every
+    // JavaScript object answers to.
     const unknown = [
-      'internal_error',
-      'service_unavailable',
-      'request_timeout',
-      'team_added_to_org',
       'a_code_slack_adds_later',
+      'deprecated_endpoint',
+      'method_deprecated',
       'constructor',
-      'toString',
       '__proto__',
     ];
-    const seen: [ChatErrorCode, string][] = [];
+    const seen: [ChatErrorCode, string, number | undefined][] = [];
 
     for (const slackCode of unknown) {
       for (const operation of EVERY) {
         fake.script(WEB_API[operation].methods[0] ?? '', () => answers.error(slackCode));
         const error = await chatFailure(attempt(adapter, operation));
-        seen.push([error.code, error.message]);
+        seen.push([error.code, error.message, error.retryAfterMs]);
       }
     }
 
     assert.deepEqual(
       seen,
       unknown.flatMap((slackCode) =>
-        EVERY.map((operation) => ['unavailable', `${WEB_API[operation].name}: ${slackCode}`]),
+        EVERY.map((operation) => ['rejected', `${WEB_API[operation].name}: ${slackCode}`, undefined]),
       ),
     );
+    assert.equal(fake.requests.length, seen.length, 'a failed call was retried inside the adapter');
+  });
+
+  it('reports an answer that names no error code as unavailable', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    // An answer with status 200 that is not what the Web API answers: what stands where the error
+    // code belongs, and what the error says of it.
+    const rows: [what: string, answer: FakeResponse, said: string][] = [
+      ['an empty answer', { text: '' }, 'the answer names no error'],
+      ['an empty object', { json: {} }, 'the answer names no error'],
+      ['no error', { json: { ok: false } }, 'the answer names no error'],
+      ['an empty error', { json: { ok: false, error: '' } }, 'the answer names no error'],
+      ['a number', { json: { ok: false, error: 502 } }, '502'],
+      ['an object', { json: { ok: false, error: { code: 'invalid_auth' } } }, '{"code":"invalid_auth"}'],
+      ['words', { json: { ok: false, error: 'Bad Gateway' } }, 'Bad Gateway'],
+      ['a word that is not shaped like a code', { text: 'toString' }, 'toString'],
+    ];
+    const seen: [string, ChatErrorCode, string][] = [];
+
+    for (const [what, answer] of rows) {
+      for (const operation of EVERY) {
+        fake.script(WEB_API[operation].methods[0] ?? '', () => answer);
+        const error = await chatFailure(attempt(adapter, operation));
+        seen.push([what, error.code, error.message]);
+      }
+    }
+
+    assert.deepEqual(
+      seen,
+      rows.flatMap(([what, , said]) =>
+        EVERY.map((operation) => [what, 'unavailable', `${WEB_API[operation].name}: ${said}`]),
+      ),
+    );
+  });
+
+  it(
+    'reports a failure that comes without an error code by what it is, in each operation',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter } = await setup(t, { requestTimeoutMs: 200 });
+      const seen: [string, Operation, ChatErrorCode, number | undefined][] = [];
+
+      for (const [what, answer] of WITHOUT_ERROR_CODE) {
+        for (const operation of EVERY) {
+          fake.script(WEB_API[operation].methods[0] ?? '', () => answer);
+          const error = await chatFailure(attempt(adapter, operation));
+          seen.push([what, operation, error.code, error.retryAfterMs]);
+        }
+      }
+
+      assert.deepEqual(
+        seen,
+        WITHOUT_ERROR_CODE.flatMap(([what, , code]) =>
+          EVERY.map((operation) => [what, operation, code, undefined]),
+        ),
+      );
+      assert.equal(fake.requests.length, seen.length, 'a failed call was retried inside the adapter');
+    },
+  );
+
+  it('reports a failure of the upload itself, between the two calls of an upload', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const rows: [what: string, answer: FakeResponse, code: ChatErrorCode][] = [
+      ['the connection is reset', answers.reset(), 'unavailable'],
+      ['HTTP 500', answers.status(500), 'unavailable'],
+      ['HTTP 413', answers.status(413), 'rejected'],
+      ['HTTP 429', answers.rateLimited(), 'rate_limited'],
+    ];
+    // The fake numbers the files it hands out an upload URL for.
+    const uploadPath = (index: number) => `/upload/F${String(index + 1).padStart(10, '0')}`;
+    const seen: [string, ChatErrorCode, boolean][] = [];
+
+    for (const [index, [what, answer]] of rows.entries()) {
+      fake.script(uploadPath(index), () => answer);
+      const error = await chatFailure(attempt(adapter, 'upload'));
+      seen.push([what, error.code, error.message.startsWith('files.upload: ')]);
+    }
+
+    assert.deepEqual(
+      seen,
+      rows.map(([what, , code]) => [what, code, true]),
+    );
+    // Every attempt asked for a place to upload to and sent the content; none went on to share it.
+    assert.deepEqual(
+      fake.requests.map((request) => request.method),
+      rows.flatMap((_row, index) => ['files.getUploadURLExternal', uploadPath(index)]),
+    );
+  });
+});
+
+// ----------------------------------------------------------------------------- refused before any request
+
+/**
+ * What may stand as the channel of a call: the id of a conversation and nothing else. Slack is
+ * documented to take the id of a user or the name of a channel as well, and would then post into
+ * a conversation the caller did not name.
+ */
+const CHANNELS: [what: string, channel: unknown, accepted: boolean][] = [
+  ['a direct message', IDS.dm, true],
+  ['a channel', IDS.channel, true],
+  ['a group', 'G0000000011', true],
+  ['the owner, who is a user', IDS.owner, false],
+  ['a user of an organisation', 'W0000000012', false],
+  ['a bot', IDS.bot, false],
+  ['a team', IDS.team, false],
+  ['an app', IDS.app, false],
+  ['a file', 'F0000000013', false],
+  ['the name of a channel', '#general', false],
+  ['a name without its sign', 'general', false],
+  ['a mention of the owner', `<@${IDS.owner}>`, false],
+  ['a mention of a channel', `<#${IDS.channel}>`, false],
+  ['an id in small letters', IDS.dm.toLowerCase(), false],
+  ['an id behind a space', ` ${IDS.dm}`, false],
+  ['an id in front of a line break', `${IDS.dm}\n`, false],
+  ['two ids', `${IDS.dm},${IDS.channel}`, false],
+  ['the first letter of an id', 'D', false],
+  ['an empty string', '', false],
+  ['nothing', undefined, false],
+  ['a number', 7, false],
+  // Neither of these is text, and both read as the id of a conversation when taken for text.
+  ['a list that holds an id', [IDS.dm], false],
+  ['an object that prints as an id', { toString: () => IDS.dm }, false],
+];
+
+describe('Slack adapter: refused before any request', () => {
+  const REFUSAL = 'channel is not the id of a conversation';
+
+  it('refuses a call whose channel is not the id of a conversation, in each operation', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const refused = CHANNELS.filter(([, , accepted]) => !accepted);
+    const seen: [string, Operation, ChatErrorCode, string][] = [];
+
+    for (const [what, channel] of refused) {
+      for (const operation of EVERY) {
+        const error = await chatFailure(attemptIn(adapter, operation, channel as string));
+        seen.push([what, operation, error.code, error.message]);
+      }
+    }
+    await fake.barrier();
+
+    assert.deepEqual(
+      seen,
+      refused.flatMap(([what]) => EVERY.map((operation) => [what, operation, 'rejected', REFUSAL])),
+    );
+    assert.equal(fake.requests.length, 0, 'a request was made for a call that was refused');
+  });
+
+  it('sends a call to the conversation whose id it names, in each operation', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const accepted = CHANNELS.filter(([, , ok]) => ok).map(([, channel]) => channel as string);
+
+    for (const channel of accepted) {
+      for (const operation of EVERY) await attemptIn(adapter, operation, channel);
+    }
+
+    // The requests that say where they go. The first two of an upload do not.
+    const sent = fake.requests.flatMap((request) => {
+      const channel = request.params.channel ?? request.params.channel_id;
+      return channel === undefined ? [] : [[request.method, channel]];
+    });
+    assert.deepEqual(
+      sent,
+      accepted.flatMap((channel) => [
+        ['chat.postMessage', channel],
+        ['chat.update', channel],
+        ['reactions.add', channel],
+        ['files.completeUploadExternal', channel],
+      ]),
+    );
+  });
+
+  it(
+    'refuses a call that names no place at all, and names the place first when more is wrong',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter } = await setup(t);
+      const nowhere = undefined as unknown as { channel: string; ts: string };
+      const user = { channel: IDS.owner, ts: THREAD.threadTs };
+      const unfit = markdown(' ');
+      const noFile = { name: '', content: '' };
+
+      const errors = [
+        await chatFailure(adapter.chat.post(nowhere, markdown('the answer'))),
+        await chatFailure(adapter.chat.update(nowhere, markdown('the answer'))),
+        await chatFailure(adapter.chat.react(nowhere, 'eyes')),
+        await chatFailure(adapter.chat.upload(nowhere, { name: 'answer.md', content: 'the answer' })),
+        await chatFailure(adapter.chat.post(user, unfit)),
+        await chatFailure(adapter.chat.update(user, unfit)),
+        await chatFailure(adapter.chat.upload(user, noFile)),
+      ];
+      await fake.barrier();
+
+      assert.ok(outgoingProblem(unfit) !== undefined && fileProblem(noFile) !== undefined);
+      assert.deepEqual(
+        errors.map((error) => [error.code, error.message]),
+        errors.map(() => ['rejected', REFUSAL]),
+      );
+      assert.equal(fake.requests.length, 0, 'a request was made for a call that was refused');
+    },
+  );
+
+  it('refuses a file that cannot be shared, for the reason fileProblem gives', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    type File = { name: string; content: string; title?: string };
+    const good: File = { name: 'answer.md', content: 'the answer' };
+    const unfit: [what: string, file: unknown][] = [
+      ['no name', { ...good, name: '' }],
+      ['a blank name', { ...good, name: ' \t' }],
+      ['a name that is one character too long', { ...good, name: `${'a'.repeat(FILE_NAME_LIMIT - 2)}.md` }],
+      ['a path', { ...good, name: 'notes/answer.md' }],
+      ['a path as another system writes it', { ...good, name: 'notes\\answer.md' }],
+      ['a name with a line break', { ...good, name: 'answer\n.md' }],
+      ['no content', { ...good, content: '' }],
+      ['content that is not text', { ...good, content: 7 }],
+      ['a title that is not text', { ...good, title: 7 }],
+      ['no file at all', undefined],
+    ];
+    const seen: [string, ChatErrorCode, string][] = [];
+    const expected: typeof seen = [];
+
+    for (const [what, file] of unfit) {
+      const problem = fileProblem(file as File);
+      assert.ok(problem !== undefined, `${what} was meant to be refused`);
+      const error = await chatFailure(adapter.chat.upload(THREAD, file as File));
+      seen.push([what, error.code, error.message]);
+      expected.push([what, 'rejected', problem]);
+    }
+    await fake.barrier();
+    const sentWhileUnfit = fake.requests.length;
+    // A file whose name is exactly as long as it may be is sent.
+    const longest: File = { ...good, name: `${'a'.repeat(FILE_NAME_LIMIT - 3)}.md`, title: 'The answer' };
+    await adapter.chat.upload(THREAD, longest);
+
+    assert.deepEqual(seen, expected);
+    assert.equal(sentWhileUnfit, 0, 'a request was made for a file that was refused');
+    assert.equal(fileProblem(longest), undefined);
+    assert.deepEqual(
+      fake.requests.map((request) => request.method),
+      ['files.getUploadURLExternal', '/upload/F0000000001', 'files.completeUploadExternal'],
+    );
+    assert.equal(fake.requests[0]?.params.filename, longest.name);
   });
 });
 

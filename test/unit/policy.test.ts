@@ -73,12 +73,77 @@ type Row = {
   auto?: Expected;
   fence?: Fence;
   io?: PathIo;
+  /** Whether an approval lets a command leave the sandbox on the machine; left out when the driver does not say. */
+  unsandboxed?: boolean;
 };
 
 const inside = `${CWD}/src/a.ts`;
 
 /** Protected entries written as patterns, which the fence does not support. */
 const WILDCARD_ENTRIES = ['~/.claude*', '/state/*/bridge', '/state/bridge/*', '*'];
+
+/** Requests that ask to leave the sandbox, one of every kind. */
+const ESCALATED: [what: string, request: PermissionRequest][] = [
+  ['escalated command', request({ kind: 'command', command: 'npm test', escalation: true })],
+  ['escalated read-only command', request({ kind: 'command', command: 'ls -la', escalation: true })],
+  [
+    'escalated command that runs outside the working directory',
+    request({ kind: 'command', command: 'ls', cwd: '/elsewhere', escalation: true }),
+  ],
+  [
+    'escalated edit inside the working directory',
+    request({ kind: 'edit', paths: [inside], escalation: true }),
+  ],
+  [
+    'escalated edit outside the working directory',
+    request({ kind: 'edit', paths: ['/elsewhere/a.ts'], escalation: true }),
+  ],
+  [
+    'escalated read inside the working directory',
+    request({ kind: 'read', paths: [inside], escalation: true }),
+  ],
+  [
+    'escalated request for an allowed host',
+    request({ kind: 'network', host: 'example.com', escalation: true }),
+  ],
+  ['escalated request for another host', request({ kind: 'network', host: 'evil.test', escalation: true })],
+  ['escalated unclassified request', request({ kind: 'other', escalation: true })],
+  ['escalated request of a kind the policy does not know', malformed({ kind: 'mcp', escalation: true })],
+  // Anything but `false` is the flag.
+  [
+    'command without an escalation flag',
+    malformed({ kind: 'command', command: 'ls', escalation: undefined }),
+  ],
+  ['edit whose escalation flag is null', malformed({ kind: 'edit', paths: [inside], escalation: null })],
+  [
+    'request for an allowed host whose escalation flag is the word false',
+    malformed({ kind: 'network', host: 'example.com', escalation: 'false' }),
+  ],
+  [
+    'command whose escalation flag is zero',
+    malformed({ kind: 'command', command: 'npm test', escalation: 0 }),
+  ],
+];
+
+/**
+ * Rules 2 and 3: every escalated request on a machine where an approval cannot make a command
+ * leave the sandbox, on one where it can, and with a driver that does not say.
+ */
+const SANDBOX_ROWS: Row[] = ESCALATED.flatMap(([what, wanted]): Row[] => [
+  {
+    name: `${what}, where an approval cannot leave the sandbox`,
+    request: wanted,
+    unsandboxed: false,
+    ask: ['deny', 'escalation-unavailable'],
+  },
+  {
+    name: `${what}, where an approval leaves the sandbox`,
+    request: wanted,
+    unsandboxed: true,
+    ask: ['ask', 'escalation'],
+  },
+  { name: `${what}, where the driver does not say`, request: wanted, ask: ['ask', 'escalation'] },
+]);
 
 const ROWS: Row[] = [
   // ------------------------------------------------------------------ 1. protected paths
@@ -183,7 +248,85 @@ const ROWS: Row[] = [
     ask: ['deny', 'protected-path'],
   },
 
-  // ------------------------------------------------------------------ 2. escalation
+  // ------------------------------------------------------------------ 2. escalation where it cannot happen
+  ...SANDBOX_ROWS,
+  {
+    name: 'escalated command that carries a protected path, where an approval cannot leave the sandbox',
+    request: request({
+      kind: 'command',
+      command: 'cat x',
+      paths: [`${HOME}/.ssh/id_ed25519`],
+      escalation: true,
+    }),
+    unsandboxed: false,
+    ask: ['deny', 'protected-path'],
+  },
+  {
+    name: 'escalated command that runs in a protected directory, where an approval cannot leave the sandbox',
+    request: request({ kind: 'command', command: 'ls', cwd: `${HOME}/.ssh`, escalation: true }),
+    unsandboxed: false,
+    ask: ['deny', 'protected-path'],
+  },
+  {
+    name: 'escalated command that runs in a relative directory, where an approval cannot leave the sandbox',
+    request: request({ kind: 'command', command: 'ls', cwd: 'src', escalation: true }),
+    unsandboxed: false,
+    ask: ['deny', 'path-unresolvable'],
+  },
+  {
+    name: 'escalated command when a protected path holds a wildcard, where an approval cannot leave the sandbox',
+    request: request({ kind: 'command', command: 'ls', escalation: true }),
+    fence: { ...FENCE, protectedPaths: ['~/.ssh', '*'] },
+    unsandboxed: false,
+    ask: ['deny', 'path-unresolvable'],
+  },
+  // A request that stays inside the sandbox is judged as on any other machine.
+  {
+    name: 'command that is not read-only, where an approval cannot leave the sandbox',
+    request: request({ kind: 'command', command: 'npm test' }),
+    unsandboxed: false,
+    ask: ['ask', 'command'],
+    auto: ['allow', 'command-auto'],
+  },
+  {
+    name: 'read-only command, where an approval cannot leave the sandbox',
+    request: request({ kind: 'command', command: 'ls -la' }),
+    unsandboxed: false,
+    ask: ['allow', 'command-read-only'],
+  },
+  {
+    name: 'edit inside the working directory, where an approval cannot leave the sandbox',
+    request: request({ kind: 'edit', paths: [inside] }),
+    unsandboxed: false,
+    ask: ['ask', 'edit'],
+    auto: ['allow', 'edit-auto'],
+  },
+  {
+    name: 'read inside the working directory, where an approval cannot leave the sandbox',
+    request: request({ kind: 'read', paths: [inside] }),
+    unsandboxed: false,
+    ask: ['allow', 'read-in-cwd'],
+  },
+  {
+    name: 'request for an allowed host, where an approval cannot leave the sandbox',
+    request: request({ kind: 'network', host: 'example.com' }),
+    unsandboxed: false,
+    ask: ['allow', 'network-allowlisted'],
+  },
+  {
+    name: 'request for another host, where an approval cannot leave the sandbox',
+    request: request({ kind: 'network', host: 'evil.test' }),
+    unsandboxed: false,
+    ask: ['ask', 'network'],
+  },
+  {
+    name: 'unclassified request, where an approval cannot leave the sandbox',
+    request: request({ kind: 'other' }),
+    unsandboxed: false,
+    ask: ['ask', 'unclassified'],
+  },
+
+  // ------------------------------------------------------------------ 3. escalation
   {
     name: 'escalated read-only command',
     request: request({ kind: 'command', command: 'ls -la', escalation: true }),
@@ -225,7 +368,7 @@ const ROWS: Row[] = [
     ask: ['ask', 'escalation'],
   },
 
-  // ------------------------------------------------------------------ 3. unclassified
+  // ------------------------------------------------------------------ 4. unclassified
   { name: 'unclassified request', request: request({ kind: 'other' }), ask: ['ask', 'unclassified'] },
   {
     name: 'unclassified request with paths inside the working directory',
@@ -238,7 +381,7 @@ const ROWS: Row[] = [
     ask: ['ask', 'unclassified'],
   },
 
-  // ------------------------------------------------------------------ 5. read
+  // ------------------------------------------------------------------ 6. read
   { name: 'read without paths', request: request({ kind: 'read' }), ask: ['ask', 'read-unknown-paths'] },
   {
     name: 'read with an empty list of paths',
@@ -296,7 +439,7 @@ const ROWS: Row[] = [
     ask: ['ask', 'read-outside'],
   },
 
-  // ------------------------------------------------------------------ 6. edit
+  // ------------------------------------------------------------------ 7. edit
   { name: 'edit without paths', request: request({ kind: 'edit' }), ask: ['ask', 'edit-unknown-paths'] },
   {
     name: 'edit with an empty list of paths',
@@ -505,7 +648,7 @@ const ROWS: Row[] = [
     auto: ['allow', 'edit-auto'],
   },
 
-  // ------------------------------------------------------------------ 7. command
+  // ------------------------------------------------------------------ 8. command
   { name: 'command without text', request: request({ kind: 'command' }), ask: ['ask', 'command-unknown'] },
   {
     name: 'command with empty text',
@@ -625,7 +768,7 @@ const ROWS: Row[] = [
     auto: ['allow', 'command-auto'],
   },
 
-  // ------------------------------------------------------------------ 7. command, with its own directory
+  // ------------------------------------------------------------------ 8. command, with its own directory
   {
     name: 'read-only command that runs in the working directory, named in the request',
     request: request({ kind: 'command', command: 'cat src/a.ts', cwd: CWD }),
@@ -883,9 +1026,19 @@ const ROWS: Row[] = [
       ask: ['deny', 'path-unresolvable'],
     }));
   }),
+
+  // ------------------------------------------------------------------ commands that cannot be judged
+  // A command that is not text is never read as the words it may hold: a list is no command line.
+  ...[42, null, true, ['ls'], ['git', ' ', 'status'], { text: 'ls' }].map(
+    (command): Row => ({
+      name: `command whose text is ${JSON.stringify(command)}`,
+      request: malformed({ kind: 'command', command }),
+      ask: ['deny', 'path-unresolvable'],
+    }),
+  ),
 ];
 
-/** Rule 4: host, the rule expected in both modes. */
+/** Rule 5: host, the rule expected in both modes. */
 const HOSTS: [host: string | undefined, rule: 'network-allowlisted' | 'network'][] = [
   ['example.com', 'network-allowlisted'],
   ['api.example.com', 'network-allowlisted'],
@@ -926,8 +1079,39 @@ const HOSTS: [host: string | undefined, rule: 'network-allowlisted' | 'network']
 
 const MODES: Mode[] = ['ask', 'auto'];
 
+/** Every rule there is. A rule that is added to the type and not here does not show up in a decision unnoticed. */
+const ALL_RULES: PolicyRule[] = [
+  'path-unresolvable',
+  'protected-path',
+  'escalation-unavailable',
+  'escalation',
+  'unclassified',
+  'network-allowlisted',
+  'network',
+  'read-unknown-paths',
+  'read-in-cwd',
+  'read-outside',
+  'edit-unknown-paths',
+  'edit-outside',
+  'edit-execution-path',
+  'edit',
+  'edit-auto',
+  'command-unknown',
+  'command-read-only',
+  'command',
+  'command-auto',
+];
+
+/** The rules that allow without a person in mode `ask`. */
+const ALLOWS_UNASKED: ReadonlySet<string> = new Set([
+  'read-in-cwd',
+  'command-read-only',
+  'network-allowlisted',
+]);
+
 function run(row: Row, mode: Mode): { verdict: Verdict; rule: string } {
-  return decide({ mode, request: row.request, fence: row.fence ?? FENCE, io: row.io ?? IO });
+  const input = { mode, request: row.request, fence: row.fence ?? FENCE, io: row.io ?? IO };
+  return decide('unsandboxed' in row ? { ...input, unsandboxed: row.unsandboxed } : input);
 }
 
 describe('decide', () => {
@@ -973,36 +1157,70 @@ describe('decide', () => {
   });
 
   it('covers every rule in the table', () => {
-    const all: PolicyRule[] = [
-      'path-unresolvable',
-      'protected-path',
-      'escalation',
-      'unclassified',
-      'network-allowlisted',
-      'network',
-      'read-unknown-paths',
-      'read-in-cwd',
-      'read-outside',
-      'edit-unknown-paths',
-      'edit-outside',
-      'edit-execution-path',
-      'edit',
-      'edit-auto',
-      'command-unknown',
-      'command-read-only',
-      'command',
-      'command-auto',
-    ];
     const seen = new Set<string>(HOSTS.map(([, rule]) => rule));
     for (const row of ROWS) for (const mode of MODES) seen.add(run(row, mode).rule);
-    assert.deepEqual([...seen].sort(), [...all].sort());
+    assert.deepEqual([...seen].sort(), [...ALL_RULES].sort());
   });
 
-  it('never allows an escalated request, whatever its kind and mode', () => {
+  it('never allows an escalated request, whatever its kind, its mode and the machine', () => {
     for (const row of ROWS) {
       for (const mode of MODES) {
-        const escalated = { ...row, request: { ...row.request, escalation: true } };
-        assert.notEqual(run(escalated, mode).verdict, 'allow', `${mode}: ${row.name}`);
+        for (const unsandboxed of [undefined, true, false]) {
+          const escalated = { ...row, request: { ...row.request, escalation: true }, unsandboxed };
+          const { verdict } = run(escalated, mode);
+          assert.notEqual(verdict, 'allow', `${mode}, unsandboxed ${unsandboxed}: ${row.name}`);
+        }
+      }
+    }
+  });
+
+  it('never asks the owner about leaving the sandbox where an approval could not make that happen', () => {
+    for (const row of ROWS) {
+      for (const mode of MODES) {
+        const escalated = { ...row, request: { ...row.request, escalation: true }, unsandboxed: false };
+        const decision = run(escalated, mode);
+        assert.equal(decision.verdict, 'deny', `${mode}: ${row.name}`);
+        assert.notEqual(decision.rule, 'escalation', `${mode}: ${row.name}`);
+      }
+    }
+  });
+
+  it('judges a request that stays inside the sandbox the same whatever the machine can do', () => {
+    let compared = 0;
+    for (const row of ROWS) {
+      if (row.request.escalation !== false) continue;
+      for (const mode of MODES) {
+        const { unsandboxed: _unsandboxed, ...unsaid } = row;
+        const expected = run(unsaid, mode);
+        for (const unsandboxed of [true, false]) {
+          assert.deepEqual(run({ ...row, unsandboxed }, mode), expected, `${mode}: ${row.name}`);
+        }
+        compared += 1;
+      }
+    }
+    assert.ok(compared > 200, `only ${compared} requests stay inside the sandbox`);
+  });
+
+  it('reads a value that is neither true nor absent as a machine that cannot leave the sandbox', () => {
+    const cannot: unknown[] = [false, null, 0, 1, '', 'true', 'false', 'yes', {}, [], Number.NaN];
+    const can: unknown[] = [true, undefined];
+    for (const [what, wanted] of ESCALATED) {
+      for (const mode of MODES) {
+        const base = { mode, request: wanted, fence: FENCE, io: IO };
+        for (const value of cannot) {
+          assert.deepEqual(
+            decide({ ...base, unsandboxed: value as boolean }),
+            { verdict: 'deny', rule: 'escalation-unavailable' },
+            `${mode}: ${what} with ${JSON.stringify(value)}`,
+          );
+        }
+        for (const value of can) {
+          assert.deepEqual(
+            decide({ ...base, unsandboxed: value as boolean }),
+            { verdict: 'ask', rule: 'escalation' },
+            `${mode}: ${what} with ${String(value)}`,
+          );
+        }
       }
     }
   });
@@ -1035,11 +1253,10 @@ describe('decide', () => {
   });
 
   it('allows in mode ask only reads inside, read-only commands and allowed hosts', () => {
-    const automatic = new Set(['read-in-cwd', 'command-read-only']);
     for (const row of ROWS) {
       const decision = run(row, 'ask');
       if (decision.verdict === 'allow')
-        assert.ok(automatic.has(decision.rule), `${row.name}: ${decision.rule}`);
+        assert.ok(ALLOWS_UNASKED.has(decision.rule), `${row.name}: ${decision.rule}`);
     }
   });
 
@@ -1094,6 +1311,148 @@ describe('decide', () => {
       verdict: 'ask',
       rule: 'read-outside',
     });
+  });
+});
+
+// ----------------------------------------------------------------------------- generated requests
+
+/** A small deterministic generator (mulberry32), so a failure can be reproduced from its seed. */
+function random(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+function pick<Item>(next: () => number, items: readonly Item[]): Item {
+  return items[Math.floor(next() * items.length)] as Item;
+}
+
+/** What a generated request is made of. The lists also hold values the types rule out. */
+const POOL = {
+  kinds: ['command', 'edit', 'read', 'network', 'other', 'mcp', undefined],
+  // `false` comes up most often, so that many requests stay inside the sandbox.
+  flags: [false, false, false, false, true, true, undefined, null, 'false', 0],
+  machines: [undefined, undefined, true, false, false, null, 0, 'yes'],
+  modes: ['ask', 'auto', 'auto', 'yolo', undefined],
+  commands: [
+    undefined,
+    '',
+    'ls -la',
+    'cat src/a.ts',
+    'git status',
+    'npm test',
+    'cat .env',
+    'cat link-out/notes.txt',
+    'ls; rm -rf x',
+  ],
+  hosts: [undefined, 'example.com', 'api.example.com', 'evil.test', 'example.com:443'],
+  /** Files and directories that can be judged and that no rule protects. */
+  openFiles: [inside, `${CWD}/docs/b.md`, '/w/other/b.ts', '/cache/npm/x', `${CWD}/link-out/a.ts`, CWD],
+  openDirectories: [CWD, `${CWD}/src`, '/elsewhere', `${CWD}/link-out`, '/cache/npm'],
+  /** Places no agent may reach. */
+  closedFiles: [
+    `${HOME}/.ssh/id_ed25519`,
+    `${CWD}/.env`,
+    `${CWD}/config/.env.production`,
+    '/state/bridge/state.json',
+    `${CWD}/link-secret`,
+    '~/.aws/credentials',
+  ],
+  closedDirectories: [`${HOME}/.ssh`, '/state/bridge/logs', '~/.aws', `${CWD}/sub/keys`],
+  /** Spellings no path can be made of. */
+  broken: ['src/a.ts', '', './x', 42, null],
+};
+
+/** A request put together from the pool, and whether it names a protected or an unreadable place. */
+function generatedRequest(next: () => number): {
+  request: PermissionRequest;
+  closed: boolean;
+  broken: boolean;
+} {
+  let closed = false;
+  let broken = false;
+  const place = (open: readonly unknown[], shut: readonly unknown[]): unknown => {
+    const roll = next();
+    if (roll < 0.1) {
+      closed = true;
+      return pick(next, shut);
+    }
+    if (roll < 0.17) {
+      broken = true;
+      return pick(next, POOL.broken);
+    }
+    return pick(next, open);
+  };
+  const paths = Array.from({ length: Math.floor(next() * 4) }, () => place(POOL.openFiles, POOL.closedFiles));
+  const fields: Record<string, unknown> = {
+    kind: pick(next, POOL.kinds),
+    escalation: pick(next, POOL.flags),
+    command: pick(next, POOL.commands),
+    host: pick(next, POOL.hosts),
+  };
+  if (paths.length > 0 || next() < 0.5) fields.paths = paths;
+  if (next() < 0.5) fields.cwd = place(POOL.openDirectories, POOL.closedDirectories);
+  return { request: malformed(fields), closed, broken };
+}
+
+describe('decide on generated requests', () => {
+  it('keeps its guarantees for every mix of kind, flag, place, mode and machine (seeded)', () => {
+    const rank: Record<string, number> = { deny: 0, ask: 1, allow: 2 };
+    const seen = new Set<string>();
+    for (let seed = 1; seed <= 5000; seed += 1) {
+      const next = random(seed * 7919);
+      const made = generatedRequest(next);
+      const mode = pick(next, POOL.modes) as Mode;
+      const machine = pick(next, POOL.machines) as boolean | undefined;
+      const base = { mode, request: made.request, fence: FENCE, io: IO };
+      const label = `seed ${seed}: ${JSON.stringify({ mode, machine: String(machine), request: made.request })}`;
+
+      let decision: { verdict: Verdict; rule: string };
+      try {
+        decision = decide({ ...base, unsandboxed: machine });
+      } catch (error) {
+        assert.fail(`${label}: threw ${String(error)}`);
+      }
+      assert.ok(decision.verdict in rank, `${label}: verdict ${decision.verdict}`);
+      assert.ok((ALL_RULES as string[]).includes(decision.rule), `${label}: rule ${decision.rule}`);
+      seen.add(decision.rule);
+
+      // Rule 1, and what cannot be judged: denied whatever else the request holds.
+      if (made.closed || made.broken) {
+        const rules = [made.closed ? 'protected-path' : '', made.broken ? 'path-unresolvable' : ''];
+        assert.equal(decision.verdict, 'deny', label);
+        assert.ok(rules.includes(decision.rule), `${label}: rule ${decision.rule}`);
+        continue;
+      }
+
+      // Rules 2 and 3: a request that leaves the sandbox is asked where that can happen, else denied.
+      if (made.request.escalation !== false) {
+        const expected =
+          machine === undefined || machine === true
+            ? { verdict: 'ask', rule: 'escalation' }
+            : { verdict: 'deny', rule: 'escalation-unavailable' };
+        assert.deepEqual(decision, expected, label);
+        continue;
+      }
+
+      // Everything else stays inside the sandbox: the machine does not matter, the mode does.
+      assert.deepEqual(decide(base), decision, `${label}: the machine changed the decision`);
+      assert.deepEqual(decide({ ...base, unsandboxed: false }), decision, `${label}: the machine changed it`);
+      const early = ['path-unresolvable', 'protected-path', 'escalation-unavailable', 'escalation'];
+      assert.ok(!early.includes(decision.rule), `${label}: rule ${decision.rule}`);
+      const asking = decide({ ...base, mode: 'ask' });
+      if (mode === 'auto') {
+        assert.ok((rank[asking.verdict] ?? 3) <= (rank[decision.verdict] ?? -1), `${label}: ask allows more`);
+      } else {
+        assert.deepEqual(decision, asking, `${label}: a mode that is not auto is not judged as ask`);
+      }
+      if (asking.verdict === 'allow') assert.ok(ALLOWS_UNASKED.has(asking.rule), `${label}: ${asking.rule}`);
+    }
+    assert.deepEqual([...seen].sort(), [...ALL_RULES].sort(), 'the generated requests reach every rule');
   });
 });
 
@@ -1737,6 +2096,14 @@ describe('isReadOnlyCommand', () => {
     );
   });
 
+  it('does not judge a command that is not text', () => {
+    // A list would otherwise be read word by word, and `['ls']` pass for the command it holds.
+    const notText: unknown[] = [undefined, null, 42, true, {}, ['ls'], ['git', ' ', 'status'], Symbol('ls')];
+    for (const command of notText) {
+      assert.equal(isReadOnlyCommand(command as string, FENCE), false, typeof command);
+    }
+  });
+
   it('judges commands of up to 1,000 characters and no longer ones', () => {
     assert.equal(isReadOnlyCommand(`echo ${'a'.repeat(995)}`, FENCE), true);
     assert.equal(isReadOnlyCommand(`echo ${'a'.repeat(996)}`, FENCE), false);
@@ -1749,6 +2116,41 @@ describe('isReadOnlyCommand', () => {
       false,
     );
     assert.equal(isReadOnlyCommand('cat .env', { ...FENCE, secretNames: [] }), true);
+  });
+
+  it('does not throw over a fence it cannot read, and takes no argument for harmless then', () => {
+    const broken: unknown[] = [
+      undefined,
+      null,
+      42,
+      'fence',
+      {},
+      { ...FENCE, secretNames: undefined },
+      { ...FENCE, secretNames: '.env' },
+      { ...FENCE, secretNames: [null] },
+      { ...FENCE, secretNames: ['.env', 42] },
+    ];
+    for (const fence of broken) {
+      const label = JSON.stringify(fence) ?? String(fence);
+      // Without the secret names nothing shows that `a.txt` is not one of them.
+      for (const command of ['cat a.txt', 'git show HEAD:a.txt', 'grep -rn x src']) {
+        assert.equal(isReadOnlyCommand(command, fence as Fence), false, `${command} with ${label}`);
+      }
+      // What is refused for its text alone, and what names no file, does not need the fence.
+      assert.equal(isReadOnlyCommand('cat /etc/passwd', fence as Fence), false, label);
+      assert.equal(isReadOnlyCommand('rm -rf x', fence as Fence), false, label);
+      assert.equal(isReadOnlyCommand('pwd', fence as Fence), true, label);
+    }
+    // In a decision such a fence is no reason to ask or to allow: the request is denied.
+    for (const mode of MODES) {
+      const decision = decide({
+        mode,
+        request: request({ kind: 'command', command: 'cat a.txt' }),
+        fence: { ...FENCE, secretNames: undefined } as unknown as Fence,
+        io: IO,
+      });
+      assert.deepEqual(decision, { verdict: 'deny', rule: 'path-unresolvable' }, mode);
+    }
   });
 
   it('is what decide allows without asking, and nothing else among commands in mode ask', () => {

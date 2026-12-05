@@ -4,7 +4,14 @@ import http from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
-import type { Options, PermissionResult, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import type {
+  Options,
+  PermissionResult,
+  SDKMessage,
+  SDKUserMessage,
+  SpawnedProcess,
+} from '@anthropic-ai/claude-agent-sdk';
+import type { BashInput } from '@anthropic-ai/claude-agent-sdk/sdk-tools';
 
 import {
   CLAUDE_TOOLS,
@@ -111,7 +118,7 @@ async function assertEnded(session: AgentSession): Promise<void> {
   assert.equal(await calls.interrupt, undefined);
   assert.equal(await calls.setMode, 'now');
   assert.equal(await calls.close, undefined);
-  assert.deepEqual(session.processGroups(), []);
+  assert.deepEqual(session.processGroups().groups, []);
 }
 
 /**
@@ -168,6 +175,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
     assert.ok(usage?.type === 'usage');
     assert.equal(usage.inputTokens, FAKE_USAGE.inputTokens);
     assert.equal(usage.outputTokens, FAKE_USAGE.outputTokens);
+    assert.equal(usage.cachedInputTokens, 0, 'the fake reports no input read from a cache');
     assert.deepEqual(end, { type: 'turn_end', outcome: 'completed' });
     const view = fake.lastModelRequest().view;
     assert.ok(view.has('Say hello.'), 'the model received the prompt');
@@ -335,7 +343,50 @@ describe('Claude driver against the real CLI and a fake model', () => {
     assert.deepEqual(types(events), ['session', 'turn_start', 'step', 'step', 'text', 'usage', 'turn_end']);
     assert.deepEqual(events[4], { type: 'text', text: 'seen: MARK-FIRST,MARK-SECOND' });
     assert.equal(fake.modelRequests().length, 2, 'the tool call and one answer: a single turn');
+    // The turn took the follow-up in: nothing is left over that would start another.
+    assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
   });
+
+  it(
+    'says that more follows when a message came too late to join the turn, and runs its turn unasked',
+    REAL,
+    async () => {
+      let announce = (): void => {};
+      const asked = new Promise<void>((resolve) => {
+        announce = resolve;
+      });
+      let release = (): void => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const fake = await bench.fake(async (view) => {
+        // The answer to the first message is held back until the process has the second one. The
+        // turn calls no tool, so there is no place left where the second message could join it.
+        if (!view.has('MARK-SECOND')) {
+          announce();
+          await held;
+        }
+        return say(`seen: ${marksOf(view).join(',')}`);
+      });
+      const run = await start(bench, fake);
+
+      await run.session.send('MARK-FIRST answer this', 'm1');
+      await asked;
+      await run.session.send('MARK-SECOND sent while the answer is being written', 'm2');
+      release();
+      const first = await run.turn();
+      // Nothing is sent from here on: the second turn starts by itself.
+      const second = await run.turn();
+
+      fake.assertReceivedModelRequest();
+      assert.deepEqual(types(first), ['session', 'turn_start', 'text', 'usage', 'turn_end']);
+      assert.deepEqual(first[2], { type: 'text', text: 'seen: MARK-FIRST' });
+      assert.deepEqual(first.at(-1), { type: 'turn_end', outcome: 'completed', more: true });
+      assert.deepEqual(types(second), ['turn_start', 'text', 'usage', 'turn_end']);
+      assert.deepEqual(second[1], { type: 'text', text: 'seen: MARK-FIRST,MARK-SECOND' });
+      assert.deepEqual(second.at(-1), { type: 'turn_end', outcome: 'completed' });
+    },
+  );
 
   it(
     'ends an interrupted turn as interrupted, drops the queued follow-up and stays usable',
@@ -359,6 +410,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
       await run.session.interrupt();
       const interrupted = await run.turn();
 
+      // The follow-up was dropped with the turn, so the end of the turn promises nothing more.
       assert.deepEqual(interrupted.at(-1), INTERRUPTED);
       assert.deepEqual(types(interrupted).slice(-2), ['usage', 'turn_end']);
       const stepEnd = interrupted.find((event) => event.type === 'step' && event.phase === 'end');
@@ -414,9 +466,11 @@ describe('Claude driver against the real CLI and a fake model', () => {
       const next = await run.turn();
 
       fake.assertReceivedModelRequest();
-      assert.deepEqual(interrupted.at(-1), INTERRUPTED);
+      // The message that waited for the interrupt is input no turn has taken up: more follows.
+      assert.deepEqual(interrupted.at(-1), { ...INTERRUPTED, more: true });
       assert.deepEqual(types(next), ['turn_start', 'text', 'usage', 'turn_end']);
       assert.deepEqual(next[1], { type: 'text', text: 'seen: MARK-LONG,MARK-AFTER' });
+      assert.deepEqual(next.at(-1), { type: 'turn_end', outcome: 'completed' });
     },
   );
 
@@ -519,6 +573,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
   it('leaves no claude process and no command behind after close()', SHELL, async () => {
     const long = call('Bash', { command: LONG_COMMAND, description: 'a long command' });
     const fake = await bench.fake((view) => (view.resultOf(long) ? say('done') : long));
+    const opened = Date.now();
     const run = await start(bench, fake);
 
     await run.session.send('Run the long command.', 'm1');
@@ -527,10 +582,12 @@ describe('Claude driver against the real CLI and a fake model', () => {
       () => bench.observeProcesses().find((row) => row.command === 'sleep 30'),
       'the long command to run',
     );
-    const groups = await eventually(() => {
+    const { groups, readAt } = await eventually(() => {
       const tracked = run.session.processGroups();
-      return tracked.includes(command.pgid) ? tracked : undefined;
+      return tracked.groups.includes(command.pgid) ? tracked : undefined;
     }, 'the group of the command to be tracked');
+    // The list is as old as the reading it comes from, which lies between the open and now.
+    assert.ok(readAt >= opened && readAt <= Date.now(), `read at ${readAt}`);
     fake.assertReceivedModelRequest();
     const cli = run.spawned[0]?.pid;
     assert.ok(cli !== undefined && groups.includes(cli), 'the group of the CLI is tracked');
@@ -567,7 +624,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
       'the long command to run',
     );
     await eventually(
-      () => run.session.processGroups().includes(command.pgid),
+      () => run.session.processGroups().groups.includes(command.pgid),
       'the group of the command to be tracked',
     );
     const pid = run.spawned[0]?.pid;
@@ -610,7 +667,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
         'the long command to run',
       );
       await eventually(
-        () => run.session.processGroups().includes(command.pgid),
+        () => run.session.processGroups().groups.includes(command.pgid),
         'the group of the background command to be tracked',
       );
       const pid = run.spawned[0]?.pid;
@@ -619,12 +676,59 @@ describe('Claude driver against the real CLI and a fake model', () => {
       await run.ended;
 
       fake.assertReceivedModelRequest();
+      // The host was asked about it as a command that stays behind.
+      assert.deepEqual(
+        run.requests.map((request) => [request.command, request.detail]),
+        [
+          [
+            LONG_COMMAND,
+            `# Runs in the background: it keeps running after the turn has ended.\n${LONG_COMMAND}`,
+          ],
+        ],
+      );
       assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
       assert.deepEqual(
         processTable().filter((row) => row.pgid === command.pgid),
         [],
       );
-      assert.deepEqual(run.session.processGroups(), []);
+      assert.deepEqual(run.session.processGroups().groups, []);
+    },
+  );
+
+  it(
+    'tells the host that a command may outlast its timeout, and the command does: it runs on in the background',
+    SHELL,
+    async () => {
+      const command = "sh -c 'sleep 2; echo finished > finished.txt'";
+      const slow = call('Bash', { command, description: 'a slow command', timeout: 1_000 });
+      const fake = await bench.fake((view) => (view.resultOf(slow) ? say('noted') : slow));
+      const run = await start(bench, fake);
+
+      await run.session.send('Run the slow command.', 'm1');
+      const events = await run.turn();
+
+      fake.assertReceivedModelRequest();
+      assert.deepEqual(
+        run.requests.map((request) => [request.command, request.detail]),
+        [
+          [
+            command,
+            `# Timeout: 1000 ms. A command that takes longer may be moved to the background, where it keeps running.\n${command}`,
+          ],
+        ],
+      );
+      // At its timeout the call ends without an error and the turn goes on to its end.
+      const told = fake.lastModelRequest().view.resultOf(slow);
+      assert.equal(told?.isError, false);
+      assert.match(told?.text ?? '', /moved to the background/);
+      assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
+      // The command was not stopped: it comes to its own end, a second after its timeout.
+      await eventually(
+        () => existsSync(join(run.dirs.project, 'finished.txt')),
+        'the command to run to its end',
+      );
+      // The process then starts a turn of its own, as for every command that ends in the background.
+      assert.deepEqual(types(await run.turn()), ['turn_start', 'text', 'usage', 'turn_end']);
     },
   );
 
@@ -805,6 +909,9 @@ const result = (fields: Record<string, unknown> = {}): SDKMessage =>
     ...fields,
   });
 
+/** What the usage of `result()` is reported as. */
+const USAGE: AgentEvent = { type: 'usage', inputTokens: 10, outputTokens: 5, cachedInputTokens: 0 };
+
 const normalizer = (resumed = false) => createNormalizer({ ...BASE, sandbox: false, resumed });
 
 /** Feed messages to a fresh normalizer and return the last event it produced. */
@@ -871,7 +978,7 @@ describe('Claude driver: SDK messages to bridge events', () => {
     );
     assert.deepEqual(subject.accept(result()), [
       { type: 'text', text: 'The answer was cut short.' },
-      { type: 'usage', inputTokens: 10, outputTokens: 5 },
+      USAGE,
       { type: 'turn_end', outcome: 'completed' },
     ]);
   });
@@ -960,13 +1067,13 @@ describe('Claude driver: SDK messages to bridge events', () => {
       { type: 'step', id: 'tool-2', phase: 'start', label: 'Read: a.txt' },
       { type: 'step', id: 'tool-1', phase: 'end', label: 'Bash: npm test', ok: true },
       { type: 'step', id: 'tool-2', phase: 'end', label: 'Read: a.txt', ok: false },
-      { type: 'usage', inputTokens: 10, outputTokens: 5 },
+      USAGE,
       { type: 'turn_end', outcome: 'completed' },
     ]);
     assert.deepEqual(types(subject.accept(init())), ['turn_start'], 'the session is announced once');
   });
 
-  it('counts cached input as input and reports cost per turn', () => {
+  it('counts all input the model processed, names the part read from a cache and reports cost per turn', () => {
     const subject = normalizer();
     subject.accept(init());
     const usage = {
@@ -978,8 +1085,39 @@ describe('Claude driver: SDK messages to bridge events', () => {
     const first = subject.accept(result({ usage, total_cost_usd: 0.5 }))[0];
     subject.accept(init());
     const second = subject.accept(result({ usage, total_cost_usd: 0.75 }))[0];
-    assert.deepEqual(first, { type: 'usage', inputTokens: 3210, outputTokens: 5, costUsd: 0.5 });
-    assert.deepEqual(second, { type: 'usage', inputTokens: 3210, outputTokens: 5, costUsd: 0.25 });
+    // Input written to a cache is fresh input; only what was read from one is cached input.
+    const counted = { type: 'usage', inputTokens: 3210, outputTokens: 5, cachedInputTokens: 3000 };
+    assert.deepEqual(first, { ...counted, costUsd: 0.5 });
+    assert.deepEqual(second, { ...counted, costUsd: 0.25 });
+  });
+
+  it('never reports more cached input than input, whatever the usage of a result holds', () => {
+    // [the usage of the result, input, cached input, output]
+    const table: [unknown, number, number, number][] = [
+      [{ input_tokens: 10, output_tokens: 5 }, 10, 0, 5],
+      [{ input_tokens: 0, cache_read_input_tokens: 3000, output_tokens: 5 }, 3000, 3000, 5],
+      [{ cache_read_input_tokens: 3000 }, 3000, 3000, 0],
+      [{ input_tokens: 10, cache_creation_input_tokens: 200, output_tokens: 5 }, 210, 0, 5],
+      [{ input_tokens: 10, cache_creation_input_tokens: 200, cache_read_input_tokens: 3000 }, 3210, 3000, 0],
+      // A count that is not a number above zero counts as nothing, in the part and in the whole.
+      [{ input_tokens: -10, cache_read_input_tokens: 3000 }, 3000, 3000, 0],
+      [{ input_tokens: 10, cache_read_input_tokens: -3000 }, 10, 0, 0],
+      [{ input_tokens: 10, cache_read_input_tokens: '3000' }, 10, 0, 0],
+      [{ input_tokens: 10, cache_read_input_tokens: Number.NaN }, 10, 0, 0],
+      [{ input_tokens: 10, cache_read_input_tokens: Number.POSITIVE_INFINITY }, 10, 0, 0],
+      [{ input_tokens: null, cache_read_input_tokens: null, output_tokens: null }, 0, 0, 0],
+      [{}, 0, 0, 0],
+      [undefined, 0, 0, 0],
+      ['not an object', 0, 0, 0],
+    ];
+    for (const [usage, inputTokens, cachedInputTokens, outputTokens] of table) {
+      const subject = normalizer();
+      subject.accept(init());
+      const event = subject.accept(result({ usage }))[0];
+      const row = String(JSON.stringify(usage));
+      assert.deepEqual(event, { type: 'usage', inputTokens, outputTokens, cachedInputTokens }, row);
+      assert.ok(event?.type === 'usage' && (event.cachedInputTokens ?? 0) <= event.inputTokens, row);
+    }
   });
 
   it('reports no cost for the first turn after a resume, whose total includes earlier turns', () => {
@@ -988,8 +1126,8 @@ describe('Claude driver: SDK messages to bridge events', () => {
     const first = subject.accept(result({ total_cost_usd: 3 }))[0];
     subject.accept(init());
     const second = subject.accept(result({ total_cost_usd: 3.5 }))[0];
-    assert.deepEqual(first, { type: 'usage', inputTokens: 10, outputTokens: 5 });
-    assert.deepEqual(second, { type: 'usage', inputTokens: 10, outputTokens: 5, costUsd: 0.5 });
+    assert.deepEqual(first, USAGE);
+    assert.deepEqual(second, { ...USAGE, costUsd: 0.5 });
   });
 
   it('ignores and counts what it does not know, and a result outside a turn', () => {
@@ -1165,23 +1303,39 @@ describe('Claude driver: SDK messages to bridge events', () => {
 
 /** A process table that tests answer by hand, one reading at a time. */
 function scriptedTable() {
-  const asked: ((rows: ProcessRow[]) => void)[] = [];
+  const asked: { resolve(rows: ProcessRow[]): void; reject(error: Error): void }[] = [];
   let announce = (): void => {};
+  /** Resolves once a reading waits for its answer. */
+  const waiting = async (): Promise<void> => {
+    while (asked.length === 0) {
+      await new Promise<void>((resolve) => {
+        announce = resolve;
+      });
+    }
+  };
+  /** The oldest reading that was asked for, once there is one. */
+  const oldest = async () => {
+    await waiting();
+    return asked.shift();
+  };
+  const takenIn = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
   return {
     read: (): Promise<ProcessRow[]> =>
-      new Promise((resolve) => {
-        asked.push(resolve);
+      new Promise((resolve, reject) => {
+        asked.push({ resolve, reject });
         announce();
       }),
+    /** Resolves once the tracker has asked for a reading that is not answered yet. */
+    asked: waiting,
     /** Answer the oldest reading, waiting until it is asked for, and let the tracker take it in. */
     async answer(rows: ProcessRow[]): Promise<void> {
-      if (asked.length === 0) {
-        await new Promise<void>((resolve) => {
-          announce = resolve;
-        });
-      }
-      asked.shift()?.(rows);
-      await new Promise((resolve) => setImmediate(resolve));
+      (await oldest())?.resolve(rows);
+      await takenIn();
+    },
+    /** Let the oldest reading fail, waiting until it is asked for, and let the tracker take that in. */
+    async fail(error: Error): Promise<void> {
+      (await oldest())?.reject(error);
+      await takenIn();
     },
   };
 }
@@ -1194,7 +1348,7 @@ describe('Claude driver: process groups', () => {
 
   it('reads the table again when a step ends while a reading is still under way', FIXTURE, async () => {
     const table = scriptedTable();
-    const tracker = createProcessTracker(recordingLogger(), table.read);
+    const tracker = createProcessTracker(recordingLogger(), { readTable: table.read });
     tracker.setRoot(claude.pid);
 
     tracker.setBusy(true);
@@ -1203,12 +1357,12 @@ describe('Claude driver: process groups', () => {
     await table.answer([claude]);
     await table.answer([claude, command]);
 
-    assert.deepEqual(tracker.groups(), [claude.pgid, command.pgid]);
+    assert.deepEqual(tracker.groups().groups, [claude.pgid, command.pgid]);
     const stopped = tracker.killAll();
     await table.answer([]);
     await table.answer([]);
     assert.deepEqual(await stopped, []);
-    assert.deepEqual(tracker.groups(), [], 'nothing is listed once nothing is left');
+    assert.deepEqual(tracker.groups().groups, [], 'nothing is listed once nothing is left');
   });
 
   it(
@@ -1216,29 +1370,94 @@ describe('Claude driver: process groups', () => {
     FIXTURE,
     async () => {
       const table = scriptedTable();
-      const tracker = createProcessTracker(recordingLogger(), table.read);
+      const tracker = createProcessTracker(recordingLogger(), { readTable: table.read });
       const bridge: ProcessRow = { pid: process.pid, ppid: 1, pgid: 1_000_000_000 };
       const sharing: ProcessRow = { pid: 1_000_000_003, ppid: claude.pid, pgid: bridge.pgid };
       tracker.setRoot(claude.pid);
 
       tracker.setBusy(true);
       await table.answer([bridge, claude, command, sharing]);
-      assert.deepEqual(tracker.groups(), [claude.pgid, command.pgid]);
+      assert.deepEqual(tracker.groups().groups, [claude.pgid, command.pgid]);
       tracker.setBusy(false);
       await table.answer([bridge, claude, sharing]);
-      assert.deepEqual(tracker.groups(), [claude.pgid]);
+      assert.deepEqual(tracker.groups().groups, [claude.pgid]);
 
       const stopped = tracker.killAll();
       await table.answer([]);
       await table.answer([]);
       assert.deepEqual(await stopped, []);
-      assert.deepEqual(tracker.groups(), []);
+      assert.deepEqual(tracker.groups().groups, []);
     },
   );
 
+  it(
+    'dates its list by the moment the reading began, not by its return and not by the question',
+    FIXTURE,
+    async () => {
+      const table = scriptedTable();
+      let time = 1_000;
+      const tracker = createProcessTracker(recordingLogger(), { readTable: table.read, now: () => time });
+      assert.deepEqual(tracker.groups(), { groups: [], readAt: 1_000 }, 'nothing ran when it was created');
+
+      time = 2_000;
+      tracker.setRoot(claude.pid);
+      time = 2_500;
+      const started = { groups: [claude.pgid], readAt: 2_000 };
+      assert.deepEqual(tracker.groups(), started, 'the Claude process, as of the moment it was started');
+
+      time = 3_000;
+      tracker.setBusy(true);
+      // The reading takes a second. A process that starts in it may be missing from the table.
+      time = 4_000;
+      assert.deepEqual(tracker.groups(), started, 'a reading under way has shown nothing yet');
+      await table.answer([claude, command]);
+      time = 5_000;
+      // A later time would let a process pass for a tracked one that started after the table was read.
+      const read = { groups: [claude.pgid, command.pgid], readAt: 3_000 };
+      assert.deepEqual(tracker.groups(), read);
+      assert.deepEqual(tracker.groups(), read, 'asking again does not make the list any newer');
+
+      time = 6_000;
+      tracker.setBusy(false);
+      await table.fail(new Error('ps failed'));
+      time = 6_500;
+      assert.deepEqual(tracker.groups(), read, 'a reading that failed changes neither the list nor its time');
+
+      const stopped = tracker.killAll();
+      await table.answer([]);
+      await table.answer([]);
+      assert.deepEqual(await stopped, []);
+      assert.deepEqual(tracker.groups(), { groups: [], readAt: 6_500 });
+    },
+  );
+
+  it('keeps listing the groups while it removes them, as of each reading', FIXTURE, async () => {
+    const table = scriptedTable();
+    let time = 1_000;
+    const tracker = createProcessTracker(recordingLogger(), { readTable: table.read, now: () => time });
+    tracker.setRoot(claude.pid);
+    tracker.setBusy(true);
+    await table.answer([claude, command]);
+
+    time = 7_000;
+    const stopped = tracker.killAll();
+    time = 8_000;
+    await table.answer([claude, command]);
+    assert.deepEqual(tracker.groups(), { groups: [claude.pgid, command.pgid], readAt: 7_000 });
+    time = 9_000;
+    // The Claude process is gone; its command takes one more signal.
+    await table.answer([command]);
+    assert.deepEqual(tracker.groups(), { groups: [command.pgid], readAt: 8_000 });
+    await table.answer([]);
+    await table.answer([]);
+
+    assert.deepEqual(await stopped, []);
+    assert.deepEqual(tracker.groups().groups, [], 'nothing is listed once the removal is over');
+  });
+
   it('reports the groups it could not remove and lists nothing once it has stopped', FIXTURE, async () => {
     const table = scriptedTable();
-    const tracker = createProcessTracker(recordingLogger(), table.read);
+    const tracker = createProcessTracker(recordingLogger(), { readTable: table.read });
     tracker.setRoot(claude.pid);
 
     const stopped = tracker.killAll();
@@ -1246,17 +1465,46 @@ describe('Claude driver: process groups', () => {
     for (let reading = 0; reading < 4; reading += 1) await table.answer([claude, command]);
 
     assert.deepEqual(await stopped, [claude.pgid, command.pgid]);
-    assert.deepEqual(tracker.groups(), [], 'a session that has ended lists no group');
+    assert.deepEqual(tracker.groups().groups, [], 'a session that has ended lists no group');
   });
+
+  it(
+    'goes on without a reading that does not come back, and reports what it cannot see gone',
+    FIXTURE,
+    async () => {
+      const logger = recordingLogger();
+      const never = (): Promise<ProcessRow[]> => new Promise(() => {});
+      const tracker = createProcessTracker(logger, { readTable: never, readLimitMs: 10 });
+      tracker.setRoot(claude.pid);
+
+      // Without a limit of its own this would wait for a process table that never arrives.
+      assert.deepEqual(await tracker.killAll(), [claude.pgid]);
+
+      assert.deepEqual(tracker.groups().groups, []);
+      assert.deepEqual(
+        logger.entries.map((entry) => [entry.level, entry.message, entry.fields?.error]),
+        [
+          [
+            'warn',
+            'claude driver cannot read the process table',
+            'reading the process table took longer than 10 ms',
+          ],
+        ],
+      );
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- the session, no process
 
 /**
  * A stand-in for the SDK's `query` in which the test plays the Claude process: it says what the
- * process reports and sees what the driver hands over. No process is started.
+ * process reports and sees what the driver hands over. No process is started, unless the test
+ * asks for `standIn`: then the driver starts, the way it starts the CLI for the SDK, a process
+ * that does nothing but sleep, so that the session has a process group of its own to track.
+ * With `lingers` the process ignores a close: it does not exit, and its messages never end.
  */
-function scriptedClaude() {
+function scriptedClaude(play: { standIn?: boolean; lingers?: boolean } = {}) {
   const reports: SDKMessage[] = [];
   const handed: SDKUserMessage[] = [];
   const interrupts: unknown[] = [];
@@ -1267,6 +1515,8 @@ function scriptedClaude() {
   let closes = 0;
   let wakeReader = (): void => {};
   let wakeTaker = (): void => {};
+  let whenRead: (() => void) | undefined;
+  let standIn: SpawnedProcess | undefined;
 
   const next = async (): Promise<IteratorResult<SDKMessage>> => {
     for (;;) {
@@ -1274,6 +1524,10 @@ function scriptedClaude() {
       if (report !== undefined) return { value: report, done: false };
       if (end?.error !== undefined) throw end.error;
       if (end !== undefined) return { value: undefined, done: true };
+      // The driver has dealt with everything said so far and comes back for more.
+      const act = whenRead;
+      whenRead = undefined;
+      act?.();
       await new Promise<void>((resolve) => {
         wakeReader = resolve;
       });
@@ -1289,6 +1543,14 @@ function scriptedClaude() {
   };
   const startQuery: ClaudeRuntime['startQuery'] = (params) => {
     options = params.options;
+    if (play.standIn === true) {
+      standIn = params.options.spawnClaudeCodeProcess?.({
+        command: '/bin/sleep',
+        args: ['600'],
+        env: { PATH: '/usr/bin:/bin' },
+        signal: new AbortController().signal,
+      });
+    }
     void (async () => {
       for await (const sent of params.prompt) {
         handed.push(sent);
@@ -1303,6 +1565,9 @@ function scriptedClaude() {
       },
       close: () => {
         closes += 1;
+        if (play.lingers === true) return;
+        // The SDK ends its process when it is closed, and with that the messages of the process.
+        standIn?.kill('SIGKILL');
         finish();
       },
     };
@@ -1321,8 +1586,20 @@ function scriptedClaude() {
     say,
     /** The process dies: the stream of its messages fails. */
     die: (error: Error): void => finish(error),
-    /** The next message the driver handed over, acknowledged the way the CLI does. */
-    async take(): Promise<SDKUserMessage> {
+    /**
+     * Run `act` at the very moment the driver has dealt with everything the process said so far
+     * and comes back for more: nothing else has run since it emitted what the last message led to.
+     */
+    onceRead(act: () => void): void {
+      whenRead = act;
+    },
+    /** The process the driver started for this session, when the test asked for a stand-in. */
+    standIn: (): SpawnedProcess | undefined => standIn,
+    /**
+     * The next message the driver handed over, acknowledged the way the CLI does: `started` when
+     * the message starts a turn, `queued` when it has to wait for the turn that is running.
+     */
+    async take(state: 'started' | 'queued' = 'started'): Promise<SDKUserMessage> {
       while (handed.length <= taken) {
         await new Promise<void>((resolve) => {
           wakeTaker = resolve;
@@ -1331,8 +1608,12 @@ function scriptedClaude() {
       const sent = handed[taken];
       taken += 1;
       assert.ok(sent !== undefined);
-      say(message({ type: 'command_lifecycle', command_uuid: sent.uuid, state: 'started' }));
+      say(message({ type: 'command_lifecycle', command_uuid: sent.uuid, state }));
       return sent;
+    },
+    /** The process says what became of a message it had: the turn that took it is over, or it was dropped. */
+    settle(sent: SDKUserMessage, state: 'completed' | 'cancelled'): void {
+      say(message({ type: 'command_lifecycle', command_uuid: sent.uuid, state }));
     },
     /** How many messages the driver has handed over so far, taken or not. */
     handedOver: (): number => handed.length,
@@ -1357,6 +1638,19 @@ function scriptedClaude() {
 /** Lets everything that is ready to run in the driver run. */
 const settled = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
+/** Whether `promise` resolves within `ms`: a wait that would be for ever fails its test, not hangs it. */
+async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([promise.then(() => true), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 describe('Claude driver: the session, with a scripted process', () => {
   const FIXTURE = { timeout: 5_000 } as const;
   const SPEC: SessionSpec = {
@@ -1373,25 +1667,45 @@ describe('Claude driver: the session, with a scripted process', () => {
     resume?: string;
     interruptGraceMs?: number;
     readProcessTable?: () => Promise<ProcessRow[]>;
+    /** The clock of the driver; the real one when absent. */
+    now?: () => number;
+    /** Let the driver start a process that only sleeps, so that the session has a group to track. */
+    standIn?: boolean;
+    /** The process ignores a close: it does not exit, and its messages never end. */
+    lingers?: boolean;
+    /** How long a close waits for the process to exit, and then to wind up; the default when absent. */
+    exitGraceMs?: number;
   };
   const opened: AgentSession[] = [];
   afterEach(async () => {
     await Promise.all(opened.splice(0).map((session) => session.close()));
   });
 
-  /** Open a session whose process the test plays, and start collecting its events. */
-  async function open(scripted: Scripted = {}) {
-    const claude = scriptedClaude();
+  /** A driver whose process the test plays through `claude`. */
+  function scriptedDriver(claude: ReturnType<typeof scriptedClaude>, scripted: Scripted = {}) {
+    const logger = recordingLogger();
     const driver = createClaudeDriver(
       {
         isProtected: () => false,
-        logger: recordingLogger(),
+        logger,
         claudeConfigDir: '/state/claude',
         sandbox: false,
         interruptGraceMs: scripted.interruptGraceMs,
+        exitGraceMs: scripted.exitGraceMs,
       },
-      { startQuery: claude.startQuery, readProcessTable: scripted.readProcessTable ?? (async () => []) },
+      {
+        startQuery: claude.startQuery,
+        readProcessTable: scripted.readProcessTable ?? (async () => []),
+        ...(scripted.now === undefined ? {} : { now: scripted.now }),
+      },
     );
+    return { driver, log: logger.entries };
+  }
+
+  /** Open a session whose process the test plays, and start collecting its events. */
+  async function open(scripted: Scripted = {}) {
+    const claude = scriptedClaude({ standIn: scripted.standIn === true, lingers: scripted.lingers === true });
+    const { driver, log } = scriptedDriver(claude, scripted);
     const decide = scripted.decide ?? (() => ({ allow: true }));
     const session = await driver.open(
       { ...SPEC, ...(scripted.resume === undefined ? {} : { resume: scripted.resume }) },
@@ -1404,13 +1718,21 @@ describe('Claude driver: the session, with a scripted process', () => {
       for await (const event of session.events) events.push(event);
       over = true;
     })();
-    return { claude, session, events, ended, isOver: (): boolean => over };
+    return { claude, session, events, ended, log, isOver: (): boolean => over };
   }
 
-  /** Send a message and let the process take it. Resolves with the message as the process got it. */
-  async function deliver(run: Awaited<ReturnType<typeof open>>, text: string, id: string) {
+  /**
+   * Send a message and let the process take it. Resolves with the message as the process got it.
+   * @param state What the process says it does with the message: start a turn, or queue it.
+   */
+  async function deliver(
+    run: Awaited<ReturnType<typeof open>>,
+    text: string,
+    id: string,
+    state: 'started' | 'queued' = 'started',
+  ) {
     const sent = run.session.send(text, id);
-    const taken = await run.claude.take();
+    const taken = await run.claude.take(state);
     await sent;
     return taken;
   }
@@ -1436,7 +1758,7 @@ describe('Claude driver: the session, with a scripted process', () => {
       { type: 'session', agentSessionId: 'agent-session-0001', model: TEST_MODEL },
       { type: 'turn_start' },
       { type: 'text', text: 'Hello.' },
-      { type: 'usage', inputTokens: 10, outputTokens: 5 },
+      USAGE,
       { type: 'turn_end', outcome: 'completed' },
     ]);
     // The bridge decides every request by the mode it holds: a change needs nothing from the process.
@@ -1604,7 +1926,7 @@ describe('Claude driver: the session, with a scripted process', () => {
 
       assert.deepEqual(run.events.slice(-3), [
         { type: 'step', id: 'tool-1', phase: 'end', label: 'Bash: make', ok: false },
-        { type: 'usage', inputTokens: 10, outputTokens: 5 },
+        USAGE,
         INTERRUPTED,
       ]);
       assert.equal(run.isOver(), false, 'the session stays open');
@@ -1654,9 +1976,192 @@ describe('Claude driver: the session, with a scripted process', () => {
       await sending;
 
       assert.deepEqual(next.message, { role: 'user', content: 'Next.' });
-      assert.deepEqual(run.events.at(-1), INTERRUPTED);
+      // The message that waits is input no turn has taken up: its turn follows without another send.
+      assert.deepEqual(run.events.at(-1), { ...INTERRUPTED, more: true });
+      run.claude.say(init());
+      run.claude.say(result({ user_message_uuids: [next.uuid] }));
+      await settled();
+      assert.deepEqual(run.events.slice(-3), [
+        { type: 'turn_start' },
+        USAGE,
+        { type: 'turn_end', outcome: 'completed' },
+      ]);
     },
   );
+
+  it(
+    'says that more follows exactly when the turn that ends leaves input no turn has taken up',
+    FIXTURE,
+    async () => {
+      type Second =
+        /** Nothing else was sent. */
+        | 'none'
+        /** Sent during the turn, and the turn took it in where a tool call ended. */
+        | 'joined'
+        /** Taken in like that, but not among the messages the result names: it names 64 at most. */
+        | 'joined unnamed'
+        /** Sent during the turn, which made no further tool call: the process holds it. */
+        | 'queued'
+        /** Sent during the turn; the process has not even said that it has it. */
+        | 'on its way'
+        /** Sent during the turn, and dropped by the process. */
+        | 'dropped';
+      const failure = {
+        is_error: true,
+        api_error_status: 500,
+        result: 'API Error: 500 Internal server error',
+      };
+      // [the turn was started by a message, what became of a second message, how the turn ended, more]
+      const table: [boolean, Second, Record<string, unknown>, boolean][] = [
+        [true, 'none', {}, false],
+        [true, 'joined', {}, false],
+        [true, 'joined unnamed', {}, false],
+        [true, 'queued', {}, true],
+        [true, 'on its way', {}, true],
+        [true, 'dropped', {}, false],
+        // However the turn ended, what it left starts the next one.
+        [true, 'none', failure, false],
+        [true, 'queued', failure, true],
+        [true, 'queued', { subtype: 'error_max_turns', is_error: true }, true],
+        // A turn the process started on its own: its result names a message only when one joined.
+        [false, 'none', {}, false],
+        [false, 'joined', {}, false],
+        [false, 'queued', {}, true],
+        [false, 'on its way', {}, true],
+        [false, 'dropped', {}, false],
+      ];
+      for (const [byMessage, second, ending, more] of table) {
+        const row = `${byMessage ? 'a turn for a message' : 'a turn of its own'}, second message ${second}`;
+        const run = await open();
+        const first = byMessage ? await deliver(run, 'One.', 'm1') : undefined;
+        run.claude.say(init());
+        await settled();
+        const sending = second === 'none' ? undefined : run.session.send('Two.', 'm2');
+        const taken =
+          second === 'none' || second === 'on its way' ? undefined : await run.claude.take('queued');
+        // The process says so when a turn has taken a message in, before the turn ends (measured).
+        if (taken !== undefined && second.startsWith('joined')) run.claude.settle(taken, 'completed');
+        if (taken !== undefined && second === 'dropped') run.claude.settle(taken, 'cancelled');
+        await settled();
+        const named = [first, second === 'joined' ? taken : undefined].flatMap((sent) =>
+          sent === undefined ? [] : [sent.uuid],
+        );
+        // The result of a turn that took no message in names none (measured).
+        run.claude.say(result({ ...ending, ...(named.length === 0 ? {} : { user_message_uuids: named }) }));
+        await settled();
+
+        const end = run.events.at(-1);
+        assert.ok(end?.type === 'turn_end', row);
+        assert.equal('more' in end ? end.more : false, more, row);
+
+        if (!more) continue;
+        // The promised turn starts without another send, takes the message and leaves nothing behind.
+        const waited = taken ?? (await run.claude.take());
+        await sending;
+        run.claude.say(init());
+        run.claude.say(result({ user_message_uuids: [waited.uuid] }));
+        await settled();
+        assert.deepEqual(
+          run.events.slice(-3),
+          [{ type: 'turn_start' }, USAGE, { type: 'turn_end', outcome: 'completed' }],
+          row,
+        );
+      }
+    },
+  );
+
+  it('promises nothing more for input that an interrupt drops with the turn', FIXTURE, async () => {
+    const run = await open();
+    const first = await deliver(run, 'Run it.', 'm1');
+    run.claude.say(init());
+    await settled();
+    const queued = await deliver(run, 'And then this.', 'm2', 'queued');
+
+    const stopping = run.session.interrupt();
+    await settled();
+    // The process drops what it had queued before it ends the turn it was asked to stop (measured).
+    run.claude.settle(queued, 'cancelled');
+    run.claude.say(
+      result({ subtype: 'error_during_execution', is_error: true, user_message_uuids: [first.uuid] }),
+    );
+    await stopping;
+
+    assert.deepEqual(run.claude.interrupts, [{ cancelQueued: true }]);
+    assert.deepEqual(run.events.at(-1), INTERRUPTED);
+    assert.equal(run.isOver(), false, 'the session stays open');
+  });
+
+  it(
+    'drops a message that the process was not handed yet when an interrupt comes, and accounts for it',
+    FIXTURE,
+    async () => {
+      const run = await open();
+      const first = await deliver(run, 'Run it.', 'm1');
+      run.claude.say(init());
+      await settled();
+
+      // Sent and stopped in one breath: the driver still holds the message.
+      const sending = run.session.send('And then this.', 'm2');
+      const stopping = run.session.interrupt();
+      // The message is gone, although its send resolves: the process never says a word about it.
+      await sending;
+      await settled();
+      assert.equal(run.claude.handedOver(), 1, 'the process has the first message only');
+      run.claude.say(
+        result({ subtype: 'error_during_execution', is_error: true, user_message_uuids: [first.uuid] }),
+      );
+      await stopping;
+
+      // Nothing is held that would start a turn: no more is promised, and nothing is left to stop.
+      assert.deepEqual(run.events.at(-1), INTERRUPTED);
+      await run.session.interrupt();
+      assert.deepEqual(run.claude.interrupts, [{ cancelQueued: true }], 'the process was asked once');
+      assert.equal(run.isOver(), false, 'the session stays open');
+    },
+  );
+
+  it('still stops a message that waits behind a turn the process started on its own', FIXTURE, async () => {
+    const run = await open();
+    run.claude.say(init());
+    await settled();
+    const waiting = await deliver(run, 'Next.', 'm1', 'queued');
+    run.claude.say(result());
+    await settled();
+    assert.deepEqual(run.events.at(-1), { type: 'turn_end', outcome: 'completed', more: true });
+
+    // The turn of the message has not started yet. The interrupt must not take that for nothing
+    // to stop: it asks the process, which drops the message.
+    let stopped = false;
+    const stopping = run.session.interrupt().then(() => {
+      stopped = true;
+    });
+    await settled();
+    assert.deepEqual(run.claude.interrupts, [{ cancelQueued: true }]);
+    assert.equal(stopped, false, 'the interrupt waits until the message is accounted for');
+    run.claude.settle(waiting, 'cancelled');
+    await stopping;
+
+    assert.deepEqual(types(run.events), ['session', 'turn_start', 'usage', 'turn_end']);
+    assert.equal(run.isOver(), false, 'the session stays open');
+  });
+
+  it('has nothing to stop once the process has ended its start with an error', FIXTURE, async () => {
+    // No grace at all: an interrupt that asked the process and waited would give it up.
+    const run = await open({ resume: 'agent-session-0001', interruptGraceMs: 0 });
+    await deliver(run, 'Continue.', 'm1');
+    // No turn starts: the process says that it cannot continue, and names no message.
+    run.claude.say(
+      result({ subtype: 'error_during_execution', is_error: true, errors: ['No conversation found'] }),
+    );
+    await settled();
+
+    await run.session.interrupt();
+
+    // The message it has will never start a turn, so it is no input that waits to be stopped.
+    assert.deepEqual(run.claude.interrupts, []);
+    assert.deepEqual(run.events, []);
+    assert.equal(run.isOver(), false);
+  });
 
   it('voids a request that was raised between turns without asking the process', FIXTURE, async () => {
     const host = lateHost();
@@ -1812,6 +2317,176 @@ describe('Claude driver: the session, with a scripted process', () => {
       await assertEnded(run.session);
     },
   );
+
+  it(
+    'lets a consumer that keeps reading see every event emitted before a request one turn of the event loop later',
+    FIXTURE,
+    async () => {
+      const seen: { atTheCall: string[]; oneTurnLater: string[] }[] = [];
+      const run: Awaited<ReturnType<typeof open>> = await open({
+        decide: () =>
+          new Promise((resolve) => {
+            const atTheCall = types(run.events);
+            // The way the bridge hands a request on: on the next turn of the event loop.
+            setImmediate(() => {
+              seen.push({ atTheCall, oneTurnLater: types(run.events) });
+              resolve({ allow: true });
+            });
+          }),
+      });
+      await deliver(run, 'Run both.', 'm1');
+      run.claude.say(init());
+      run.claude.say(
+        assistant([
+          { type: 'text', text: 'Running both.' },
+          { type: 'tool_use', id: 'tool-1', name: 'Bash', input: { command: 'make' } },
+          { type: 'tool_use', id: 'tool-2', name: 'Bash', input: { command: 'make test' } },
+        ]),
+      );
+      // The process asks in the same breath in which the driver emits the text and both steps:
+      // nothing has run in between, so the consumer cannot have read them when the bridge is asked.
+      const answers: Promise<PermissionResult | null>[] = [];
+      run.claude.onceRead(() => answers.push(run.claude.ask('Bash', { command: 'make' })));
+      await settled();
+
+      assert.equal(answers.length, 1, 'the process asked');
+      assert.equal((await answers[0])?.behavior, 'allow');
+      assert.equal(seen.length, 1);
+      const [{ atTheCall, oneTurnLater } = { atTheCall: [], oneTurnLater: [] }] = seen;
+      assert.equal(atTheCall.includes('step'), false, 'the request overtook the events of its own step');
+      assert.deepEqual(oneTurnLater, ['session', 'turn_start', 'text', 'step', 'step']);
+    },
+  );
+
+  it(
+    'opens at once, whatever the process does, and refuses a spec it cannot run before anything starts',
+    FIXTURE,
+    async () => {
+      const claude = scriptedClaude();
+      let started = 0;
+      const startQuery: ClaudeRuntime['startQuery'] = (params) => {
+        started += 1;
+        return claude.startQuery(params);
+      };
+      const { driver } = scriptedDriver({ ...claude, startQuery });
+      const host = { decide: async (): Promise<PermissionDecision> => ({ allow: true }) };
+
+      // The process says nothing, now or later: an open that waited for it would never settle.
+      const sessions: AgentSession[] = [];
+      void driver.open(SPEC, host).then((session) => sessions.push(session));
+      await settled();
+      opened.push(...sessions);
+      assert.equal(sessions.length, 1, 'the open has settled one turn of the event loop later');
+      assert.equal(started, 1);
+
+      const unrunnable: [string, Partial<SessionSpec>, RegExp][] = [
+        ['an effort the CLI does not know', { effort: 'ludicrous' }, /unsupported effort/],
+        [
+          'a protected path that no deny rule can express',
+          { fence: { ...SPEC.fence, protectedPaths: ['relative/path'] } },
+          /cannot be written as a deny rule/,
+        ],
+      ];
+      for (const [name, fields, error] of unrunnable) {
+        await assert.rejects(driver.open({ ...SPEC, ...fields }, host), error, name);
+      }
+      assert.equal(started, 1, 'nothing was started for a spec the driver refused');
+    },
+  );
+
+  it(
+    'closes within its bounds when a process cannot be removed: lists it until then, logs it, ends the events',
+    FIXTURE,
+    async () => {
+      const table = scriptedTable();
+      let time = 10_000;
+      const run = await open({ standIn: true, readProcessTable: table.read, now: () => time });
+      time = 15_000;
+      // The process the driver started leads a group of its own, known from the moment of its start.
+      const [group] = run.session.processGroups().groups;
+      assert.ok(group !== undefined && group !== process.pid);
+      assert.deepEqual(run.session.processGroups(), { groups: [group], readAt: 10_000 });
+      const row: ProcessRow = { pid: group, ppid: process.pid, pgid: group };
+
+      time = 20_000;
+      let closed = false;
+      const closing = run.session.close().then(() => {
+        closed = true;
+      });
+      // Every reading of the table still shows the group, as if no signal could end its process.
+      await table.asked();
+      time = 21_000;
+      await table.answer([row]);
+      assert.deepEqual(
+        run.session.processGroups(),
+        { groups: [group], readAt: 20_000 },
+        'still listed while the driver removes it, as of the reading that showed it',
+      );
+      assert.deepEqual([closed, run.isOver()], [false, false]);
+      for (let reading = 0; reading < 3; reading += 1) await table.answer([row]);
+      await closing;
+      await run.ended;
+
+      assert.deepEqual(
+        run.log.filter((entry) => entry.level !== 'info'),
+        [{ level: 'error', message: 'claude processes survived close', fields: { groups: [group] } }],
+      );
+      assert.deepEqual(
+        run.session.processGroups().groups,
+        [],
+        'nothing is listed once the events have ended',
+      );
+      // Only the table of this test kept showing the group: its process is gone.
+      assert.deepEqual(
+        processTable().filter((entry) => entry.pgid === group),
+        [],
+      );
+    },
+  );
+
+  it(
+    'closes within its bounds when the process neither exits nor winds up: kills it and ends the events',
+    FIXTURE,
+    async () => {
+      // The process the driver started ignores the close, and its messages never end. The table
+      // is the real one, so the driver finds that process and can see it gone.
+      const run = await open({
+        standIn: true,
+        lingers: true,
+        exitGraceMs: 20,
+        readProcessTable: async () => processTable(),
+      });
+      try {
+        const [group] = run.session.processGroups().groups;
+        assert.ok(group !== undefined && group !== process.pid);
+        await deliver(run, 'Hello.', 'm1');
+        run.claude.say(init());
+        await settled();
+
+        // A close that waited for the process to exit, or for its messages to end, would wait for ever.
+        assert.equal(await settlesWithin(run.session.close(), 3_000), true, 'the close resolves');
+        await run.ended;
+
+        assert.equal(run.claude.closes(), 1, 'the process was told to close');
+        assert.deepEqual(
+          processTable().filter((entry) => entry.pgid === group),
+          [],
+          'the process that did not exit by itself was killed',
+        );
+        assert.deepEqual(
+          run.log.filter((entry) => entry.level !== 'info'),
+          [],
+          'nothing survived',
+        );
+        assert.deepEqual(types(run.events), ['session', 'turn_start'], 'a requested close reports nothing');
+        await assertEnded(run.session);
+      } finally {
+        // Whatever became of the close: the process and its messages end with the test.
+        run.claude.standIn()?.kill('SIGKILL');
+        run.claude.die(new Error('the test is over'));
+      }
+    },
+  );
 });
 
 describe('Claude driver: tool calls to permission requests', () => {
@@ -1834,9 +2509,137 @@ describe('Claude driver: tool calls to permission requests', () => {
     assert.equal(escalated.escalation, true);
     assert.deepEqual(escalated.paths, ['/work/project/out/a.txt']);
     assert.equal(
-      describeCall('Bash', { command: 'make', dangerouslyDisableSandbox: 'true' }).escalation,
+      describeCall('Bash', { command: 'make', dangerouslyDisableSandbox: false }).escalation,
       false,
     );
+  });
+
+  it('says in the detail of a command that it runs in the background or carries a timeout', () => {
+    const command = 'npm run dev\nnpm test';
+    const background = '# Runs in the background: it keeps running after the turn has ended.';
+    // A timeout stops a command that was started in the background. One in the foreground is
+    // moved to the background instead and runs on (measured), which the owner has to be told.
+    const mayRunOn = '. A command that takes longer may be moved to the background, where it keeps running.';
+    // [what the call holds beside its command, the lines in front of the command in the detail]
+    const table: [Record<string, unknown>, string[]][] = [
+      [{}, []],
+      [{ description: 'start the server' }, []],
+      [{ run_in_background: false }, []],
+      [{ run_in_background: true }, [background]],
+      [{ timeout: 600_000 }, [`# Timeout: 600000 ms${mayRunOn}`]],
+      [{ timeout: 0 }, [`# Timeout: 0 ms${mayRunOn}`]],
+      [{ timeout: 1.5 }, [`# Timeout: 1.5 ms${mayRunOn}`]],
+      [{ timeout: -1 }, [`# Timeout: -1 ms${mayRunOn}`]],
+      [{ run_in_background: false, timeout: 5_000 }, [`# Timeout: 5000 ms${mayRunOn}`]],
+      [{ run_in_background: true, timeout: 5_000 }, [background, '# Timeout: 5000 ms']],
+      [{ run_in_background: true, dangerouslyDisableSandbox: true }, [background]],
+      [{ timeout: 5_000, dangerouslyDisableSandbox: true }, [`# Timeout: 5000 ms${mayRunOn}`]],
+    ];
+    for (const [beside, notes] of table) {
+      const request = describeCall('Bash', { command, ...beside });
+      const row = JSON.stringify(beside);
+      assert.equal(request.kind, 'command', row);
+      // The approval is bound to the detail, so it is bound to the background and to the timeout.
+      assert.equal(request.detail, [...notes, command].join('\n'), row);
+      assert.equal(request.command, command, 'the command stays the command alone');
+      assert.equal(request.summary, 'Bash: npm run dev', row);
+      assert.equal(request.escalation, beside.dangerouslyDisableSandbox === true, row);
+    }
+  });
+
+  it('classifies a command whose background flag or timeout it cannot read as other, escalation kept', () => {
+    // Measured: the CLI hands these over as a boolean and a number, or refuses the call itself.
+    const unreadable: Record<string, unknown>[] = [
+      { run_in_background: 'true' },
+      { run_in_background: 1 },
+      { run_in_background: null },
+      { timeout: '600000' },
+      { timeout: Number.NaN },
+      { timeout: Number.POSITIVE_INFINITY },
+      { timeout: null },
+      { timeout: [600_000] },
+    ];
+    for (const beside of unreadable) {
+      for (const leavesSandbox of [false, true]) {
+        const input = {
+          command: 'make',
+          ...beside,
+          ...(leavesSandbox ? { dangerouslyDisableSandbox: true } : {}),
+        };
+        const request = describeCall('Bash', input);
+        const row = JSON.stringify(input);
+        assert.equal(request.kind, 'other', row);
+        assert.equal('command' in request, false, row);
+        // The owner is shown the whole call, and a call that asks to leave the sandbox stays one.
+        assert.equal(request.detail, `Bash ${JSON.stringify(input, null, 2)}`, row);
+        assert.equal(request.escalation, leavesSandbox, row);
+      }
+    }
+    assert.equal(describeCall('Bash', { command: 42, dangerouslyDisableSandbox: true }).escalation, true);
+  });
+
+  it('takes a command whose sandbox flag it cannot read for one that asks to leave the sandbox', () => {
+    // Measured: the CLI hands the flag over as a boolean, or refuses the call itself. Anything
+    // else would be handed back as it is, and what the CLI would make of it is not known.
+    // [the flag, the kind of the request, whether the request counts as leaving the sandbox]
+    const table: [unknown, PermissionRequest['kind'], boolean][] = [
+      [undefined, 'command', false],
+      [false, 'command', false],
+      [true, 'command', true],
+      ['true', 'other', true],
+      ['false', 'other', true],
+      ['', 'other', true],
+      [1, 'other', true],
+      [0, 'other', true],
+      [null, 'other', true],
+      [{}, 'other', true],
+      [[true], 'other', true],
+    ];
+    for (const [flag, kind, escalation] of table) {
+      const input = { command: 'make', ...(flag === undefined ? {} : { dangerouslyDisableSandbox: flag }) };
+      const request = describeCall('Bash', input);
+      const row = JSON.stringify(input);
+      assert.equal(request.kind, kind, row);
+      assert.equal(request.escalation, escalation, row);
+      if (kind !== 'other') continue;
+      // The owner is shown the whole call, and the policy is not given a command to wave through.
+      assert.equal('command' in request, false, row);
+      assert.equal(request.detail, `Bash ${JSON.stringify(input, null, 2)}`, row);
+    }
+    // A call that is unreadable for another reason leaves the sandbox only if its flag may say so.
+    assert.equal(describeCall('Bash', { command: 42, dangerouslyDisableSandbox: false }).escalation, false);
+    assert.equal(describeCall('Bash', { command: 42, dangerouslyDisableSandbox: 'true' }).escalation, true);
+    assert.equal(
+      describeCall('Bash', { run_in_background: 1, dangerouslyDisableSandbox: 0 }).escalation,
+      true,
+    );
+  });
+
+  it('accounts for every field the SDK declares for a Bash call', () => {
+    // Where each field of a call shows in the request. A field that a later SDK declares has no
+    // row here, and this file does not compile until somebody has decided where it shows.
+    const shows: Record<keyof BashInput, 'command' | 'detail' | 'escalation' | 'nowhere'> = {
+      command: 'command',
+      timeout: 'detail',
+      run_in_background: 'detail',
+      dangerouslyDisableSandbox: 'escalation',
+      // What the model says the command is for. It is not what runs, and the owner is not shown it.
+      description: 'nowhere',
+    };
+    const other: Required<BashInput> = {
+      command: 'make test',
+      timeout: 5_000,
+      run_in_background: true,
+      dangerouslyDisableSandbox: true,
+      description: 'run the tests',
+    };
+    const plain = describeCall('Bash', { command: 'make' });
+    for (const field of Object.keys(shows) as (keyof BashInput)[]) {
+      const request = describeCall('Bash', { command: 'make', [field]: other[field] });
+      const where = shows[field];
+      if (where === 'nowhere') assert.deepEqual(request, plain, field);
+      else assert.notEqual(request[where], plain[where], field);
+    }
   });
 
   it('describes an edit with the absolute path and the old and new text', () => {
