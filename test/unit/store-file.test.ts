@@ -114,7 +114,37 @@ function cardPost(id: string): PendingPost {
   };
 }
 
-/** Everything the store can hold, as the version 1 layout writes it. Never edit: add a migration. */
+/** Where the activity message of a session is, as the chat service names it. */
+const ACTIVITY_TS = '1700000000.000400';
+
+/**
+ * Values that are not a time at which process groups can have been read. After a crash that time
+ * decides which processes are removed, so none of these may be stored.
+ */
+const NOT_A_READING_TIME: readonly { name: string; value: unknown }[] = [
+  { name: 'a time that is not a number', value: Number.NaN },
+  { name: 'an infinite time', value: Number.POSITIVE_INFINITY },
+  { name: 'a negative infinite time', value: Number.NEGATIVE_INFINITY },
+  { name: 'a time in a string', value: '1700000000007' },
+  { name: 'a date', value: new Date(T0) },
+  { name: 'null', value: null },
+];
+
+/** Every state an approval can be stored in. */
+const APPROVAL_STATES: readonly ApprovalRecord['state'][] = [
+  'pending',
+  'approved',
+  'denied',
+  'superseded',
+  'expired',
+  'cancelled',
+];
+
+/**
+ * A version 1 snapshot with every collection filled. Its sessions hold neither `activityTs` nor
+ * `processGroupsAt` and none of its approvals is `cancelled`: files like it are on disk, and they
+ * must keep loading. Never edit: a change that stops it from loading needs a migration.
+ */
 const VERSION_1_FIXTURE = {
   schemaVersion: 1,
   claims: [
@@ -336,13 +366,51 @@ for (const variant of variants) {
 
       it('drops optional fields that are undefined, as a restart would', () => {
         const { store } = open();
-        store.putSession(session({ agentSessionId: undefined, controlTs: undefined, project: undefined }));
+        store.putSession(
+          session({
+            agentSessionId: undefined,
+            controlTs: undefined,
+            project: undefined,
+            activityTs: undefined,
+            processGroupsAt: undefined,
+          }),
+        );
         const stored = store.getSession('s-1');
         assert.ok(stored);
-        for (const key of ['agentSessionId', 'controlTs', 'project']) {
+        for (const key of ['agentSessionId', 'controlTs', 'project', 'activityTs', 'processGroupsAt']) {
           assert.equal(key in stored, false, key);
         }
       });
+
+      it('stores where the activity message is and when the process groups were read', () => {
+        const { store } = open();
+        const busy = session({ phase: 'running', activityTs: ACTIVITY_TS, processGroupsAt: T0 + 7 });
+        store.putSession(busy);
+
+        assert.deepEqual(store.getSession('s-1'), busy);
+        assert.deepEqual(store.listSessions(), [busy]);
+        assert.deepEqual(store.findSessionByThread(busy.thread), busy);
+      });
+
+      it('forgets the activity message and the reading time when a record is put without them', () => {
+        const { store } = open();
+        store.putSession(session({ activityTs: ACTIVITY_TS, processGroupsAt: T0 + 7 }));
+        store.putSession(session());
+
+        const stored = store.getSession('s-1');
+        assert.deepEqual(stored, session());
+        assert.ok(stored);
+        for (const key of ['activityTs', 'processGroupsAt']) assert.equal(key in stored, false, key);
+      });
+
+      // A clock in a test may start at zero, and a clock may report fractions of a millisecond.
+      for (const at of [0, 0.5, T0]) {
+        it(`accepts ${at} as the time the process groups were read`, () => {
+          const { store } = open();
+          store.putSession(session({ processGroupsAt: at }));
+          assert.equal(store.getSession('s-1')?.processGroupsAt, at);
+        });
+      }
 
       it('removes a record and keeps the order of the others', () => {
         const { store } = open();
@@ -411,6 +479,17 @@ for (const variant of variants) {
           ],
         );
       });
+
+      for (const state of APPROVAL_STATES) {
+        it(`stores an approval that is ${state}`, () => {
+          const { store } = open();
+          const record = state === 'pending' ? approval({ state }) : approval({ state, resolvedAt: T0 + 60 });
+          store.putApproval(record);
+
+          assert.deepEqual(store.getApproval('a-1'), record);
+          assert.deepEqual(store.listApprovals(), [record]);
+        });
+      }
 
       it('removes a record and keeps the order of the others', () => {
         const { store } = open();
@@ -612,6 +691,22 @@ for (const variant of variants) {
           name: `a session with the process group ${group}`,
           put: (store: Store) => store.putSession(session({ processGroups: [4242, group] })),
         })),
+        ...NOT_A_READING_TIME.map(({ name, value }) => ({
+          name: `a session whose process groups were read at ${name}`,
+          put: (store: Store) => store.putSession(session({ processGroupsAt: value as number })),
+        })),
+        {
+          name: 'a session whose activity message is not named by a string',
+          put: (store) => store.putSession(session({ activityTs: 1_700_000_000.0004 as never })),
+        },
+        {
+          name: 'a session whose activity message is null',
+          put: (store) => store.putSession(session({ activityTs: null as never })),
+        },
+        {
+          name: 'an approval in a state spelled another way',
+          put: (store) => store.putApproval(approval({ state: 'canceled' as ApprovalRecord['state'] })),
+        },
         { name: 'a claim at a time that is not a number', put: (store) => store.claim('k', Number.NaN) },
         { name: 'a claim at an infinite time', put: (store) => store.claim('k', Number.POSITIVE_INFINITY) },
         { name: 'a claim at a time in a string', put: (store) => store.claim('k', '1700000000000' as never) },
@@ -731,6 +826,62 @@ describe('store file', () => {
     assert.deepEqual(store.listPendingPosts(), VERSION_1_FIXTURE.pendingPosts);
     assert.equal(store.getValue('tokens:day'), '12345');
     assert.equal(store.claim('action:a-1', T0), false);
+  });
+
+  it('loads a snapshot whose sessions hold neither the activity message nor the reading time', () => {
+    writeFileSync(stateFile(), JSON.stringify(VERSION_1_FIXTURE));
+    const store = open();
+
+    for (const record of store.listSessions()) {
+      for (const key of ['activityTs', 'processGroupsAt']) {
+        assert.equal(key in record, false, `${record.id} has ${key}`);
+      }
+    }
+
+    const first = store.getSession('s-1');
+    assert.ok(first);
+    store.putSession({ ...first, activityTs: ACTIVITY_TS, processGroupsAt: T0 + 7 });
+    assert.deepEqual(
+      onDisk(),
+      {
+        ...VERSION_1_FIXTURE,
+        sessions: [
+          { ...session(), activityTs: ACTIVITY_TS, processGroupsAt: T0 + 7 },
+          VERSION_1_FIXTURE.sessions[1],
+        ],
+      },
+      'the record gained the two fields and everything else is as it was loaded',
+    );
+  });
+
+  it('keeps the activity message, the reading time and a cancelled approval across a restart', () => {
+    const busy = session({ phase: 'running', activityTs: ACTIVITY_TS, processGroupsAt: T0 + 7 });
+    const cancelled = approval({ state: 'cancelled', resolvedAt: T0 + 60 });
+    const store = open();
+    store.putSession(busy);
+    store.putApproval(cancelled);
+
+    assert.deepEqual(onDisk(), {
+      schemaVersion: 1,
+      claims: [],
+      sessions: [busy],
+      approvals: [cancelled],
+      pendingPosts: [],
+      values: [],
+    });
+
+    const restarted = open();
+    assert.deepEqual(restarted.listSessions(), [busy]);
+    assert.deepEqual(restarted.findSessionByThread(busy.thread), busy);
+    assert.deepEqual(restarted.listApprovals(), [cancelled]);
+  });
+
+  it('keeps an approval in every state across a restart', () => {
+    const records = APPROVAL_STATES.map((state, index) => approval({ id: `a-${index + 1}`, state }));
+    const store = open();
+    for (const record of records) store.putApproval(record);
+
+    assert.deepEqual(open().listApprovals(), records);
   });
 
   it('writes pruned claims to disk', () => {
@@ -939,6 +1090,36 @@ describe('store file', () => {
         content: withFixture({ sessions: [{ ...session(), processGroups: [group] }] }),
         message: /processGroups/,
       })),
+      // What `JSON.stringify` writes for a time that is not a number, and what a hand could type.
+      ...[null, '1700000000007', true, [T0]].map((at) => ({
+        name: `a session whose process groups were read at ${JSON.stringify(at)}`,
+        content: withFixture({ sessions: [{ ...session(), processGroupsAt: at }] }),
+        message: /sessions\[0\]\.processGroupsAt/,
+      })),
+      {
+        // JSON has no infinity, but a number too large for a double is read as one.
+        name: 'a session whose process groups were read at a number too large to be a time',
+        content: withFixture({ sessions: [{ ...session(), processGroupsAt: 0 }] }).replace(
+          '"processGroupsAt":0',
+          '"processGroupsAt":1e999',
+        ),
+        message: /received Infinity\s+→ at sessions\[0\]\.processGroupsAt/,
+      },
+      {
+        name: 'a session whose activity message is not named by a string',
+        content: withFixture({ sessions: [{ ...session(), activityTs: 1_700_000_000.0004 }] }),
+        message: /sessions\[0\]\.activityTs/,
+      },
+      {
+        name: 'a session whose activity message is null',
+        content: withFixture({ sessions: [{ ...session(), activityTs: null }] }),
+        message: /sessions\[0\]\.activityTs/,
+      },
+      {
+        name: 'an approval in a state spelled another way',
+        content: withFixture({ approvals: [{ ...approval(), state: 'canceled' }] }),
+        message: /approvals\[0\]\.state/,
+      },
       {
         name: 'two records with the same id',
         content: withFixture({ sessions: [session(), session()] }),

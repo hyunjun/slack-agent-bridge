@@ -16,10 +16,25 @@
  * - A live mention is written in two places only, `withMention` (cards) and `mentionPrefix`
  *   (Markdown). Both take the owner's user id from the bridge's configuration, accept nothing that
  *   is not shaped like a user id, and never take text from an agent. Every other `<` this file
- *   puts into a line, a fallback or a Markdown text is an entity.
+ *   puts into a line or a fallback is an entity. In a Markdown text it is an entity too, except
+ *   inside a code span on one line, where the chat service reads no token and decodes no entity
+ *   (docs/probes.md): there fixed text and names from the configuration are shown as written.
  *
- * Sizes: every card has a non-empty fallback and stays under 40 lines of under 3,000 characters.
- * No card grows with the length of a turn.
+ * Sizes: every card built here fits into one chat message, which is to say that `cardProblem`
+ * (`cards.ts`) finds nothing wrong with it, and still fits once `withMention` has added its line.
+ * - `buildCard` cuts a line at `CARD_LIMITS.lineLength` and the fallback at 300 characters, both
+ *   with a visible `…`, and leaves out a button whose id is empty or longer than
+ *   `CARD_LIMITS.buttonValueLength`: a cut id would name something else.
+ * - Each builder bounds what else it shows: a header holds a name of at most 60 characters, `code`
+ *   stays within `CARD_LIMITS.codeLength`, and the lines and buttons of a card are a fixed few.
+ * - No card grows with the length of a turn.
+ * - A Markdown text built here (`helpText`, `statusText`, `projectsText`, `versionText`) stays
+ *   within `MARKDOWN_LIMIT`: a list leaves out entries from its end, and counts them, until it fits.
+ *
+ * This holds for every value of the declared types: text of any length and content, numbers that
+ * are negative or not finite, lists of any length, and a state, kind or mode this version does not
+ * know (a record or a driver can hold one at run time). Such a value is named as unknown instead of
+ * breaking the card.
  */
 
 import type {
@@ -35,6 +50,7 @@ import type {
   SessionPhase,
   TurnOutcome,
 } from './types.ts';
+import { CARD_LIMITS, MARKDOWN_LIMIT } from './types.ts';
 
 /** Action ids of every button the bridge posts. */
 export const ACTIONS = {
@@ -51,23 +67,32 @@ export const ACTIONS = {
 /**
  * Longest request detail shown inside an approval card, measured as the chat service counts
  * escaped text (`&` is 5 characters, `<` and `>` are 4). A longer detail is posted as a file and
- * the card shows an excerpt. One block of chat text holds 3,000 characters; counting the escaped
- * size keeps a detail inside one block however the adapter renders it.
+ * the card shows an excerpt. One block of chat text holds `CARD_LIMITS.lineLength` characters;
+ * counting the escaped size keeps a detail inside one block however the adapter renders it.
  */
 export const INLINE_DETAIL_LIMIT = 2500;
 
 /** Steps listed on the activity card; older ones are only counted. */
 export const ACTIVITY_STEPS_SHOWN = 5;
 
+/** Longest excerpt of a detail that went into a file, measured like `INLINE_DETAIL_LIMIT`. */
 const EXCERPT_LIMIT = 1500;
+/** Longest error message shown. Like the excerpt it becomes `code`, far inside `CARD_LIMITS.codeLength`. */
 const ERROR_MESSAGE_LIMIT = 1000;
-const LINE_LIMIT = 2900;
+/** A line is cut where it would stop fitting into a card. */
+const LINE_LIMIT = CARD_LIMITS.lineLength;
+/** `code` is cut where it would stop fitting into a card. Only an answer shown as plain text gets that long. */
+const CODE_LIMIT = CARD_LIMITS.codeLength;
+/** A button carries an id of at most this length. */
+const BUTTON_VALUE_LIMIT = CARD_LIMITS.buttonValueLength;
+/** Longest fallback: what a notification has room for. `CARD_LIMITS` sets no limit for it. */
 const FALLBACK_LIMIT = 300;
 const NAMES_SHOWN = 20;
 const PATHS_SHOWN = 3;
 /** Long enough that a real path is shown whole: its last part, the file, is what the owner decides on. */
 const PATH_LIMIT = 200;
 const SESSIONS_SHOWN = 20;
+const PROJECTS_SHOWN = 40;
 
 // ----------------------------------------------------------------------------- untrusted text
 
@@ -187,6 +212,22 @@ function formatDuration(ms: number): string {
   return `${total}초`;
 }
 
+/** A span of whole minutes: `45분`, `2시간 5분`. */
+function formatMinutes(minutes: number): string {
+  const total = whole(minutes);
+  return total < 60 ? `${total}분` : `${Math.floor(total / 60)}시간 ${total % 60}분`;
+}
+
+/**
+ * How long something has been waiting: whole seconds below a minute, otherwise minutes, rounded,
+ * because a timer set for ten minutes does not fire on the millisecond. Empty for less than a second.
+ */
+function formatWait(ms: number): string {
+  const seconds = Math.floor(whole(ms) / 1000);
+  if (seconds < 1) return '';
+  return seconds < 60 ? `${seconds}초` : formatMinutes(seconds / 60);
+}
+
 /** A cost reported by an agent is an estimate, and the text says so. Nothing when there is no cost. */
 function costText(costUsd: number | undefined): string | undefined {
   if (costUsd === undefined || !Number.isFinite(costUsd) || costUsd <= 0) return undefined;
@@ -194,9 +235,16 @@ function costText(costUsd: number | undefined): string | undefined {
   return `예상 비용 ${amount} (추정치)`;
 }
 
+/** `path` without the slashes it ends in. A loop: a pattern takes quadratic time on a long run of slashes. */
+function withoutTrailingSlashes(path: string): string {
+  let end = path.length;
+  while (end > 0 && path.charAt(end - 1) === '/') end -= 1;
+  return path.slice(0, end);
+}
+
 /** `path` with the home directory written as `~`, when it lies inside it. */
 function displayPath(path: string, home: string | undefined): string {
-  const base = (home ?? '').replace(/\/+$/, '');
+  const base = withoutTrailingSlashes(home ?? '');
   if (base === '') return path;
   if (path === base) return '~';
   return path.startsWith(`${base}/`) ? `~${path.slice(base.length)}` : path;
@@ -217,7 +265,18 @@ type CardParts = {
   buttons?: readonly Button[];
 };
 
-/** Assemble a card: drop empty lines, keep every line and the fallback within the chat service's sizes. */
+/**
+ * Whether a button can carry its id whole. An id is never cut to fit: the click would then name
+ * nothing, or something else.
+ */
+function carriesItsId(button: Button): boolean {
+  return typeof button.value === 'string' && button.value !== '' && button.value.length <= BUTTON_VALUE_LIMIT;
+}
+
+/**
+ * Assemble a card: drop empty lines, cut a line or a fallback that is too long for the chat
+ * service, and leave out a button that cannot carry its id.
+ */
 function buildCard(parts: CardParts): Card {
   const lines: string[] = [];
   for (const line of parts.lines) {
@@ -226,7 +285,8 @@ function buildCard(parts: CardParts): Card {
   const card: Card = { fallback: clipMarkup(parts.fallback.trim(), FALLBACK_LIMIT) || '알림', lines };
   if (parts.header !== undefined && parts.header.trim() !== '') card.header = parts.header;
   if (parts.code !== undefined && parts.code.trim() !== '') card.code = parts.code;
-  if (parts.buttons !== undefined && parts.buttons.length > 0) card.buttons = [...parts.buttons];
+  const buttons = (parts.buttons ?? []).filter(carriesItsId);
+  if (buttons.length > 0) card.buttons = buttons;
   return card;
 }
 
@@ -254,6 +314,17 @@ const MODE_HINT: Readonly<Record<Mode, string>> = {
   auto: '작업 디렉터리 안에서는 묻지 않고 진행하고, 경계를 넘는 요청만 승인을 요청합니다',
 };
 
+/** What a mode does, as a clause without a full stop; nothing for a mode this version does not know. */
+function modeHint(mode: Mode): string | undefined {
+  return own<string | undefined>(MODE_HINT, mode, undefined);
+}
+
+/** The same as a sentence of its own. */
+function modeSentence(mode: Mode): string | undefined {
+  const hint = modeHint(mode);
+  return hint === undefined ? undefined : `${hint}.`;
+}
+
 const AUTO_EFFECT =
   '작업 디렉터리 안의 수정과 샌드박스 안 명령을 묻지 않고 실행합니다. 경계를 넘는 요청은 계속 승인을 요청합니다.';
 
@@ -261,9 +332,12 @@ function stopButton(sessionId: string): Button {
   return { actionId: ACTIONS.stop, value: sessionId, label: '중지', style: 'danger' };
 }
 
-/** The button that leaves `current`: it names the mode it switches to and is not a toggle. */
+/**
+ * The button that leaves `current`: it names the mode it switches to and is not a toggle. Only
+ * `ask` offers the switch to automatic; a mode this version does not know offers the way back to `ask`.
+ */
 function modeButton(current: Mode, sessionId: string): Button {
-  if (current === 'auto') return { actionId: ACTIONS.setAsk, value: sessionId, label: '승인 모드로' };
+  if (current !== 'ask') return { actionId: ACTIONS.setAsk, value: sessionId, label: '승인 모드로' };
   return {
     actionId: ACTIONS.setAuto,
     value: sessionId,
@@ -294,6 +368,20 @@ function startFreshButton(sessionId: string): Button {
   return { actionId: ACTIONS.startFresh, value: sessionId, label: '새로 시작' };
 }
 
+/** The ways on from a turn that failed or a task that stopped: continue, start afresh, both or neither. */
+function sessionButtons(sessionId: string, resume: boolean, fresh: boolean): Button[] {
+  const buttons: Button[] = [];
+  if (resume) buttons.push(resumeButton(sessionId));
+  if (fresh) buttons.push(startFreshButton(sessionId));
+  return buttons;
+}
+
+/** What a thread is told when the bridge went away in the middle of a turn. */
+const RESTARTED = '브리지가 다시 시작되어 진행 중이던 턴이 중단되었습니다.';
+
+/** How a task goes on after it stopped. */
+const REPLY_CONTINUES = '이 스레드에 답글을 달면 이어서 진행합니다.';
+
 // ----------------------------------------------------------------------------- session cards
 
 /** What the session header shows. */
@@ -319,13 +407,15 @@ export type SessionView = {
  * Guarantees: shows the agent, the machine, the project or directory (relative to home as `~/...`
  * when it lies inside it), the mode, and that a reply in the thread continues the task. Its one
  * button switches to the other mode and carries the session id; switching to automatic asks for
- * confirmation.
+ * confirmation and is offered in `ask` mode only, so a mode this version does not know shows the
+ * switch to `ask`.
  */
 export function controlCard(view: SessionView): Card {
   const agent = agentLabel(view.agent);
   const directory = displayPath(view.cwd, view.home);
   const mode = modeLabel(view.mode);
   const applies = view.modeApplies === 'next_turn' ? ' (다음 턴부터 적용)' : '';
+  const hint = modeHint(view.mode);
   const place =
     view.project === undefined
       ? `디렉터리 ${codeSpan(directory)}`
@@ -335,7 +425,7 @@ export function controlCard(view: SessionView): Card {
     header: `${agent} · ${plainName(view.machine)}`,
     lines: [
       place,
-      `모드: *${mode}*${applies} · ${MODE_HINT[view.mode]}`,
+      `모드: *${mode}*${applies}${hint === undefined ? '' : ` · ${hint}`}`,
       '이 스레드에 답글을 달면 작업을 이어갑니다.',
     ],
     buttons: [modeButton(view.mode, view.sessionId)],
@@ -372,7 +462,13 @@ const PHASE_STATUS: Readonly<Record<ActivityView['phase'], { mark: string; label
   waiting_approval: { mark: '✋', label: '승인 대기 중' },
 };
 
+/** For a phase the types rule out: it must not read as any of the real ones. */
+const PHASE_STATUS_UNKNOWN = { mark: '❔', label: '상태를 알 수 없음' };
+
 const STEP_MARK: Readonly<Record<ActivityStep['status'], string>> = { running: '▶️', ok: '✅', failed: '❌' };
+
+/** For a step whose status is none of the three: neither done nor failed. */
+const STEP_MARK_UNKNOWN = '❔';
 
 function activityFacts(view: ActivityView, total: number, failed: number): string[] {
   const facts: string[] = [];
@@ -391,11 +487,12 @@ function activityFacts(view: ActivityView, total: number, failed: number): strin
  * time, the number of steps and failures, the queue position while queued, the last five steps
  * with a status mark, and at most one line of narration. Step labels and narration are agent text
  * and are made inert. Buttons: stop, and the switch to the other mode; both carry the session id.
+ * A phase or a step status that is none of the known ones is shown as unknown.
  */
 export function activityCard(view: ActivityView): Card {
   const total = whole(view.totals?.steps ?? view.steps.length);
   const failed = whole(view.totals?.failed ?? view.steps.filter((step) => step.status === 'failed').length);
-  const { mark, label } = PHASE_STATUS[view.phase];
+  const { mark, label } = own(PHASE_STATUS, view.phase, PHASE_STATUS_UNKNOWN);
   const facts = activityFacts(view, total, failed).join(' · ');
   const shown = view.steps.slice(-ACTIVITY_STEPS_SHOWN);
   const earlier = total - shown.length;
@@ -405,7 +502,10 @@ export function activityCard(view: ActivityView): Card {
     lines: [
       `${mark} *${label}* · ${facts}`,
       earlier > 0 ? `… 이전 단계 ${count(earlier)}개` : undefined,
-      ...shown.map((step) => `${STEP_MARK[step.status]} ${inertLine(step.label, 120) || '(이름 없는 단계)'}`),
+      ...shown.map((step) => {
+        const stepMark = own(STEP_MARK, step.status, STEP_MARK_UNKNOWN);
+        return `${stepMark} ${inertLine(step.label, 120) || '(이름 없는 단계)'}`;
+      }),
       note === '' ? undefined : `💬 ${note}`,
     ],
     buttons: [stopButton(view.sessionId), modeButton(view.mode, view.sessionId)],
@@ -430,15 +530,18 @@ const OUTCOME: Readonly<Record<TurnOutcome, { mark: string; label: string }>> = 
   failed: { mark: '❌', label: '실패' },
 };
 
+/** For an outcome the types rule out: it must not read as completed. */
+const OUTCOME_UNKNOWN = { mark: '❔', label: '결과를 알 수 없음' };
+
 /**
  * The final state of the activity message.
  *
  * Guarantees: shows the outcome, the duration, the step count and the token counts. A cost is
  * shown only when it is a positive number and is always labelled as an estimate. No buttons: the
- * turn is over.
+ * turn is over. An outcome that is none of the four reads as unknown, never as completed.
  */
 export function finishedActivity(view: FinishedView): Card {
-  const { mark, label } = OUTCOME[view.outcome];
+  const { mark, label } = own(OUTCOME, view.outcome, OUTCOME_UNKNOWN);
   const facts = `${formatDuration(view.durationMs)} · 단계 ${count(view.stepCount)}개`;
   const usage = [
     `토큰 입력 ${count(view.inputTokens)} · 출력 ${count(view.outputTokens)}`,
@@ -500,6 +603,19 @@ function targetLine(request: PermissionRequest, home: string | undefined): strin
   return parts.length > 0 ? `대상: ${parts.join(' · ')}` : undefined;
 }
 
+/**
+ * `text` when it has at most `length` code units, otherwise its start: cut at a line break when
+ * one lies in the second half of those `length` code units, and never inside a surrogate pair.
+ */
+function headOf(text: string, length: number): string {
+  if (length >= text.length) return text;
+  let end = Math.max(0, length);
+  const high = text.charCodeAt(end - 1);
+  if (high >= 0xd800 && high <= 0xdbff) end -= 1;
+  const lineEnd = text.lastIndexOf('\n', end);
+  return text.slice(0, lineEnd >= end / 2 ? lineEnd : end);
+}
+
 /** The start of `text` that fits in `budget` once escaped, ended at a line break when one is near. */
 function headWithin(text: string, budget: number): string {
   let end = 0;
@@ -509,10 +625,7 @@ function headWithin(text: string, budget: number): string {
     if (cost > budget) break;
     end += 1;
   }
-  const high = text.charCodeAt(end - 1);
-  if (end < text.length && high >= 0xd800 && high <= 0xdbff) end -= 1;
-  const lineEnd = text.lastIndexOf('\n', end);
-  return text.slice(0, lineEnd >= end / 2 ? lineEnd : end);
+  return headOf(text, end);
 }
 
 /** A marked excerpt of a detail that is too long to show whole. */
@@ -578,7 +691,9 @@ function approvalButtons(context: ApprovalContext, escalation: boolean): Button[
  * - The owner can see everything they approve. A detail of at most `INLINE_DETAIL_LIMIT` is the
  *   card's `code`, whole. A longer one comes back as `attachment` (the complete detail, to be
  *   posted just before the card); the card then shows an excerpt that says where it stops, and a
- *   line saying the full text is in the attached file just above.
+ *   line saying the full text is in the attached file just above. A detail that shows nothing
+ *   (whitespace, however much of it) is no detail: the card says that there is none, and no file
+ *   is made of it.
  * - Invisible characters are removed from everything shown, the attached file included. For the
  *   detail the card says how many were removed and that the real request holds them.
  * - The card shows the request summary, the agent, the kind of request, the tool, the working
@@ -596,7 +711,7 @@ function approvalButtons(context: ApprovalContext, escalation: boolean): Button[
 export function approvalCard(request: PermissionRequest, context: ApprovalContext): ApprovalMessage {
   const escalation = request.escalation !== false;
   const detail = sanitizeCode(request.detail);
-  const inline = markupLength(detail.text) <= INLINE_DETAIL_LIMIT;
+  const inline = detail.text.trim() === '' || markupLength(detail.text) <= INLINE_DETAIL_LIMIT;
   const fileName = `approval-${knownKind(request.kind)}.txt`;
   const summary = requestSummary(request);
   const card = buildCard({
@@ -624,6 +739,7 @@ const RESOLVED: Readonly<Record<ApprovalOutcome, string>> = {
   denied: '🚫 거부함',
   superseded: '↩️ 답글을 받아 거부함',
   expired: '⌛ 만료됨',
+  cancelled: '⏹️ 작업 중지 또는 재시작으로 취소됨',
 };
 
 /** For a state the types rule out: it must not read as any of the real outcomes. */
@@ -633,14 +749,15 @@ const RESOLVED_UNKNOWN = '❔ 처리 결과를 알 수 없음';
  * The one line that replaces an approval card once it is decided.
  *
  * Guarantees: one line naming the outcome and the request summary, made inert; no buttons, no code.
- * An outcome that is none of the four reads as unknown, never as approved.
+ * `cancelled` says why nobody decided: the task was stopped or the bridge restarted, and the
+ * request no longer exists. An outcome that is none of the five reads as unknown, never as approved.
  */
 export function approvalResolved(outcome: ApprovalOutcome, summary: string): Card {
   const line = `${own(RESOLVED, outcome, RESOLVED_UNKNOWN)} · ${inertLine(summary, 200) || '요청'}`;
   return buildCard({ fallback: line, lines: [line] });
 }
 
-// ----------------------------------------------------------------------------- errors
+// ----------------------------------------------------------------------------- errors and stops
 
 const ERRORS: Readonly<Record<ErrorClass, { text: string; resume: boolean; fresh: boolean }>> = {
   credentials: {
@@ -650,6 +767,11 @@ const ERRORS: Readonly<Record<ErrorClass, { text: string; resume: boolean; fresh
   },
   throttled: {
     text: '모델 서비스가 요청을 제한하고 있어 턴을 마치지 못했습니다. 잠시 뒤에 이어서 진행해 주세요.',
+    resume: true,
+    fresh: false,
+  },
+  server: {
+    text: '모델 서비스 쪽 오류로 턴을 마치지 못했습니다. 잠시 뒤에 이어서 진행해 주세요.',
     resume: true,
     fresh: false,
   },
@@ -666,21 +788,112 @@ const ERRORS: Readonly<Record<ErrorClass, { text: string; resume: boolean; fresh
  * (from the agent or its driver) is shown as preformatted text, cut to 1,000 characters with a
  * visible mark. Buttons carry the session id: continue for every class but `credentials`, and
  * start fresh for `limit`, `interrupted` and `unknown`. A credentials failure has no buttons,
- * because nothing the owner can click repairs it.
+ * because nothing the owner can click repairs it. A failure of the model service (`throttled`,
+ * `server`) or of the network may pass when tried again, so it offers to continue and nothing else.
  */
 export function errorCard(errorClass: ErrorClass, message: string, sessionId: string): Card {
   const { text, resume, fresh } = own(ERRORS, errorClass, ERRORS.unknown);
   const detail = sanitizeCode(message).text.trim();
   const cut = detail.length > ERROR_MESSAGE_LIMIT;
-  const buttons: Button[] = [];
-  if (resume) buttons.push(resumeButton(sessionId));
-  if (fresh) buttons.push(startFreshButton(sessionId));
   return buildCard({
     fallback: text,
     lines: [`⚠️ ${text}`],
     code: cut ? `${clip(detail, ERROR_MESSAGE_LIMIT)}\n[오류 메시지가 길어 뒷부분을 생략했습니다]` : detail,
-    buttons,
+    buttons: sessionButtons(sessionId, resume, fresh),
   });
+}
+
+/** Why a task stopped, as far as the owner is told. A thread that is gone is told nothing. */
+export type StoppedReason = 'owner' | 'shutdown' | 'timeout' | 'approval_expired';
+
+const STOPPED: Readonly<Record<StoppedReason, { text: string; resume: boolean; fresh: boolean }>> = {
+  owner: { text: '요청에 따라 작업을 중지했습니다.', resume: true, fresh: true },
+  timeout: { text: '턴이 제한 시간을 넘겨 작업을 중지했습니다.', resume: true, fresh: true },
+  approval_expired: { text: '승인 요청에 제때 답이 없어 작업을 중지했습니다.', resume: true, fresh: false },
+  shutdown: { text: RESTARTED, resume: false, fresh: false },
+};
+
+/** For a reason the types rule out: it claims no cause, and the owner can still continue. */
+const STOPPED_UNKNOWN = { text: '작업을 중지했습니다.', resume: true, fresh: true };
+
+/**
+ * The message that says why a task stopped.
+ *
+ * Guarantees: one fixed Korean sentence per reason, which is also the fallback, and a line saying
+ * that a reply in the thread continues the task. Buttons carry the session id: continue and start
+ * afresh after a stop the owner asked for and after a turn that ran past its time limit; continue
+ * alone after an approval nobody decided in time; none after a shutdown, whose two lines are those
+ * of `notices.restarted`. A reason that is none of the four names no cause and keeps both buttons.
+ * No code: nothing here is agent text.
+ */
+export function stoppedCard(reason: StoppedReason, sessionId: string): Card {
+  const { text, resume, fresh } = own(STOPPED, reason, STOPPED_UNKNOWN);
+  return buildCard({
+    fallback: text,
+    lines: [`⏹️ ${text}`, REPLY_CONTINUES],
+    buttons: sessionButtons(sessionId, resume, fresh),
+  });
+}
+
+// ----------------------------------------------------------------------------- answers without Markdown
+
+const PLAIN_TEXT_NOTE = '서식을 적용하지 못해 일반 텍스트로 표시합니다.';
+
+/** `text` without the blank lines it starts with and the whitespace it ends in. Its first line keeps its indentation. */
+function withoutBlankEdges(text: string): string {
+  const first = text.search(/\S/);
+  return first === -1 ? '' : text.slice(text.lastIndexOf('\n', first) + 1).trimEnd();
+}
+
+/** The mark that ends a text cut to `shown` of its `total` characters. */
+function cutMark(total: number, shown: number): string {
+  return `\n… [뒷부분 생략: 전체 ${count(total)}자 가운데 앞 ${count(shown)}자만 표시]`;
+}
+
+/**
+ * An answer the chat service refused as Markdown, as text it cannot refuse for its markup.
+ *
+ * Guarantees:
+ * - The text is the card's `code`: preformatted, so nothing in it acts as markup. Invisible
+ *   characters, the blank lines it starts with and the whitespace it ends in are removed, and
+ *   every line ending is written as a line feed (`sanitizeCode`); nothing visible is changed. A
+ *   line above it says that formatting was not applied.
+ * - A text longer than `CARD_LIMITS.codeLength` is cut so that it fits together with a mark at
+ *   its end that says how much of it is shown; the cut lies at a line break when that keeps at
+ *   least half of what fits, and a second line of the card says that the end is missing.
+ * - The fallback is the first line of the text that is not blank, made inert.
+ * - A blank text gives a card that says there is nothing to show.
+ *
+ * @param text The answer as the agent wrote it. It need not be neutralised first, and a text that
+ *   was neutralised would show its entities as they are written.
+ */
+export function plainTextCard(text: string): Card {
+  const body = withoutBlankEdges(sanitizeCode(text).text);
+  if (body === '') return notice('표시할 내용이 없습니다.');
+  const lineEnd = body.indexOf('\n');
+  const fallback = inertLine(lineEnd === -1 ? body : body.slice(0, lineEnd));
+  if (body.length <= CODE_LIMIT) return buildCard({ fallback, lines: [PLAIN_TEXT_NOTE], code: body });
+  // The mark is longest when it names the largest count that can be shown, so this much room always holds it.
+  const head = headOf(body, CODE_LIMIT - cutMark(body.length, CODE_LIMIT).length);
+  return buildCard({
+    fallback,
+    lines: [PLAIN_TEXT_NOTE, '⚠️ 길이 제한으로 뒷부분을 생략했습니다.'],
+    code: head + cutMark(body.length, head.length),
+  });
+}
+
+/**
+ * The last resort when an answer could not be posted in any form.
+ *
+ * Guarantees: three short lines of fixed text and one id, no code and no buttons, so that the chat
+ * service has nothing to refuse. It says that the answer could not be posted, shows the session id
+ * as inert inline code, and says that a reply in the thread can ask for the answer again.
+ */
+export function unpostableCard(sessionId: string): Card {
+  return notice('답변을 채팅에 게시하지 못했습니다.', [
+    `세션 ID: ${codeSpan(sessionId, 80)}`,
+    '이 스레드에 답글을 달아 답변을 다시 요청할 수 있습니다.',
+  ]);
 }
 
 // ----------------------------------------------------------------------------- notices and help
@@ -734,7 +947,9 @@ function knownProjects(aliases: readonly string[]): string {
  * Short replies that explain why nothing was started, or what just happened to a session.
  *
  * Guarantees: every notice is a card of at most three lines whose first line is also its fallback.
- * Names typed by a person or read from configuration are shown as inert inline code.
+ * Names typed by a person or read from configuration are shown as inert inline code; a summary
+ * written by an agent and a reason found by a check are shown as one inert line. A notice has no
+ * button, except the one that offers to start afresh.
  */
 export const notices = {
   /** The bot was addressed in a thread that holds no session of this machine. */
@@ -794,16 +1009,171 @@ export const notices = {
 
   /** The bridge restarted while a turn was running. */
   restarted(): Card {
-    return notice('브리지가 다시 시작되어 진행 중이던 턴이 중단되었습니다.', [
-      '이 스레드에 답글을 달면 이어서 진행합니다.',
-    ]);
+    return notice(RESTARTED, [REPLY_CONTINUES]);
   },
 
   /** The machine was asleep or disconnected for a while. */
   offlineGap(minutes: number): Card {
-    const total = whole(minutes);
-    const span = total < 60 ? `${total}분` : `${Math.floor(total / 60)}시간 ${total % 60}분`;
-    return notice(`${span}간 오프라인이었습니다. 그동안 보낸 메시지는 처리되지 않았을 수 있습니다.`);
+    return notice(
+      `${formatMinutes(minutes)}간 오프라인이었습니다. 그동안 보낸 메시지는 처리되지 않았을 수 있습니다.`,
+    );
+  },
+
+  /**
+   * An approval is still undecided. Posted below the card that asks, which holds the buttons.
+   * @param summary The summary of the request, as the approval card shows it. Agent text.
+   * @param waitedMs How long the request has waited: shown in seconds below a minute, otherwise
+   *   rounded to minutes. Left out when it is less than a second or not a time at all.
+   */
+  approvalReminder(summary: string, waitedMs: number): Card {
+    const waited = formatWait(waitedMs);
+    const request = inertLine(summary, 200);
+    return notice(`승인 요청이 ${waited === '' ? '' : `${waited}째 `}답을 기다리고 있습니다.`, [
+      request === '' ? undefined : `요청: ${request}`,
+      '위의 승인 카드에서 승인하거나 거부해 주세요.',
+    ]);
+  },
+
+  /**
+   * The mode of the session was switched.
+   * @param applies When the agent takes the mode up, as it reported; `next_turn` is said, `now` goes without saying.
+   */
+  modeChanged(mode: Mode, applies?: 'now' | 'next_turn'): Card {
+    const when = applies === 'next_turn' ? ' 다음 턴부터 적용됩니다.' : '';
+    return notice(`${modeLabel(mode)} 모드로 전환했습니다.${when}`, [modeSentence(mode)]);
+  },
+
+  /** The mode the session is in: the answer to `!mode` alone, and to a switch to the mode it already has. */
+  modeIs(mode: Mode): Card {
+    return notice(`현재 ${modeLabel(mode)} 모드입니다.`, [
+      modeSentence(mode),
+      `${codeSpan('!mode ask')} 또는 ${codeSpan('!mode auto')}로 바꿀 수 있습니다.`,
+    ]);
+  },
+
+  /** Automatic mode was asked for on a machine whose sandbox does not work. The session is in `ask`. */
+  autoUnavailable(): Card {
+    return notice('이 머신에서는 샌드박스가 동작하지 않아 자동 모드를 쓸 수 없습니다.', [
+      '승인 모드로 진행합니다.',
+    ]);
+  },
+
+  /** A stop was asked for in a thread whose task is not running. */
+  nothingRunning(): Card {
+    return notice('이 스레드에는 실행 중인 작업이 없습니다.');
+  },
+
+  /**
+   * The answer to `!stop all`.
+   * @param stopped How many tasks were told to stop; each says in its own thread when it has stopped.
+   */
+  stoppedAll(stopped: number): Card {
+    const total = whole(stopped);
+    return notice(
+      total === 0
+        ? '이 머신에는 실행 중인 작업이 없습니다.'
+        : `실행 중인 작업 ${count(total)}개를 중지합니다.`,
+    );
+  },
+
+  /**
+   * A command that concerns one task was typed outside the thread of a task.
+   * @param usage The command as it is typed, such as `!stop`.
+   */
+  needsThread(usage: string): Card {
+    return notice(`${codeSpan(usage, 60)} 명령은 작업 스레드 안에서만 쓸 수 있습니다.`, [
+      '대상 작업의 스레드에 답글로 보내 주세요.',
+    ]);
+  },
+
+  /**
+   * A command this version knows but does not carry out yet. Nothing was sent to an agent.
+   * @param name The name of the command, with or without the `!`.
+   */
+  commandUnavailable(name: string): Card {
+    const word = name.replace(/^[!！]/u, '');
+    return notice(`${codeSpan(`!${word}`, 60)} 명령은 이 버전에서 아직 쓸 수 없습니다.`, [
+      `쓸 수 있는 명령은 ${codeSpan('!help')}로 볼 수 있습니다.`,
+    ]);
+  },
+
+  /** The conversation of the thread was dropped: the answer to `!new` and to the start-afresh button. */
+  freshStart(): Card {
+    return notice('이 스레드의 다음 메시지부터 새 대화로 시작합니다.', [
+      '이전 대화의 맥락은 이어지지 않습니다.',
+    ]);
+  },
+
+  /** Something was asked that needs the task of the thread to be at rest, and it is running. */
+  busy(): Card {
+    return notice('이 스레드의 작업이 아직 진행 중입니다. 먼저 작업을 중지해 주세요.', [
+      `중지 버튼이나 ${codeSpan('!stop')}으로 중지할 수 있습니다.`,
+    ]);
+  },
+
+  /**
+   * The conversation of the thread cannot be continued, and what was just sent was not passed on.
+   * Its one button starts afresh and carries the session id.
+   */
+  cannotContinue(sessionId: string): Card {
+    return notice(
+      '이 대화는 더 이어갈 수 없습니다.',
+      [`새로 시작 버튼이나 ${codeSpan('!new')}로 새 대화를 시작한 뒤 메시지를 다시 보내 주세요.`],
+      [startFreshButton(sessionId)],
+    );
+  },
+
+  /**
+   * Messages the owner sent were not passed to the agent, because it ended first.
+   * @param messages How many; the number is left out when it is not at least one.
+   */
+  undelivered(messages: number): Card {
+    const total = whole(messages);
+    const subject = total > 0 ? `메시지 ${count(total)}개가` : '메시지가';
+    return notice(`${subject} 에이전트에 전달되지 않았습니다. 다시 보내 주세요.`);
+  },
+
+  /**
+   * The tokens this machine may use in a day are used up, so no turn was started and the message
+   * was not kept. A day is a calendar day in UTC (`usage.ts`), and the notice says so.
+   */
+  dailyCapReached(usedTokens: number, capTokens: number): Card {
+    return notice('이 머신의 오늘 토큰 한도를 모두 써서 작업을 시작하지 않았습니다.', [
+      `오늘 사용량 ${count(usedTokens)} 토큰 · 한도 ${count(capTokens)} 토큰`,
+      '한도는 UTC 자정에 다시 채워집니다. 그 뒤에 메시지를 다시 보내 주세요.',
+    ]);
+  },
+
+  /**
+   * The directory of a project cannot be used, so nothing was started.
+   * @param reason What the check of the bridge's configuration found. Shown as one inert line.
+   */
+  projectUnavailable(alias: string, reason: string): Card {
+    const why = inertLine(reason, 300);
+    return notice(`${codeSpan(alias, 60)} 프로젝트의 디렉터리를 쓸 수 없어 작업을 시작하지 않았습니다.`, [
+      why === '' ? undefined : `사유: ${why}`,
+    ]);
+  },
+
+  /**
+   * A directive asked for an agent this machine cannot run, so nothing was started.
+   * @param agent The agent as it was asked for.
+   * @param available The agents this machine can run, by the word that selects them.
+   */
+  agentUnavailable(agent: string, available: readonly AgentKind[]): Card {
+    return notice(
+      `${codeSpan(agent, 60)} 에이전트는 이 머신에 설정되어 있지 않아 작업을 시작하지 않았습니다.`,
+      [
+        available.length === 0
+          ? '이 머신에는 쓸 수 있는 에이전트가 없습니다.'
+          : `쓸 수 있는 에이전트: ${nameList(available, NAMES_SHOWN)}`,
+      ],
+    );
+  },
+
+  /** The message held text and files: the text was passed on, the files were not read. */
+  attachmentsIgnored(): Card {
+    return notice('첨부 파일은 아직 지원하지 않아 읽지 않았습니다. 메시지의 글만 전달했습니다.');
   },
 } as const;
 
@@ -839,9 +1209,13 @@ export function mentionPrefix(ownerUserId: string): string {
  * approvals, failures and long turns.
  *
  * Guarantees: the card that was passed in is not changed and shares nothing with the copy; every
- * other line, the fallback, the header, the code and the buttons are the same; a card whose first
- * line already is that mention is copied as it is, so applying this twice mentions once. The
- * fallback stays free of markup.
+ * other line, the fallback, the header, the code and the buttons are the same; a card that already
+ * starts with that mention is copied as it is, so applying this twice mentions once. The fallback
+ * stays free of markup.
+ *
+ * A card that fits into one chat message still fits afterwards. Every card of this file has a
+ * line to spare. A card with `CARD_LIMITS.lines` lines has none, so there the mention goes in front
+ * of the first line instead, and that line is cut, visibly, if it no longer fits.
  *
  * @param ownerUserId The owner's user id from the bridge's configuration; see `mentionPrefix`.
  * @throws when `ownerUserId` is not shaped like a user id.
@@ -849,7 +1223,10 @@ export function mentionPrefix(ownerUserId: string): string {
 export function withMention(card: Card, ownerUserId: string): Card {
   const mention = mentionPrefix(ownerUserId);
   const copy = structuredClone(card);
-  if (copy.lines[0] !== mention) copy.lines.unshift(mention);
+  const first = copy.lines[0];
+  if (first === mention || first?.startsWith(`${mention} `) === true) return copy;
+  if (first === undefined || copy.lines.length < CARD_LIMITS.lines) copy.lines.unshift(mention);
+  else copy.lines[0] = clipMarkup(`${mention} ${first}`, LINE_LIMIT);
   return copy;
 }
 
@@ -888,17 +1265,21 @@ export type HelpOptions = {
  *
  * Guarantees: describes how a task starts and continues, the directives (and that a colon needs a
  * space after it to count), every available command with its Korean synonym, and the two modes.
- * Static apart from the machine name, which is shown as inline code.
+ * Static apart from the machine name, which is shown as inline code. Agents and commands are named
+ * from the lists in this file, each once and only when the caller says it is available, so nothing
+ * the caller hands over is printed but the machine name.
  */
 export function helpText(options: HelpOptions = {}): string {
-  const agents = (options.agents ?? ['claude', 'codex']).map((agent) => `\`${agent}:\``).join(' ');
+  const agents = (Object.keys(AGENT_LABEL) as AgentKind[])
+    .filter((agent) => options.agents === undefined || options.agents.includes(agent))
+    .map((agent) => `\`${agent}:\``);
   const title =
     options.machine === undefined ? '**사용법**' : `**사용법** (머신 ${markdownCode(options.machine, 60)})`;
   const commands = commandsFor(options.commands).map((command) => {
     const also = (command.also ?? []).map((word) => ` \`${word}\``).join('');
     return `- \`${command.usage}\`${also}: ${command.text}`;
   });
-  return [
+  const lines = [
     title,
     '',
     '- 봇에게 DM을 보내거나 채널에서 메시지 맨 앞에 봇을 멘션하면 새 작업이 시작됩니다.',
@@ -906,7 +1287,7 @@ export function helpText(options: HelpOptions = {}): string {
     '- 메시지를 받으면 👀 반응을 답니다. 10초 안에 반응이 없으면 이 머신이 메시지를 받지 못한 것입니다.',
     '',
     '**지시어** (새 작업 메시지의 맨 앞에, 순서와 관계없이)',
-    `- ${agents}: 에이전트 선택`,
+    agents.length === 0 ? undefined : `- ${agents.join(' ')}: 에이전트 선택`,
     '- `ask:` `auto:`: 시작 모드 선택',
     '- `<별칭>:` 또는 `[별칭]`: 프로젝트 선택',
     '- 콜론 뒤는 띄어 씁니다(`auto: 고쳐줘`). `auto:complete`처럼 붙여 쓰면 지시어가 아니라 본문으로 읽습니다.',
@@ -917,7 +1298,8 @@ export function helpText(options: HelpOptions = {}): string {
     '**모드**',
     `- 승인(ask): ${MODE_HINT.ask}.`,
     `- 자동(auto): ${MODE_HINT.auto}.`,
-  ].join('\n');
+  ];
+  return lines.filter((line) => line !== undefined).join('\n');
 }
 
 /** One session as `statusText` lists it. A `SessionRecord` can be passed as it is. */
@@ -987,11 +1369,37 @@ function statusEntry(session: StatusSession, index: number, home: string | undef
 }
 
 /**
+ * A list as Markdown that fits into one message: `head`, a blank line, the entries, a line that
+ * counts the entries that are not listed, then `foot`. Entries are left out from the end until the
+ * text fits: escaping can make an entry several times as long as what it shows.
+ *
+ * @param total How many entries there are in all, the ones the caller left out included.
+ * @param noun What the counting line calls an entry.
+ */
+function listText(
+  head: string,
+  entries: readonly string[],
+  total: number,
+  noun: string,
+  foot: readonly string[] = [],
+): string {
+  const textWith = (shown: number): string => {
+    const more = total - shown;
+    const rest = more > 0 ? [`… 외 ${count(more)}개 ${noun}`] : [];
+    return [head, '', ...entries.slice(0, shown), ...rest, ...foot].join('\n');
+  };
+  let shown = entries.length;
+  while (shown > 0 && textWith(shown).length > MARKDOWN_LIMIT) shown -= 1;
+  return textWith(shown);
+}
+
+/**
  * The answer to `!status`, as Markdown.
  *
  * Guarantees: names the machine, counts the sessions by phase and lists at most 20 of them with
  * agent, project or directory, mode, title, token counts and estimated cost; the rest are counted,
- * not dropped silently. Titles and paths are made inert. The text stays well under one message.
+ * not dropped silently. Titles and paths are made inert. The text fits into one message: fewer
+ * sessions are listed when twenty of them, with everything escaped, would not.
  */
 export function statusText(view: StatusView): string {
   const facts = [
@@ -1007,7 +1415,72 @@ export function statusText(view: StatusView): string {
   const entries = view.sessions
     .slice(0, SESSIONS_SHOWN)
     .map((session, index) => statusEntry(session, index, view.home));
-  const more = view.sessions.length - entries.length;
-  const tail = more > 0 ? [`… 외 ${count(more)}개 세션`] : [];
-  return [head.join(' · '), '', ...entries, ...tail].join('\n');
+  return listText(head.join(' · '), entries, view.sessions.length, '세션');
+}
+
+/** What `projectsText` lists. */
+export type ProjectsView = {
+  machine: string;
+  /** Home directory of the account the bridge runs as; paths inside it are shown as `~/...`. */
+  home?: string;
+  /** The project a direct message without a directive runs in. */
+  defaultAlias: string;
+  /** Every configured project with its working directory, in the order they are to be listed. */
+  projects: readonly { alias: string; cwd: string }[];
+};
+
+/**
+ * The answer to `!projects`, as Markdown.
+ *
+ * Guarantees: names the machine, counts the projects, names the default one and lists at most 40
+ * of them with alias and directory (relative to home as `~/...` when it lies inside it), the
+ * default marked; the rest are counted, not dropped silently. It ends with how a project is
+ * chosen. Aliases and paths are inert code. The text fits into one message.
+ */
+export function projectsText(view: ProjectsView): string {
+  const title = `**머신 ${markdownCode(view.machine, 60)} 프로젝트**`;
+  if (view.projects.length === 0) return `${title}\n\n등록된 프로젝트가 없습니다.`;
+  const named = oneLine(view.defaultAlias) !== '';
+  const head = [
+    title,
+    `${count(view.projects.length)}개`,
+    named ? `기본 ${markdownCode(view.defaultAlias, 60)}` : undefined,
+  ];
+  const entries = view.projects.slice(0, PROJECTS_SHOWN).map((project) => {
+    const mark = named && project.alias === view.defaultAlias ? ' (기본)' : '';
+    const directory = markdownCode(displayPath(project.cwd, view.home), 120);
+    return `- ${markdownCode(project.alias, 60)}${mark}: ${directory}`;
+  });
+  const how = [
+    '새 작업 메시지를 `<별칭>:` 또는 `[별칭]`으로 시작하면 그 프로젝트에서 실행합니다.',
+    named ? '프로젝트를 고르지 않은 DM은 기본 프로젝트에서 실행합니다.' : undefined,
+  ];
+  return listText(
+    head.filter((part) => part !== undefined).join(' · '),
+    entries,
+    view.projects.length,
+    '프로젝트',
+    ['', how.filter((part) => part !== undefined).join(' ')],
+  );
+}
+
+/** What `versionText` reports. */
+export type VersionView = {
+  machine: string;
+  /** Bridge version, when known. */
+  version?: string;
+};
+
+/**
+ * The answer to `!version`, as Markdown.
+ *
+ * Guarantees: one line that names the machine and the version of the bridge, both as inert code,
+ * or says that the version is not known.
+ */
+export function versionText(view: VersionView): string {
+  const machine = `**머신 ${markdownCode(view.machine, 60)}**`;
+  const version = view.version === undefined ? '' : oneLine(view.version);
+  return version === ''
+    ? `${machine} · 브리지 버전을 알 수 없습니다.`
+    : `${machine} · 브리지 버전 ${markdownCode(version, 40)}`;
 }

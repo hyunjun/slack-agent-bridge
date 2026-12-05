@@ -1,24 +1,27 @@
 /**
  * An in-process chat service for scenario tests of the core.
  *
- * It refuses what the real service refuses, because a fake that accepts everything lets a test pass
- * with a message the owner would never see. Every call is recorded with the clock time, failed ones
- * included, so pacing and ordering can be asserted as well as content.
+ * It refuses what the real chat adapter refuses, because a fake that accepts everything lets a test
+ * pass with a message the owner would never see. Every call is recorded with the clock time, failed
+ * ones included, so pacing and ordering can be asserted as well as content.
  *
- * Errors follow the Slack adapter. A message the service will never accept as it is (too long,
- * malformed) is `rejected`. A target the service does not know (channel, thread, message) is
- * `unavailable`, because that is how the adapter reports every platform error that is not about
- * the content of the message.
+ * Errors carry the codes of `ChatPort`:
+ *
+ * - `rejected`: the message does not fit into one chat message. `outgoingProblem` of
+ *   `core/cards.ts` decides that, as it does for the chat adapter, and the problem it names is the
+ *   text of the error. Such a message is never sent, so it uses no rate budget, and the same goes
+ *   for a file without a name or without content. A reaction that is not an emoji name is
+ *   `rejected` as well, but by the service: that call was sent and uses rate budget.
+ * - `gone`: the place the call names is not there. That is a channel that is not a conversation, a
+ *   thread whose first message does not exist, a message that does not exist and, for an update,
+ *   a message the bridge did not post.
+ * - `rate_limited`: the call went beyond a budget set with `rateLimit`.
+ * - `unauthorized` and `unavailable` do not arise by themselves. A test injects them with
+ *   `failNext`, which takes an error of any code.
  */
 
-import {
-  type Button,
-  type Card,
-  MARKDOWN_LIMIT,
-  type MessageRef,
-  type Outgoing,
-  type ThreadRef,
-} from '../../src/core/types.ts';
+import { outgoingProblem } from '../../src/core/cards.ts';
+import type { Button, MessageRef, Outgoing, ThreadRef } from '../../src/core/types.ts';
 import { ChatError, type ChatPort, type Clock, type PostTarget } from '../../src/ports.ts';
 
 /** The four operations of `ChatPort`. */
@@ -26,23 +29,6 @@ export type ChatMethod = 'post' | 'update' | 'react' | 'upload';
 
 /** A file as `ChatPort.upload` receives it. */
 export type ChatFile = { name: string; content: string; title?: string };
-
-/**
- * What the fake accepts. A message beyond any of these is rejected, never truncated.
- * A card header comes on top of the `cardLines` lines and shares `lineChars`.
- */
-export const CHAT_LIMITS = {
-  markdownChars: MARKDOWN_LIMIT,
-  cardLines: 40,
-  lineChars: 3000,
-  codeChars: 12_000,
-  buttons: 5,
-  buttonValueChars: 2000,
-  actionIdChars: 255,
-  confirmTitleChars: 100,
-  confirmTextChars: 300,
-  confirmButtonChars: 30,
-} as const;
 
 const MINUTE_MS = 60_000;
 
@@ -120,98 +106,56 @@ type Stored = {
 
 type Attempt<T> = { ok: true; value: T } | { ok: false; error: ChatError };
 
+/** The two steps of a call that can refuse it, apart from injected failures and the rate budget. */
+type Steps<T> = {
+  /** Refuses what is never sent: a message that does not fit, a file that is not one. */
+  content?: () => void;
+  /** What the service does with the request: it refuses a place that is not there, or applies the call. */
+  service: () => T;
+};
+
 // ----------------------------------------------------------------------------- validation
 
-/** The service will never accept this message as it is. */
+/** The call will never be accepted as it is. */
 function refuse(reason: string): never {
   throw new ChatError('rejected', reason);
 }
 
-/** The service does not know the channel, thread or message the call names. */
-function unknownTarget(reason: string): never {
-  throw new ChatError('unavailable', reason);
+/** The conversation, the thread or the message the call names is not there. */
+function notThere(reason: string): never {
+  throw new ChatError('gone', reason);
 }
 
 function isBlank(value: unknown): boolean {
   return typeof value !== 'string' || value.trim() === '';
 }
 
-/** Text the service shows in a block: a string of at most `limit` characters. */
-function checkLength(what: string, value: unknown, limit: number): void {
-  if (typeof value !== 'string') refuse(`invalid_blocks: ${what} is not text`);
-  if (value.length > limit) {
-    refuse(`invalid_blocks: ${what} has ${value.length} characters (limit ${limit})`);
-  }
-}
-
-/** Text the service refuses when it is empty: a button label, an action id, a confirm dialog. */
-function checkRequiredText(what: string, value: unknown, limit: number): void {
-  if (isBlank(value)) refuse(`invalid_blocks: ${what} is empty`);
-  checkLength(what, value, limit);
-}
-
-function checkMarkdown(text: unknown): void {
-  if (typeof text !== 'string' || isBlank(text)) refuse('no_text: markdown text is empty');
-  if (text.length > CHAT_LIMITS.markdownChars) {
-    refuse(`msg_too_long: markdown text has ${text.length} characters (limit ${CHAT_LIMITS.markdownChars})`);
-  }
-}
-
-function checkConfirm(what: string, confirm: NonNullable<Button['confirm']>): void {
-  checkRequiredText(`${what} confirm title`, confirm.title, CHAT_LIMITS.confirmTitleChars);
-  checkRequiredText(`${what} confirm text`, confirm.text, CHAT_LIMITS.confirmTextChars);
-  checkRequiredText(`${what} confirm button`, confirm.confirm, CHAT_LIMITS.confirmButtonChars);
-  checkRequiredText(`${what} deny button`, confirm.deny, CHAT_LIMITS.confirmButtonChars);
-}
-
-function checkButton(what: string, button: Button): void {
-  checkRequiredText(`${what} actionId`, button.actionId, CHAT_LIMITS.actionIdChars);
-  // The adapter shortens a long label, so only a missing one fails.
-  if (isBlank(button.label)) refuse(`invalid_blocks: ${what} label is empty`);
-  checkLength(`${what} value`, button.value, CHAT_LIMITS.buttonValueChars);
-  if (button.style !== undefined && button.style !== 'primary' && button.style !== 'danger') {
-    refuse(`invalid_blocks: ${what} has an unknown style`);
-  }
-  if (button.confirm !== undefined) checkConfirm(what, button.confirm);
-}
-
-function checkButtons(buttons: readonly Button[]): void {
-  if (buttons.length > CHAT_LIMITS.buttons) {
-    refuse(`invalid_blocks: card has ${buttons.length} buttons (limit ${CHAT_LIMITS.buttons})`);
-  }
-  const seen = new Set<string>();
-  for (const [index, button] of buttons.entries()) {
-    const what = `button ${index + 1}`;
-    checkButton(what, button);
-    if (seen.has(button.actionId)) refuse(`invalid_blocks: ${what} repeats actionId ${button.actionId}`);
-    seen.add(button.actionId);
-  }
-}
-
-/**
- * An empty header, line or code is accepted: the adapter leaves it out instead of sending an empty
- * block. Sizes are what the adapter can fit into the blocks of one message.
- */
-function checkCard(card: Card): void {
-  if (typeof card !== 'object' || card === null) refuse('invalid_blocks: card is missing');
-  if (isBlank(card.fallback)) refuse('no_text: card fallback is empty');
-  if (card.header !== undefined) checkLength('card header', card.header, CHAT_LIMITS.lineChars);
-  if (!Array.isArray(card.lines)) refuse('invalid_blocks: card lines are missing');
-  if (card.lines.length > CHAT_LIMITS.cardLines) {
-    refuse(`invalid_blocks: card has ${card.lines.length} lines (limit ${CHAT_LIMITS.cardLines})`);
-  }
-  for (const [index, line] of card.lines.entries()) {
-    checkLength(`card line ${index + 1}`, line, CHAT_LIMITS.lineChars);
-  }
-  if (card.code !== undefined) checkLength('card code', card.code, CHAT_LIMITS.codeChars);
-  if (card.buttons !== undefined) checkButtons(card.buttons);
-}
-
-/** Throws `ChatError('rejected')` naming the first limit `message` breaks. */
+/** Throws `ChatError('rejected')` with the problem `outgoingProblem` finds in `message`, if it finds one. */
 function checkOutgoing(message: Outgoing): void {
-  if (message.kind === 'markdown') checkMarkdown(message.text);
-  else if (message.kind === 'card') checkCard(message.card);
-  else refuse('invalid message: unknown kind');
+  const problem = outgoingProblem(message);
+  if (problem !== undefined) refuse(problem);
+}
+
+/** A file needs a name and content. */
+function checkFile(file: ChatFile): void {
+  if (typeof file !== 'object' || file === null) refuse('invalid file: file is missing');
+  if (isBlank(file.name)) refuse('invalid file: name is empty');
+  if (typeof file.content !== 'string' || file.content === '') refuse('invalid file: content is empty');
+}
+
+/** What `failNext` accepts: a `ChatError` as an adapter can produce it. */
+function checkInjected(error: ChatError): void {
+  if (!(error instanceof ChatError)) throw new TypeError('FakeChat.failNext: error must be a ChatError');
+  const { code, retryAfterMs } = error;
+  if (retryAfterMs === undefined) return;
+  if (code !== 'rate_limited') {
+    throw new RangeError(
+      `FakeChat.failNext: a ${code} error carries no retryAfterMs, only rate_limited does`,
+    );
+  }
+  if (!Number.isFinite(retryAfterMs) || retryAfterMs < 0) {
+    throw new RangeError(`FakeChat.failNext: retryAfterMs must be a finite number >= 0, got ${retryAfterMs}`);
+  }
 }
 
 // ----------------------------------------------------------------------------- helpers
@@ -249,7 +193,7 @@ function view(stored: Stored): ChatMessage {
 // ----------------------------------------------------------------------------- the fake
 
 /**
- * A `ChatPort` that keeps messages in memory and enforces the limits of the real chat service.
+ * A `ChatPort` that keeps messages in memory and refuses what the real chat adapter refuses.
  *
  * Messages a person wrote do not come through `ChatPort`; plant them with `userMessage` so that
  * replies and reactions have something real to point at.
@@ -258,7 +202,8 @@ export class FakeChat implements ChatPort {
   /**
    * How long each call stays in flight, in clock milliseconds. With the default of zero a call
    * completes on a later promise turn; with a positive value it completes when the clock passes it.
-   * Effects are applied when the call is made, as if the request reached the service at once.
+   * Effects are applied when the call is made, as if the request reached the service at once, so a
+   * message or a file is in its thread by the time its call resolves.
    */
   latencyMs = 0;
 
@@ -282,8 +227,8 @@ export class FakeChat implements ChatPort {
 
   /**
    * Post a message and return its reference. Timestamps are strictly increasing across the fake.
-   * A reply must name a top-level message that exists in the same channel; otherwise the call
-   * fails as `unavailable`. A message that breaks a limit is `rejected`.
+   * A message that does not fit is `rejected`. `to.channel` must be a conversation id, and a reply
+   * must name a top-level message that exists in the same channel; otherwise the call fails as `gone`.
    */
   async post(to: PostTarget, message: Outgoing): Promise<MessageRef> {
     const key = this.#threadKey(to);
@@ -294,16 +239,22 @@ export class FakeChat implements ChatPort {
       ref: undefined,
       ...this.#stamp(key),
     };
-    return this.#finish(call, key, () => {
-      this.#checkTarget(to);
-      checkOutgoing(message);
-      const stored = this.#store(to, call.message, 'bridge');
-      call.ref = snapshot(stored.ref);
-      return { ...stored.ref };
+    return this.#finish(call, key, {
+      content: () => checkOutgoing(message),
+      service: () => {
+        this.#checkTarget(to);
+        const stored = this.#store(to, call.message, 'bridge');
+        call.ref = snapshot(stored.ref);
+        return { ...stored.ref };
+      },
     });
   }
 
-  /** Replace the content of a message the bridge posted. A missing or foreign message is `unavailable`. */
+  /**
+   * Replace a message the bridge posted. The new message takes the place of the old one as a
+   * whole: buttons, header, lines or code the new one lacks are gone. A message that does not
+   * exist, or that a person wrote, is `gone`.
+   */
   async update(ref: MessageRef, message: Outgoing): Promise<void> {
     const key = `message ${messageKey(ref)}`;
     const call: UpdateCall = {
@@ -312,34 +263,42 @@ export class FakeChat implements ChatPort {
       message: snapshot(message),
       ...this.#stamp(key),
     };
-    return this.#finish(call, key, () => {
-      const stored = this.#find(ref);
-      if (stored.author !== 'bridge') {
-        unknownTarget(`cant_update_message: ${ref.ts} was not posted by the bridge`);
-      }
-      checkOutgoing(message);
-      stored.content = call.message;
-      stored.versions.push(call.message);
-      stored.updates += 1;
+    return this.#finish(call, key, {
+      content: () => checkOutgoing(message),
+      service: () => {
+        const stored = this.#find(ref);
+        if (stored.author !== 'bridge') {
+          notThere(`cant_update_message: ${ref.ts} was not posted by the bridge`);
+        }
+        stored.content = call.message;
+        stored.versions.push(call.message);
+        stored.updates += 1;
+      },
     });
   }
 
   /**
    * Add a reaction to an existing message. `emoji` is a name such as `eyes`, with or without the
    * surrounding colons; an emoji character is `rejected`. Repeating a reaction succeeds and changes
-   * nothing, because the adapter treats "already there" as done.
+   * nothing. A message that does not exist is `gone`.
    */
   async react(ref: MessageRef, emoji: string): Promise<void> {
     const call: ReactCall = { method: 'react', ref: snapshot(ref), emoji, ...this.#stamp(undefined) };
-    return this.#finish(call, undefined, () => {
-      const stored = this.#find(ref);
-      const name = typeof emoji === 'string' ? emoji.replace(/^:|:$/g, '') : '';
-      if (!EMOJI_NAME.test(name)) refuse('invalid_name: a reaction is an emoji name such as eyes');
-      if (!stored.reactions.includes(name)) stored.reactions.push(name);
+    return this.#finish(call, undefined, {
+      service: () => {
+        const stored = this.#find(ref);
+        const name = typeof emoji === 'string' ? emoji.replace(/^:|:$/g, '') : '';
+        if (!EMOJI_NAME.test(name)) refuse('invalid_name: a reaction is an emoji name such as eyes');
+        if (!stored.reactions.includes(name)) stored.reactions.push(name);
+      },
     });
   }
 
-  /** Record a file upload. The target follows the same rules as `post`; a file needs a name and content. */
+  /**
+   * Share a file. Like a posted message it is in its conversation or thread from the moment the
+   * call is made, so it is there when the call resolves; `uploads()` lists it. The target follows
+   * the same rules as `post`; a file needs a name and content.
+   */
   async upload(to: PostTarget, file: ChatFile): Promise<void> {
     const key = this.#threadKey(to);
     const call: UploadCall = {
@@ -348,10 +307,9 @@ export class FakeChat implements ChatPort {
       file: snapshot(file),
       ...this.#stamp(key),
     };
-    return this.#finish(call, key, () => {
-      this.#checkTarget(to);
-      if (isBlank(file.name)) refuse('invalid file: name is empty');
-      if (typeof file.content !== 'string' || file.content === '') refuse('invalid file: content is empty');
+    return this.#finish(call, key, {
+      content: () => checkFile(file),
+      service: () => this.#checkTarget(to),
     });
   }
 
@@ -373,9 +331,12 @@ export class FakeChat implements ChatPort {
   /**
    * Make the next call of `method` reject with `error`, before anything else is checked.
    * Calling it again queues another failure behind the first.
+   *
+   * @param error An error of any code, as an adapter can produce it: `retryAfterMs` only with
+   *   `rate_limited`, where it may be absent, zero or any other time that is not negative.
    */
   failNext(method: ChatMethod, error: ChatError): void {
-    if (!(error instanceof ChatError)) throw new TypeError('FakeChat.failNext: error must be a ChatError');
+    checkInjected(error);
     const queue = this.#failures.get(method) ?? [];
     queue.push(error);
     this.#failures.set(method, queue);
@@ -391,8 +352,9 @@ export class FakeChat implements ChatPort {
   /**
    * Allow at most `perMinute` calls of `method` in any 60 seconds of clock time. A call beyond the
    * budget rejects with `rate_limited` and a `retryAfterMs` after which it would be admitted.
-   * A call the limiter or `failNext` turned away uses no budget; a call refused for its content does.
-   * Pass `undefined` to lift the limit.
+   * A call that `failNext` or the limiter turned away, or whose message or file was refused before
+   * it was sent, uses no budget. A call the service refused does: one that names a place that is
+   * not there, and a reaction that is not an emoji name. Pass `undefined` to lift the limit.
    */
   rateLimit(method: ChatMethod, perMinute: number | undefined): void {
     if (perMinute === undefined) {
@@ -465,8 +427,8 @@ export class FakeChat implements ChatPort {
   }
 
   /**
-   * The largest number of calls of `method` made within any 60 seconds of clock time.
-   * Rejected calls count: the service counts requests, not successes.
+   * The largest number of calls of `method` made within any 60 seconds of clock time. Calls that
+   * failed count as well: this measures how often the bridge calls, whatever became of the calls.
    */
   peakPerMinute(method: ChatMethod): number {
     const times = this.calls(method).map((call) => call.at);
@@ -501,11 +463,11 @@ export class FakeChat implements ChatPort {
   }
 
   /** Record the call, apply it, keep it in flight for the configured latency, then settle it. */
-  async #finish<T>(call: ChatCall, key: string | undefined, effect: () => T): Promise<T> {
+  async #finish<T>(call: ChatCall, key: string | undefined, steps: Steps<T>): Promise<T> {
     this.#calls.push(call);
     let attempt: Attempt<T>;
     try {
-      attempt = this.#attempt(call, effect);
+      attempt = this.#attempt(call, steps);
     } catch (error) {
       this.#land(key);
       throw error;
@@ -516,11 +478,19 @@ export class FakeChat implements ChatPort {
     return attempt.value;
   }
 
-  /** Run the service side of a call. Refusals are part of the outcome; anything else is a bug and throws. */
-  #attempt<T>(call: ChatCall, effect: () => T): Attempt<T> {
+  /**
+   * Run a call through everything that can refuse it, in the order a real call meets it: an
+   * injected failure, the content (which the adapter judges before it sends anything), the rate
+   * budget of the service, then the service itself. Refusals are part of the outcome; anything
+   * else is a bug and throws.
+   */
+  #attempt<T>(call: ChatCall, steps: Steps<T>): Attempt<T> {
     try {
-      this.#admit(call.method);
-      return { ok: true, value: effect() };
+      const injected = this.#failures.get(call.method)?.shift();
+      if (injected !== undefined) throw injected;
+      steps.content?.();
+      this.#spend(call.method);
+      return { ok: true, value: steps.service() };
     } catch (error) {
       if (!(error instanceof ChatError)) throw error;
       call.error = error;
@@ -528,10 +498,8 @@ export class FakeChat implements ChatPort {
     }
   }
 
-  /** Injected failures first, then the rate budget. */
-  #admit(method: ChatMethod): void {
-    const injected = this.#failures.get(method)?.shift();
-    if (injected !== undefined) throw injected;
+  /** Count the call against the rate budget of its method, or turn it away when the budget is spent. */
+  #spend(method: ChatMethod): void {
     const now = this.#clock.now();
     const recent = (this.#admitted.get(method) ?? []).filter((time) => time > now - MINUTE_MS);
     const budget = this.#budgets.get(method);
@@ -562,19 +530,19 @@ export class FakeChat implements ChatPort {
 
   #checkTarget(to: PostTarget): void {
     if (typeof to.channel !== 'string' || !CHANNEL_ID.test(to.channel)) {
-      unknownTarget('channel_not_found: channel is not a conversation id');
+      notThere('channel_not_found: channel is not a conversation id');
     }
     if (to.threadTs === undefined) return;
     const root = this.#messages.get(messageKey({ channel: to.channel, ts: to.threadTs }));
-    if (root === undefined) unknownTarget(`thread_not_found: no message ${to.threadTs} in ${to.channel}`);
+    if (root === undefined) notThere(`thread_not_found: no message ${to.threadTs} in ${to.channel}`);
     if (root.threadTs !== undefined) {
-      unknownTarget(`thread_not_found: ${to.threadTs} is a reply, not a thread root`);
+      notThere(`thread_not_found: ${to.threadTs} is a reply, not a thread root`);
     }
   }
 
   #find(ref: MessageRef): Stored {
     const stored = this.#messages.get(messageKey(ref));
-    if (stored === undefined) unknownTarget(`message_not_found: no message ${ref.ts} in ${ref.channel}`);
+    if (stored === undefined) notThere(`message_not_found: no message ${ref.ts} in ${ref.channel}`);
     return stored;
   }
 

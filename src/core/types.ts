@@ -42,7 +42,10 @@ export type InboundMessage = {
   teamId: string;
   /** Absent for some system messages; authorization fails closed when it is. */
   userId?: string;
-  /** Present when a bot or app authored the message. */
+  /**
+   * Present when a bot or app authored the message: its bot id or, when the event names only an
+   * app, its app id. Either way the message was not typed by a person.
+   */
   botId?: string;
   subtype?: string;
   /** Prompt text restored from the event, with chat markup decoded. */
@@ -71,7 +74,9 @@ export type Inbound = InboundMessage | InboundAction;
 // ----------------------------------------------------------------------------- outbound
 
 export type Button = {
+  /** Says what the button does. Unique within one card. */
   actionId: string;
+  /** An approval id or a session id, never text to act on. */
   value: string;
   label: string;
   style?: 'primary' | 'danger';
@@ -81,8 +86,13 @@ export type Button = {
 
 /** A structured message with optional buttons. Rendered with chat blocks, not Markdown. */
 export type Card = {
-  /** Plain text for notifications and clients that cannot show the card. Required. */
+  /**
+   * What notifications and clients that cannot show the card display. Required. Chat markup that
+   * the renderer has already escaped, sent as it is: text from an agent, a file or a typed
+   * message must not reach it unescaped.
+   */
   fallback: string;
+  /** Plain text. The adapter escapes it and shows it in bold. */
   header?: string;
   /**
    * Short lines of chat markup, sent as they are. The renderer has already made text that came from
@@ -90,19 +100,51 @@ export type Card = {
    */
   lines: string[];
   /**
-   * Raw preformatted detail such as a command or a diff. Never truncated by the renderer.
-   * The adapter shows it as preformatted rich text, so nothing inside it can act as markup.
+   * Raw preformatted detail such as a command or a diff. The renderer never cuts it silently:
+   * where it shows only a part, the code says so. The adapter shows it as preformatted rich text,
+   * so nothing inside it can act as markup.
    */
   code?: string;
   buttons?: Button[];
 };
 
 export type Outgoing =
-  /** Standard Markdown produced by an agent. At most `MARKDOWN_LIMIT` characters. */
+  /**
+   * Standard Markdown, at most `MARKDOWN_LIMIT` characters. The chat service acts on what it
+   * finds in it (mentions, channel-wide notifications, links with hidden targets), so whoever
+   * builds the message has passed text written by an agent through `neutralizeMarkdown` first
+   * and added a mention of the owner, if any, afterwards. The adapter sends it as it is, except
+   * that it replaces what is not well-formed Unicode (half of a surrogate pair on its own).
+   */
   { kind: 'markdown'; text: string } | { kind: 'card'; card: Card };
 
 /** Longest Markdown text one chat message accepts. Longer answers are split by `core/chunk.ts`. */
 export const MARKDOWN_LIMIT = 12_000;
+
+/**
+ * What fits into one card. A card inside these limits fits into one chat message however the
+ * adapter lays it out; the renderer keeps to them, and the fake chat refuses a card that does not.
+ * Sizes are counted the way `String.length` counts: in UTF-16 code units.
+ */
+export const CARD_LIMITS = {
+  /** Characters of the header, before the adapter escapes it. */
+  headerLength: 150,
+  /** Lines of one card. The header is not one of them. */
+  lines: 40,
+  /** Characters of one line, as it is sent. */
+  lineLength: 3000,
+  /** Characters of `code`. */
+  codeLength: 12_000,
+  buttons: 5,
+  /** Characters of a button's `actionId`. */
+  actionIdLength: 255,
+  /** Characters of a button's `value`. */
+  buttonValueLength: 2000,
+  /** Characters of the parts of a confirmation dialog. */
+  confirmTitleLength: 100,
+  confirmTextLength: 300,
+  confirmButtonLength: 30,
+} as const;
 
 // ----------------------------------------------------------------------------- permissions
 
@@ -181,7 +223,21 @@ export type TurnOutcome =
   | 'limit'
   | 'failed';
 
-export type ErrorClass = 'credentials' | 'throttled' | 'network' | 'limit' | 'interrupted' | 'unknown';
+/** Why a turn did not complete. The first three after `credentials` may pass when tried again. */
+export type ErrorClass =
+  /** The model service refused the credentials or the model. A person has to repair the machine. */
+  | 'credentials'
+  /** The model service asked for fewer requests. */
+  | 'throttled'
+  /** The model service failed on its own side. */
+  | 'server'
+  /** The model service could not be reached. */
+  | 'network'
+  /** A limit of the agent was reached (turns, budget). */
+  | 'limit'
+  /** The turn was stopped. */
+  | 'interrupted'
+  | 'unknown';
 
 /** What a driver reports. Plain data, so traces can be recorded and replayed in tests. */
 export type AgentEvent =
@@ -191,9 +247,19 @@ export type AgentEvent =
   | { type: 'text'; text: string }
   /** A tool call starting or ending, for the activity display. */
   | { type: 'step'; id: string; phase: 'start' | 'end'; label: string; ok?: boolean }
+  /**
+   * What the turn that is ending used; reported once, just before its `turn_end`. Input tokens
+   * include cached input. `costUsd` is the agent's own estimate for this turn alone and is absent
+   * when the agent cannot tell (for Claude, the first turn after a resume).
+   */
   | { type: 'usage'; inputTokens: number; outputTokens: number; costUsd?: number }
+  /** `error` is present when `outcome` is not `completed`, as far as the driver knows the reason. */
   | { type: 'turn_end'; outcome: TurnOutcome; error?: { class: ErrorClass; message: string } }
-  /** The agent process died or the protocol broke. */
+  /**
+   * The agent process died or the protocol broke. No event follows and the stream ends. When
+   * `resumable`, a new session object can continue the conversation: its id is known (the agent
+   * announced it, or the session was opened to resume it and the agent did not refuse that).
+   */
   | { type: 'fatal'; message: string; resumable: boolean };
 
 // ----------------------------------------------------------------------------- records
@@ -213,16 +279,35 @@ export type SessionRecord = {
   title: string;
   /** Message with the session header and controls. */
   controlTs?: string;
+  /** Message that shows the turn in progress; absent between turns. */
+  activityTs?: string;
   createdAt: number;
   activeAt: number;
-  /** Process groups started for this session that the bridge must clean up. Integers of at least 2. */
+  /**
+   * Process groups the agent of this session was running when they were last read. Integers of at
+   * least 2. After a crash the next start removes what is left of them.
+   */
   processGroups: number[];
+  /**
+   * When `processGroups` was read. A process that started later is not one of them, however its
+   * group is numbered: the system gives the numbers of ended groups to new ones.
+   */
+  processGroupsAt?: number;
   inputTokens: number;
   outputTokens: number;
   costUsd: number;
 };
 
-export type ApprovalState = 'pending' | 'approved' | 'denied' | 'superseded' | 'expired';
+export type ApprovalState =
+  | 'pending'
+  | 'approved'
+  | 'denied'
+  /** The owner answered in the thread instead; the answer was passed on as the reason for a denial. */
+  | 'superseded'
+  /** Nobody decided in time. */
+  | 'expired'
+  /** The request no longer exists: the turn was stopped, the session ended or the bridge restarted. */
+  | 'cancelled';
 
 export type ApprovalRecord = {
   /** Random and unguessable; the only thing a button carries. */

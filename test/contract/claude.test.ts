@@ -4,10 +4,11 @@ import http from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
-import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { Options, PermissionResult, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 
 import {
   CLAUDE_TOOLS,
+  type ClaudeRuntime,
   type ClaudeSpawnInfo,
   classifyError,
   createClaudeDriver,
@@ -18,7 +19,8 @@ import {
   toolLabel,
 } from '../../src/adapters/claude.ts';
 import { buildChildEnv } from '../../src/adapters/env.ts';
-import type { AgentEvent } from '../../src/core/types.ts';
+import type { AgentEvent, ErrorClass, PermissionDecision, PermissionRequest } from '../../src/core/types.ts';
+import type { AgentSession, SessionSpec } from '../../src/ports.ts';
 import {
   Bench,
   call,
@@ -40,6 +42,7 @@ import {
   strayProcesses,
   TEST_INSTRUCTIONS,
   TEST_MODEL,
+  type TestDecide,
   type TestDirs,
   testBaseEnv,
 } from '../fakes/fake-anthropic.ts';
@@ -84,6 +87,59 @@ const marksOf = (view: RequestView): string[] =>
   view.inputTexts.flatMap((text) => text.match(/MARK-[A-Z]+/g) ?? []);
 
 const LONG_COMMAND = "sh -c 'echo started > started.txt; sleep 30; echo finished > finished.txt'";
+
+/** How a turn ends that the bridge interrupted. */
+const INTERRUPTED: AgentEvent = {
+  type: 'turn_end',
+  outcome: 'interrupted',
+  error: { class: 'interrupted', message: 'The turn was stopped.' },
+};
+
+/**
+ * What holds for every method of a session that has ended, by `close()` or by a fatal event, once
+ * its events have ended too.
+ */
+async function assertEnded(session: AgentSession): Promise<void> {
+  // Called in one go: a method that threw instead of returning a promise would fail right here.
+  const calls = {
+    send: session.send('Too late.', 'too-late'),
+    interrupt: session.interrupt(),
+    setMode: session.setMode('auto'),
+    close: session.close(),
+  };
+  await assert.rejects(calls.send, /closed/);
+  assert.equal(await calls.interrupt, undefined);
+  assert.equal(await calls.setMode, 'now');
+  assert.equal(await calls.close, undefined);
+  assert.deepEqual(session.processGroups(), []);
+}
+
+/**
+ * A host that leaves every request open and keeps it with its signal, to see what voids one. It
+ * approves a request at the very moment it learns that the request is void, which is too late.
+ */
+function lateHost() {
+  const asked: { request: PermissionRequest; signal: AbortSignal }[] = [];
+  let announce = (): void => {};
+  return {
+    asked,
+    decide: (request: PermissionRequest, signal: AbortSignal): Promise<PermissionDecision> => {
+      asked.push({ request, signal });
+      announce();
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => resolve({ allow: true }));
+      });
+    },
+    /** Resolves once the host has been asked `count` times. */
+    async until(count: number): Promise<void> {
+      while (asked.length < count) {
+        await new Promise<void>((resolve) => {
+          announce = resolve;
+        });
+      }
+    },
+  };
+}
 
 const needsSandbox = skipUnless(sandboxedNoOpRuns(), 'the OS sandbox');
 
@@ -179,6 +235,12 @@ describe('Claude driver against the real CLI and a fake model', () => {
         { type: 'step', id: write.id, phase: 'end', label: 'Write: notes.txt', ok: true },
       ],
     );
+    // The turn asked the model twice, for the call and for the answer: its usage covers both.
+    assert.deepEqual(types(events).slice(-2), ['usage', 'turn_end']);
+    const usage = events.at(-2);
+    assert.ok(usage?.type === 'usage');
+    assert.equal(usage.inputTokens, 2 * FAKE_USAGE.inputTokens);
+    assert.equal(usage.outputTokens, 2 * FAKE_USAGE.outputTokens);
     assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
   });
 
@@ -289,14 +351,23 @@ describe('Claude driver against the real CLI and a fake model', () => {
 
       await run.session.send('MARK-LONG run the long command', 'm1');
       await eventually(() => existsSync(join(run.dirs.project, 'started.txt')), 'the long command to start');
-      bench.observeProcesses();
+      const command = await eventually(
+        () => bench.observeProcesses().find((row) => row.command === 'sleep 30'),
+        'the long command to run',
+      );
       await run.session.send('MARK-QUEUED a follow-up while the command runs', 'm2');
       await run.session.interrupt();
       const interrupted = await run.turn();
 
-      assert.deepEqual(interrupted.at(-1), { type: 'turn_end', outcome: 'interrupted' });
+      assert.deepEqual(interrupted.at(-1), INTERRUPTED);
+      assert.deepEqual(types(interrupted).slice(-2), ['usage', 'turn_end']);
       const stepEnd = interrupted.find((event) => event.type === 'step' && event.phase === 'end');
       assert.ok(stepEnd?.type === 'step' && stepEnd.ok === false);
+      // The interrupt stops the command of the turn as well; the session itself is still open.
+      await eventually(
+        () => !processTable().some((row) => row.pid === command.pid && row.command === command.command),
+        'the interrupted command to end',
+      );
 
       await run.session.send('MARK-AFTER a new message', 'm3');
       const next = await run.turn();
@@ -343,11 +414,49 @@ describe('Claude driver against the real CLI and a fake model', () => {
       const next = await run.turn();
 
       fake.assertReceivedModelRequest();
-      assert.deepEqual(interrupted.at(-1), { type: 'turn_end', outcome: 'interrupted' });
+      assert.deepEqual(interrupted.at(-1), INTERRUPTED);
       assert.deepEqual(types(next), ['turn_start', 'text', 'usage', 'turn_end']);
       assert.deepEqual(next[1], { type: 'text', text: 'seen: MARK-LONG,MARK-AFTER' });
     },
   );
+
+  it('voids an open permission request when its turn is interrupted and stays usable', REAL, async () => {
+    const bridge = bench.dirs();
+    const target = join(bridge.project, 'notes.txt');
+    const write = call('Write', { file_path: target, content: 'never written\n' });
+    const fake = await bench.fake((view) =>
+      marksOf(view).at(-1) === 'MARK-WRITE' && !view.resultOf(write)
+        ? write
+        : say(`seen: ${marksOf(view).join(',')}`),
+    );
+    const host = lateHost();
+    const run = await start(bench, fake, { dirs: bridge, decide: host.decide });
+
+    await run.session.send('MARK-WRITE write the notes', 'm1');
+    await host.until(1);
+    const asked = host.asked[0];
+    assert.ok(asked !== undefined && asked.request.id === write.id && !asked.signal.aborted);
+    await run.session.interrupt();
+
+    assert.equal(asked.signal.aborted, true, 'the request is void once the interrupt has resolved');
+    assert.deepEqual((await run.turn()).at(-1), INTERRUPTED);
+
+    // With no turn running an interrupt has nothing to stop. It resolves without the process,
+    // which cannot answer while it is stopped, and nothing is reported.
+    const pid = run.spawned[0]?.pid;
+    assert.ok(pid !== undefined);
+    process.kill(pid, 'SIGSTOP');
+    await run.session.interrupt();
+    process.kill(pid, 'SIGCONT');
+    await run.session.send('MARK-AFTER a new message', 'm2');
+    const next = await run.turn();
+
+    fake.assertReceivedModelRequest();
+    assert.deepEqual(types(next), ['turn_start', 'text', 'usage', 'turn_end']);
+    assert.deepEqual(next[1], { type: 'text', text: 'seen: MARK-WRITE,MARK-AFTER' });
+    assert.equal(host.asked.length, 1);
+    assert.equal(existsSync(target), false, 'the approval that came with the interrupt ran nothing');
+  });
 
   it(
     'gives up on a process that does not end its turn after an interrupt and leaves nothing running',
@@ -373,8 +482,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
       assert.ok(fatal?.type === 'fatal' && fatal.resumable === true);
       assert.match(fatal.message, /did not end its turn within 300 ms/);
       // Teardown proves that the stopped process and its command are gone.
-      assert.deepEqual(run.session.processGroups(), []);
-      await assert.rejects(run.session.send('Too late.', 'm2'), /closed/);
+      await assertEnded(run.session);
     },
   );
 
@@ -443,10 +551,8 @@ describe('Claude driver against the real CLI and a fake model', () => {
       [],
     );
     assert.deepEqual(strayProcesses(table), []);
-    assert.deepEqual(run.session.processGroups(), []);
     assert.equal(types(run.events).includes('fatal'), false, 'a requested close is not a failure');
-    await run.session.close();
-    await assert.rejects(run.session.send('Too late.', 'm2'), /closed/);
+    await assertEnded(run.session);
   });
 
   it('reports the death of the process as a resumable fatal event and ends the events', SHELL, async () => {
@@ -474,9 +580,14 @@ describe('Claude driver against the real CLI and a fake model', () => {
     const fatal = events.at(-1);
     assert.ok(fatal?.type === 'fatal' && fatal.resumable === true);
     assert.match(fatal.message, /SIGKILL/);
-    // The command outlives the killed CLI (measured); the driver cleaned it up from its records.
-    assert.deepEqual(run.session.processGroups(), []);
-    await assert.rejects(run.session.send('Too late.', 'm2'), /closed/);
+    assert.equal(run.events.at(-1), fatal, 'no event follows the fatal one');
+    // The command outlives the killed CLI (measured); the driver cleaned it up from its records
+    // before it ended the events.
+    assert.deepEqual(
+      processTable().filter((row) => row.pgid === command.pgid),
+      [],
+    );
+    await assertEnded(run.session);
   });
 
   it(
@@ -544,20 +655,51 @@ describe('Claude driver against the real CLI and a fake model', () => {
     assert.equal(fake.modelRequests().length, 0);
   });
 
-  it('ends a turn the model API refused as failed, with the class of the error', REAL, async () => {
-    const fake = await bench.fake(() => fail(401, 'authentication_error', 'invalid x-api-key'));
-    // Without this the CLI retries ten times, for minutes (measured).
-    const run = await start(bench, fake, { env: { CLAUDE_CODE_MAX_RETRIES: '0' } });
+  it(
+    'ends a turn the model API refused or failed in as failed, with the class of the error',
+    REAL,
+    async () => {
+      const failures: [ReturnType<typeof fail>, ErrorClass, RegExp][] = [
+        [fail(401, 'authentication_error', 'invalid x-api-key'), 'credentials', /Invalid API key/],
+        [fail(500, 'api_error', 'Internal server error'), 'server', /500 Internal server error/],
+      ];
+      for (const [failure, expected, wording] of failures) {
+        const fake = await bench.fake(() => failure);
+        // Without this the CLI retries ten times, for minutes (measured).
+        const run = await start(bench, fake, { env: { CLAUDE_CODE_MAX_RETRIES: '0' } });
+
+        await run.session.send('Hello.', 'm1');
+        const events = await run.turn();
+
+        fake.assertReceivedModelRequest();
+        assert.deepEqual(types(events), ['session', 'turn_start', 'usage', 'turn_end'], expected);
+        const end = events.at(-1);
+        assert.ok(end?.type === 'turn_end' && end.outcome === 'failed', expected);
+        assert.equal(end.error?.class, expected);
+        assert.match(end.error?.message ?? '', wording);
+      }
+    },
+  );
+
+  it('ends a turn whose model API cannot be reached as failed, with the class network', REAL, async () => {
+    const fake = await bench.fake(() => say('never asked'));
+    // Port 0 of this machine: nothing listens there, and nothing leaves the machine.
+    const unreachable = 'http://127.0.0.1:0';
+    const run = await start(bench, fake, {
+      env: { CLAUDE_CODE_MAX_RETRIES: '0', ANTHROPIC_BASE_URL: unreachable },
+    });
 
     await run.session.send('Hello.', 'm1');
     const events = await run.turn();
 
-    fake.assertReceivedModelRequest();
+    assert.equal(run.spawned[0]?.env.ANTHROPIC_BASE_URL, unreachable);
+    assert.equal(fake.requests.length, 0);
     assert.deepEqual(types(events), ['session', 'turn_start', 'usage', 'turn_end']);
     const end = events.at(-1);
     assert.ok(end?.type === 'turn_end' && end.outcome === 'failed');
-    assert.equal(end.error?.class, 'credentials');
-    assert.match(end.error?.message ?? '', /Invalid API key/);
+    // The CLI tags this failure server_error, like an answer with a 5xx status, and reports no status.
+    assert.equal(end.error?.class, 'network');
+    assert.match(end.error?.message ?? '', /^API Error: /);
   });
 
   it('marks a request to leave the sandbox as an escalation', { ...REAL, skip: needsSandbox }, async () => {
@@ -692,6 +834,26 @@ describe('Claude driver: SDK messages to bridge events', () => {
     });
   });
 
+  it('tells a model request that got no answer from one the service failed, though the CLI tags both alike', () => {
+    // Measured: both come with the tag server_error, and only an answer of the service with a status.
+    const failures: [string, number | null, ErrorClass][] = [
+      ['API Error: Unable to connect to API (EADDRNOTAVAIL)', null, 'network'],
+      ['API Error: 520 Unknown error. This is a server-side issue, usually temporary.', 520, 'server'],
+    ];
+    for (const [said, status, expected] of failures) {
+      const end = lastEventOf([
+        init(),
+        assistant([{ type: 'text', text: said }], { error: 'server_error' }),
+        result({ is_error: true, api_error_status: status, result: said }),
+      ]);
+      assert.deepEqual(end, {
+        type: 'turn_end',
+        outcome: 'failed',
+        error: { class: expected, message: said },
+      });
+    }
+  });
+
   it('does not report the text of an API failure as an answer', () => {
     const subject = normalizer();
     subject.accept(init());
@@ -719,11 +881,56 @@ describe('Claude driver: SDK messages to bridge events', () => {
     const subject = normalizer();
     subject.accept(init());
     subject.setInterrupting(true);
-    assert.deepEqual(subject.accept(result(failure)).at(-1), { type: 'turn_end', outcome: 'interrupted' });
+    assert.deepEqual(subject.accept(result(failure)).at(-1), INTERRUPTED);
     subject.setInterrupting(false);
     subject.accept(init());
     const end = subject.accept(result(failure)).at(-1);
     assert.ok(end?.type === 'turn_end' && end.outcome === 'failed' && end.error?.class === 'unknown');
+  });
+
+  it('ends every turn with one usage event and then turn_end, which names the error unless the turn completed', () => {
+    const serverFailure = {
+      is_error: true,
+      api_error_status: 500,
+      result: 'API Error: 500 Internal server error',
+    };
+    const endings: [string, Record<string, unknown>, boolean, ErrorClass | undefined][] = [
+      ['completed', {}, false, undefined],
+      ['failed', serverFailure, false, 'server'],
+      ['limit', { subtype: 'error_max_turns', is_error: true }, false, 'limit'],
+      ['interrupted', { subtype: 'error_during_execution', is_error: true }, true, 'interrupted'],
+    ];
+    for (const [outcome, fields, interrupting, errorClass] of endings) {
+      const subject = normalizer();
+      const events = [
+        ...subject.accept(init()),
+        ...subject.accept(
+          assistant([{ type: 'tool_use', id: 'tool-1', name: 'Bash', input: { command: 'ls' } }]),
+        ),
+        ...subject.accept(toolResult('tool-1')),
+        ...subject.accept(assistant([{ type: 'text', text: 'Done.' }])),
+      ];
+      subject.setInterrupting(interrupting);
+      events.push(...subject.accept(result(fields)));
+
+      const closing = types(events).filter((type) => type === 'usage' || type === 'turn_end');
+      assert.deepEqual(closing, ['usage', 'turn_end'], outcome);
+      assert.deepEqual(types(events).slice(-2), ['usage', 'turn_end'], outcome);
+      const end = events.at(-1);
+      assert.ok(end?.type === 'turn_end' && end.outcome === outcome, outcome);
+      assert.equal(end.error?.class, errorClass, outcome);
+      assert.equal(typeof end.error?.message, errorClass === undefined ? 'undefined' : 'string', outcome);
+    }
+  });
+
+  it('reports no usage where no turn ends: a result outside a turn and a session that fails', () => {
+    const outside = normalizer();
+    assert.deepEqual(outside.accept(result()), []);
+    const failing = normalizer();
+    failing.accept(init());
+    assert.deepEqual(types(failing.fail('gone')), ['fatal']);
+    // The turn that was running is over with the session: its result would end nothing.
+    assert.deepEqual(failing.accept(result()), []);
   });
 
   it('keeps a turn that finished before the interrupt arrived as completed', () => {
@@ -813,8 +1020,35 @@ describe('Claude driver: SDK messages to bridge events', () => {
     ]);
   });
 
+  it('knows the agent session id of a resumed session before the process announces it', () => {
+    // Killed or given up on before its first turn: the conversation is as it was.
+    const silent = normalizer(true);
+    assert.deepEqual(silent.fail('gone'), [{ type: 'fatal', message: 'gone', resumable: true }]);
+    // The process ended its start with an error of its own: it cannot continue that conversation.
+    const refused = normalizer(true);
+    const startFailure = {
+      subtype: 'error_during_execution',
+      is_error: true,
+      errors: ['No conversation found'],
+    };
+    assert.deepEqual(refused.accept(result(startFailure)), []);
+    assert.deepEqual(refused.fail('gone'), [{ type: 'fatal', message: 'gone', resumable: false }]);
+    // A new session that fails the same way has no conversation to continue either.
+    const fresh = normalizer();
+    fresh.accept(result(startFailure));
+    assert.deepEqual(fresh.fail('gone'), [{ type: 'fatal', message: 'gone', resumable: false }]);
+    // A result outside a turn that reports no error refuses nothing.
+    const quiet = normalizer(true);
+    assert.deepEqual(quiet.accept(result()), []);
+    assert.deepEqual(quiet.fail('gone'), [{ type: 'fatal', message: 'gone', resumable: true }]);
+  });
+
+  // What the CLI adds to every failure of the 5xx kind, and the tag it gives them all (measured).
+  const SERVER_SIDE = 'This is a server-side issue, usually temporary — try again in a moment.';
+  const TAGGED = 'server_error';
+
   it('classifies errors by the HTTP status first and by their text otherwise', () => {
-    const cases: [string, number | undefined, string][] = [
+    const cases: [string, number | undefined, ErrorClass][] = [
       ['anything', 401, 'credentials'],
       [
         'Failed to authenticate. API Error: 403 The security token included in the request is expired',
@@ -824,14 +1058,108 @@ describe('Claude driver: SDK messages to bridge events', () => {
       ['Invalid API key · Fix external API key (authentication_failed)', undefined, 'credentials'],
       ['ExpiredTokenException: the token has expired', undefined, 'credentials'],
       ['anything', 429, 'throttled'],
+      ['anything', 503, 'throttled'],
       ['API Error: 529 Overloaded', 529, 'throttled'],
       ['ThrottlingException: Too many requests', undefined, 'throttled'],
       ['API Error: Connection refused (ECONNREFUSED)', undefined, 'network'],
+      ['anything', 408, 'network'],
+      ['anything', 502, 'network'],
       ['anything', 504, 'network'],
-      ['API Error: 500 Internal server error', 500, 'unknown'],
       ['[ede_diagnostic] result_type=user', undefined, 'unknown'],
+      // A status with a class decides against any wording.
+      ['Internal server error', 401, 'credentials'],
+      ['Invalid API key', 500, 'server'],
+      [`API Error: 529 Overloaded. ${SERVER_SIDE} ${TAGGED}`, 529, 'throttled'],
+      // A status without a class leaves the decision to the wording.
+      ['anything', 400, 'unknown'],
+      ['anything', 499, 'unknown'],
+      ['anything', 404, 'unknown'],
+      ['anything', 600, 'unknown'],
+      ['ThrottlingException: Too many requests', 400, 'throttled'],
     ];
     for (const [text, status, expected] of cases) assert.equal(classifyError(text, status), expected, text);
+  });
+
+  it('classifies a failure on the side of the model service as server', () => {
+    const cases: [string, number | undefined][] = [
+      ['anything', 500],
+      ['anything', 501],
+      ['anything', 507],
+      ['anything', 599],
+      [`API Error: 500 Internal server error. ${SERVER_SIDE} ${TAGGED}`, 500],
+      // The same without a reported status: the status the CLI wrote, or the usual wording.
+      [`API Error: 500 Internal server error. ${SERVER_SIDE} ${TAGGED}`, undefined],
+      ['API Error: 500 status code (no body)', undefined],
+      ['API Error: 507 Insufficient storage', undefined],
+      ['{"type":"error","error":{"type":"api_error","message":"Internal server error"}}', undefined],
+      ['{"type":"error","error":{"type":"api_error","message":"Something went wrong"}}', undefined],
+      ['500 Internal Server Error', undefined],
+      [`API Error: API error (status unknown). ${SERVER_SIDE} ${TAGGED}`, undefined],
+      [`API Error: Server error mid-response. The response above may be incomplete. ${TAGGED}`, undefined],
+      ['InternalServerException: An internal server error occurred. Retry your request.', undefined],
+      ['The stream ended with internalServerException', undefined],
+      ['InternalFailure: The request processing has failed', undefined],
+      ['ModelErrorException: The request failed due to an error while processing the model.', 424],
+      ['ModelStreamErrorException: An error occurred while streaming the response.', undefined],
+    ];
+    for (const [text, status] of cases) assert.equal(classifyError(text, status), 'server', text);
+  });
+
+  it('keeps what belongs to another class out of server, whatever tag and wording the CLI adds', () => {
+    const cases: [string, ErrorClass][] = [
+      // The CLI tags all of these server_error and calls them a server-side issue (measured).
+      [`API Error: 529 Overloaded. ${SERVER_SIDE} ${TAGGED}`, 'throttled'],
+      [`API Error: 503 Service unavailable. ${SERVER_SIDE} ${TAGGED}`, 'throttled'],
+      [`ServiceUnavailableException: the service is unable to process the request. ${TAGGED}`, 'throttled'],
+      [`Overloaded. ${SERVER_SIDE} ${TAGGED}`, 'throttled'],
+      [`API Error: Repeated 529 Overloaded errors. The API is at capacity. ${TAGGED}`, 'throttled'],
+      [`API Error: 502 Bad gateway. ${SERVER_SIDE} ${TAGGED}`, 'network'],
+      [`API Error: 504 Gateway timeout. ${SERVER_SIDE} ${TAGGED}`, 'network'],
+      [`Bad gateway. ${SERVER_SIDE} ${TAGGED}`, 'network'],
+      [`API Error: 408 Request timeout ${TAGGED}`, 'network'],
+      [
+        `API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED) ${TAGGED}`,
+        'network',
+      ],
+      [`API Error: Connection dropped (ECONNRESET). Check the gateway, then try again. ${TAGGED}`, 'network'],
+      ['API Error: Connection dropped (Malformed_HTTP_Response)', 'network'],
+      // A request that got no answer carries the tag without a status. Measured for the first
+      // text; the others are the CLI's wording of such failures.
+      [`API Error: Unable to connect to API (EADDRNOTAVAIL) ${TAGGED}`, 'network'],
+      [`API Error: No internet route — check your connection or VPN (ENETUNREACH) ${TAGGED}`, 'network'],
+      [
+        `API Error: Can't reach the API server — check your internet or DNS (FailedToOpenSocket) ${TAGGED}`,
+        'network',
+      ],
+      [`API Error: Unable to connect to API: SSL certificate has expired ${TAGGED}`, 'network'],
+      [`API Error: Connection lost before a response was produced. Try again. ${TAGGED}`, 'network'],
+      [`The request got no answer. ${TAGGED}`, 'network'],
+      // The tag is a word of its own: a longer name that contains it says nothing.
+      ['The turn ended with server_error_count 3', 'unknown'],
+      // Failures of other classes that mention a status or an API error.
+      ['Failed to authenticate. API Error: 403 The API key does not have permission', 'credentials'],
+      ['API Error: 401 Internal server error', 'credentials'],
+      ['API Error: Request rejected (429) · the rate limit of requests per minute is exceeded', 'throttled'],
+      // The request itself was wrong, or the failure is not one of the model service.
+      ['API Error: 400 messages: text content blocks must be non-empty unknown', 'unknown'],
+      ['Request too large (max 32MB). Remove older images. invalid_request', 'unknown'],
+      ['The result carried no api_error_status', 'unknown'],
+      ['The MCP server reported an error', 'unknown'],
+      ['The development server failed with an internal error', 'unknown'],
+      ['wrote 500 lines, then the turn ended with error_during_execution', 'unknown'],
+      ['API Error: 5000 tokens were asked for, 4096 are allowed', 'unknown'],
+    ];
+    for (const [text, expected] of cases) assert.equal(classifyError(text), expected, text);
+  });
+
+  it('classifies a model the service refuses as credentials: a person has to repair the machine', () => {
+    // Measured for a model the service does not know: status 404 and the tag model_not_found.
+    const refused =
+      "There's an issue with the selected model (claude-test-model). It may not exist or you may not have access to it.";
+    assert.equal(classifyError(`${refused} model_not_found`, 404), 'credentials');
+    assert.equal(classifyError(refused), 'credentials');
+    assert.equal(classifyError('The request failed. model_not_found'), 'credentials');
+    assert.equal(classifyError('The model answered with an empty message', 404), 'unknown');
   });
 });
 
@@ -859,8 +1187,7 @@ function scriptedTable() {
 }
 
 describe('Claude driver: process groups', () => {
-  // Ids no real process can have, and nothing here is ever signalled: the groups are gone from the
-  // table before the tracker is told to kill.
+  // Ids no real process can have: a signal the tracker sends to one of these groups reaches nobody.
   const claude: ProcessRow = { pid: 1_000_000_001, ppid: process.pid, pgid: 1_000_000_001 };
   const command: ProcessRow = { pid: 1_000_000_002, ppid: claude.pid, pgid: 1_000_000_002 };
   const FIXTURE = { timeout: 5_000 } as const;
@@ -881,6 +1208,7 @@ describe('Claude driver: process groups', () => {
     await table.answer([]);
     await table.answer([]);
     assert.deepEqual(await stopped, []);
+    assert.deepEqual(tracker.groups(), [], 'nothing is listed once nothing is left');
   });
 
   it(
@@ -904,6 +1232,584 @@ describe('Claude driver: process groups', () => {
       await table.answer([]);
       await table.answer([]);
       assert.deepEqual(await stopped, []);
+      assert.deepEqual(tracker.groups(), []);
+    },
+  );
+
+  it('reports the groups it could not remove and lists nothing once it has stopped', FIXTURE, async () => {
+    const table = scriptedTable();
+    const tracker = createProcessTracker(recordingLogger(), table.read);
+    tracker.setRoot(claude.pid);
+
+    const stopped = tracker.killAll();
+    // Every reading still shows both: processes that a signal of the bridge does not end.
+    for (let reading = 0; reading < 4; reading += 1) await table.answer([claude, command]);
+
+    assert.deepEqual(await stopped, [claude.pgid, command.pgid]);
+    assert.deepEqual(tracker.groups(), [], 'a session that has ended lists no group');
+  });
+});
+
+// ----------------------------------------------------------------------------- the session, no process
+
+/**
+ * A stand-in for the SDK's `query` in which the test plays the Claude process: it says what the
+ * process reports and sees what the driver hands over. No process is started.
+ */
+function scriptedClaude() {
+  const reports: SDKMessage[] = [];
+  const handed: SDKUserMessage[] = [];
+  const interrupts: unknown[] = [];
+  let options: Options | undefined;
+  let end: { error?: Error } | undefined;
+  let taken = 0;
+  let asks = 0;
+  let closes = 0;
+  let wakeReader = (): void => {};
+  let wakeTaker = (): void => {};
+
+  const next = async (): Promise<IteratorResult<SDKMessage>> => {
+    for (;;) {
+      const report = reports.shift();
+      if (report !== undefined) return { value: report, done: false };
+      if (end?.error !== undefined) throw end.error;
+      if (end !== undefined) return { value: undefined, done: true };
+      await new Promise<void>((resolve) => {
+        wakeReader = resolve;
+      });
+    }
+  };
+  const say = (report: SDKMessage): void => {
+    reports.push(report);
+    wakeReader();
+  };
+  const finish = (error?: Error): void => {
+    end ??= error === undefined ? {} : { error };
+    wakeReader();
+  };
+  const startQuery: ClaudeRuntime['startQuery'] = (params) => {
+    options = params.options;
+    void (async () => {
+      for await (const sent of params.prompt) {
+        handed.push(sent);
+        wakeTaker();
+      }
+    })();
+    return {
+      [Symbol.asyncIterator]: () => ({ next }),
+      interrupt: async (...request: unknown[]) => {
+        interrupts.push(request[0]);
+        return { still_queued: [], cancelled: [] };
+      },
+      close: () => {
+        closes += 1;
+        finish();
+      },
+    };
+  };
+  const askWith = async (
+    tool: string,
+    input: Record<string, unknown>,
+    extra: unknown,
+  ): Promise<PermissionResult | null> => {
+    assert.ok(options?.canUseTool !== undefined, 'the driver handed over its permission callback');
+    return options.canUseTool(tool, input, extra as never);
+  };
+  return {
+    startQuery,
+    /** The process reports a message. */
+    say,
+    /** The process dies: the stream of its messages fails. */
+    die: (error: Error): void => finish(error),
+    /** The next message the driver handed over, acknowledged the way the CLI does. */
+    async take(): Promise<SDKUserMessage> {
+      while (handed.length <= taken) {
+        await new Promise<void>((resolve) => {
+          wakeTaker = resolve;
+        });
+      }
+      const sent = handed[taken];
+      taken += 1;
+      assert.ok(sent !== undefined);
+      say(message({ type: 'command_lifecycle', command_uuid: sent.uuid, state: 'started' }));
+      return sent;
+    },
+    /** How many messages the driver has handed over so far, taken or not. */
+    handedOver: (): number => handed.length,
+    /** Put a permission request to the driver the way the SDK does, with the signal the SDK gives. */
+    ask(
+      tool: string,
+      input: Record<string, unknown>,
+      signal: AbortSignal = new AbortController().signal,
+    ): Promise<PermissionResult | null> {
+      asks += 1;
+      return askWith(tool, input, { signal, toolUseID: `tool-${asks}` });
+    },
+    /** Put a permission request to the driver with whatever else the SDK might hand over. */
+    askWith,
+    /** What the driver passed with each interrupt it asked the process for. */
+    interrupts,
+    /** How often the driver closed the process. */
+    closes: (): number => closes,
+  };
+}
+
+/** Lets everything that is ready to run in the driver run. */
+const settled = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+describe('Claude driver: the session, with a scripted process', () => {
+  const FIXTURE = { timeout: 5_000 } as const;
+  const SPEC: SessionSpec = {
+    sessionId: 'session-0001',
+    agent: 'claude',
+    mode: 'ask',
+    fence: { cwd: BASE.cwd, allowWrite: [], allowedDomains: [], protectedPaths: [], secretNames: [] },
+    model: TEST_MODEL,
+    instructions: TEST_INSTRUCTIONS,
+    env: { PATH: '/usr/bin:/bin', HOME: BASE.home },
+  };
+  type Scripted = {
+    decide?: TestDecide;
+    resume?: string;
+    interruptGraceMs?: number;
+    readProcessTable?: () => Promise<ProcessRow[]>;
+  };
+  const opened: AgentSession[] = [];
+  afterEach(async () => {
+    await Promise.all(opened.splice(0).map((session) => session.close()));
+  });
+
+  /** Open a session whose process the test plays, and start collecting its events. */
+  async function open(scripted: Scripted = {}) {
+    const claude = scriptedClaude();
+    const driver = createClaudeDriver(
+      {
+        isProtected: () => false,
+        logger: recordingLogger(),
+        claudeConfigDir: '/state/claude',
+        sandbox: false,
+        interruptGraceMs: scripted.interruptGraceMs,
+      },
+      { startQuery: claude.startQuery, readProcessTable: scripted.readProcessTable ?? (async () => []) },
+    );
+    const decide = scripted.decide ?? (() => ({ allow: true }));
+    const session = await driver.open(
+      { ...SPEC, ...(scripted.resume === undefined ? {} : { resume: scripted.resume }) },
+      { decide: async (request, signal) => decide(request, signal) },
+    );
+    opened.push(session);
+    const events: AgentEvent[] = [];
+    let over = false;
+    const ended = (async () => {
+      for await (const event of session.events) events.push(event);
+      over = true;
+    })();
+    return { claude, session, events, ended, isOver: (): boolean => over };
+  }
+
+  /** Send a message and let the process take it. Resolves with the message as the process got it. */
+  async function deliver(run: Awaited<ReturnType<typeof open>>, text: string, id: string) {
+    const sent = run.session.send(text, id);
+    const taken = await run.claude.take();
+    await sent;
+    return taken;
+  }
+
+  it('hands a message over as it was written and reports the turn it starts', FIXTURE, async () => {
+    const run = await open();
+
+    let received = false;
+    const sent = run.session.send('Say hello.', 'm1').then(() => {
+      received = true;
+    });
+    await settled();
+    assert.equal(received, false, 'a send waits until the process says that it has the message');
+    const taken = await run.claude.take();
+    await sent;
+    run.claude.say(init());
+    run.claude.say(assistant([{ type: 'text', text: 'Hello.' }]));
+    run.claude.say(result({ user_message_uuids: [taken.uuid] }));
+    await settled();
+
+    assert.deepEqual(taken.message, { role: 'user', content: 'Say hello.' });
+    assert.deepEqual(run.events, [
+      { type: 'session', agentSessionId: 'agent-session-0001', model: TEST_MODEL },
+      { type: 'turn_start' },
+      { type: 'text', text: 'Hello.' },
+      { type: 'usage', inputTokens: 10, outputTokens: 5 },
+      { type: 'turn_end', outcome: 'completed' },
+    ]);
+    // The bridge decides every request by the mode it holds: a change needs nothing from the process.
+    assert.equal(await run.session.setMode('auto'), 'now');
+    // The process would drop a second message with an id it has seen, without a word.
+    await assert.rejects(run.session.send('Say it again.', 'm1'), /already sent/);
+    assert.equal(run.isOver(), false);
+  });
+
+  it('rejects a send and resolves every other call once close() has ended the session', FIXTURE, async () => {
+    const run = await open();
+    await deliver(run, 'Hello.', 'm1');
+    run.claude.say(init());
+    await settled();
+
+    await run.session.close();
+    await run.ended;
+
+    assert.equal(run.claude.closes(), 1);
+    assert.deepEqual(types(run.events), ['session', 'turn_start'], 'a requested close reports nothing');
+    await assertEnded(run.session);
+    assert.equal(run.claude.closes(), 1, 'a second close does nothing');
+  });
+
+  it(
+    'rejects a send and resolves every other call after a fatal event, and reports nothing after it',
+    FIXTURE,
+    async () => {
+      const endings: [string, (claude: ReturnType<typeof scriptedClaude>) => void, AgentEvent][] = [
+        [
+          'the process is killed',
+          (claude) => claude.die(new Error('Claude Code process terminated by signal SIGKILL')),
+          {
+            type: 'fatal',
+            message: 'The Claude process failed: Claude Code process terminated by signal SIGKILL',
+            resumable: true,
+          },
+        ],
+        [
+          'the process starts a turn outside the isolation profile',
+          (claude) => {
+            claude.say(init({ permissionMode: 'bypassPermissions' }));
+            // What the process says after the session has failed is not reported.
+            claude.say(assistant([{ type: 'text', text: 'Still here.' }]));
+          },
+          {
+            type: 'fatal',
+            message: 'Claude started outside the isolation profile: permission mode is bypassPermissions.',
+            resumable: false,
+          },
+        ],
+      ];
+      for (const [name, end, fatal] of endings) {
+        const run = await open();
+        await deliver(run, 'Hello.', 'm1');
+        run.claude.say(init());
+        await settled();
+
+        end(run.claude);
+        await run.ended;
+
+        assert.deepEqual(run.events.slice(2), [fatal], name);
+        assert.equal(run.claude.closes(), 1, name);
+        await assertEnded(run.session);
+      }
+    },
+  );
+
+  it('rejects a send that the process had not taken when the session ended', FIXTURE, async () => {
+    for (const end of ['close()', 'the death of the process']) {
+      const run = await open();
+      const rejected = assert.rejects(run.session.send('Hello.', 'm1'), /closed/, end);
+      // Handed over, but the process never says that it has the message.
+      await settled();
+      assert.equal(run.claude.handedOver(), 1, end);
+
+      if (end === 'close()') await run.session.close();
+      else run.claude.die(new Error('gone'));
+
+      await rejected;
+      await run.ended;
+    }
+  });
+
+  it('ends the events only once it has looked for what the process left behind', FIXTURE, async () => {
+    const endings: [string, (run: Awaited<ReturnType<typeof open>>) => Promise<void>][] = [
+      ['close()', (run) => run.session.close()],
+      [
+        'a fatal event',
+        async (run) => {
+          run.claude.die(new Error('gone'));
+          await run.ended;
+        },
+      ],
+    ];
+    for (const [name, end] of endings) {
+      const table = scriptedTable();
+      const run = await open({ readProcessTable: table.read });
+
+      let ended = false;
+      const ending = end(run).then(() => {
+        ended = true;
+      });
+      await settled();
+      // The session has ended for its caller and the fatal event is out; the stream goes on
+      // until the driver has read the process table for what is left.
+      await assert.rejects(run.session.send('Too late.', 'm1'), /closed/, name);
+      assert.deepEqual(types(run.events), name === 'close()' ? [] : ['fatal'], name);
+      assert.deepEqual([ended, run.isOver()], [false, false], name);
+      await table.answer([]);
+      await table.answer([]);
+      await ending;
+      await run.ended;
+
+      assert.deepEqual(types(run.events), name === 'close()' ? [] : ['fatal'], name);
+    }
+  });
+
+  it(
+    'does not ask the process to stop when nothing runs: the interrupt resolves at once',
+    FIXTURE,
+    async () => {
+      // No grace at all: an interrupt that waited for the process would give it up.
+      const run = await open({ interruptGraceMs: 0 });
+
+      await run.session.interrupt();
+      const taken = await deliver(run, 'Hello.', 'm1');
+      run.claude.say(init());
+      run.claude.say(assistant([{ type: 'text', text: 'Hello.' }]));
+      run.claude.say(result({ user_message_uuids: [taken.uuid] }));
+      await settled();
+      await run.session.interrupt();
+
+      // A process that is slow or stuck between turns is never asked, so it holds nothing up.
+      assert.deepEqual(run.claude.interrupts, []);
+      assert.deepEqual(types(run.events), ['session', 'turn_start', 'text', 'usage', 'turn_end']);
+      await deliver(run, 'Again.', 'm2');
+      assert.equal(run.isOver(), false, 'the session stays open');
+    },
+  );
+
+  it(
+    'asks the process to stop a running turn and to drop queued input, and waits for the turn to end',
+    FIXTURE,
+    async () => {
+      const run = await open();
+      const taken = await deliver(run, 'Run it.', 'm1');
+      run.claude.say(init());
+      run.claude.say(
+        assistant([{ type: 'tool_use', id: 'tool-1', name: 'Bash', input: { command: 'make' } }]),
+      );
+      await settled();
+
+      let stopped = false;
+      const stopping = run.session.interrupt().then(() => {
+        stopped = true;
+      });
+      await settled();
+      assert.deepEqual(run.claude.interrupts, [{ cancelQueued: true }]);
+      assert.equal(stopped, false, 'the interrupt waits for the turn');
+      run.claude.say(
+        result({ subtype: 'error_during_execution', is_error: true, user_message_uuids: [taken.uuid] }),
+      );
+      await stopping;
+
+      assert.deepEqual(run.events.slice(-3), [
+        { type: 'step', id: 'tool-1', phase: 'end', label: 'Bash: make', ok: false },
+        { type: 'usage', inputTokens: 10, outputTokens: 5 },
+        INTERRUPTED,
+      ]);
+      assert.equal(run.isOver(), false, 'the session stays open');
+    },
+  );
+
+  it('asks the process to stop a turn that the process started on its own', FIXTURE, async () => {
+    const run = await open();
+    // A command left in the background ended: the process starts a turn no message asked for.
+    run.claude.say(init());
+    await settled();
+
+    let stopped = false;
+    const stopping = run.session.interrupt().then(() => {
+      stopped = true;
+    });
+    await settled();
+    assert.deepEqual(run.claude.interrupts, [{ cancelQueued: true }]);
+    assert.equal(stopped, false, 'the interrupt waits for the turn');
+    // The result of such a turn names no message (measured).
+    run.claude.say(result({ subtype: 'error_during_execution', is_error: true }));
+    await stopping;
+
+    assert.deepEqual(types(run.events), ['session', 'turn_start', 'usage', 'turn_end']);
+    assert.deepEqual(run.events.at(-1), INTERRUPTED);
+    assert.equal(run.isOver(), false, 'the session stays open');
+  });
+
+  it(
+    'holds a message sent during an interrupt back and hands it over once the turn has ended',
+    FIXTURE,
+    async () => {
+      const run = await open();
+      const taken = await deliver(run, 'Run it.', 'm1');
+      run.claude.say(init());
+      await settled();
+
+      const stopping = run.session.interrupt();
+      const sending = run.session.send('Next.', 'm2');
+      await settled();
+      assert.equal(run.claude.handedOver(), 1, 'the process has the first message only');
+      run.claude.say(
+        result({ subtype: 'error_during_execution', is_error: true, user_message_uuids: [taken.uuid] }),
+      );
+      await stopping;
+      const next = await run.claude.take();
+      await sending;
+
+      assert.deepEqual(next.message, { role: 'user', content: 'Next.' });
+      assert.deepEqual(run.events.at(-1), INTERRUPTED);
+    },
+  );
+
+  it('voids a request that was raised between turns without asking the process', FIXTURE, async () => {
+    const host = lateHost();
+    const run = await open({ decide: host.decide });
+    // A command left in the background reaches for a host while no turn runs. The process does
+    // not drop this request on an interrupt (measured): its own signal stays as it is.
+    const fromProcess = new AbortController();
+    const answer = run.claude.ask(
+      'SandboxNetworkAccess',
+      { host: 'registry.example.com' },
+      fromProcess.signal,
+    );
+    await host.until(1);
+    const asked = host.asked[0];
+    assert.ok(asked !== undefined && !asked.signal.aborted);
+
+    await run.session.interrupt();
+
+    // No turn runs: the interrupt resolves at once, whether or not the process could answer.
+    assert.deepEqual(run.claude.interrupts, []);
+    assert.equal(asked.signal.aborted, true, 'the bridge is told that the request is void');
+    assert.equal(fromProcess.signal.aborted, false);
+    assert.equal((await answer)?.behavior, 'deny');
+    assert.equal(run.isOver(), false);
+  });
+
+  it('voids a request that the process leaves open when it stops a turn', FIXTURE, async () => {
+    const host = lateHost();
+    const run = await open({ decide: host.decide });
+    const taken = await deliver(run, 'Run it.', 'm1');
+    run.claude.say(init());
+    await settled();
+    // Not a request of the turn: the process stops the turn and keeps this request open.
+    const fromProcess = new AbortController();
+    const answer = run.claude.ask(
+      'SandboxNetworkAccess',
+      { host: 'registry.example.com' },
+      fromProcess.signal,
+    );
+    await host.until(1);
+    const asked = host.asked[0];
+    assert.ok(asked !== undefined && !asked.signal.aborted);
+
+    const stopping = run.session.interrupt();
+    await settled();
+    run.claude.say(
+      result({ subtype: 'error_during_execution', is_error: true, user_message_uuids: [taken.uuid] }),
+    );
+    await stopping;
+
+    assert.deepEqual(run.claude.interrupts, [{ cancelQueued: true }]);
+    assert.equal(asked.signal.aborted, true, 'the request is void once the interrupt has resolved');
+    assert.equal(fromProcess.signal.aborted, false);
+    assert.equal((await answer)?.behavior, 'deny');
+    assert.equal(run.isOver(), false);
+  });
+
+  it('tells the bridge when the process itself drops a request', FIXTURE, async () => {
+    const host = lateHost();
+    const run = await open({ decide: host.decide });
+    const fromProcess = new AbortController();
+    const answer = run.claude.ask('Bash', { command: 'make' }, fromProcess.signal);
+    await host.until(1);
+    const asked = host.asked[0];
+    assert.ok(asked !== undefined && !asked.signal.aborted);
+
+    fromProcess.abort();
+
+    assert.equal(asked.signal.aborted, true, 'the signal of the bridge fires with that of the process');
+    assert.equal((await answer)?.behavior, 'deny');
+    assert.equal(run.isOver(), false);
+  });
+
+  it(
+    'voids every open request when the session ends, and denies it whatever the bridge answers then',
+    FIXTURE,
+    async () => {
+      for (const end of ['close()', 'the death of the process']) {
+        const host = lateHost();
+        const run = await open({ decide: host.decide });
+        const answers = [
+          run.claude.ask('Bash', { command: 'make' }),
+          run.claude.ask('Write', { file_path: '/work/project/a.txt', content: 'x\n' }),
+        ];
+        await host.until(2);
+        const voided = (): boolean[] => host.asked.map((asked) => asked.signal.aborted);
+        assert.deepEqual(voided(), [false, false], end);
+
+        if (end === 'close()') await run.session.close();
+        else run.claude.die(new Error('gone'));
+        await run.ended;
+
+        assert.deepEqual(voided(), [true, true], end);
+        for (const answer of await Promise.all(answers)) assert.equal(answer?.behavior, 'deny', end);
+      }
+    },
+  );
+
+  it('hands an approved input back untouched and denies a call it cannot follow', FIXTURE, async () => {
+    const asked: PermissionRequest[] = [];
+    const signals: AbortSignal[] = [];
+    const run = await open({
+      decide: (request, signal) => {
+        asked.push(request);
+        signals.push(signal);
+        return { allow: true };
+      },
+    });
+    const input = { command: 'make', dangerouslyDisableSandbox: true };
+
+    const approved = await run.claude.ask('Bash', input);
+    assert.ok(approved?.behavior === 'allow' && approved.updatedInput === input, 'the very same object');
+    assert.deepEqual(
+      asked.map((request) => [request.id, request.command, request.escalation]),
+      [['tool-1', 'make', true]],
+    );
+
+    // Without a signal an interrupt could not be told from a late approval: nobody is asked.
+    for (const extra of [undefined, null, {}, { signal: null }, { signal: { aborted: false } }]) {
+      const answer = await run.claude.askWith('Bash', input, extra);
+      assert.equal(answer?.behavior, 'deny', JSON.stringify(extra));
+    }
+    assert.equal(asked.length, 1);
+
+    // A request that was answered is not open any more: what ends later does not make it void.
+    await run.session.interrupt();
+    await run.session.close();
+    assert.deepEqual(
+      signals.map((signal) => signal.aborted),
+      [false],
+    );
+  });
+
+  it(
+    'gives up on a turn that does not end, resumably when the session continued a known conversation',
+    FIXTURE,
+    async () => {
+      const run = await open({ resume: 'agent-session-0001', interruptGraceMs: 20 });
+      // The process has the message but never starts the turn, and never announces the session.
+      await deliver(run, 'Continue.', 'm1');
+
+      await run.session.interrupt();
+      await run.ended;
+
+      assert.deepEqual(run.events, [
+        {
+          type: 'fatal',
+          message: 'The Claude process did not end its turn within 20 ms of an interrupt.',
+          resumable: true,
+        },
+      ]);
+      assert.deepEqual(run.claude.interrupts, [{ cancelQueued: true }]);
+      await assertEnded(run.session);
     },
   );
 });

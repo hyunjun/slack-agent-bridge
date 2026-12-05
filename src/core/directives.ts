@@ -62,6 +62,20 @@ export type CommandName =
   | 'bind'
   | 'unbind';
 
+/**
+ * The commands this version carries out. The others are recognised, so that they never reach an
+ * agent, and answered as not available yet.
+ */
+export const AVAILABLE_COMMANDS: readonly CommandName[] = [
+  'help',
+  'status',
+  'projects',
+  'version',
+  'stop',
+  'mode',
+  'new',
+];
+
 /** A recognised `!command`. Synonyms and short forms are already folded into `name` and `args`. */
 export type Command = { name: CommandName; args: string[] };
 

@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { buildChildEnv } from '../../src/adapters/env.ts';
+import { outgoingProblem } from '../../src/core/cards.ts';
 import {
   type AgentEvent,
   type Button,
+  CARD_LIMITS,
   type Card,
   MARKDOWN_LIMIT,
   type Outgoing,
@@ -19,15 +21,20 @@ import {
   type SessionSpec,
 } from '../../src/ports.ts';
 import { CLOCK_EPOCH_MS, ManualClock, settle } from '../fakes/clock.ts';
-import { CHAT_LIMITS, type ChatMessage, FakeChat } from '../fakes/fake-chat.ts';
+import { type ChatMessage, FakeChat } from '../fakes/fake-chat.ts';
 import {
   answerTurn,
+  eachSend,
+  endTurn,
   FakeDriver,
+  ignoresInterrupt,
   oneApproval,
   permissionRequest,
   plainAnswer,
   replay,
   runsUntilInterrupted,
+  type Script,
+  type SentMessage,
 } from '../fakes/fake-driver.ts';
 import { CounterIds } from '../fakes/ids.ts';
 
@@ -309,15 +316,20 @@ function button(overrides: Partial<Button> = {}): Button {
   return { actionId: 'approve', value: 'ap-1', label: 'Approve', ...overrides };
 }
 
+/** A message the types forbid, the way a careless caller could build one. */
+function untyped(value: unknown): Outgoing {
+  return value as Outgoing;
+}
+
 function textOf(message: ChatMessage): string {
   return message.content.kind === 'markdown' ? message.content.text : message.content.card.fallback;
 }
 
-/** Assert that a chat call rejects with a `ChatError` of `code` whose message matches. */
+/** Assert that a chat call rejects with a `ChatError` of `code`, whose message matches when a pattern is given. */
 async function assertChatError(
   call: Promise<unknown>,
   code: ChatErrorCode,
-  pattern: RegExp,
+  pattern?: RegExp,
 ): Promise<ChatError> {
   let caught: unknown;
   await assert.rejects(call, (error) => {
@@ -326,7 +338,7 @@ async function assertChatError(
   });
   assert.ok(caught instanceof ChatError, `expected a ChatError, got ${String(caught)}`);
   assert.equal(caught.code, code);
-  assert.match(caught.message, pattern);
+  if (pattern !== undefined) assert.match(caught.message, pattern);
   return caught;
 }
 
@@ -370,41 +382,41 @@ describe('FakeChat posting', SUITE, () => {
     assert.deepEqual(chat.thread(root).map(textOf), ['details']);
   });
 
-  it('rejects a reply to a message that does not exist', async () => {
+  it('answers a reply to a message that does not exist with gone', async () => {
     const { chat } = newChat();
     await assertChatError(
       chat.post({ channel: CHANNEL, threadTs: '1700000000.000900' }, md('lost')),
-      'unavailable',
+      'gone',
       /thread_not_found/,
     );
     assert.deepEqual(chat.topLevel(CHANNEL), []);
   });
 
-  it('rejects a reply whose root is in another channel', async () => {
+  it('answers a reply whose root is in another channel with gone', async () => {
     const { chat } = newChat();
     const root = chat.userMessage({ channel: OTHER_CHANNEL });
     await assertChatError(
       chat.post({ channel: CHANNEL, threadTs: root.ts }, md('wrong channel')),
-      'unavailable',
+      'gone',
       /thread_not_found/,
     );
   });
 
-  it('rejects a reply to a reply', async () => {
+  it('answers a reply to a reply with gone', async () => {
     const { chat } = newChat();
     const root = chat.userMessage({ channel: CHANNEL });
     const reply = await chat.post({ channel: CHANNEL, threadTs: root.ts }, md('first reply'));
     await assertChatError(
       chat.post({ channel: CHANNEL, threadTs: reply.ts }, md('nested')),
-      'unavailable',
+      'gone',
       /not a thread root/,
     );
   });
 
-  it('rejects a channel that is not a conversation id, a user id included', async () => {
+  it('answers a channel that is not a conversation id with gone, a user id included', async () => {
     const { chat } = newChat();
     for (const channel of ['', 'general', '1700000000.000100', 'U0000000001']) {
-      await assertChatError(chat.post({ channel }, md('hello')), 'unavailable', /channel_not_found/);
+      await assertChatError(chat.post({ channel }, md('hello')), 'gone', /channel_not_found/);
     }
     assert.equal(chat.calls('post').length, 4, 'the attempts are still recorded');
   });
@@ -426,29 +438,6 @@ describe('FakeChat posting', SUITE, () => {
 });
 
 describe('FakeChat message limits', SUITE, () => {
-  it('accepts Markdown of exactly the limit', async () => {
-    const { chat } = newChat();
-    const ref = await chat.post({ channel: CHANNEL }, md('x'.repeat(MARKDOWN_LIMIT)));
-    assert.equal(textOf(chat.message(ref)).length, MARKDOWN_LIMIT);
-  });
-
-  it('rejects Markdown one character over the limit', async () => {
-    const { chat } = newChat();
-    await assertChatError(
-      chat.post({ channel: CHANNEL }, md('x'.repeat(MARKDOWN_LIMIT + 1))),
-      'rejected',
-      /msg_too_long.*12001/,
-    );
-    assert.deepEqual(chat.topLevel(CHANNEL), []);
-  });
-
-  it('rejects empty Markdown', async () => {
-    const { chat } = newChat();
-    for (const text of ['', '  \n ']) {
-      await assertChatError(chat.post({ channel: CHANNEL }, md(text)), 'rejected', /no_text/);
-    }
-  });
-
   const long = (length: number): string => 'x'.repeat(length);
   const confirm = {
     title: 'Switch to auto?',
@@ -456,94 +445,131 @@ describe('FakeChat message limits', SUITE, () => {
     confirm: 'Switch',
     deny: 'Cancel',
   };
-  const badCards: [name: string, content: Outgoing, pattern: RegExp][] = [
-    ['without a fallback', card({ fallback: '' }), /fallback is empty/],
-    ['with a blank fallback', card({ fallback: '   ' }), /fallback is empty/],
-    ['with 41 lines', card({ lines: Array.from({ length: 41 }, (_, i) => `line ${i}`) }), /41 lines/],
-    ['with a line over 3000 characters', card({ lines: ['ok', long(3001)] }), /line 2 has 3001/],
-    ['with code over 12000 characters', card({ code: long(12_001) }), /code has 12001/],
-    ['with a header over 3000 characters', card({ header: long(3001) }), /header has 3001/],
+  /** A card whose every part is as large as `CARD_LIMITS` lets it be. */
+  const fullCard = card({
+    header: long(CARD_LIMITS.headerLength),
+    lines: Array.from({ length: CARD_LIMITS.lines }, () => long(CARD_LIMITS.lineLength)),
+    code: long(CARD_LIMITS.codeLength),
+    buttons: Array.from({ length: CARD_LIMITS.buttons }, (_, i) =>
+      button({
+        actionId: long(CARD_LIMITS.actionIdLength - 1) + i,
+        value: long(CARD_LIMITS.buttonValueLength),
+        confirm: {
+          title: long(CARD_LIMITS.confirmTitleLength),
+          text: long(CARD_LIMITS.confirmTextLength),
+          confirm: long(CARD_LIMITS.confirmButtonLength),
+          deny: long(CARD_LIMITS.confirmButtonLength),
+        },
+      }),
+    ),
+  });
+
+  const fits: [name: string, content: Outgoing][] = [
+    ['Markdown of exactly the limit', md(long(MARKDOWN_LIMIT))],
+    ['a card that sits exactly on every limit', fullCard],
     [
-      'with six buttons',
-      card({ buttons: Array.from({ length: 6 }, (_, i) => button({ actionId: `a${i}` })) }),
-      /6 buttons/,
+      'an empty header, line or code, which the adapter leaves out',
+      card({ header: '', lines: ['first', '', 'third'], code: '' }),
     ],
     [
-      'with a button value over 2000 characters',
-      card({ buttons: [button({ value: long(2001) })] }),
-      /value has 2001/,
+      'a button label of any length, which the adapter shortens',
+      card({ buttons: [button({ label: long(200) })] }),
     ],
-    ['with a button without a label', card({ buttons: [button({ label: '' })] }), /label is empty/],
-    ['with a button without an actionId', card({ buttons: [button({ actionId: '' })] }), /actionId is empty/],
+    ['a card with a fallback and nothing else', card({ lines: [] })],
+  ];
+  for (const [name, content] of fits) {
+    it(`accepts ${name}`, async () => {
+      const { chat } = newChat();
+      assert.equal(outgoingProblem(content), undefined, 'the shared check finds no problem');
+      const ref = await chat.post({ channel: CHANNEL }, content);
+      assert.deepEqual(chat.content(ref), content);
+    });
+  }
+
+  const misfits: [name: string, content: Outgoing][] = [
+    ['Markdown one character over the limit', md(long(MARKDOWN_LIMIT + 1))],
+    ['empty Markdown', md('')],
+    ['blank Markdown', md('  \n ')],
+    ['a card without a fallback', card({ fallback: '' })],
+    ['a card with a blank fallback', card({ fallback: '   ' })],
     [
-      'with two buttons sharing an actionId',
+      'a card with one line too many',
+      card({ lines: Array.from({ length: CARD_LIMITS.lines + 1 }, (_, i) => `line ${i}`) }),
+    ],
+    ['a card with a line that is too long', card({ lines: ['ok', long(CARD_LIMITS.lineLength + 1)] })],
+    ['a card with code that is too long', card({ code: long(CARD_LIMITS.codeLength + 1) })],
+    ['a card with a header that is too long', card({ header: long(CARD_LIMITS.headerLength + 1) })],
+    [
+      'a card with one button too many',
+      card({
+        buttons: Array.from({ length: CARD_LIMITS.buttons + 1 }, (_, i) => button({ actionId: `a${i}` })),
+      }),
+    ],
+    [
+      'a card with a button value that is too long',
+      card({ buttons: [button({ value: long(CARD_LIMITS.buttonValueLength + 1) })] }),
+    ],
+    ['a card with a button without a label', card({ buttons: [button({ label: '' })] })],
+    ['a card with a button without an actionId', card({ buttons: [button({ actionId: '' })] })],
+    [
+      'a card with an actionId that is too long',
+      card({ buttons: [button({ actionId: long(CARD_LIMITS.actionIdLength + 1) })] }),
+    ],
+    [
+      'a card with two buttons sharing an actionId',
       card({ buttons: [button({ value: 'ask' }), button({ value: 'auto' })] }),
-      /repeats actionId approve/,
     ],
     [
-      'with a confirm title over 100 characters',
-      card({ buttons: [button({ confirm: { ...confirm, title: long(101) } })] }),
-      /confirm title has 101/,
+      'a card with a confirm title that is too long',
+      card({
+        buttons: [button({ confirm: { ...confirm, title: long(CARD_LIMITS.confirmTitleLength + 1) } })],
+      }),
     ],
     [
-      'with a confirm text over 300 characters',
-      card({ buttons: [button({ confirm: { ...confirm, text: long(301) } })] }),
-      /confirm text has 301/,
+      'a card with a confirm text that is too long',
+      card({ buttons: [button({ confirm: { ...confirm, text: long(CARD_LIMITS.confirmTextLength + 1) } })] }),
     ],
     [
-      'with a confirm button over 30 characters',
-      card({ buttons: [button({ confirm: { ...confirm, deny: long(31) } })] }),
-      /deny button has 31/,
+      'a card with a confirm button that is too long',
+      card({
+        buttons: [button({ confirm: { ...confirm, deny: long(CARD_LIMITS.confirmButtonLength + 1) } })],
+      }),
+    ],
+    ['a message that is missing', untyped(null)],
+    ['a message of an unknown kind', untyped({ kind: 'audio', text: 'hello' })],
+    ['a card message without a card', untyped({ kind: 'card' })],
+    [
+      'a card whose buttons are not a list',
+      untyped({ kind: 'card', card: { fallback: 'Approval needed', lines: [], buttons: 'none' } }),
     ],
   ];
-  for (const [name, content, pattern] of badCards) {
-    it(`rejects a card ${name}`, async () => {
+  for (const [name, content] of misfits) {
+    it(`rejects ${name}, with the problem the shared check names`, async () => {
       const { chat } = newChat();
-      await assertChatError(chat.post({ channel: CHANNEL }, content), 'rejected', pattern);
+      const problem = outgoingProblem(content);
+      assert.equal(typeof problem, 'string', 'the shared check refuses this message');
+      const caught = await assertChatError(chat.post({ channel: CHANNEL }, content), 'rejected');
+      assert.equal(caught.message, problem);
       assert.deepEqual(chat.topLevel(CHANNEL), [], 'a rejected message is not stored');
     });
   }
 
-  it('accepts a card that sits exactly on every limit', async () => {
+  it('holds a header to the limit of a header, which is shorter than that of a line', async () => {
     const { chat } = newChat();
-    const full = card({
-      header: long(CHAT_LIMITS.lineChars),
-      lines: Array.from({ length: CHAT_LIMITS.cardLines }, () => long(CHAT_LIMITS.lineChars)),
-      code: long(CHAT_LIMITS.codeChars),
-      buttons: Array.from({ length: CHAT_LIMITS.buttons }, (_, i) =>
-        button({
-          actionId: long(CHAT_LIMITS.actionIdChars - 1) + i,
-          value: long(CHAT_LIMITS.buttonValueChars),
-          confirm: {
-            title: long(CHAT_LIMITS.confirmTitleChars),
-            text: long(CHAT_LIMITS.confirmTextChars),
-            confirm: long(CHAT_LIMITS.confirmButtonChars),
-            deny: long(CHAT_LIMITS.confirmButtonChars),
-          },
-        }),
-      ),
-    });
-    const ref = await chat.post({ channel: CHANNEL }, full);
-    assert.deepEqual(chat.content(ref), full);
+    assert.ok(CARD_LIMITS.headerLength < CARD_LIMITS.lineLength);
+    await chat.post({ channel: CHANNEL }, card({ header: long(CARD_LIMITS.headerLength) }));
+    await assertChatError(
+      chat.post({ channel: CHANNEL }, card({ header: long(CARD_LIMITS.headerLength + 1) })),
+      'rejected',
+      /header/,
+    );
+    assert.equal(chat.topLevel(CHANNEL).length, 1);
   });
 
-  it('accepts an empty header, line or code, which the adapter leaves out', async () => {
+  it('judges the message before the place it is meant for, as an adapter does before it sends', async () => {
     const { chat } = newChat();
-    const sparse = card({ header: '', lines: ['first', '', 'third'], code: '' });
-    const ref = await chat.post({ channel: CHANNEL }, sparse);
-    assert.deepEqual(chat.content(ref), sparse);
-  });
-
-  it('accepts a button label of any length, which the adapter shortens', async () => {
-    const { chat } = newChat();
-    const ref = await chat.post({ channel: CHANNEL }, card({ buttons: [button({ label: long(200) })] }));
-    assert.equal(only(chat.buttons(ref)).label.length, 200);
-  });
-
-  it('accepts a card with a fallback and nothing else', async () => {
-    const { chat } = newChat();
-    const ref = await chat.post({ channel: CHANNEL }, card({ lines: [] }));
-    assert.deepEqual(chat.buttons(ref), []);
+    await assertChatError(chat.post({ channel: CHANNEL, threadTs: '1700000000.000900' }, md('')), 'rejected');
+    await assertChatError(chat.update({ channel: CHANNEL, ts: '1700000000.000900' }, md('')), 'rejected');
   });
 });
 
@@ -563,26 +589,28 @@ describe('FakeChat update, react and upload', SUITE, () => {
     ]);
   });
 
-  it('rejects an update of a message that does not exist', async () => {
+  it('answers an update of a message that does not exist with gone', async () => {
     const { chat } = newChat();
     await assertChatError(
       chat.update({ channel: CHANNEL, ts: '1700000000.000900' }, md('lost')),
-      'unavailable',
+      'gone',
       /message_not_found/,
     );
   });
 
-  it('rejects an update of a message a person wrote', async () => {
+  it('answers an update of a message a person wrote with gone', async () => {
     const { chat } = newChat();
     const root = chat.userMessage({ channel: CHANNEL }, 'mine');
-    await assertChatError(chat.update(root, md('rewritten')), 'unavailable', /cant_update_message/);
+    await assertChatError(chat.update(root, md('rewritten')), 'gone', /cant_update_message/);
     assert.deepEqual(chat.content(root), md('mine'));
   });
 
-  it('rejects an update that breaks a limit and keeps the old content', async () => {
+  it('rejects an update that does not fit and keeps the old content', async () => {
     const { chat } = newChat();
     const ref = await chat.post({ channel: CHANNEL }, md('short'));
-    await assertChatError(chat.update(ref, md('x'.repeat(MARKDOWN_LIMIT + 1))), 'rejected', /msg_too_long/);
+    const tooLong = md('x'.repeat(MARKDOWN_LIMIT + 1));
+    const caught = await assertChatError(chat.update(ref, tooLong), 'rejected');
+    assert.equal(caught.message, outgoingProblem(tooLong));
     assert.deepEqual(chat.content(ref), md('short'));
     assert.equal(chat.updateCount(ref), 0);
   });
@@ -592,6 +620,23 @@ describe('FakeChat update, react and upload', SUITE, () => {
     const ref = await chat.post({ channel: CHANNEL }, card({ buttons: [button()] }));
     assert.deepEqual(chat.buttons(ref), [button()]);
     await chat.update(ref, card({ lines: ['Approved'] }));
+    assert.deepEqual(chat.buttons(ref), []);
+  });
+
+  it('replaces the whole message: what the new one lacks is gone', async () => {
+    const { chat } = newChat();
+    const full = card({
+      header: 'Approval needed',
+      lines: ['Write notes.txt'],
+      code: '+hello',
+      buttons: [button()],
+    });
+    const ref = await chat.post({ channel: CHANNEL }, full);
+    const bare = card({ fallback: 'Approved', lines: ['Approved'] });
+    await chat.update(ref, bare);
+    assert.deepEqual(chat.content(ref), bare, 'no header, code or button is carried over');
+    await chat.update(ref, md('Approved'));
+    assert.deepEqual(chat.content(ref), md('Approved'));
     assert.deepEqual(chat.buttons(ref), []);
   });
 
@@ -606,11 +651,11 @@ describe('FakeChat update, react and upload', SUITE, () => {
     assert.deepEqual(chat.reactions(second), ['+1']);
   });
 
-  it('rejects a reaction to a message that does not exist', async () => {
+  it('answers a reaction to a message that does not exist with gone', async () => {
     const { chat } = newChat();
     await assertChatError(
       chat.react({ channel: CHANNEL, ts: '1700000000.000900' }, 'eyes'),
-      'unavailable',
+      'gone',
       /message_not_found/,
     );
   });
@@ -653,17 +698,50 @@ describe('FakeChat update, react and upload', SUITE, () => {
     assert.deepEqual(upload.file, file);
   });
 
-  it('rejects an upload into a thread that does not exist', async () => {
+  it('has the file in the thread when an upload resolves, ahead of what is posted next', async () => {
+    const { clock, chat } = newChat();
+    chat.latencyMs = 200;
+    const root = chat.userMessage({ channel: CHANNEL });
+    const to = { channel: CHANNEL, threadTs: root.ts };
+    let resolved = false;
+    const uploading = chat.upload(to, { name: 'detail.diff', content: '+hello' }).then(() => {
+      resolved = true;
+    });
+    await clock.advanceAndSettle(199);
+    assert.equal(resolved, false, 'the call is still in flight');
+    await clock.advanceAndSettle(1);
+    await uploading;
+    assert.equal(only(chat.uploads()).file.name, 'detail.diff');
+
+    const posting = chat.post(to, card());
+    await clock.advanceAndSettle(200);
+    await posting;
+    assert.deepEqual(
+      chat.calls().map((call) => [call.seq, call.method]),
+      [
+        [1, 'upload'],
+        [2, 'post'],
+      ],
+    );
+    assert.deepEqual(chat.overlaps(), [], 'the post waited for the file');
+  });
+
+  it('answers an upload into a thread that does not exist with gone', async () => {
     const { chat } = newChat();
     await assertChatError(
       chat.upload({ channel: CHANNEL, threadTs: '1700000000.000900' }, { name: 'a.md', content: 'x' }),
-      'unavailable',
+      'gone',
       /thread_not_found/,
+    );
+    await assertChatError(
+      chat.upload({ channel: 'U0000000001' }, { name: 'a.md', content: 'x' }),
+      'gone',
+      /channel_not_found/,
     );
     assert.deepEqual(chat.uploads(), []);
   });
 
-  it('rejects a file without a name or without content', async () => {
+  it('rejects a file without a name or without content, and a call that hands over no file', async () => {
     const { chat } = newChat();
     await assertChatError(
       chat.upload({ channel: CHANNEL }, { name: '', content: 'x' }),
@@ -675,6 +753,8 @@ describe('FakeChat update, react and upload', SUITE, () => {
       'rejected',
       /content is empty/,
     );
+    const noFile = null as unknown as { name: string; content: string };
+    await assertChatError(chat.upload({ channel: CHANNEL }, noFile), 'rejected', /file is missing/);
     assert.deepEqual(chat.uploads(), []);
   });
 });
@@ -694,7 +774,7 @@ describe('FakeChat records', SUITE, () => {
       [
         [1, 'post', 0, undefined],
         [2, 'react', 1500, undefined],
-        [3, 'update', 1500, 'unavailable'],
+        [3, 'update', 1500, 'gone'],
       ],
     );
     const post = only(chat.calls('post'));
@@ -781,6 +861,17 @@ describe('FakeChat records', SUITE, () => {
     );
   });
 
+  it('flags a post that starts while an upload to the same thread is in flight', async () => {
+    const { chat } = newChat();
+    const root = chat.userMessage({ channel: CHANNEL });
+    const to = { channel: CHANNEL, threadTs: root.ts };
+    await Promise.all([chat.upload(to, { name: 'detail.diff', content: '+hello' }), chat.post(to, card())]);
+    assert.deepEqual(
+      chat.overlaps().map((call) => call.method),
+      ['post'],
+    );
+  });
+
   it('flags an update that starts while another update of the same message is in flight', async () => {
     const { chat } = newChat();
     const ref = await chat.post({ channel: CHANNEL }, md('activity'));
@@ -839,6 +930,39 @@ describe('FakeChat failure injection', SUITE, () => {
     assert.equal(only(chat.calls('post')).error, injected);
   });
 
+  const codes: ChatErrorCode[] = ['rate_limited', 'rejected', 'gone', 'unauthorized', 'unavailable'];
+  for (const code of codes) {
+    it(`failNext makes any method fail as ${code}`, async () => {
+      const { chat } = newChat();
+      const ref = await chat.post({ channel: CHANNEL }, md('posted'));
+      const injected = new ChatError(code, `injected ${code}`);
+      for (const method of ['post', 'update', 'react', 'upload'] as const) chat.failNext(method, injected);
+
+      const failures = [
+        chat.post({ channel: CHANNEL }, md('hello')),
+        chat.update(ref, md('changed')),
+        chat.react(ref, 'eyes'),
+        chat.upload({ channel: CHANNEL }, { name: 'a.md', content: 'x' }),
+      ];
+      for (const failure of failures) assert.equal(await assertChatError(failure, code), injected);
+      assert.equal(chat.pendingFailures(), 0);
+      assert.deepEqual(chat.content(ref), md('posted'));
+      assert.deepEqual(chat.reactions(ref), []);
+      assert.deepEqual(chat.uploads(), []);
+      assert.equal(chat.topLevel(CHANNEL).length, 1, 'nothing came of the calls that failed');
+    });
+  }
+
+  it('failNext produces a rate limit that names no delay, and one that names a delay of zero', async () => {
+    const { chat } = newChat();
+    chat.failNext('post', new ChatError('rate_limited', 'slow down'));
+    chat.failNext('post', new ChatError('rate_limited', 'slow down', 0));
+    const silent = await assertChatError(chat.post({ channel: CHANNEL }, md('a')), 'rate_limited');
+    const zero = await assertChatError(chat.post({ channel: CHANNEL }, md('a')), 'rate_limited');
+    assert.equal(silent.retryAfterMs, undefined);
+    assert.equal(zero.retryAfterMs, 0);
+  });
+
   it('failNext affects one call only', async () => {
     const { chat } = newChat();
     chat.failNext('post', new ChatError('unavailable', 'service down'));
@@ -861,13 +985,15 @@ describe('FakeChat failure injection', SUITE, () => {
   it('failNext queues several failures in order', async () => {
     const { chat } = newChat();
     chat.failNext('post', new ChatError('rate_limited', 'first', 1000));
-    chat.failNext('post', new ChatError('unavailable', 'second'));
+    chat.failNext('post', new ChatError('unauthorized', 'second'));
+    chat.failNext('post', new ChatError('unavailable', 'third'));
     await assertChatError(chat.post({ channel: CHANNEL }, md('a')), 'rate_limited', /first/);
-    await assertChatError(chat.post({ channel: CHANNEL }, md('a')), 'unavailable', /second/);
+    await assertChatError(chat.post({ channel: CHANNEL }, md('a')), 'unauthorized', /second/);
+    await assertChatError(chat.post({ channel: CHANNEL }, md('a')), 'unavailable', /third/);
     await chat.post({ channel: CHANNEL }, md('a'));
   });
 
-  it('failNext wins over a message the service would refuse anyway', async () => {
+  it('failNext wins over a message that would be refused anyway', async () => {
     const { chat } = newChat();
     chat.failNext('post', new ChatError('rate_limited', 'slow down', 1000));
     await assertChatError(chat.post({ channel: CHANNEL }, md('')), 'rate_limited', /slow down/);
@@ -913,9 +1039,57 @@ describe('FakeChat failure injection', SUITE, () => {
     assert.equal(chat.topLevel(CHANNEL).length, 2);
   });
 
+  it('a message that does not fit is never sent: it uses no budget and meets no rate limit', async () => {
+    const { chat } = newChat();
+    chat.rateLimit('post', 1);
+    await assertChatError(chat.post({ channel: CHANNEL }, md('')), 'rejected');
+    await chat.post({ channel: CHANNEL }, md('the budget was untouched'));
+    await assertChatError(chat.post({ channel: CHANNEL }, md('')), 'rejected');
+    await assertChatError(chat.post({ channel: CHANNEL }, md('over budget')), 'rate_limited');
+  });
+
+  it('a file that is refused for what it holds uses no budget either', async () => {
+    const { chat } = newChat();
+    chat.rateLimit('upload', 1);
+    await assertChatError(chat.upload({ channel: CHANNEL }, { name: 'a.md', content: '' }), 'rejected');
+    await chat.upload({ channel: CHANNEL }, { name: 'a.md', content: 'the budget was untouched' });
+    await assertChatError(chat.upload({ channel: CHANNEL }, { name: '', content: 'x' }), 'rejected');
+    await assertChatError(chat.upload({ channel: CHANNEL }, { name: 'b.md', content: 'x' }), 'rate_limited');
+  });
+
+  it('a call that fails for the place it names was sent: it uses budget', async () => {
+    const { chat } = newChat();
+    chat.rateLimit('post', 1);
+    await assertChatError(chat.post({ channel: CHANNEL, threadTs: '1700000000.000900' }, md('lost')), 'gone');
+    await assertChatError(chat.post({ channel: CHANNEL }, md('over budget')), 'rate_limited');
+  });
+
+  it('a reaction that is not an emoji name was sent too: the service refuses it, and it uses budget', async () => {
+    const { chat } = newChat();
+    const root = chat.userMessage({ channel: CHANNEL });
+    chat.rateLimit('react', 1);
+    await assertChatError(chat.react(root, '\u{1F440}'), 'rejected', /invalid_name/);
+    await assertChatError(chat.react(root, 'eyes'), 'rate_limited');
+    assert.deepEqual(chat.reactions(root), []);
+  });
+
   it('refuses failure setup that makes no sense', () => {
     const { chat } = newChat();
     assert.throws(() => chat.failNext('post', new Error('plain') as ChatError), TypeError);
+    for (const code of ['rejected', 'gone', 'unauthorized', 'unavailable'] as const) {
+      assert.throws(
+        () => chat.failNext('post', new ChatError(code, 'no delay here', 1000)),
+        RangeError,
+        code,
+      );
+    }
+    for (const delay of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () => chat.failNext('post', new ChatError('rate_limited', 'slow down', delay)),
+        RangeError,
+        String(delay),
+      );
+    }
     for (const budget of [0, -1, 1.5]) {
       assert.throws(() => chat.rateLimit('post', budget), RangeError, String(budget));
     }
@@ -982,7 +1156,42 @@ function types(events: readonly AgentEvent[]): string[] {
   return events.map((event) => (event.type === 'step' ? `step ${event.phase}` : event.type));
 }
 
+/** What has become of a promise so far, without waiting for it. */
+function watch(promise: Promise<unknown>): { state: 'pending' | 'resolved' | 'rejected' } {
+  const seen: { state: 'pending' | 'resolved' | 'rejected' } = { state: 'pending' };
+  promise.then(
+    () => {
+      seen.state = 'resolved';
+    },
+    () => {
+      seen.state = 'rejected';
+    },
+  );
+  return seen;
+}
+
+/** Something a script waits at until the test opens it. */
+function gate(): { opened: Promise<void>; open: () => void } {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  return { opened: promise, open: resolve };
+}
+
 const USAGE: AgentEvent = { type: 'usage', inputTokens: 100, outputTokens: 20 };
+const SESSION: AgentEvent = { type: 'session', agentSessionId: 'claude-session-1', model: 'test-model' };
+
+/**
+ * A script whose turns say what they work on and end only when the bridge interrupts them and the
+ * test has opened `cleanup`: an agent that takes a moment to stop.
+ */
+function stopsSlowly(cleanup: Promise<void>): Script {
+  return eachSend(async (control, message) => {
+    control.emit({ type: 'turn_start' });
+    control.emit({ type: 'text', text: `working on: ${message.text}` });
+    await control.interrupted();
+    await cleanup;
+    endTurn(control, 'interrupted');
+  });
+}
 
 describe('FakeDriver open', SUITE, () => {
   it('rejects open when no script is registered', async () => {
@@ -1078,6 +1287,17 @@ describe('FakeDriver open', SUITE, () => {
     assert.equal(driver.sessions.length, 2, 'opening again after close is fine');
   });
 
+  it('lets a session be opened again once its process has died', async () => {
+    const driver = new FakeDriver();
+    driver.script(plainAnswer('ok'));
+    await driver.open(spec(), allowAll);
+    driver.session('s-1').die('agent process exited with code 137');
+    assert.deepEqual(driver.openSessions(), []);
+    await driver.open(spec(), allowAll);
+    assert.equal(driver.sessions.length, 2);
+    driver.assertClean();
+  });
+
   it('rejects a spec for another agent', async () => {
     const driver = new FakeDriver({ agent: 'codex' });
     driver.script(plainAnswer('ok'));
@@ -1134,11 +1354,7 @@ describe('FakeDriver open', SUITE, () => {
     const seen = consume(second);
     await second.send('hello again', 'm-2');
     await settle();
-    assert.deepEqual(seen.events[0], {
-      type: 'session',
-      agentSessionId: 'claude-session-1',
-      model: 'test-model',
-    });
+    assert.deepEqual(seen.events[0], SESSION);
     assert.equal(driver.sessions.length, 2);
     assert.equal(driver.session('s-1').spec.resume, 'claude-session-1');
     driver.assertClean();
@@ -1167,7 +1383,7 @@ describe('FakeDriver open', SUITE, () => {
   });
 });
 
-describe('FakeDriver scripts', SUITE, () => {
+describe('FakeDriver messages and turns', SUITE, () => {
   it('plain answer announces the agent session on the first message and answers every message', async () => {
     const driver = new FakeDriver();
     driver.script(plainAnswer((message) => `echo ${message.text}`));
@@ -1178,7 +1394,7 @@ describe('FakeDriver scripts', SUITE, () => {
     await session.send('two', 'm-2');
     await settle();
     assert.deepEqual(seen.events, [
-      { type: 'session', agentSessionId: 'claude-session-1', model: 'test-model' },
+      SESSION,
       { type: 'turn_start' },
       { type: 'text', text: 'echo one' },
       USAGE,
@@ -1192,16 +1408,385 @@ describe('FakeDriver scripts', SUITE, () => {
     driver.assertClean();
   });
 
-  it('records each send with its text and id', async () => {
+  it('records each message with its text, its id and what it did to the turn', async () => {
     const driver = new FakeDriver();
     driver.script(plainAnswer('ok'));
     const session = await driver.open(spec(), allowAll);
     await session.send('first', 'm-1');
     await session.send('second', 'm-2');
     assert.deepEqual(driver.session('s-1').calls, [
-      { method: 'send', text: 'first', id: 'm-1' },
-      { method: 'send', text: 'second', id: 'm-2' },
+      { method: 'send', text: 'first', id: 'm-1', turn: 'starts' },
+      { method: 'send', text: 'second', id: 'm-2', turn: 'starts' },
     ]);
+    assert.deepEqual(driver.session('s-1').sends, [
+      { text: 'first', id: 'm-1' },
+      { text: 'second', id: 'm-2' },
+    ]);
+  });
+
+  it('a message sent with no turn running starts a turn, and one sent while it runs joins it', async () => {
+    const driver = new FakeDriver();
+    driver.script(
+      eachSend(async (control, message) => {
+        control.emit({ type: 'turn_start' });
+        const followUp = await control.nextSend();
+        control.emit({ type: 'text', text: `${message.text}, then ${followUp.text}` });
+        endTurn(control);
+      }),
+    );
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    const control = driver.session('s-1');
+    assert.equal(control.turnRunning, false);
+    await session.send('fix the bug', 'm-1');
+    await settle();
+    assert.equal(control.turnRunning, true);
+    await session.send('and add a test', 'm-2');
+    await settle();
+
+    assert.deepEqual(seen.events, [
+      SESSION,
+      { type: 'turn_start' },
+      { type: 'text', text: 'fix the bug, then and add a test' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ]);
+    assert.deepEqual(control.calls, [
+      { method: 'send', text: 'fix the bug', id: 'm-1', turn: 'starts' },
+      { method: 'send', text: 'and add a test', id: 'm-2', turn: 'joins' },
+    ]);
+    assert.equal(control.turnRunning, false);
+    driver.assertClean();
+  });
+
+  /** A script whose turns name the message that started them and complete when the test opens `work`. */
+  function completesLater(work: Promise<void>, options?: Parameters<typeof eachSend>[1]): Script {
+    return eachSend(async (control, message) => {
+      control.emit({ type: 'turn_start' });
+      await work;
+      control.emit({ type: 'text', text: `done: ${message.text}` });
+      endTurn(control);
+    }, options);
+  }
+
+  it('gives a message that joined a turn no turn of its own when the script did not take it', async () => {
+    const driver = new FakeDriver();
+    const work = gate();
+    driver.script(completesLater(work.opened));
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('fix the bug', 'm-1');
+    await session.send('and add a test', 'm-2');
+    work.open();
+    await settle();
+    assert.deepEqual(seen.events, [
+      SESSION,
+      { type: 'turn_start' },
+      { type: 'text', text: 'done: fix the bug' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ]);
+
+    await session.send('now the docs', 'm-3');
+    await settle();
+    assert.deepEqual(seen.events.slice(5), [
+      { type: 'turn_start' },
+      { type: 'text', text: 'done: now the docs' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ]);
+    assert.deepEqual(
+      driver
+        .session('s-1')
+        .calls.map((call) => (call.method === 'send' ? [call.id, call.turn] : call.method)),
+      [
+        ['m-1', 'starts'],
+        ['m-2', 'joins'],
+        ['m-3', 'starts'],
+      ],
+    );
+    driver.assertClean();
+  });
+
+  it('gives such a message a turn of its own when the script asks for that', async () => {
+    const driver = new FakeDriver();
+    const work = gate();
+    driver.script(completesLater(work.opened, { duringTurn: 'own_turn' }));
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('fix the bug', 'm-1');
+    await session.send('and add a test', 'm-2');
+    assert.deepEqual(
+      driver.session('s-1').calls.map((call) => (call.method === 'send' ? call.turn : call.method)),
+      ['starts', 'joins'],
+    );
+    work.open();
+    await settle();
+
+    assert.deepEqual(seen.events, [
+      SESSION,
+      { type: 'turn_start' },
+      { type: 'text', text: 'done: fix the bug' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+      { type: 'turn_start' },
+      { type: 'text', text: 'done: and add a test' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ]);
+    assert.deepEqual(
+      driver.session('s-1').calls.map((call) => (call.method === 'send' ? call.turn : call.method)),
+      ['starts', 'starts'],
+      'the message is listed as what it turned out to do',
+    );
+    driver.assertClean();
+  });
+
+  it('plain answer answers a message that joins its turn in the same turn', async () => {
+    const driver = new FakeDriver();
+    driver.script(plainAnswer((message) => `echo ${message.text}`));
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await Promise.all([session.send('one', 'm-1'), session.send('two', 'm-2')]);
+    await settle();
+    assert.deepEqual(seen.events, [
+      SESSION,
+      { type: 'turn_start' },
+      { type: 'text', text: 'echo one' },
+      { type: 'text', text: 'echo two' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ]);
+    driver.assertClean();
+  });
+
+  it('has a turn running from the moment the agent gets the message that starts it', async () => {
+    const driver = new FakeDriver();
+    driver.script(plainAnswer('ok'));
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    const control = driver.session('s-1');
+    const first = session.send('one', 'm-1');
+    assert.equal(control.turnRunning, true, 'before the script has emitted anything');
+    assert.deepEqual(control.emitted, []);
+    const second = session.send('two', 'm-2');
+    await Promise.all([first, second]);
+    assert.deepEqual(
+      control.calls.map((call) => (call.method === 'send' ? call.turn : call.method)),
+      ['starts', 'joins'],
+    );
+    driver.assertClean();
+  });
+
+  it('counts a turn the agent starts by itself as a turn', async () => {
+    const driver = new FakeDriver();
+    const again = gate();
+    driver.script(async (control) => {
+      await control.nextSend();
+      await answerTurn(control, 'first answer');
+      await again.opened;
+      control.emit({ type: 'turn_start' });
+      await control.interrupted();
+      endTurn(control, 'interrupted');
+      await control.untilEnded();
+    });
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    const control = driver.session('s-1');
+    await session.send('hello', 'm-1');
+    await settle();
+    assert.equal(control.turnRunning, false);
+
+    again.open();
+    await settle();
+    assert.equal(control.turnRunning, true);
+    await session.send('what are you doing', 'm-2');
+    assert.deepEqual(control.calls.at(-1), {
+      method: 'send',
+      text: 'what are you doing',
+      id: 'm-2',
+      turn: 'joins',
+    });
+    await session.interrupt();
+    assert.deepEqual(control.calls.at(-1), {
+      method: 'interrupt',
+      turnActive: true,
+      dropped: [{ text: 'what are you doing', id: 'm-2' }],
+    });
+    await settle();
+    assert.deepEqual(seen.events.slice(4), [
+      { type: 'turn_start' },
+      USAGE,
+      { type: 'turn_end', outcome: 'interrupted' },
+    ]);
+    driver.assertClean();
+  });
+
+  it('takeJoined hands the script the messages that joined the running turn, once', async () => {
+    const driver = new FakeDriver();
+    const work = gate();
+    const taken: SentMessage[][] = [];
+    driver.script(async (control) => {
+      taken.push(control.takeJoined());
+      await control.nextSend();
+      control.emit({ type: 'turn_start' });
+      await work.opened;
+      taken.push(control.takeJoined());
+      taken.push(control.takeJoined());
+      endTurn(control);
+      await control.untilEnded();
+    });
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    await session.send('one', 'm-1');
+    await session.send('two', 'm-2');
+    await session.send('three', 'm-3');
+    work.open();
+    await settle();
+    assert.deepEqual(taken, [
+      [],
+      [
+        { text: 'two', id: 'm-2' },
+        { text: 'three', id: 'm-3' },
+      ],
+      [],
+    ]);
+    driver.assertClean();
+  });
+
+  it('lets a message join the turn that an earlier message is about to start', async () => {
+    const driver = new FakeDriver();
+    const busy = gate();
+    const joinedBeforeTheTurn: SentMessage[] = [];
+    driver.script(async (control) => {
+      await busy.opened;
+      joinedBeforeTheTurn.push(...control.takeJoined());
+      const first = await control.nextSend();
+      control.emit({ type: 'turn_start' });
+      const all = [first, ...control.takeJoined()];
+      control.emit({ type: 'text', text: all.map((message) => message.text).join(' + ') });
+      endTurn(control);
+      await control.untilEnded();
+    });
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    const control = driver.session('s-1');
+    await session.send('one', 'm-1');
+    await session.send('two', 'm-2');
+    assert.deepEqual(
+      control.calls.map((call) => (call.method === 'send' ? call.turn : call.method)),
+      ['starts', 'joins'],
+    );
+    assert.equal(control.turnRunning, false, 'the script has not taken the first message yet');
+
+    busy.open();
+    await settle();
+    assert.deepEqual(joinedBeforeTheTurn, [], 'no turn runs yet, so takeJoined leaves both messages');
+    assert.deepEqual(seen.events, [
+      { type: 'turn_start' },
+      { type: 'text', text: 'one + two' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ]);
+    driver.assertClean();
+  });
+
+  it('leaves a message that waits to start a turn alone when a turn_end comes with no turn running', async () => {
+    const driver = new FakeDriver();
+    const busy = gate();
+    const taken: string[] = [];
+    driver.script(async (control) => {
+      await busy.opened;
+      control.emit({ type: 'turn_end', outcome: 'completed' });
+      taken.push((await control.nextSend()).text);
+      endTurn(control);
+      await control.untilEnded();
+    });
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    await session.send('one', 'm-1');
+    busy.open();
+    await settle();
+    assert.deepEqual(taken, ['one'], 'a recording can hold two turn_end events for one turn');
+    assert.equal(driver.session('s-1').turnRunning, false);
+    driver.assertClean();
+  });
+
+  it('has a turn running once the script has taken the message that waited to start it', async () => {
+    const driver = new FakeDriver();
+    const busy = gate();
+    driver.script(async (control) => {
+      await busy.opened;
+      await control.nextSend();
+      await control.interrupted();
+      endTurn(control, 'interrupted');
+      await control.untilEnded();
+    });
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    const control = driver.session('s-1');
+    await session.send('one', 'm-1');
+    assert.equal(control.turnRunning, false);
+    busy.open();
+    await settle();
+    assert.equal(control.turnRunning, true, 'without a turn_start');
+
+    await session.interrupt();
+    assert.deepEqual(control.calls.at(-1), { method: 'interrupt', turnActive: true, dropped: [] });
+    assert.equal(control.turnRunning, false);
+    driver.assertClean();
+  });
+
+  it('fails a turn of eachSend that returns without ending its turn', async () => {
+    const driver = new FakeDriver();
+    driver.script(
+      eachSend(async (control) => {
+        control.emit({ type: 'turn_start' });
+      }),
+    );
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('hello', 'm-1');
+    const finished = await seen.finished;
+    assert.ok(finished instanceof Error, 'reading the events rejects');
+    assert.match(finished.message, /returned without ending its turn/);
+    assert.throws(() => driver.assertClean(), /script failed: eachSend/);
+  });
+
+  it('eachSend starts the next turn with a message that arrives in a wait the turn before it gave up', async () => {
+    const driver = new FakeDriver();
+    driver.script(
+      eachSend(async (control, message) => {
+        control.emit({ type: 'turn_start' });
+        control.emit({ type: 'text', text: `working on: ${message.text}` });
+        const stopped = control.interrupted().then(() => undefined);
+        const followUp = await Promise.race([control.nextSend(), stopped]);
+        if (followUp !== undefined) control.emit({ type: 'text', text: `and: ${followUp.text}` });
+        endTurn(control, followUp === undefined ? 'interrupted' : 'completed');
+      }),
+    );
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    await session.interrupt();
+    await Promise.all([session.send('run the tests', 'm-2'), session.send('and the linter', 'm-3')]);
+    await settle();
+    assert.deepEqual(seen.events.slice(3), [
+      USAGE,
+      { type: 'turn_end', outcome: 'interrupted' },
+      { type: 'turn_start' },
+      { type: 'text', text: 'working on: run the tests' },
+      { type: 'text', text: 'and: and the linter' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ]);
+    assert.deepEqual(
+      driver.session('s-1').calls.map((call) => (call.method === 'send' ? call.turn : call.method)),
+      ['starts', 'interrupt', 'starts', 'joins'],
+    );
+    driver.assertClean();
   });
 
   it('rejects a message id that was used before', async () => {
@@ -1214,12 +1799,24 @@ describe('FakeDriver scripts', SUITE, () => {
     assert.throws(() => driver.assertClean(), /reused message id/);
   });
 
-  it('rejects a message without text', async () => {
+  it('rejects a blank message', async () => {
     const driver = new FakeDriver();
     driver.script(plainAnswer('ok'));
     const session = await driver.open(spec(), allowAll);
-    await assert.rejects(session.send('  ', 'm-1'), /empty text/);
+    for (const [index, text] of ['', '  ', ' \n\t'].entries()) {
+      await assert.rejects(session.send(text, `m-${index}`), /blank text/);
+    }
     assert.deepEqual(driver.session('s-1').calls, []);
+    assert.throws(() => driver.assertClean(), /blank text/);
+  });
+
+  it('rejects a message without an id', async () => {
+    const driver = new FakeDriver();
+    driver.script(plainAnswer('ok'));
+    const session = await driver.open(spec(), allowAll);
+    await assert.rejects(session.send('hello', ''), /without a message id/);
+    assert.deepEqual(driver.session('s-1').calls, []);
+    assert.throws(() => driver.assertClean(), /without a message id/);
   });
 
   it('rejects a message after the script has finished', async () => {
@@ -1261,6 +1858,93 @@ describe('FakeDriver scripts', SUITE, () => {
     driver.assertClean();
   });
 
+  it('replays recorded turns exactly as given', async () => {
+    const recorded: AgentEvent[] = [
+      { type: 'session', agentSessionId: 'recorded-session', model: 'recorded-model' },
+      { type: 'turn_start' },
+      { type: 'text', text: 'first half' },
+      { type: 'turn_end', outcome: 'completed' },
+      { type: 'text', text: 'second half' },
+      { type: 'turn_end', outcome: 'completed' },
+    ];
+    const driver = new FakeDriver();
+    driver.script(replay([recorded]));
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('hello', 'm-1');
+    await settle();
+    assert.deepEqual(seen.events, recorded);
+    assert.ok(driver.agentSessions.has('recorded-session'), 'a replayed session can be resumed');
+    driver.assertClean();
+  });
+
+  it('replays nothing for a message that arrives while a whole turn is played', async () => {
+    const first: AgentEvent[] = [
+      { type: 'turn_start' },
+      { type: 'text', text: 'first' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ];
+    const second: AgentEvent[] = [
+      { type: 'turn_start' },
+      { type: 'text', text: 'second' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ];
+    const driver = new FakeDriver();
+    driver.script(replay([first, second]));
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await Promise.all([session.send('one', 'm-1'), session.send('with it', 'm-2')]);
+    await settle();
+    assert.deepEqual(seen.events, first, 'the message that joined the turn played nothing');
+    await session.send('two', 'm-3');
+    await settle();
+    assert.deepEqual(seen.events, [...first, ...second]);
+    driver.assertClean();
+  });
+
+  it('continues a replayed turn that was left open with the list of the message that joins it', async () => {
+    const opening: AgentEvent[] = [
+      { type: 'turn_start' },
+      { type: 'step', id: 't-1', phase: 'start', label: 'Bash: npm test' },
+    ];
+    const rest: AgentEvent[] = [
+      { type: 'step', id: 't-1', phase: 'end', label: 'Bash: npm test', ok: true },
+      { type: 'text', text: 'Tests pass, and the docs are updated.' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ];
+    const driver = new FakeDriver();
+    driver.script(replay([opening, rest]));
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('run the tests', 'm-1');
+    await settle();
+    await session.send('and update the docs', 'm-2');
+    await settle();
+    assert.deepEqual(seen.events, [...opening, ...rest]);
+    assert.deepEqual(
+      driver.session('s-1').calls.map((call) => (call.method === 'send' ? call.turn : call.method)),
+      ['starts', 'joins'],
+    );
+    driver.assertClean();
+  });
+
+  it('fails the replay script when a message goes beyond the recording', async () => {
+    const driver = new FakeDriver();
+    driver.script(replay([[{ type: 'turn_start' }, { type: 'turn_end', outcome: 'completed' }]]));
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('first', 'm-1');
+    await session.send('second', 'm-2');
+    const finished = await seen.finished;
+    assert.ok(finished instanceof Error);
+    assert.match(finished.message, /no recorded turn for message 2/);
+  });
+});
+
+describe('FakeDriver permission requests', SUITE, () => {
   it('approval that is allowed asks the bridge, writes and reports success', async () => {
     const driver = new FakeDriver();
     const written: string[] = [];
@@ -1423,44 +2107,338 @@ describe('FakeDriver scripts', SUITE, () => {
     assert.equal(asked.length, 1);
   });
 
-  it('interrupt reaches a request that still waits for the bridge to read its events', async () => {
-    const driver = new FakeDriver({ askTiming: 'after_events' });
+  it('treats a decide that rejects as a denial, as a real driver does, and records it as a problem', async () => {
+    const failing: [name: string, decide: DriverHost['decide']][] = [
+      [
+        'a rejection',
+        async () => {
+          throw new Error('approval store is gone');
+        },
+      ],
+      [
+        'a synchronous throw',
+        () => {
+          throw new Error('approval store is gone');
+        },
+      ],
+    ];
+    for (const [name, decide] of failing) {
+      const driver = new FakeDriver();
+      const written: string[] = [];
+      driver.script(oneApproval(permissionRequest(), (request) => written.push(request.id)));
+      const session = await driver.open(spec(), { decide });
+      const seen = consume(session);
+      await session.send('write the notes', 'm-1');
+      await settle();
+
+      assert.deepEqual(written, [], name);
+      assert.deepEqual(
+        seen.events.slice(3),
+        [
+          { type: 'step', id: 'req-1', phase: 'end', label: 'Write notes.txt', ok: false },
+          { type: 'text', text: 'Not done: The bridge could not decide this request, so it was denied.' },
+          USAGE,
+          { type: 'turn_end', outcome: 'completed' },
+        ],
+        name,
+      );
+      assert.equal(only(driver.session('s-1').decisions).outcome, 'failed', name);
+      assert.equal(driver.session('s-1').scriptError, undefined, `${name} does not fail the script`);
+      assert.throws(
+        () => driver.assertClean(),
+        /host\.decide for request req-1 rejected: approval store is gone/,
+        name,
+      );
+    }
+  });
+
+  it('treats an answer that is not a decision as a denial and records it as a problem', async () => {
+    for (const answer of [{ allow: 'yes' }, { allow: false }, undefined, 'allow']) {
+      const driver = new FakeDriver();
+      const written: string[] = [];
+      driver.script(oneApproval(permissionRequest(), (request) => written.push(request.id)));
+      const host = { decide: async () => answer } as unknown as DriverHost;
+      const session = await driver.open(spec(), host);
+      const seen = consume(session);
+      await session.send('write the notes', 'm-1');
+      await settle();
+
+      const name = JSON.stringify(answer);
+      assert.deepEqual(written, [], name);
+      assert.deepEqual(seen.events.at(-1), { type: 'turn_end', outcome: 'completed' }, name);
+      const record = only(driver.session('s-1').decisions);
+      assert.equal(record.outcome, 'failed', name);
+      assert.equal(record.decision, undefined, name);
+      assert.throws(
+        () => driver.assertClean(),
+        /host\.decide for request req-1 answered with something that is not a decision/,
+        name,
+      );
+    }
+  });
+
+  it('records a rejection as a problem also when it comes after the request became void', async () => {
+    const driver = new FakeDriver();
     driver.script(oneApproval());
-    const { host, asked } = manualHost();
+    const host: DriverHost = {
+      decide: (_request, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('approval cancelled')));
+        }),
+    };
     const session = await driver.open(spec(), host);
+    const seen = consume(session);
     await session.send('write the notes', 'm-1');
     await settle();
     await session.interrupt();
-    const seen = consume(session);
     await settle();
-
-    assert.equal(asked.length, 0, 'an interrupted request is never shown to the bridge');
-    const record = only(driver.session('s-1').decisions);
-    assert.equal(record.asked, false);
-    assert.equal(record.outcome, 'interrupted');
-    assert.equal(record.signal.aborted, true);
     assert.deepEqual(seen.events.at(-1), { type: 'turn_end', outcome: 'interrupted' });
-    driver.assertClean();
+    assert.equal(
+      only(driver.session('s-1').decisions).outcome,
+      'interrupted',
+      'the script saw the interrupt, not the rejection',
+    );
+    assert.throws(() => driver.assertClean(), /host\.decide for request req-1 rejected: approval cancelled/);
   });
 
-  it('close unwinds a request that still waits for the bridge to read its events', async () => {
+  it('records a message sent while a permission request is open as a problem', async () => {
+    const driver = new FakeDriver();
+    driver.script(oneApproval());
+    const { host, asked } = manualHost();
+    const session = await driver.open(spec(), host);
+    consume(session);
+    const control = driver.session('s-1');
+    await session.send('write the notes', 'm-1');
+    await settle();
+    assert.equal(asked.length, 1);
+    driver.assertClean();
+
+    await session.send('use another file', 'm-2');
+    await settle();
+    assert.match(
+      only(driver.problems),
+      /send\(\) of message m-2 while permission request req-1 was open: the bridge answers the request instead/,
+    );
+    assert.deepEqual(
+      control.sends.map((message) => message.id),
+      ['m-1', 'm-2'],
+      'the agent has the message all the same',
+    );
+
+    only(asked).answer({ allow: true });
+    await settle();
+    assert.equal(driver.problems.length, 1, 'an answer that comes later does not undo it');
+    assert.throws(() => driver.assertClean(), /while permission request req-1 was open/);
+  });
+
+  it('counts such a message in assertClean without waiting for the event loop', async () => {
+    const driver = new FakeDriver();
+    driver.script(oneApproval());
+    const { host } = manualHost();
+    const session = await driver.open(spec(), host);
+    consume(session);
+    await session.send('write the notes', 'm-1');
+    await settle();
+
+    const sending = session.send('use another file', 'm-2');
+    assert.throws(
+      () => driver.assertClean(),
+      /send\(\) of message m-2 while permission request req-1 was open/,
+    );
+    await sending;
+    await settle();
+    assert.equal(driver.problems.length, 1, 'the problem is recorded once');
+  });
+
+  it('names every request that was open when the message was sent', async () => {
+    const driver = new FakeDriver();
+    driver.script(async (control) => {
+      await control.nextSend();
+      control.emit({ type: 'turn_start' });
+      await Promise.all([
+        control.decide(permissionRequest({ id: 'req-a' })),
+        control.decide(permissionRequest({ id: 'req-b' })),
+        control.decide(permissionRequest({ id: 'req-c' })),
+      ]);
+      endTurn(control);
+      await control.untilEnded();
+    });
+    const { host, asked } = manualHost();
+    const session = await driver.open(spec(), host);
+    consume(session);
+    await session.send('write the files', 'm-1');
+    await settle();
+    asked.find((ask) => ask.request.id === 'req-b')?.answer({ allow: true });
+    await settle();
+
+    await session.send('use other files', 'm-2');
+    await settle();
+    assert.match(only(driver.problems), /message m-2 while permission request req-a, req-c was open/);
+  });
+
+  it('does not hold a message against a request the bridge has just answered', async () => {
+    const driver = new FakeDriver();
+    driver.script(oneApproval());
+    const { host, asked } = manualHost();
+    const session = await driver.open(spec(), host);
+    const seen = consume(session);
+    await session.send('write the notes', 'm-1');
+    await settle();
+
+    only(asked).answer({ allow: true });
+    await session.send('and add a test', 'm-2');
+    await settle();
+    driver.assertClean();
+    assert.deepEqual(types(seen.events).slice(3), ['step end', 'text', 'usage', 'turn_end']);
+    assert.deepEqual(
+      driver.session('s-1').calls.map((call) => (call.method === 'send' ? call.turn : call.method)),
+      ['starts', 'joins'],
+    );
+  });
+
+  it('does not hold a message against a request that has not reached the bridge', async () => {
     const driver = new FakeDriver({ askTiming: 'after_events' });
     driver.script(oneApproval());
     const { host, asked } = manualHost();
     const session = await driver.open(spec(), host);
     await session.send('write the notes', 'm-1');
     await settle();
-    await session.close();
-    await driver.session('s-1').done;
+    assert.equal(asked.length, 0, 'nobody reads the events, so the bridge has not been asked');
 
-    assert.equal(asked.length, 0, 'the bridge was never asked');
-    const record = only(driver.session('s-1').decisions);
-    assert.equal(record.asked, false);
-    assert.equal(record.outcome, 'abandoned');
+    await session.send('and add a test', 'm-2');
+    await settle();
     driver.assertClean();
   });
 
-  it('interrupt aborts the signal of a pending decision and the turn ends as interrupted', async () => {
+  it('does not hold a message against a request that an interrupt has made void', async () => {
+    const driver = new FakeDriver();
+    driver.script(oneApproval());
+    const { host, asked } = manualHost();
+    const session = await driver.open(spec(), host);
+    consume(session);
+    await session.send('write the notes', 'm-1');
+    await settle();
+    await session.interrupt();
+    assert.equal(only(asked).signal.aborted, true);
+
+    await session.send('write other notes', 'm-2');
+    await settle();
+    driver.assertClean();
+    assert.deepEqual(
+      asked.map((ask) => ask.request.id),
+      ['req-1', 'req-1-2'],
+      'the bridge never answered the first request',
+    );
+  });
+
+  it('fails a script that raises the same permission request id twice', async () => {
+    const driver = new FakeDriver();
+    driver.script(async (control) => {
+      await control.nextSend();
+      await control.decide(permissionRequest());
+      await control.decide(permissionRequest());
+    });
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('write the notes', 'm-1');
+    const finished = await seen.finished;
+    assert.ok(finished instanceof Error);
+    assert.match(finished.message, /permission request id req-1 twice/);
+  });
+});
+
+describe('FakeDriver interrupt', SUITE, () => {
+  it('resolves when the script has ended the turn, after its turn_end', async () => {
+    const driver = new FakeDriver();
+    const cleanup = gate();
+    driver.script(stopsSlowly(cleanup.opened));
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    const control = driver.session('s-1');
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    let lastEventAtResolution: AgentEvent | undefined;
+    const interrupt = watch(
+      session.interrupt().then(() => {
+        lastEventAtResolution = control.emitted.at(-1);
+      }),
+    );
+    await settle();
+    assert.equal(interrupt.state, 'pending', 'the agent has not ended the turn yet');
+    assert.equal(control.interrupting, true);
+    assert.equal(control.turnInterrupted, true);
+    assert.deepEqual(types(seen.events), ['session', 'turn_start', 'text']);
+
+    cleanup.open();
+    await settle();
+    assert.equal(interrupt.state, 'resolved');
+    assert.deepEqual(lastEventAtResolution, { type: 'turn_end', outcome: 'interrupted' });
+    assert.deepEqual(seen.events.slice(3), [USAGE, { type: 'turn_end', outcome: 'interrupted' }]);
+    assert.equal(control.interrupting, false);
+    assert.equal(control.turnInterrupted, false);
+    assert.equal(control.ended, false, 'the session stays open');
+    driver.assertClean();
+  });
+
+  it('resolves at once when no turn runs, and does not stop the turn that starts later', async () => {
+    const driver = new FakeDriver();
+    driver.script(runsUntilInterrupted());
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.interrupt();
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    assert.deepEqual(driver.session('s-1').calls[0], { method: 'interrupt', turnActive: false, dropped: [] });
+    assert.equal(driver.session('s-1').turnInterrupted, false);
+    assert.deepEqual(
+      types(seen.events),
+      ['session', 'turn_start', 'step start'],
+      'the turn is still running',
+    );
+    driver.assertClean();
+  });
+
+  it('resolves at once after a turn has ended', async () => {
+    const driver = new FakeDriver();
+    driver.script(plainAnswer('ok'));
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    await session.send('hello', 'm-1');
+    await settle();
+    await session.interrupt();
+    assert.deepEqual(driver.session('s-1').calls.at(-1), {
+      method: 'interrupt',
+      turnActive: false,
+      dropped: [],
+    });
+    assert.equal(driver.session('s-1').interrupting, false);
+    driver.assertClean();
+  });
+
+  it('a long turn ends only when it is interrupted, and the session stays open', async () => {
+    const driver = new FakeDriver();
+    driver.script(runsUntilInterrupted());
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('run the build', 'm-1');
+    await settle();
+    assert.deepEqual(types(seen.events), ['session', 'turn_start', 'step start']);
+
+    await session.interrupt();
+    await settle();
+    assert.deepEqual(types(seen.events).slice(3), ['step end', 'usage', 'turn_end']);
+    assert.deepEqual(seen.events.at(-1), { type: 'turn_end', outcome: 'interrupted' });
+
+    await session.send('run it again', 'm-2');
+    await settle();
+    assert.deepEqual(types(seen.events).slice(6), ['turn_start', 'step start']);
+    assert.equal(driver.session('s-1').closed, false);
+    driver.assertClean();
+  });
+
+  it('aborts the signal of a pending decision, and the turn ends as interrupted', async () => {
     const driver = new FakeDriver();
     const written: string[] = [];
     driver.script(oneApproval(permissionRequest(), (request) => written.push(request.id)));
@@ -1472,11 +2450,13 @@ describe('FakeDriver scripts', SUITE, () => {
     const ask = only(asked);
     assert.equal(ask.signal.aborted, false);
 
-    await session.interrupt();
+    const interrupting = session.interrupt();
     assert.equal(ask.signal.aborted, true, 'the signal fires as part of the interrupt call');
+    await interrupting;
     await settle();
     assert.deepEqual(seen.events.slice(3), [
       { type: 'step', id: 'req-1', phase: 'end', label: 'Write notes.txt', ok: false },
+      USAGE,
       { type: 'turn_end', outcome: 'interrupted' },
     ]);
     assert.deepEqual(written, []);
@@ -1486,7 +2466,7 @@ describe('FakeDriver scripts', SUITE, () => {
     driver.assertClean();
   });
 
-  it('interrupt aborts every pending decision of the turn', async () => {
+  it('aborts every pending decision of the turn', async () => {
     const driver = new FakeDriver();
     const results: unknown[] = [];
     driver.script(async (control) => {
@@ -1524,6 +2504,72 @@ describe('FakeDriver scripts', SUITE, () => {
     driver.assertClean();
   });
 
+  it('makes a request void that the script left open when it ended its turn, and resolves at once', async () => {
+    const driver = new FakeDriver();
+    const results: unknown[] = [];
+    driver.script(async (control) => {
+      await control.nextSend();
+      control.emit({ type: 'turn_start' });
+      const deciding = control.decide(permissionRequest());
+      endTurn(control);
+      results.push(await deciding);
+      await control.untilEnded();
+    });
+    const { host, asked } = manualHost();
+    const session = await driver.open(spec(), host);
+    consume(session);
+    const control = driver.session('s-1');
+    await session.send('write the notes', 'm-1');
+    await settle();
+    assert.equal(control.turnRunning, false, 'the turn has ended and its request is still open');
+    assert.equal(only(asked).signal.aborted, false);
+
+    await session.interrupt();
+    assert.deepEqual(control.calls.at(-1), { method: 'interrupt', turnActive: false, dropped: [] });
+    assert.equal(only(asked).signal.aborted, true);
+    await settle();
+    assert.deepEqual(results, ['interrupted']);
+    assert.equal(only(control.decisions).outcome, 'interrupted');
+    assert.equal(control.turnInterrupted, false, 'there was no turn to interrupt');
+    driver.assertClean();
+  });
+
+  it('returns its promise also when the bridge closes the session from the abort listener of a request', async () => {
+    const driver = new FakeDriver();
+    driver.script(oneApproval());
+    const opened: AgentSession[] = [];
+    const closing: Promise<void>[] = [];
+    const host: DriverHost = {
+      decide: (_request, signal) =>
+        new Promise((resolve) => {
+          signal.addEventListener('abort', () => {
+            closing.push(...opened.map((session) => session.close()));
+            resolve({ allow: false, message: 'the request is void' });
+          });
+        }),
+    };
+    const session = await driver.open(spec(), host);
+    opened.push(session);
+    const seen = consume(session);
+    const control = driver.session('s-1');
+    await session.send('write the notes', 'm-1');
+    await settle();
+
+    const interrupting = session.interrupt();
+    assert.ok(interrupting instanceof Promise, 'the call did not throw');
+    await interrupting;
+    await Promise.all(closing);
+    assert.equal(await seen.finished, 'ended');
+    assert.deepEqual(
+      control.calls.map((call) => call.method),
+      ['send', 'interrupt', 'close'],
+    );
+    assert.equal(control.closed, true);
+    assert.equal(control.interrupting, false);
+    assert.equal(only(control.decisions).outcome, 'interrupted');
+    driver.assertClean();
+  });
+
   it('ignores what the bridge answers after the interrupt', async () => {
     const driver = new FakeDriver();
     const written: string[] = [];
@@ -1547,120 +2593,133 @@ describe('FakeDriver scripts', SUITE, () => {
     driver.assertClean();
   });
 
-  it('accepts a rejection from the bridge once the decision was interrupted', async () => {
-    const driver = new FakeDriver();
-    driver.script(oneApproval());
-    const host: DriverHost = {
-      decide: (_request, signal) =>
-        new Promise((_resolve, reject) => {
-          signal.addEventListener('abort', () => reject(new Error('approval cancelled')));
-        }),
-    };
-    const session = await driver.open(spec(), host);
-    const seen = consume(session);
-    await session.send('write the notes', 'm-1');
-    await settle();
-    await session.interrupt();
-    await settle();
-    assert.deepEqual(seen.events.at(-1), { type: 'turn_end', outcome: 'interrupted' });
-    driver.assertClean();
-  });
-
-  it('fails the script loudly when the bridge rejects a decision that was not interrupted', async () => {
-    const driver = new FakeDriver();
-    driver.script(oneApproval());
-    const host: DriverHost = {
-      decide: async () => {
-        throw new Error('approval store is gone');
-      },
-    };
-    const session = await driver.open(spec(), host);
-    const seen = consume(session);
-    await session.send('write the notes', 'm-1');
-    const finished = await seen.finished;
-    assert.ok(finished instanceof Error, 'reading the events rejects');
-    assert.match(finished.message, /host\.decide rejected for request req-1: approval store is gone/);
-    assert.equal(only(driver.session('s-1').decisions).outcome, 'failed');
-    assert.throws(() => driver.assertClean(), /script failed: host\.decide rejected/);
-  });
-
-  it('fails the script loudly when the bridge answers with something that is not a decision', async () => {
-    const driver = new FakeDriver();
-    driver.script(oneApproval());
-    const host = { decide: async () => ({ allow: 'yes' }) } as unknown as DriverHost;
-    const session = await driver.open(spec(), host);
-    const seen = consume(session);
-    await session.send('write the notes', 'm-1');
-    const finished = await seen.finished;
-    assert.ok(finished instanceof Error);
-    assert.match(finished.message, /not a decision/);
-  });
-
   it('does not ask the bridge when the turn was interrupted before the request', async () => {
-    const driver = new FakeDriver();
-    driver.script(async (control) => {
-      await control.nextSend();
-      control.emit({ type: 'turn_start' });
-      await control.interrupted();
-      const decision = await control.decide(permissionRequest());
-      control.emit({ type: 'text', text: `decision: ${JSON.stringify(decision)}` });
-      control.emit({ type: 'turn_end', outcome: 'interrupted' });
-      await control.nextSend();
-    });
+    for (const askTiming of ['at_once', 'after_events'] as const) {
+      const driver = new FakeDriver({ askTiming });
+      driver.script(async (control) => {
+        await control.nextSend();
+        control.emit({ type: 'turn_start' });
+        await control.interrupted();
+        const decision = await control.decide(permissionRequest());
+        control.emit({ type: 'text', text: `decision: ${JSON.stringify(decision)}` });
+        control.emit({ type: 'turn_end', outcome: 'interrupted' });
+        await control.nextSend();
+      });
+      const { host, asked } = manualHost();
+      const session = await driver.open(spec(), host);
+      await session.send('write the notes', 'm-1');
+      await session.interrupt();
+      const seen = consume(session);
+      await settle();
+
+      assert.equal(asked.length, 0, askTiming);
+      assert.deepEqual(seen.events[1], { type: 'text', text: 'decision: "interrupted"' }, askTiming);
+      const record = only(driver.session('s-1').decisions);
+      assert.equal(record.asked, false, askTiming);
+      assert.equal(record.outcome, 'interrupted', askTiming);
+      assert.equal(record.signal.aborted, true, askTiming);
+      assert.equal(driver.session('s-1').turnInterrupted, false, 'turn_end clears the interrupt');
+      driver.assertClean();
+    }
+  });
+
+  it('reaches a request that still waits for the bridge to read its events', async () => {
+    const driver = new FakeDriver({ askTiming: 'after_events' });
+    driver.script(oneApproval());
     const { host, asked } = manualHost();
     const session = await driver.open(spec(), host);
-    const seen = consume(session);
     await session.send('write the notes', 'm-1');
+    await settle();
     await session.interrupt();
+    const seen = consume(session);
     await settle();
 
-    assert.equal(asked.length, 0);
-    assert.deepEqual(seen.events[1], { type: 'text', text: 'decision: "interrupted"' });
+    assert.equal(asked.length, 0, 'an interrupted request is never shown to the bridge');
     const record = only(driver.session('s-1').decisions);
     assert.equal(record.asked, false);
     assert.equal(record.outcome, 'interrupted');
     assert.equal(record.signal.aborted, true);
-    assert.equal(driver.session('s-1').turnInterrupted, false, 'turn_end clears the interrupt');
+    assert.deepEqual(seen.events.at(-1), { type: 'turn_end', outcome: 'interrupted' });
     driver.assertClean();
   });
 
-  it('fails a script that raises the same permission request id twice', async () => {
+  it('stops a turn whose first message the agent has only just got', async () => {
     const driver = new FakeDriver();
-    driver.script(async (control) => {
-      await control.nextSend();
-      await control.decide(permissionRequest());
-      await control.decide(permissionRequest());
-    });
+    driver.script(runsUntilInterrupted());
     const session = await driver.open(spec(), allowAll);
     const seen = consume(session);
-    await session.send('write the notes', 'm-1');
-    const finished = await seen.finished;
-    assert.ok(finished instanceof Error);
-    assert.match(finished.message, /permission request id req-1 twice/);
+    const sending = session.send('run the build', 'm-1');
+    const interrupting = session.interrupt();
+    assert.deepEqual(driver.session('s-1').calls.at(-1), {
+      method: 'interrupt',
+      turnActive: true,
+      dropped: [],
+    });
+    await Promise.all([sending, interrupting]);
+    await settle();
+    assert.deepEqual(types(seen.events), [
+      'session',
+      'turn_start',
+      'step start',
+      'step end',
+      'usage',
+      'turn_end',
+    ]);
+    assert.deepEqual(seen.events.at(-1), { type: 'turn_end', outcome: 'interrupted' });
+    driver.assertClean();
   });
 
-  it('a long turn ends only when it is interrupted, and the session stays open', async () => {
+  it('resolves once the turn_end is emitted, which can be before the bridge has read it', async () => {
     const driver = new FakeDriver();
     driver.script(runsUntilInterrupted());
     const session = await driver.open(spec(), allowAll);
     const seen = consume(session);
     await session.send('run the build', 'm-1');
     await settle();
-    assert.deepEqual(types(seen.events), ['session', 'turn_start', 'step start']);
 
     await session.interrupt();
+    const turnEnd: AgentEvent = { type: 'turn_end', outcome: 'interrupted' };
+    assert.deepEqual(driver.session('s-1').emitted.at(-1), turnEnd);
+    assert.notDeepEqual(seen.events.at(-1), turnEnd, 'the consumer is still reading what came before');
     await settle();
-    assert.deepEqual(types(seen.events).slice(3), ['step end', 'turn_end']);
-    assert.deepEqual(seen.events.at(-1), { type: 'turn_end', outcome: 'interrupted' });
-
-    await session.send('run it again', 'm-2');
-    await settle();
-    assert.deepEqual(types(seen.events).slice(5), ['turn_start', 'step start']);
-    assert.equal(driver.session('s-1').closed, false);
+    assert.deepEqual(seen.events.at(-1), turnEnd);
     driver.assertClean();
   });
 
-  it('interrupt drops messages that were queued behind the running turn', async () => {
+  it('makes a request void that the agent raised between two turns, and resolves at once', async () => {
+    const driver = new FakeDriver();
+    const results: unknown[] = [];
+    driver.script(async (control) => {
+      await control.nextSend();
+      await answerTurn(control, 'The server is starting in the background.');
+      results.push(await control.decide(permissionRequest()));
+      await control.untilEnded();
+    });
+    const { host, asked } = manualHost();
+    const session = await driver.open(spec(), host);
+    const seen = consume(session);
+    const control = driver.session('s-1');
+    await session.send('start the server', 'm-1');
+    await settle();
+    assert.equal(only(asked).signal.aborted, false);
+    assert.equal(control.turnRunning, false, 'a request starts no turn');
+
+    const interrupt = watch(session.interrupt());
+    assert.equal(only(asked).signal.aborted, true, 'the signal fires as part of the interrupt call');
+    await settle();
+    assert.equal(interrupt.state, 'resolved', 'there is no turn to wait for');
+    assert.deepEqual(control.calls.at(-1), { method: 'interrupt', turnActive: false, dropped: [] });
+    assert.deepEqual(results, ['interrupted']);
+    assert.equal(only(control.decisions).outcome, 'interrupted');
+    assert.deepEqual(
+      types(seen.events),
+      ['turn_start', 'text', 'usage', 'turn_end'],
+      'no event tells of the interrupt',
+    );
+    driver.assertClean();
+  });
+
+  it('drops the messages the script has not taken', async () => {
     const driver = new FakeDriver();
     driver.script(runsUntilInterrupted());
     const session = await driver.open(spec(), allowAll);
@@ -1680,25 +2739,402 @@ describe('FakeDriver scripts', SUITE, () => {
     driver.assertClean();
   });
 
-  it('an interrupt while nothing runs does not stop the turn that starts later', async () => {
+  it('drops a message that has not started its turn yet, and resolves at once', async () => {
     const driver = new FakeDriver();
-    driver.script(runsUntilInterrupted());
+    const busy = gate();
+    const taken: string[] = [];
+    driver.script(async (control) => {
+      await busy.opened;
+      for (;;) taken.push((await control.nextSend()).text);
+    });
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    const control = driver.session('s-1');
+    await session.send('run the build', 'm-1');
+    await session.interrupt();
+    assert.deepEqual(control.calls.at(-1), {
+      method: 'interrupt',
+      turnActive: false,
+      dropped: [{ text: 'run the build', id: 'm-1' }],
+    });
+
+    busy.open();
+    await session.send('run the tests', 'm-2');
+    await settle();
+    assert.deepEqual(taken, ['run the tests'], 'the script never saw the message that was dropped');
+    assert.deepEqual(control.calls.at(-1), {
+      method: 'send',
+      text: 'run the tests',
+      id: 'm-2',
+      turn: 'starts',
+    });
+    driver.assertClean();
+  });
+
+  it('holds back a message sent while it is under way; the message then starts the next turn', async () => {
+    const driver = new FakeDriver();
+    const cleanup = gate();
+    driver.script(stopsSlowly(cleanup.opened));
     const session = await driver.open(spec(), allowAll);
     const seen = consume(session);
-    await session.interrupt();
+    const control = driver.session('s-1');
     await session.send('run the build', 'm-1');
     await settle();
 
-    assert.deepEqual(driver.session('s-1').calls[0], { method: 'interrupt', turnActive: false, dropped: [] });
-    assert.equal(driver.session('s-1').turnInterrupted, false);
+    const interrupt = watch(session.interrupt());
+    const send = watch(session.send('run the tests instead', 'm-2'));
+    await settle();
+    assert.equal(interrupt.state, 'pending');
+    assert.equal(send.state, 'pending', 'the agent does not have the message yet');
+    assert.deepEqual(control.held, [{ text: 'run the tests instead', id: 'm-2' }]);
+    assert.deepEqual(control.sends, [{ text: 'run the build', id: 'm-1' }]);
+
+    cleanup.open();
+    await settle();
+    assert.equal(interrupt.state, 'resolved');
+    assert.equal(send.state, 'resolved');
+    assert.deepEqual(control.held, []);
+    assert.deepEqual(control.calls, [
+      { method: 'send', text: 'run the build', id: 'm-1', turn: 'starts' },
+      { method: 'interrupt', turnActive: true, dropped: [] },
+      { method: 'send', text: 'run the tests instead', id: 'm-2', turn: 'starts' },
+    ]);
+    assert.deepEqual(seen.events.slice(3), [
+      USAGE,
+      { type: 'turn_end', outcome: 'interrupted' },
+      { type: 'turn_start' },
+      { type: 'text', text: 'working on: run the tests instead' },
+    ]);
+    await session.close();
+    driver.assertClean();
+  });
+
+  it('delivers the messages it held back in the order they were sent', async () => {
+    const driver = new FakeDriver();
+    const cleanup = gate();
+    driver.script(stopsSlowly(cleanup.opened));
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    const control = driver.session('s-1');
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    const interrupting = session.interrupt();
+    const sending = [session.send('run the tests', 'm-2'), session.send('and the linter', 'm-3')];
+    cleanup.open();
+    await interrupting;
+    await Promise.all(sending);
     assert.deepEqual(
-      types(seen.events),
-      ['session', 'turn_start', 'step start'],
-      'the turn is still running',
+      control.calls.slice(2),
+      [
+        { method: 'send', text: 'run the tests', id: 'm-2', turn: 'starts' },
+        { method: 'send', text: 'and the linter', id: 'm-3', turn: 'joins' },
+      ],
+      'the first starts the next turn and the second joins it',
+    );
+    await session.close();
+    driver.assertClean();
+  });
+
+  it('lets a message the bridge sends as soon as its interrupt resolves reach the agent before one it kept back', async () => {
+    const driver = new FakeDriver();
+    driver.script(runsUntilInterrupted());
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    const control = driver.session('s-1');
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    const stoppingThenSending = (async () => {
+      await session.interrupt();
+      await session.send('run the linter', 'm-3');
+    })();
+    const keptBack = session.send('run the tests', 'm-2');
+    await Promise.all([stoppingThenSending, keptBack]);
+    assert.deepEqual(
+      control.calls.slice(2),
+      [
+        { method: 'send', text: 'run the linter', id: 'm-3', turn: 'starts' },
+        { method: 'send', text: 'run the tests', id: 'm-2', turn: 'joins' },
+      ],
+      'the bridge waited on the interrupt before it sent the message that was kept back',
+    );
+    await session.close();
+    driver.assertClean();
+  });
+
+  it('keeps a message back through a second interrupt that began as soon as the first was over', async () => {
+    const driver = new FakeDriver();
+    const cleanup = gate();
+    const taken: string[] = [];
+    driver.script(async (control) => {
+      taken.push((await control.nextSend()).text);
+      control.emit({ type: 'turn_start' });
+      await control.interrupted();
+      control.emit({ type: 'turn_end', outcome: 'interrupted' });
+      control.emit({ type: 'turn_start' });
+      await control.interrupted();
+      await cleanup.opened;
+      control.emit({ type: 'turn_end', outcome: 'interrupted' });
+      taken.push((await control.nextSend()).text);
+      await control.untilEnded();
+    });
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    const control = driver.session('s-1');
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    const stoppingTwice = watch(
+      (async () => {
+        await session.interrupt();
+        await session.interrupt();
+      })(),
+    );
+    const send = watch(session.send('run the tests', 'm-2'));
+    await settle();
+    assert.equal(stoppingTwice.state, 'pending', 'the agent began a turn of its own, which is being stopped');
+    assert.equal(send.state, 'pending');
+    assert.deepEqual(control.held, [{ text: 'run the tests', id: 'm-2' }]);
+
+    cleanup.open();
+    await settle();
+    assert.equal(stoppingTwice.state, 'resolved');
+    assert.equal(send.state, 'resolved');
+    assert.deepEqual(taken, ['run the build', 'run the tests']);
+    assert.deepEqual(
+      control.calls.map((call) => (call.method === 'send' ? call.turn : call.method)),
+      ['starts', 'interrupt', 'interrupt', 'starts'],
     );
     driver.assertClean();
   });
 
+  it('never delivers a held message when the bridge closes the session as soon as it resolves', async () => {
+    const driver = new FakeDriver();
+    driver.script(runsUntilInterrupted());
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    const control = driver.session('s-1');
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    const stopping = (async () => {
+      await session.interrupt();
+      await session.close();
+    })();
+    const sending = session.send('run the tests instead', 'm-2');
+    await assert.rejects(sending, /the session ended before the agent had message m-2/);
+    await stopping;
+    assert.deepEqual(control.sends, [{ text: 'run the build', id: 'm-1' }], 'the agent never had it');
+    assert.deepEqual(control.held, []);
+    assert.equal(await seen.finished, 'ended');
+    assert.equal(types(seen.events).filter((type) => type === 'turn_start').length, 1);
+    driver.assertClean();
+  });
+
+  it('gives every call made while it is under way the same promise', async () => {
+    const driver = new FakeDriver();
+    const cleanup = gate();
+    driver.script(stopsSlowly(cleanup.opened));
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    const first = session.interrupt();
+    const second = session.interrupt();
+    assert.equal(second, first);
+    const both = watch(Promise.all([first, second]));
+    await settle();
+    assert.equal(both.state, 'pending');
+    cleanup.open();
+    await settle();
+    assert.equal(both.state, 'resolved');
+    assert.deepEqual(driver.session('s-1').calls.slice(1), [
+      { method: 'interrupt', turnActive: true, dropped: [] },
+      { method: 'interrupt', turnActive: true, dropped: [] },
+    ]);
+    assert.equal(types(seen.events).filter((type) => type === 'turn_end').length, 1);
+    driver.assertClean();
+  });
+
+  it('waits on an agent that does not end its turn until the driver gives up', async () => {
+    const driver = new FakeDriver();
+    driver.script(ignoresInterrupt());
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    const control = driver.session('s-1');
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    const interrupt = watch(session.interrupt());
+    const send = watch(session.send('are you there', 'm-2'));
+    await settle();
+    assert.equal(interrupt.state, 'pending');
+    assert.deepEqual(types(seen.events), ['session', 'turn_start', 'step start'], 'the agent goes on');
+
+    control.giveUp();
+    await settle();
+    assert.equal(interrupt.state, 'resolved');
+    assert.equal(send.state, 'rejected', 'the message that was held back was never delivered');
+    assert.equal(await seen.finished, 'ended');
+    assert.deepEqual(seen.events.at(-1), {
+      type: 'fatal',
+      message: 'The agent did not end its turn in time after an interrupt.',
+      resumable: true,
+    });
+    assert.equal(control.dead, true);
+    assert.deepEqual(control.sends, [{ text: 'run the build', id: 'm-1' }]);
+    assert.equal(control.scriptError, undefined, 'the script was unwound, it did not fail');
+    driver.assertClean();
+  });
+
+  it('lets a script give up by itself, which is not resumable while the agent session is unknown', async () => {
+    const driver = new FakeDriver();
+    driver.script(async (control) => {
+      await control.nextSend();
+      control.emit({ type: 'turn_start' });
+      await control.interrupted();
+      control.giveUp('The agent did not end its turn within 10000 ms of an interrupt.');
+    });
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('run the build', 'm-1');
+    await settle();
+    await session.interrupt();
+    assert.equal(await seen.finished, 'ended');
+    assert.deepEqual(seen.events, [
+      { type: 'turn_start' },
+      {
+        type: 'fatal',
+        message: 'The agent did not end its turn within 10000 ms of an interrupt.',
+        resumable: false,
+      },
+    ]);
+    driver.assertClean();
+  });
+
+  it('gives up resumably on a session that was opened to resume, before it has announced anything', async () => {
+    const driver = new FakeDriver();
+    driver.agentSessions.add('claude-session-7');
+    driver.script(async (control) => {
+      await control.nextSend();
+      control.emit({ type: 'turn_start' });
+      await control.untilEnded();
+    });
+    const session = await driver.open(spec({ resume: 'claude-session-7' }), allowAll);
+    const seen = consume(session);
+    await session.send('go on', 'm-1');
+    await settle();
+
+    const interrupt = watch(session.interrupt());
+    driver.session('s-1').giveUp();
+    await settle();
+    assert.equal(interrupt.state, 'resolved');
+    assert.equal(await seen.finished, 'ended');
+    assert.deepEqual(seen.events, [
+      { type: 'turn_start' },
+      {
+        type: 'fatal',
+        message: 'The agent did not end its turn in time after an interrupt.',
+        resumable: true,
+      },
+    ]);
+    driver.assertClean();
+  });
+
+  it('resolves when the session is closed while it is under way, and the held message is rejected', async () => {
+    const driver = new FakeDriver();
+    driver.script(ignoresInterrupt());
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    const control = driver.session('s-1');
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    const interrupt = watch(session.interrupt());
+    const sending = session.send('are you there', 'm-2');
+    await settle();
+    assert.equal(interrupt.state, 'pending');
+
+    await session.close();
+    await assert.rejects(sending, /the session ended before the agent had message m-2/);
+    await settle();
+    assert.equal(interrupt.state, 'resolved');
+    assert.deepEqual(control.held, []);
+    assert.equal(control.interrupting, false);
+    driver.assertClean();
+  });
+
+  it('resolves when the session ends, also for a script that is busy with something of its own', async () => {
+    for (const end of ['close', 'giveUp'] as const) {
+      const driver = new FakeDriver();
+      const never = gate();
+      driver.script(async (control) => {
+        await control.nextSend();
+        control.emit({ type: 'turn_start' });
+        await never.opened;
+      });
+      const session = await driver.open(spec(), allowAll);
+      consume(session);
+      await session.send('run the build', 'm-1');
+      await settle();
+
+      const interrupt = watch(session.interrupt());
+      await settle();
+      assert.equal(interrupt.state, 'pending', end);
+      if (end === 'close') await session.close();
+      else driver.session('s-1').giveUp();
+      await settle();
+      assert.equal(interrupt.state, 'resolved', end);
+      assert.equal(driver.session('s-1').turnInterrupted, false, `${end}: no turn is left to end`);
+      assert.equal(driver.session('s-1').turnRunning, false, `${end}: no turn is left to end`);
+      driver.assertClean();
+    }
+  });
+
+  it('does not wait for a script that has returned without ending its turn', async () => {
+    const driver = new FakeDriver();
+    driver.script(async (control) => {
+      await control.nextSend();
+      control.emit({ type: 'turn_start' });
+      await control.interrupted();
+    });
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    await session.send('run the build', 'm-1');
+    await settle();
+    await session.interrupt();
+    await session.interrupt();
+    assert.equal(driver.session('s-1').interrupting, false);
+    assert.equal(driver.session('s-1').turnInterrupted, false);
+    assert.equal(driver.session('s-1').turnRunning, false);
+    driver.assertClean();
+  });
+
+  it('rejects a message it held back for a script that has finished meanwhile, as one sent afterwards', async () => {
+    const driver = new FakeDriver();
+    driver.script(async (control) => {
+      await control.nextSend();
+      control.emit({ type: 'turn_start' });
+      await control.interrupted();
+    });
+    const session = await driver.open(spec(), allowAll);
+    consume(session);
+    await session.send('run the build', 'm-1');
+    await settle();
+
+    const interrupting = session.interrupt();
+    const sending = session.send('run the tests', 'm-2');
+    await interrupting;
+    await assert.rejects(sending, /after the script finished/);
+    assert.deepEqual(driver.session('s-1').sends, [{ text: 'run the build', id: 'm-1' }]);
+    assert.deepEqual(driver.session('s-1').held, []);
+    assert.throws(() => driver.assertClean(), /after the script finished: nothing will answer it/);
+  });
+});
+
+describe('FakeDriver modes and process groups', SUITE, () => {
   it('setMode answers "now" for claude and "next_turn" for codex', async () => {
     for (const [agent, expected] of [
       ['claude', 'now'],
@@ -1741,47 +3177,150 @@ describe('FakeDriver scripts', SUITE, () => {
     assert.deepEqual(seen.events, [{ type: 'text', text: 'mode is now auto' }]);
   });
 
-  it('processGroups reports the configured list, also after close', async () => {
+  it('processGroups reports the groups the script sets as the agent starts and ends commands', async () => {
     const driver = new FakeDriver({ processGroups: [2_000_000_001] });
-    driver.script(plainAnswer('ok'));
+    const command = gate();
+    driver.script(
+      eachSend(async (control) => {
+        control.emit({ type: 'turn_start' });
+        control.emit({ type: 'step', id: 't-1', phase: 'start', label: 'Bash: npm test' });
+        control.processGroups = [2_000_000_001, 2_000_000_002];
+        await command.opened;
+        control.emit({ type: 'step', id: 't-1', phase: 'end', label: 'Bash: npm test', ok: true });
+        control.processGroups = [2_000_000_001];
+        endTurn(control);
+      }),
+    );
     const session = await driver.open(spec(), allowAll);
-    assert.deepEqual(session.processGroups(), [2_000_000_001]);
-    driver.session('s-1').processGroups = [2_000_000_001, 2_000_000_002];
-    assert.deepEqual(session.processGroups(), [2_000_000_001, 2_000_000_002]);
-    await session.close();
-    assert.deepEqual(session.processGroups(), [2_000_000_001, 2_000_000_002]);
-  });
-
-  it('replays recorded turns exactly as given', async () => {
-    const recorded: AgentEvent[] = [
-      { type: 'session', agentSessionId: 'recorded-session', model: 'recorded-model' },
-      { type: 'turn_start' },
-      { type: 'text', text: 'first half' },
-      { type: 'turn_end', outcome: 'completed' },
-      { type: 'text', text: 'second half' },
-      { type: 'turn_end', outcome: 'completed' },
-    ];
-    const driver = new FakeDriver();
-    driver.script(replay([recorded]));
-    const session = await driver.open(spec(), allowAll);
-    const seen = consume(session);
-    await session.send('hello', 'm-1');
+    consume(session);
+    assert.deepEqual(session.processGroups(), [2_000_000_001], 'the agent process alone');
+    await session.send('run the tests', 'm-1');
     await settle();
-    assert.deepEqual(seen.events, recorded);
-    assert.ok(driver.agentSessions.has('recorded-session'), 'a replayed session can be resumed');
+    assert.deepEqual(session.processGroups(), [2_000_000_001, 2_000_000_002], 'and its command');
+    command.open();
+    await settle();
+    assert.deepEqual(session.processGroups(), [2_000_000_001]);
+    assert.deepEqual(driver.session('s-1').processGroups, [2_000_000_001]);
     driver.assertClean();
   });
 
-  it('fails the replay script when a message goes beyond the recording', async () => {
+  it('processGroups hands out a list of its own each time', async () => {
+    const driver = new FakeDriver({ processGroups: [2_000_000_001] });
+    driver.script(plainAnswer('ok'));
+    const session = await driver.open(spec(), allowAll);
+    const groups = [2_000_000_001, 2_000_000_002];
+    driver.session('s-1').processGroups = groups;
+    groups.push(2_000_000_003);
+    session.processGroups().push(2_000_000_004);
+    assert.deepEqual(session.processGroups(), [2_000_000_001, 2_000_000_002]);
+    assert.deepEqual(driver.processGroups, [2_000_000_001], 'sessions opened later start with the default');
+  });
+
+  it('refuses process groups that no driver reports', async () => {
+    assert.throws(() => new FakeDriver({ processGroups: [1] }), RangeError);
     const driver = new FakeDriver();
-    driver.script(replay([[{ type: 'turn_start' }, { type: 'turn_end', outcome: 'completed' }]]));
+    driver.script(plainAnswer('ok'));
+    const session = await driver.open(spec(), allowAll);
+    const control = driver.session('s-1');
+    control.processGroups = [2];
+    for (const group of [0, 1, -7, 2.5, Number.NaN]) {
+      assert.throws(
+        () => {
+          control.processGroups = [2_000_000_001, group];
+        },
+        RangeError,
+        String(group),
+      );
+    }
+    assert.deepEqual(session.processGroups(), [2], 'a refused list changes nothing');
+
+    const changedLater = new FakeDriver();
+    changedLater.script(plainAnswer('ok'));
+    changedLater.processGroups = [1];
+    await assert.rejects(changedLater.open(spec(), allowAll), RangeError);
+    assert.deepEqual(changedLater.sessions, [], 'no session opens with groups no driver reports');
+  });
+});
+
+describe('FakeDriver ready-made scripts', SUITE, () => {
+  /** Every turn that ended reported its usage once, directly before its `turn_end`. */
+  function assertUsageBeforeEveryTurnEnd(events: readonly AgentEvent[], turns: number, name: string): void {
+    const ends = events.flatMap((event, index) => (event.type === 'turn_end' ? [index] : []));
+    assert.equal(ends.length, turns, `${name}: turns that ended`);
+    for (const index of ends) assert.equal(events[index - 1]?.type, 'usage', `${name}: before turn_end`);
+    assert.equal(
+      events.filter((event) => event.type === 'usage').length,
+      turns,
+      `${name}: one usage for each turn`,
+    );
+  }
+
+  it('report the usage of a turn once, just before its turn_end, however the turn ends', async () => {
+    const answered = new FakeDriver();
+    answered.script(plainAnswer('ok', { inputTokens: 7, outputTokens: 3, costUsd: 0.01 }));
+    const plain = await answered.open(spec(), allowAll);
+    await Promise.all([plain.send('one', 'm-1'), plain.send('two', 'm-2')]);
+    await plain.send('three', 'm-3');
+    await settle();
+    assertUsageBeforeEveryTurnEnd(answered.session('s-1').emitted, 2, 'plain answer');
+    assert.deepEqual(answered.session('s-1').emitted.at(-2), {
+      type: 'usage',
+      inputTokens: 7,
+      outputTokens: 3,
+      costUsd: 0.01,
+    });
+
+    for (const decision of [{ allow: true }, { allow: false, message: 'no' }] as const) {
+      const decided = new FakeDriver();
+      decided.script(oneApproval());
+      const session = await decided.open(spec(), { decide: async () => decision });
+      await session.send('write the notes', 'm-1');
+      await settle();
+      assertUsageBeforeEveryTurnEnd(decided.session('s-1').emitted, 1, `approval ${decision.allow}`);
+    }
+
+    const undecided = new FakeDriver();
+    undecided.script(oneApproval());
+    const waiting = await undecided.open(spec(), manualHost().host);
+    await waiting.send('write the notes', 'm-1');
+    await settle();
+    await waiting.interrupt();
+    assertUsageBeforeEveryTurnEnd(undecided.session('s-1').emitted, 1, 'approval interrupted');
+
+    const long = new FakeDriver();
+    long.script(runsUntilInterrupted());
+    const running = await long.open(spec(), allowAll);
+    await running.send('run the build', 'm-1');
+    await settle();
+    await running.interrupt();
+    assertUsageBeforeEveryTurnEnd(long.session('s-1').emitted, 1, 'long turn');
+    assert.deepEqual(long.session('s-1').emitted.at(-1), { type: 'turn_end', outcome: 'interrupted' });
+  });
+
+  it('endTurn reports usage and then ends the turn with the outcome it is given', async () => {
+    const driver = new FakeDriver();
+    driver.script(async (control) => {
+      await control.nextSend();
+      control.emit({ type: 'turn_start' });
+      endTurn(control, 'limit', { inputTokens: 1, outputTokens: 2 });
+      await control.nextSend();
+      endTurn(control);
+      await control.untilEnded();
+    });
     const session = await driver.open(spec(), allowAll);
     const seen = consume(session);
-    await session.send('first', 'm-1');
-    await session.send('second', 'm-2');
-    const finished = await seen.finished;
-    assert.ok(finished instanceof Error);
-    assert.match(finished.message, /no recorded turn for message 2/);
+    await session.send('one', 'm-1');
+    await settle();
+    await session.send('two', 'm-2');
+    await settle();
+    assert.deepEqual(seen.events, [
+      { type: 'turn_start' },
+      { type: 'usage', inputTokens: 1, outputTokens: 2 },
+      { type: 'turn_end', outcome: 'limit' },
+      USAGE,
+      { type: 'turn_end', outcome: 'completed' },
+    ]);
+    driver.assertClean();
   });
 });
 
@@ -1794,7 +3333,9 @@ describe('FakeDriver session end', SUITE, () => {
     await session.close();
     assert.equal(await seen.finished, 'ended');
     assert.deepEqual(seen.events, []);
+    assert.deepEqual(driver.session('s-1').calls, [{ method: 'close' }]);
     assert.equal(driver.session('s-1').closed, true);
+    assert.equal(driver.session('s-1').ended, true);
     assert.deepEqual(driver.openSessions(), []);
     driver.assertClean();
   });
@@ -1876,21 +3417,67 @@ describe('FakeDriver session end', SUITE, () => {
     driver.assertClean();
   });
 
-  it('rejects every call but close on a closed session and records the misuse', async () => {
+  for (const end of ['close', 'a fatal event'] as const) {
+    it(`after ${end}, send rejects and every other call resolves and changes nothing`, async () => {
+      const driver = new FakeDriver({ processGroups: [2_000_000_001], setModeResult: 'next_turn' });
+      driver.script(plainAnswer('ok'));
+      const session = await driver.open(spec(), allowAll);
+      const seen = consume(session);
+      const control = driver.session('s-1');
+      await session.send('hello', 'm-1');
+      await settle();
+      assert.deepEqual(session.processGroups(), [2_000_000_001]);
+      if (end === 'close') await session.close();
+      else control.die('agent process exited with code 137');
+      assert.equal(await seen.finished, 'ended');
+      const callsUntilTheEnd = [...control.calls];
+
+      await assert.rejects(session.send('late', 'm-2'), /send\(\) on a session that has ended/);
+      await session.interrupt();
+      assert.equal(await session.setMode('auto'), 'next_turn');
+      await session.close();
+      await session.close();
+      assert.deepEqual(session.processGroups(), []);
+
+      assert.equal(control.mode, 'ask', 'the mode is what it was');
+      assert.deepEqual(control.calls, callsUntilTheEnd, 'the session took none of these calls');
+      assert.deepEqual(control.callsAfterEnd, ['send', 'interrupt', 'setMode', 'close', 'close']);
+      assert.deepEqual(control.sends, [{ text: 'hello', id: 'm-1' }]);
+      assert.equal(control.closed, end === 'close');
+      assert.equal(control.dead, end !== 'close');
+      assert.equal(control.ended, true);
+      assert.equal(seen.events.length, 5 + (end === 'close' ? 0 : 1), 'no event follows the end');
+      driver.assertClean();
+    });
+  }
+
+  it('never throws synchronously, on a session that has ended or on one that is open', async () => {
     const driver = new FakeDriver();
     driver.script(plainAnswer('ok'));
     const session = await driver.open(spec(), allowAll);
+    const misuse = [session.send('', 'm-1'), session.setMode('yolo' as unknown as 'auto')];
+    for (const call of misuse) await assert.rejects(call);
+
     await session.close();
-    await assert.rejects(session.send('late', 'm-1'), /send\(\) after close\(\)/);
-    await assert.rejects(session.interrupt(), /interrupt\(\) after close\(\)/);
-    await assert.rejects(session.setMode('auto'), /setMode\(\) after close\(\)/);
-    assert.equal(driver.problems.length, 3);
-    await session.close();
-    assert.deepEqual(driver.session('s-1').calls, [{ method: 'close' }, { method: 'close' }]);
-    assert.equal(driver.problems.length, 3, 'closing twice is harmless');
+    const late = [
+      session.send('late', 'm-2'),
+      session.send('', ''),
+      session.interrupt(),
+      session.setMode('auto'),
+      session.setMode('yolo' as unknown as 'auto'),
+      session.close(),
+    ];
+    for (const call of late) assert.ok(call instanceof Promise);
+    const outcomes = await Promise.allSettled(late);
+    assert.deepEqual(
+      outcomes.map((outcome) => outcome.status),
+      ['rejected', 'rejected', 'fulfilled', 'fulfilled', 'fulfilled', 'fulfilled'],
+    );
+    assert.deepEqual(session.processGroups(), []);
+    assert.equal(driver.problems.length, 2, 'only the misuse of the open session is a problem');
   });
 
-  it('close unwinds a script that waits for a decision, without aborting the signal', async () => {
+  it('close fires the signal of a request the bridge has not answered and unwinds the script', async () => {
     const driver = new FakeDriver();
     driver.script(oneApproval());
     const { host, asked } = manualHost();
@@ -1898,17 +3485,38 @@ describe('FakeDriver session end', SUITE, () => {
     const seen = consume(session);
     await session.send('write the notes', 'm-1');
     await settle();
-    await session.close();
-    await driver.session('s-1').done;
+    const ask = only(asked);
+    assert.equal(ask.signal.aborted, false);
 
+    const closing = session.close();
+    assert.equal(ask.signal.aborted, true, 'the signal fires as part of the close call');
+    await closing;
+    await driver.session('s-1').done;
     assert.equal(await seen.finished, 'ended');
     assert.equal(only(driver.session('s-1').decisions).outcome, 'abandoned');
-    assert.equal(only(asked).signal.aborted, false, 'only an interrupt fires the signal');
     assert.equal(driver.session('s-1').scriptError, undefined);
     driver.assertClean();
   });
 
-  it('a late approval after close or death does not run the tool', async () => {
+  it('close unwinds a request that still waits for the bridge to read its events', async () => {
+    const driver = new FakeDriver({ askTiming: 'after_events' });
+    driver.script(oneApproval());
+    const { host, asked } = manualHost();
+    const session = await driver.open(spec(), host);
+    await session.send('write the notes', 'm-1');
+    await settle();
+    await session.close();
+    await driver.session('s-1').done;
+
+    assert.equal(asked.length, 0, 'the bridge was never asked');
+    const record = only(driver.session('s-1').decisions);
+    assert.equal(record.asked, false);
+    assert.equal(record.outcome, 'abandoned');
+    assert.equal(record.signal.aborted, true);
+    driver.assertClean();
+  });
+
+  it('fires the signal when the session is closed or the process dies, and a late approval runs nothing', async () => {
     for (const end of ['close', 'die'] as const) {
       const driver = new FakeDriver();
       const written: string[] = [];
@@ -1921,6 +3529,7 @@ describe('FakeDriver session end', SUITE, () => {
       if (end === 'close') await session.close();
       else driver.session('s-1').die('agent process exited with code 137');
       await driver.session('s-1').done;
+      assert.equal(only(asked).signal.aborted, true, `${end} fires the signal`);
 
       only(asked).answer({ allow: true });
       await settle();
@@ -1928,22 +3537,38 @@ describe('FakeDriver session end', SUITE, () => {
       assert.equal(await seen.finished, 'ended', end);
       const record = only(driver.session('s-1').decisions);
       assert.equal(record.outcome, 'abandoned', end);
-      assert.equal(record.signal.aborted, false, `${end} does not fire the signal`);
       assert.deepEqual(record.decision, { allow: true }, 'the late answer is kept for inspection');
       driver.assertClean();
     }
   });
 
+  it('leaves the signal of a request alone that the bridge answered', async () => {
+    const driver = new FakeDriver();
+    driver.script(oneApproval());
+    const { host, asked } = manualHost();
+    const session = await driver.open(spec(), host);
+    consume(session);
+    await session.send('write the notes', 'm-1');
+    await settle();
+    only(asked).answer({ allow: true });
+    await settle();
+    await session.interrupt();
+    await session.close();
+    assert.equal(only(asked).signal.aborted, false);
+    assert.equal(only(driver.session('s-1').decisions).outcome, 'allowed');
+    driver.assertClean();
+  });
+
   it('quietly unwinds a script that keeps going after close', async () => {
     const driver = new FakeDriver();
     let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
+    const held = new Promise<void>((resolve) => {
       release = resolve;
     });
     let reachedEnd = false;
     driver.script(async (control) => {
       await control.nextSend();
-      await gate;
+      await held;
       control.emit({ type: 'text', text: 'too late' });
       reachedEnd = true;
     });
@@ -1959,6 +3584,40 @@ describe('FakeDriver session end', SUITE, () => {
     assert.deepEqual(seen.events, []);
     assert.equal(driver.session('s-1').scriptError, undefined);
     driver.assertClean();
+  });
+
+  it('untilEnded parks a script until the session ends', async () => {
+    const driver = new FakeDriver();
+    let returned = false;
+    driver.script(async (control) => {
+      await control.untilEnded();
+      returned = true;
+    });
+    const session = await driver.open(spec(), allowAll);
+    const done = watch(driver.session('s-1').done);
+    await settle();
+    assert.equal(done.state, 'pending');
+    await session.close();
+    await driver.session('s-1').done;
+    assert.equal(returned, false, 'the wait never resolves: the end of the session unwinds the script');
+    assert.equal(driver.session('s-1').scriptError, undefined);
+    driver.assertClean();
+  });
+
+  it('unwinds a script that waits for a message or for a mode change when the session ends', async () => {
+    for (const wait of ['nextSend', 'modeChanged'] as const) {
+      const driver = new FakeDriver();
+      driver.script(async (control) => {
+        await control[wait]();
+      });
+      const session = await driver.open(spec(), allowAll);
+      const done = watch(driver.session('s-1').done);
+      await session.close();
+      await settle();
+      assert.equal(done.state, 'resolved', wait);
+      assert.equal(driver.session('s-1').scriptError, undefined, wait);
+      driver.assertClean();
+    }
   });
 
   it('a dying process emits a fatal event and then the stream ends', async () => {
@@ -1980,22 +3639,53 @@ describe('FakeDriver session end', SUITE, () => {
       resumable: true,
     });
     assert.equal(driver.session('s-1').dead, true);
+    assert.equal(driver.session('s-1').closed, false);
     driver.assertClean();
   });
 
-  it('rejects a send to a dead process without calling it misuse, and still allows close', async () => {
+  it('ends the session at a fatal event of a replayed recording, and plays nothing after it', async () => {
+    const driver = new FakeDriver();
+    driver.script(
+      replay([
+        [
+          { type: 'turn_start' },
+          { type: 'fatal', message: 'the protocol broke', resumable: false },
+          { type: 'text', text: 'never said' },
+        ],
+      ]),
+    );
+    const session = await driver.open(spec(), allowAll);
+    const seen = consume(session);
+    await session.send('hello', 'm-1');
+    assert.equal(await seen.finished, 'ended');
+    assert.deepEqual(seen.events, [
+      { type: 'turn_start' },
+      { type: 'fatal', message: 'the protocol broke', resumable: false },
+    ]);
+    const control = driver.session('s-1');
+    await control.done;
+    assert.equal(control.dead, true);
+    assert.equal(control.scriptError, undefined, 'the event after the end unwound the script quietly');
+    await assert.rejects(session.send('are you there', 'm-2'), /session that has ended/);
+    driver.assertClean();
+  });
+
+  it('a process that dies in the middle of a turn unwinds its script, and close still resolves', async () => {
     const driver = new FakeDriver();
     driver.script(runsUntilInterrupted());
     const session = await driver.open(spec(), allowAll);
     const seen = consume(session);
     await session.send('run the build', 'm-1');
     await settle();
+    assert.equal(driver.session('s-1').turnRunning, true);
     driver.session('s-1').die('killed', false);
+    assert.equal(driver.session('s-1').turnRunning, false, 'no turn runs in a session that has ended');
 
     assert.equal(await seen.finished, 'ended');
     assert.deepEqual(seen.events.at(-1), { type: 'fatal', message: 'killed', resumable: false });
-    await assert.rejects(session.send('are you there', 'm-2'), /after the agent process died/);
+    await assert.rejects(session.send('are you there', 'm-2'), /session that has ended/);
     await session.close();
+    await driver.session('s-1').done;
     assert.equal(driver.session('s-1').scriptError, undefined, 'the script was unwound, it did not fail');
     driver.assertClean();
   });

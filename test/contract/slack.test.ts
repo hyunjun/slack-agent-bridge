@@ -10,9 +10,11 @@ import { pathToFileURL } from 'node:url';
 
 import { buildChildEnv } from '../../src/adapters/env.ts';
 import type { ConnectionState, SlackAdapter, SlackAdapterOptions } from '../../src/adapters/slack.ts';
-import { createSlackAdapter } from '../../src/adapters/slack.ts';
-import type { Card, Inbound } from '../../src/core/types.ts';
-import type { Logger } from '../../src/ports.ts';
+import { createSlackAdapter, SLACK_ERROR_CODES } from '../../src/adapters/slack.ts';
+import { outgoingProblem } from '../../src/core/cards.ts';
+import type { Button, Card, Inbound, Outgoing } from '../../src/core/types.ts';
+import { CARD_LIMITS, MARKDOWN_LIMIT } from '../../src/core/types.ts';
+import type { ChatErrorCode, Logger } from '../../src/ports.ts';
 import { ChatError } from '../../src/ports.ts';
 import {
   APP_TOKEN,
@@ -144,6 +146,63 @@ async function chatFailure(call: Promise<unknown>): Promise<ChatError> {
 
 const markdown = (text: string) => ({ kind: 'markdown', text }) as const;
 const card = (value: Card) => ({ kind: 'card', card: value }) as const;
+
+/** A section as the adapter sends the header and every line of a card. */
+const section = (text: string) => ({ type: 'section', text: { type: 'mrkdwn', text, verbatim: true } });
+
+type WireText = { type: string; text: string };
+type WireButton = {
+  action_id: string;
+  value: string;
+  text: WireText;
+  confirm?: { title: WireText; text: WireText; confirm: WireText; deny: WireText };
+};
+/** A block as the fake received it, typed as far as these tests read it. */
+type WireBlock =
+  | { type: 'section'; text: WireText }
+  | { type: 'rich_text'; elements: { type: string; elements: WireText[] }[] }
+  | { type: 'actions'; elements: WireButton[] };
+
+/** The blocks of the first call of `method`. */
+function blocksOf(fake: FakeSlack, method: string): WireBlock[] {
+  return (fake.calls(method)[0]?.decoded.blocks ?? []) as WireBlock[];
+}
+
+function sectionTexts(blocks: WireBlock[]): string[] {
+  return blocks.flatMap((block) => (block.type === 'section' ? [block.text.text] : []));
+}
+
+/** The text of every preformatted run, in order. */
+function codeTexts(blocks: WireBlock[]): string[] {
+  return blocks.flatMap((block) =>
+    block.type === 'rich_text'
+      ? block.elements.flatMap((element) => element.elements.map((run) => run.text))
+      : [],
+  );
+}
+
+function buttonsOf(blocks: WireBlock[]): WireButton[] {
+  return blocks.flatMap((block) => (block.type === 'actions' ? block.elements : []));
+}
+
+/**
+ * The largest sizes Slack documents for what a card becomes: blocks in one message, characters of
+ * a section's text, elements of an actions block, and characters of the parts of a button and of
+ * its confirmation dialog. The numbers are the ones in the reference comments of the pinned
+ * `@slack/types`, except the 50 blocks of a message, which are remembered from Slack's Block Kit
+ * guide. Whether the real service counts the same way was not measured.
+ */
+const DOCUMENTED = {
+  blocks: 50,
+  sectionText: 3000,
+  actionsElements: 25,
+  buttonText: 75,
+  actionId: 255,
+  buttonValue: 2000,
+  confirmTitle: 100,
+  confirmText: 300,
+  confirmButton: 30,
+} as const;
 
 // ----------------------------------------------------------------------------- connecting
 
@@ -446,7 +505,6 @@ describe('Slack adapter: outbound', () => {
       ],
     };
     const plain = (text: string) => ({ type: 'plain_text', text, emoji: true });
-    const section = (text: string) => ({ type: 'section', text: { type: 'mrkdwn', text } });
 
     await adapter.chat.post(THREAD, card(approval));
 
@@ -499,17 +557,13 @@ describe('Slack adapter: outbound', () => {
   it('splits long code across blocks without losing a character', LIMIT, async (t) => {
     const { fake, adapter } = await setup(t);
     const line = (index: number) => `echo "${String(index).padStart(4, '0')} \u{1f680} < > & *not bold*"\n`;
-    const code = Array.from({ length: 400 }, (_, index) => line(index)).join('');
+    const lines = Math.floor(CARD_LIMITS.codeLength / line(0).length);
+    const code = Array.from({ length: lines }, (_, index) => line(index)).join('');
 
     await adapter.chat.post(THREAD, card({ fallback: 'long command', lines: [], code }));
 
-    const blocks = fake.calls('chat.postMessage')[0]?.decoded.blocks as {
-      type: string;
-      elements: { type: string; elements: { type: string; text: string }[] }[];
-    }[];
-    const texts = blocks.flatMap((block) =>
-      block.elements.flatMap((element) => element.elements.map((run) => run.text)),
-    );
+    const blocks = blocksOf(fake, 'chat.postMessage');
+    const texts = codeTexts(blocks);
     assert.ok(blocks.length > 1, 'expected more than one block');
     assert.ok(
       blocks.every(
@@ -520,33 +574,228 @@ describe('Slack adapter: outbound', () => {
     assert.equal(texts.join(''), code);
   });
 
+  it('cuts code without line breaks at the size of a block, never inside a character', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const rockets = (count: number) => '🚀'.repeat(count);
+    // A rocket is two UTF-16 code units. Behind the leading letter the 3,000th unit is the first
+    // half of a rocket, so the first block ends one unit early; the others are full.
+    const code = `a${rockets(5999)}b`;
+
+    await adapter.chat.post(THREAD, card({ fallback: 'one long line', lines: [], code }));
+
+    assert.equal(code.length, CARD_LIMITS.codeLength);
+    assert.deepEqual(codeTexts(blocksOf(fake, 'chat.postMessage')), [
+      `a${rockets(1499)}`,
+      rockets(1500),
+      rockets(1500),
+      rockets(1500),
+      'b',
+    ]);
+  });
+
   it(
-    'keeps a long line whole across sections and cuts a button label to what Slack takes',
+    'cuts code after a line break only when the break lies in the second half of a block',
     LIMIT,
     async (t) => {
       const { fake, adapter } = await setup(t);
-      const line = `${'가나다 '.repeat(1000)}끝`;
-      const label = `${'🚀'.repeat(80)}`;
+      // One line break just before the middle of the first block and one just behind its end.
+      // Neither is a place to cut, so the block is filled: 3,000 characters.
+      const filled = `${'x'.repeat(1499)}\n${'y'.repeat(1500)}`;
+      const rest = `\n${'z'.repeat(100)}`;
 
-      await adapter.chat.post(
-        THREAD,
-        card({ fallback: 'limits', lines: [line], buttons: [{ actionId: 'go', value: 'v', label }] }),
-      );
+      await adapter.chat.post(THREAD, card({ fallback: 'two lines', lines: [], code: filled + rest }));
 
-      const blocks = fake.calls('chat.postMessage')[0]?.decoded.blocks as {
-        type: string;
-        text?: { text: string };
-        elements?: { text: { text: string } }[];
-      }[];
-      const sections = blocks
-        .filter((block) => block.type === 'section')
-        .map((block) => block.text?.text ?? '');
-      assert.equal(sections.length, 2);
-      assert.ok(sections.every((text) => text.length <= 3000));
-      assert.equal(sections.join(''), line);
-      assert.equal(blocks.at(-1)?.elements?.[0]?.text.text, `${'🚀'.repeat(74)}…`);
+      assert.deepEqual(codeTexts(blocksOf(fake, 'chat.postMessage')), [filled, rest]);
     },
   );
+
+  it('sends the longest line a card may have as one section', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const line = '가나다 '.repeat(CARD_LIMITS.lineLength).slice(0, CARD_LIMITS.lineLength);
+
+    await adapter.chat.post(THREAD, card({ fallback: 'a long line', lines: [line] }));
+
+    assert.deepEqual(blocksOf(fake, 'chat.postMessage'), [section(line)]);
+  });
+
+  it('cuts a button label to the 75 characters Slack takes, never inside a character', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const rockets = (count: number) => '🚀'.repeat(count);
+    const labels = ['x'.repeat(75), 'x'.repeat(76), rockets(80), `a${rockets(80)}`];
+
+    await adapter.chat.post(
+      THREAD,
+      card({
+        fallback: 'labels',
+        lines: [],
+        buttons: labels.map((label, index) => ({ actionId: `go.${index}`, value: 'v', label })),
+      }),
+    );
+
+    const sent = buttonsOf(blocksOf(fake, 'chat.postMessage')).map((button) => button.text.text);
+    // A rocket is two UTF-16 code units, the unit every size of a card is counted in, so 37 of
+    // them and the ellipsis make 75.
+    assert.deepEqual(sent, ['x'.repeat(75), `${'x'.repeat(74)}…`, `${rockets(37)}…`, `a${rockets(36)}…`]);
+    assert.ok(sent.every((label) => label.length <= 75));
+  });
+
+  it('asks Slack to leave the text of a card alone: every section is verbatim', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const ref = { channel: IDS.dm, ts: '1700000000.000009' };
+    const words = 'the agent wrote @here, @channel, @everyone and #general';
+    const token = `for <@${IDS.owner}>: see https://example.com/report`;
+    const notice: Card = { fallback: 'an answer', header: 'Answer for @channel', lines: [words, token] };
+
+    await adapter.chat.post(THREAD, card(notice));
+    await adapter.chat.update(ref, card(notice));
+
+    const expected = [
+      { type: 'section', text: { type: 'mrkdwn', text: '*Answer for @channel*', verbatim: true } },
+      { type: 'section', text: { type: 'mrkdwn', text: words, verbatim: true } },
+      { type: 'section', text: { type: 'mrkdwn', text: token, verbatim: true } },
+    ];
+    const [posted] = fake.calls('chat.postMessage');
+    const [updated] = fake.calls('chat.update');
+    assert.deepEqual(posted?.decoded.blocks, expected);
+    assert.deepEqual(updated?.decoded.blocks, expected);
+    // Nothing else in the request asks Slack to look for names either.
+    assert.deepEqual(
+      [posted?.params.parse, posted?.params.link_names, updated?.params.parse, updated?.params.link_names],
+      [undefined, undefined, undefined, undefined],
+    );
+  });
+
+  it('sends a lone surrogate as U+FFFD and keeps the character behind it', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const ref = { channel: IDS.dm, ts: '1700000000.000009' };
+    // The first half of a rocket without the second. Left to the Web API client, the first one
+    // in the text and the backtick behind it leave as one wrong character, which puts the token
+    // outside the code span, and the one at the end makes the client throw instead of sending.
+    const half = '\ud83d';
+    const text = `as typed: ${half}\`<!channel>\` and ${half}`;
+    const broken: Card = {
+      fallback: `status ${half}`,
+      header: `Run ${half}`,
+      lines: [`step ${half}\`a\``],
+      code: `printf '${half}'`,
+      buttons: [{ actionId: 'go', value: 'v', label: `Go ${half}` }],
+    };
+
+    await adapter.chat.post(THREAD, markdown(text));
+    await adapter.chat.update(ref, markdown(text));
+    await adapter.chat.post(THREAD, card(broken));
+    await adapter.chat.update(ref, card(broken));
+
+    const [postedText, postedCard] = fake.calls('chat.postMessage');
+    const [updatedText, updatedCard] = fake.calls('chat.update');
+    const sentText = 'as typed: \ufffd`<!channel>` and \ufffd';
+    const sentBlocks = [
+      section('*Run \ufffd*'),
+      section('step \ufffd`a`'),
+      {
+        type: 'rich_text',
+        elements: [{ type: 'rich_text_preformatted', elements: [{ type: 'text', text: "printf '\ufffd'" }] }],
+      },
+      {
+        type: 'actions',
+        elements: [
+          {
+            type: 'button',
+            action_id: 'go',
+            value: 'v',
+            text: { type: 'plain_text', text: 'Go \ufffd', emoji: true },
+          },
+        ],
+      },
+    ];
+    assert.deepEqual(
+      [postedText?.params.markdown_text, updatedText?.params.markdown_text],
+      [sentText, sentText],
+    );
+    assert.deepEqual([postedCard?.params.text, updatedCard?.params.text], ['status \ufffd', 'status \ufffd']);
+    assert.deepEqual(postedCard?.decoded.blocks, sentBlocks);
+    assert.deepEqual(updatedCard?.decoded.blocks, sentBlocks);
+  });
+
+  it('fits a card at every limit at once into one message as Slack documents it', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const filled = (start: string, length: number, fill: string) => start.padEnd(length, fill);
+    // A line break just past the middle of what one block holds makes the adapter cut there, which
+    // is as early as it ever cuts: this code becomes as many blocks as code can.
+    const codeLine = `${'x'.repeat(1500)}\n`;
+    const largest: Card = {
+      fallback: 'the largest card',
+      // Escaping makes five characters of each of these.
+      header: '&'.repeat(CARD_LIMITS.headerLength),
+      lines: Array.from({ length: CARD_LIMITS.lines }, (_, index) =>
+        filled(`line ${index + 1} `, CARD_LIMITS.lineLength, '가'),
+      ),
+      code: codeLine
+        .repeat(Math.ceil(CARD_LIMITS.codeLength / codeLine.length))
+        .slice(0, CARD_LIMITS.codeLength),
+      buttons: Array.from(
+        { length: CARD_LIMITS.buttons },
+        (_, index): Button => ({
+          actionId: filled(`action.${index + 1}.`, CARD_LIMITS.actionIdLength, 'a'),
+          value: filled(`value-${index + 1}-`, CARD_LIMITS.buttonValueLength, 'v'),
+          label: filled(`button ${index + 1} `, 200, '가'),
+          style: 'danger',
+          confirm: {
+            title: filled('title ', CARD_LIMITS.confirmTitleLength, '가'),
+            text: filled('text ', CARD_LIMITS.confirmTextLength, '가'),
+            confirm: filled('yes ', CARD_LIMITS.confirmButtonLength, '가'),
+            deny: filled('no ', CARD_LIMITS.confirmButtonLength, '가'),
+          },
+        }),
+      ),
+    };
+
+    const ref = await adapter.chat.post(THREAD, card(largest));
+    await adapter.chat.update(ref, card(largest));
+
+    const blocks = blocksOf(fake, 'chat.postMessage');
+    const sections = sectionTexts(blocks);
+    const code = codeTexts(blocks);
+    const buttons = buttonsOf(blocks);
+    const longest = (texts: (string | undefined)[]) =>
+      Math.max(...texts.map((text) => text?.length ?? Number.POSITIVE_INFINITY));
+    assert.deepEqual(blocksOf(fake, 'chat.update'), blocks);
+    // One block for the header, one for each line, seven for the code and one for the buttons.
+    assert.deepEqual(
+      blocks.map((block) => block.type),
+      [
+        ...Array.from({ length: 1 + CARD_LIMITS.lines }, () => 'section'),
+        ...Array.from({ length: 7 }, () => 'rich_text'),
+        'actions',
+      ],
+    );
+    assert.equal(blocks.length, 49);
+    // Nothing of the card was lost or cut, except the labels.
+    assert.deepEqual(sections, [`*${'&amp;'.repeat(CARD_LIMITS.headerLength)}*`, ...largest.lines]);
+    assert.equal(code.join(''), largest.code);
+    assert.equal(buttons.length, CARD_LIMITS.buttons);
+    const measured: Record<keyof typeof DOCUMENTED, number> = {
+      blocks: blocks.length,
+      sectionText: longest(sections),
+      actionsElements: buttons.length,
+      buttonText: longest(buttons.map((button) => button.text.text)),
+      actionId: longest(buttons.map((button) => button.action_id)),
+      buttonValue: longest(buttons.map((button) => button.value)),
+      confirmTitle: longest(buttons.map((button) => button.confirm?.title.text)),
+      confirmText: longest(buttons.map((button) => button.confirm?.text.text)),
+      confirmButton: longest(
+        buttons.flatMap((button) => [button.confirm?.confirm.text, button.confirm?.deny.text]),
+      ),
+    };
+    const sizes = Object.keys(DOCUMENTED) as (keyof typeof DOCUMENTED)[];
+    assert.deepEqual(
+      sizes.filter((size) => measured[size] > DOCUMENTED[size]),
+      [],
+      `larger than Slack documents: ${JSON.stringify(measured)}`,
+    );
+    // Slack documents no size for preformatted text; the adapter keeps a block to that of a section.
+    assert.ok(longest(code) <= DOCUMENTED.sectionText);
+  });
 
   it('updates a message in place: a card replaces the blocks, Markdown goes alone', LIMIT, async (t) => {
     const { fake, adapter } = await setup(t);
@@ -563,6 +812,79 @@ describe('Slack adapter: outbound', () => {
       ],
     );
   });
+
+  it('leaves out an empty header, blank lines, empty code and an empty list of buttons', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const ref = { channel: IDS.dm, ts: '1700000000.000009' };
+    const hollow: Card = {
+      fallback: 'nothing to show',
+      header: '',
+      lines: ['', ' \t'],
+      code: '',
+      buttons: [],
+    };
+
+    await adapter.chat.post(THREAD, card(hollow));
+    await adapter.chat.update(ref, card(hollow));
+    await adapter.chat.post(THREAD, card({ ...hollow, lines: ['', 'one line', ' '] }));
+
+    // The check before sending lets such a card through because none of these parts is sent.
+    assert.equal(outgoingProblem(card(hollow)), undefined);
+    const [bare, oneLine] = fake.calls('chat.postMessage');
+    assert.deepEqual(bare?.params, {
+      channel: IDS.dm,
+      thread_ts: THREAD.threadTs,
+      text: 'nothing to show',
+      unfurl_links: 'false',
+      unfurl_media: 'false',
+    });
+    assert.deepEqual(
+      fake.calls('chat.update').map((request) => request.params),
+      [{ channel: IDS.dm, ts: ref.ts, text: 'nothing to show', blocks: '[]' }],
+    );
+    assert.deepEqual(oneLine?.decoded.blocks, [section('one line')]);
+  });
+
+  it(
+    'rejects a message that does not fit into one chat message before anything is sent',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter } = await setup(t);
+      const ref = { channel: IDS.dm, ts: '1700000000.000009' };
+      const lines = Array.from({ length: CARD_LIMITS.lines }, (_, index) => `step ${index + 1}`);
+      const unfit: Outgoing[] = [
+        markdown('x'.repeat(MARKDOWN_LIMIT + 1)),
+        markdown(' \n'),
+        card({ fallback: 'status', lines: [...lines, 'one line too many'] }),
+        card({ fallback: 'status', lines: ['x'.repeat(CARD_LIMITS.lineLength + 1)] }),
+        card({ fallback: 'status', lines, code: 'x'.repeat(CARD_LIMITS.codeLength + 1) }),
+        card({ fallback: ' ', lines }),
+      ];
+      const seen: [ChatErrorCode, string][] = [];
+      const expected: [ChatErrorCode, string][] = [];
+
+      for (const message of unfit) {
+        const problem = outgoingProblem(message);
+        assert.ok(problem !== undefined, 'this message was meant not to fit');
+        const posted = await chatFailure(adapter.chat.post(THREAD, message));
+        const updated = await chatFailure(adapter.chat.update(ref, message));
+        seen.push([posted.code, posted.message], [updated.code, updated.message]);
+        expected.push(['rejected', problem], ['rejected', problem]);
+      }
+      await fake.barrier();
+      const sentWhileUnfit = fake.requests.length;
+      // A message that is exactly as large as it may be is sent.
+      await adapter.chat.post(THREAD, markdown('x'.repeat(MARKDOWN_LIMIT)));
+      await adapter.chat.update(ref, card({ fallback: 'status', lines }));
+
+      assert.deepEqual(seen, expected);
+      assert.equal(sentWhileUnfit, 0);
+      assert.deepEqual(
+        fake.requests.map((request) => request.method),
+        ['chat.postMessage', 'chat.update'],
+      );
+    },
+  );
 
   it('reports a 429 as rate_limited with its delay and keeps other calls going', LIMIT, async (t) => {
     const { fake, adapter } = await setup(t);
@@ -582,23 +904,6 @@ describe('Slack adapter: outbound', () => {
     assert.equal(fake.calls('chat.update').length, 1, 'the limited call was retried inside the adapter');
     assert.equal(fake.calls('chat.postMessage').length, 2);
     assert.ok(elapsedMs < 5000, `other calls waited ${Math.round(elapsedMs)} ms`);
-  });
-
-  it('turns msg_too_long and other refusals of the message itself into rejected', LIMIT, async (t) => {
-    const { fake, adapter } = await setup(t);
-    const refusals = ['msg_too_long', 'msg_blocks_too_long', 'invalid_blocks', 'markdown_text_conflict'];
-    const errors: ChatError[] = [];
-
-    for (const code of refusals) {
-      fake.script('chat.postMessage', () => answers.error(code));
-      errors.push(await chatFailure(adapter.chat.post(THREAD, markdown('x'.repeat(100)))));
-    }
-
-    assert.deepEqual(
-      errors.map((error) => [error.code, error.message]),
-      refusals.map((code) => ['rejected', `chat.postMessage: ${code}`]),
-    );
-    assert.equal(fake.calls('chat.postMessage').length, refusals.length);
   });
 
   it('keeps the error short when the answer is a page instead of an error code', LIMIT, async (t) => {
@@ -696,6 +1001,241 @@ describe('Slack adapter: outbound', () => {
     assert.deepEqual(complete?.decoded.files, [{ id: 'F0000000001', title: 'answer.md' }]);
     assert.equal(complete?.params.channel_id, IDS.dm);
     assert.equal(complete?.params.thread_ts, THREAD.threadTs);
+  });
+
+  it('takes the name of a reaction with or without colons', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const ref = { channel: IDS.dm, ts: '1700000000.000003' };
+
+    for (const emoji of ['eyes', ':eyes:', ':+1::skin-tone-2:']) await adapter.chat.react(ref, emoji);
+
+    assert.deepEqual(
+      fake.calls('reactions.add').map((request) => request.params.name),
+      ['eyes', 'eyes', '+1::skin-tone-2'],
+    );
+  });
+
+  it('sends a lone surrogate in a reaction or a file as U+FFFD as well', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    const ref = { channel: IDS.dm, ts: '1700000000.000003' };
+    const half = '\ud83d';
+    const file = { name: `answer${half}.md`, title: `Answer ${half}`, content: `the answer ${half}` };
+
+    await adapter.chat.react(ref, `eyes${half}`);
+    await adapter.chat.upload(THREAD, file);
+
+    const [reaction, reserve, upload, complete] = fake.requests;
+    assert.deepEqual(
+      fake.requests.map((request) => request.method),
+      ['reactions.add', 'files.getUploadURLExternal', '/upload/F0000000001', 'files.completeUploadExternal'],
+    );
+    assert.equal(reaction?.params.name, 'eyes\ufffd');
+    assert.deepEqual(reserve?.params, {
+      filename: 'answer\ufffd.md',
+      length: String(Buffer.byteLength('the answer \ufffd')),
+    });
+    assert.ok(upload?.rawBody.includes('the answer \ufffd'), 'the upload does not carry the content');
+    assert.deepEqual(complete?.decoded.files, [{ id: 'F0000000001', title: 'Answer \ufffd' }]);
+  });
+});
+
+// ----------------------------------------------------------------------------- error codes
+
+type Operation = 'post' | 'update' | 'react' | 'upload';
+type ListedCode = Exclude<ChatErrorCode, 'unavailable'>;
+
+const EVERY: Operation[] = ['post', 'update', 'react', 'upload'];
+/** The operations that carry a message. */
+const MESSAGE: Operation[] = ['post', 'update'];
+
+/**
+ * Every error code of Slack the adapter knows: what it is reported as, and the operations it is
+ * tried in. Like the lists of the adapter, the codes and where they can occur are written from
+ * memory of the error lists Slack publishes; none of them was observed on the real service.
+ */
+const ERROR_TABLE: Record<ListedCode, [slackCode: string, operations: Operation[]][]> = {
+  rate_limited: [
+    ['ratelimited', EVERY],
+    ['rate_limited', ['post']],
+  ],
+  rejected: [
+    ['msg_too_long', MESSAGE],
+    ['msg_blocks_too_long', MESSAGE],
+    ['no_text', MESSAGE],
+    ['invalid_blocks', MESSAGE],
+    ['invalid_blocks_format', MESSAGE],
+    ['block_mismatch', ['update']],
+    ['markdown_text_conflict', MESSAGE],
+    ['invalid_arguments', EVERY],
+    ['invalid_arg_name', EVERY],
+    ['invalid_array_arg', EVERY],
+    ['invalid_charset', EVERY],
+    ['invalid_form_data', EVERY],
+    ['invalid_post_type', EVERY],
+    ['missing_post_type', EVERY],
+    ['invalid_attachments', MESSAGE],
+    ['too_many_attachments', MESSAGE],
+    ['invalid_metadata_format', MESSAGE],
+    ['invalid_metadata_schema', MESSAGE],
+    ['metadata_too_large', MESSAGE],
+    ['invalid_name', ['react']],
+    ['too_many_emoji', ['react']],
+    ['too_many_reactions', ['react']],
+  ],
+  gone: [
+    ['channel_not_found', EVERY],
+    ['invalid_channel', ['upload']],
+    ['not_in_channel', EVERY],
+    ['is_archived', EVERY],
+    ['is_inactive', ['update']],
+    ['restricted_action_read_only_channel', ['post']],
+    ['restricted_action_thread_only_channel', ['post']],
+    ['restricted_action_non_threadable_channel', ['post']],
+    ['thread_not_found', ['post', 'upload']],
+    ['invalid_thread_ts', ['post', 'upload']],
+    ['cannot_reply_to_message', ['post']],
+    ['restricted_action_thread_locked', ['post']],
+    ['message_not_found', ['update', 'react']],
+    ['bad_timestamp', ['react']],
+    ['cant_update_message', ['update']],
+    ['edit_window_closed', ['update']],
+    ['file_not_found', ['upload']],
+  ],
+  unauthorized: [
+    ['not_authed', EVERY],
+    ['invalid_auth', EVERY],
+    ['account_inactive', EVERY],
+    ['token_revoked', EVERY],
+    ['token_expired', EVERY],
+    ['not_allowed_token_type', EVERY],
+    ['missing_scope', EVERY],
+    ['no_permission', EVERY],
+    ['access_denied', EVERY],
+    ['team_access_not_granted', EVERY],
+    ['enterprise_is_restricted', EVERY],
+    ['two_factor_setup_required', EVERY],
+    ['ekm_access_denied', EVERY],
+    ['restricted_action', ['post', 'upload']],
+    ['messages_tab_disabled', ['post']],
+  ],
+};
+
+/**
+ * The Web API methods each operation calls and the name its errors carry. An upload calls two,
+ * with the upload itself between them, and reports a failure of either.
+ */
+const WEB_API: Record<Operation, { name: string; methods: string[] }> = {
+  post: { name: 'chat.postMessage', methods: ['chat.postMessage'] },
+  update: { name: 'chat.update', methods: ['chat.update'] },
+  react: { name: 'reactions.add', methods: ['reactions.add'] },
+  upload: { name: 'files.upload', methods: ['files.getUploadURLExternal', 'files.completeUploadExternal'] },
+};
+
+/** One call of `operation` that Slack would accept. */
+function attempt(adapter: SlackAdapter, operation: Operation): Promise<unknown> {
+  const ref = { channel: IDS.dm, ts: THREAD.threadTs };
+  switch (operation) {
+    case 'post':
+      return adapter.chat.post(THREAD, markdown('the answer'));
+    case 'update':
+      return adapter.chat.update(ref, markdown('the answer'));
+    case 'react':
+      return adapter.chat.react(ref, 'eyes');
+    case 'upload':
+      return adapter.chat.upload(THREAD, { name: 'answer.md', content: 'the answer' });
+  }
+}
+
+describe('Slack adapter: error codes', () => {
+  const listed = Object.keys(ERROR_TABLE) as ListedCode[];
+
+  it('has a row in the table for every error code the adapter lists, and lists none twice', LIMIT, () => {
+    assert.deepEqual(Object.keys(SLACK_ERROR_CODES).sort(), [...listed].sort());
+    for (const code of listed) {
+      assert.deepEqual(
+        ERROR_TABLE[code].map(([slackCode]) => slackCode).sort(),
+        [...SLACK_ERROR_CODES[code]].sort(),
+        `the table and the adapter disagree about ${code}`,
+      );
+    }
+    const all = listed.flatMap((code) => SLACK_ERROR_CODES[code]);
+    assert.deepEqual(
+      all.filter((slackCode, index) => all.indexOf(slackCode) !== index),
+      [],
+    );
+  });
+
+  for (const code of listed) {
+    it(`reports every error code listed under ${code} as ${code}, in each operation`, LIMIT, async (t) => {
+      const { fake, adapter } = await setup(t);
+      const seen: [string, string, ChatErrorCode, string, number | undefined][] = [];
+      const expected: typeof seen = [];
+      let requests = 0;
+
+      for (const [slackCode, operations] of ERROR_TABLE[code]) {
+        for (const operation of operations) {
+          const { name, methods } = WEB_API[operation];
+          for (const method of methods) {
+            fake.script(method, () => answers.error(slackCode));
+            const error = await chatFailure(attempt(adapter, operation));
+            seen.push([slackCode, method, error.code, error.message, error.retryAfterMs]);
+            expected.push([slackCode, method, code, `${name}: ${slackCode}`, undefined]);
+            // The last step of an upload comes after the two that went well.
+            requests += method === 'files.completeUploadExternal' ? 3 : 1;
+          }
+        }
+      }
+
+      assert.deepEqual(seen, expected);
+      assert.equal(fake.requests.length, requests, 'a failed call was retried inside the adapter');
+    });
+  }
+
+  it('passes on the delay of a rate limit that came as an error code', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    fake.script('chat.update', () => ({
+      headers: { 'retry-after': '7' },
+      json: { ok: false, error: 'ratelimited' },
+    }));
+
+    const error = await chatFailure(attempt(adapter, 'update'));
+
+    assert.deepEqual(
+      [error.code, error.message, error.retryAfterMs],
+      ['rate_limited', 'chat.update: ratelimited', 7000],
+    );
+  });
+
+  it('reports an error code it does not know as unavailable', LIMIT, async (t) => {
+    const { fake, adapter } = await setup(t);
+    // Codes that say Slack failed or is busy for a while, one nobody has heard of, and three names
+    // that every JavaScript object answers to.
+    const unknown = [
+      'internal_error',
+      'service_unavailable',
+      'request_timeout',
+      'team_added_to_org',
+      'a_code_slack_adds_later',
+      'constructor',
+      'toString',
+      '__proto__',
+    ];
+    const seen: [ChatErrorCode, string][] = [];
+
+    for (const slackCode of unknown) {
+      for (const operation of EVERY) {
+        fake.script(WEB_API[operation].methods[0] ?? '', () => answers.error(slackCode));
+        const error = await chatFailure(attempt(adapter, operation));
+        seen.push([error.code, error.message]);
+      }
+    }
+
+    assert.deepEqual(
+      seen,
+      unknown.flatMap((slackCode) =>
+        EVERY.map((operation) => ['unavailable', `${WEB_API[operation].name}: ${slackCode}`]),
+      ),
+    );
   });
 });
 

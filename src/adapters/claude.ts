@@ -16,6 +16,12 @@
  *  - The init message of every turn is checked against the profile; a deviation ends the session.
  *  - An interrupt is a stop the owner asked for. A process that does not end its turn in time is
  *    killed and the session ends with a resumable `fatal` event, instead of waiting for ever.
+ *    With nothing running there is nothing to stop, and the process is not even asked.
+ *  - The process starts turns of its own, when a command it left in the background ends. They are
+ *    reported like every other turn.
+ *  - The process voids the permission requests of a turn it stops, but not one that a background
+ *    command raised between turns. The driver voids what an interrupt leaves open, and every
+ *    open request when the session ends.
  */
 
 import { execFile, spawn } from 'node:child_process';
@@ -77,11 +83,28 @@ export type ClaudeDriverDeps = {
   interruptGraceMs?: number;
 };
 
+/** What the driver uses of the SDK's `Query`: the messages of the process, an interrupt and a close. */
+export type ClaudeQuery = AsyncIterable<SDKMessage> & Pick<Query, 'interrupt' | 'close'>;
+
+/**
+ * The outside world as a session reaches it. Only tests of the session's own logic pass one: they
+ * play the Claude process themselves and start none.
+ */
+export type ClaudeRuntime = {
+  /** Starts the Claude process: `query` of the Claude Agent SDK. */
+  startQuery(params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }): ClaudeQuery;
+  /** Reads the process table: `ps`. */
+  readProcessTable(): Promise<ProcessRow[]>;
+};
+
 /** Create the `AgentDriver` for Claude Code. */
-export function createClaudeDriver(deps: ClaudeDriverDeps): AgentDriver {
+export function createClaudeDriver(
+  deps: ClaudeDriverDeps,
+  runtime: Partial<ClaudeRuntime> = {},
+): AgentDriver {
   return {
     agent: 'claude',
-    open: async (spec, host) => openSession(deps, spec, host),
+    open: async (spec, host) => openSession(deps, spec, host, runtime),
   };
 }
 
@@ -496,23 +519,57 @@ export function createPermissionGate(
 
 // ----------------------------------------------------------------------------- normalization
 
+/** The service refused the credentials, or the model: the CLI tags that `model_not_found` (measured). */
 const CREDENTIAL_ERRORS =
-  /authenticat|unauthori[sz]ed|invalid (x-)?api[ -]?key|credential|expired ?token|token (is |has )?expired|security token|access ?denied|forbidden|not authori[sz]ed/i;
-const THROTTLE_ERRORS = /\b(429|529)\b|rate[ _-]?limit|throttl|too many requests|overloaded/i;
+  /authenticat|unauthori[sz]ed|invalid (x-)?api[ -]?key|credential|expired ?token|token (is |has )?expired|security token|access ?denied|forbidden|not authori[sz]ed|model_not_found|issue with the selected model/i;
+const THROTTLE_ERRORS =
+  /\b(429|529)\b|rate[ _-]?limit|throttl|too many requests|overloaded|service[ _-]?unavailable/i;
 const NETWORK_ERRORS =
-  /ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|EPIPE|connection (error|refused|reset|closed)|network|socket hang up|fetch failed|timed out|timeout/i;
-
+  /ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|EPIPE|connection (error|refused|reset|closed|dropped)|network|socket hang up|fetch failed|timed out|timeout|bad gateway/i;
 /**
- * The error class of a failed turn. The HTTP status of the model API decides when the CLI
- * reported one; otherwise the text does.
+ * A failure on the service's own side, in the words of the API ("Internal server error", error
+ * type `api_error`), of Bedrock and of the CLI ("This is a server-side issue", "Server error
+ * mid-response"). The CLI calls an overloaded service and a failing gateway a server-side issue
+ * as well (measured), so this wording is asked after the wording of the other classes.
  */
-export function classifyError(message: string, status?: number): ErrorClass {
+const SERVER_ERRORS =
+  /internal[ _-]?server[ _-]?(error|exception)|internal[ _-]?failure|\bapi_error\b|\bserver error\b|server-side (issue|error)|model(stream)?errorexception/i;
+/**
+ * The CLI's tag for a model request that failed through no fault of its own. An answer of the
+ * service with a 5xx status carries the tag together with that status. Without a status the tag
+ * marks a request that got no answer: nothing to connect to, no route, a certificate that is not
+ * trusted, a connection that broke off (measured: "Unable to connect to API (EADDRNOTAVAIL)"
+ * comes with the tag and no status). It is asked last: the wording, where it is known, says more.
+ */
+const UNANSWERED = /\bserver_error\b/;
+/** The status in the CLI's own wording of a failed model request, as in "API Error: 502 Bad gateway". */
+const STATUS_IN_TEXT = /\bAPI Error: (\d{3})\b/;
+
+function classOfStatus(status: number): ErrorClass | undefined {
   if (status === 401 || status === 403) return 'credentials';
   if (status === 429 || status === 503 || status === 529) return 'throttled';
   if (status === 408 || status === 502 || status === 504) return 'network';
+  if (status >= 500 && status <= 599) return 'server';
+  return undefined;
+}
+
+/**
+ * The error class of a failed turn. The HTTP status of the model API decides when the CLI
+ * reported one or wrote one into the text; otherwise the wording does, and where the wording says
+ * nothing, the CLI's tag for a request that got no answer.
+ *
+ * @param message What the CLI said about the failure, followed by its tag for it, if any.
+ */
+export function classifyError(message: string, status?: number): ErrorClass {
+  const written = STATUS_IN_TEXT.exec(message)?.[1];
+  const known = status ?? (written === undefined ? undefined : Number(written));
+  const byStatus = known === undefined ? undefined : classOfStatus(known);
+  if (byStatus !== undefined) return byStatus;
   if (CREDENTIAL_ERRORS.test(message)) return 'credentials';
   if (THROTTLE_ERRORS.test(message)) return 'throttled';
   if (NETWORK_ERRORS.test(message)) return 'network';
+  if (SERVER_ERRORS.test(message)) return 'server';
+  if (UNANSWERED.test(message)) return 'network';
   return 'unknown';
 }
 
@@ -535,7 +592,10 @@ function count(value: unknown): number {
 export type NormalizerProfile = PathBase & {
   /** The OS sandbox must be on; an init message that says otherwise ends the session. */
   sandbox: boolean;
-  /** The session continues an earlier one, so the first cost total has no known baseline. */
+  /**
+   * The session continues an earlier one: its agent session id is known before the process
+   * announces it, and the first cost total has no known baseline.
+   */
   resumed: boolean;
 };
 
@@ -559,6 +619,8 @@ export function createNormalizer(profile: NormalizerProfile): ClaudeNormalizer {
   let model: string | undefined;
   let inTurn = false;
   let interrupting = false;
+  /** The process ended its start with an error of its own, such as a conversation it cannot find. */
+  let refused = false;
   // total_cost_usd is a running total of the process and, after a resume, of the whole transcript.
   let costSoFar: number | undefined = profile.resumed ? undefined : 0;
   /** The newest assistant message of the turn that carried an error tag instead of an answer. */
@@ -657,7 +719,8 @@ export function createNormalizer(profile: NormalizerProfile): ClaudeNormalizer {
       string,
       unknown
     >;
-    // Cached input is input the model processed; the API reports it apart from input_tokens.
+    // The usage of a result covers every model request of its turn (measured). Cached input is
+    // input the model processed; the API reports it apart from input_tokens.
     const inputTokens =
       count(usage.input_tokens) +
       count(usage.cache_creation_input_tokens) +
@@ -675,7 +738,10 @@ export function createNormalizer(profile: NormalizerProfile): ClaudeNormalizer {
     // A model API failure ends with subtype "success" and is_error true (measured).
     if (result.subtype === 'success' && result.is_error !== true)
       return { type: 'turn_end', outcome: 'completed' };
-    if (interrupting) return { type: 'turn_end', outcome: 'interrupted' };
+    if (interrupting) {
+      const error = { class: 'interrupted' as const, message: 'The turn was stopped.' };
+      return { type: 'turn_end', outcome: 'interrupted', error };
+    }
     if (result.subtype === 'error_max_turns' || result.subtype === 'error_max_budget_usd') {
       const limit = result.subtype === 'error_max_turns' ? 'turn' : 'budget';
       const error = { class: 'limit' as const, message: `The agent reached its ${limit} limit.` };
@@ -695,7 +761,10 @@ export function createNormalizer(profile: NormalizerProfile): ClaudeNormalizer {
 
   const onResult = (result: Record<string, unknown>): AgentEvent[] => {
     // Without a turn there is nothing to end: the CLI reports a start-up failure this way and exits.
-    if (!inTurn) return ignore('result:outside-turn');
+    if (!inTurn) {
+      if (agentSessionId === undefined && result.is_error === true) refused = true;
+      return ignore('result:outside-turn');
+    }
     const end = endOf(result);
     // A text that came with an error tag explains a failed turn. Should the turn complete after
     // all, it is passed on as text rather than lost.
@@ -721,7 +790,11 @@ export function createNormalizer(profile: NormalizerProfile): ClaudeNormalizer {
     },
     fail(message) {
       inTurn = false;
-      return [...closeSteps(), { type: 'fatal', message, resumable: agentSessionId !== undefined }];
+      // The agent session id is known when the process announced it, or was asked to continue it
+      // and did not say that it cannot. A process that dies before its first turn leaves the
+      // conversation it was asked to continue as it was (measured).
+      const resumable = agentSessionId !== undefined || (profile.resumed && !refused);
+      return [...closeSteps(), { type: 'fatal', message, resumable }];
     },
     get agentSessionId() {
       return agentSessionId;
@@ -748,6 +821,8 @@ type MessageLedger = {
   stop(turnRunning: boolean): Promise<void>;
   /** True while an interrupt waits; the error result of a turn then means "interrupted". */
   readonly stopping: boolean;
+  /** True while a tracked message is waited for: no result or cancellation has accounted for it. */
+  readonly pending: boolean;
   /** The session is over: pending sends fail with `reason`, a pending interrupt resolves. */
   abandon(reason: Error): void;
 };
@@ -792,8 +867,10 @@ function createMessageLedger(): MessageLedger {
           // The messages the turn consumed.
           for (const id of raw.user_message_uuids.map(String)) settle(id);
         } else {
-          // A result that names no message (a start-up failure) is no receipt for any, but
-          // nothing sent before it will start a turn any more.
+          // A result that names no message is no receipt for any. It ends a start-up failure,
+          // after which nothing sent before it starts a turn any more, or a turn the process
+          // started on its own. A message the process had queued behind such a turn starts the
+          // next one within milliseconds (measured); it is no longer waited for either.
           unsettled.clear();
         }
       }
@@ -813,6 +890,9 @@ function createMessageLedger(): MessageLedger {
     },
     get stopping() {
       return stop !== undefined;
+    },
+    get pending() {
+      return unsettled.size > 0;
     },
     abandon(reason) {
       for (const receipt of receipts.values()) receipt.reject(reason);
@@ -981,15 +1061,23 @@ function familyOf(root: number, table: readonly ProcessRow[]): Set<number> {
  * Follows the process groups of one Claude process and of everything it starts. Tool commands run
  * in groups of their own and outlive the Claude process when it is killed (measured), so the
  * bridge needs their ids to clean up.
+ *
+ * A group is found through the parent links of its processes, at a reading of the process table.
+ * What a command leaves behind when it ends before a reading saw it is therefore not found
+ * (measured on macOS with `(sleep 300 &)`: the process is then a child of the init process, in a
+ * group no reading ever saw, and survives the close of the session).
  */
 export type ProcessTracker = {
   /** The Claude process started. Spawned detached, it leads a group of its own. */
   setRoot(pid: number): void;
   /** A tool call is running (or no longer). Its command starts some time after the call is seen. */
   setBusy(busy: boolean): void;
-  /** Groups that had a living member when the process table was last read. */
+  /** Groups that had a living member when the process table was last read. None after `killAll`. */
   groups(): number[];
-  /** Kill every tracked group and report the groups that still have members afterwards. */
+  /**
+   * Kill every tracked group and report the groups that still have members afterwards. That ends
+   * the tracking: what could not be removed is the caller's to report, and is no longer listed.
+   */
   killAll(): Promise<number[]>;
 };
 
@@ -1076,7 +1164,9 @@ export function createProcessTracker(
         for (const pgid of tracked) killGroup(pgid);
       }
       await sample();
-      return [...tracked];
+      const left = [...tracked];
+      tracked.clear();
+      return left;
     },
   };
 }
@@ -1121,7 +1211,7 @@ function messageUuid(nonce: string, id: string): UUID {
  * Without it a follow-up that was queued during the turn starts a turn of its own after the stop.
  */
 type CancellingInterrupt = (
-  this: Query,
+  this: ClaudeQuery,
   options: { cancelQueued: true },
 ) => Promise<{ still_queued?: string[]; cancelled?: string[] } | undefined>;
 
@@ -1171,7 +1261,12 @@ export function buildClaudeOptions(
   };
 }
 
-function openSession(deps: ClaudeDriverDeps, spec: SessionSpec, host: DriverHost): AgentSession {
+function openSession(
+  deps: ClaudeDriverDeps,
+  spec: SessionSpec,
+  host: DriverHost,
+  runtime: Partial<ClaudeRuntime>,
+): AgentSession {
   const { logger } = deps;
   /** Where the shell of the process stands. Gate 1 moves it; both gates resolve paths from it. */
   const place: PathBase = { cwd: spec.fence.cwd, home: spec.env.HOME };
@@ -1183,12 +1278,14 @@ function openSession(deps: ClaudeDriverDeps, spec: SessionSpec, host: DriverHost
     sandbox: deps.sandbox !== false,
     resumed: spec.resume !== undefined,
   });
-  const tracker = createProcessTracker(logger);
+  const tracker = createProcessTracker(logger, runtime.readProcessTable);
   const nonce = randomUUID();
 
   /** Bridge message ids already sent: the CLI silently drops a message whose uuid it has seen. */
   const sentIds = new Set<string>();
   const ledger = createMessageLedger();
+  /** One controller for every permission request the bridge has not answered yet. */
+  const openRequests = new Set<AbortController>();
   let openSteps = 0;
   let dead = false;
   let closing: Promise<void> | undefined;
@@ -1229,11 +1326,28 @@ function openSession(deps: ClaudeDriverDeps, spec: SessionSpec, host: DriverHost
     return child;
   };
 
+  /** The requests that are open now are void: what the bridge answers to them no longer counts. */
+  const voidRequests = (): void => {
+    for (const request of [...openRequests]) request.abort();
+  };
+  const askBridge = createPermissionGate(place, host, logger, isOpen);
   const gates: ClaudeGates = {
     hook: createPathGate(place, deps.isProtected, logger, isOpen),
-    canUseTool: createPermissionGate(place, host, logger, isOpen),
+    // The signal the SDK hands over fires when the process drops a request and when the SDK winds
+    // up. The bridge is given one that also fires when the driver itself voids the request.
+    canUseTool: async (toolName, input, options) => {
+      if (!(options?.signal instanceof AbortSignal)) return askBridge(toolName, input, options);
+      const request = new AbortController();
+      openRequests.add(request);
+      try {
+        const signal = AbortSignal.any([options.signal, request.signal]);
+        return await askBridge(toolName, input, { ...options, signal });
+      } finally {
+        openRequests.delete(request);
+      }
+    },
   };
-  const stream = query({
+  const stream: ClaudeQuery = (runtime.startQuery ?? query)({
     prompt: inbox.stream,
     options: buildClaudeOptions(deps, spec, gates, spawnProcess),
   });
@@ -1261,6 +1375,7 @@ function openSession(deps: ClaudeDriverDeps, spec: SessionSpec, host: DriverHost
       announceOver();
       inbox.end();
       ledger.abandon(new Error('the Claude session is closed'));
+      voidRequests();
       try {
         stream.close();
       } catch (error) {
@@ -1317,6 +1432,15 @@ function openSession(deps: ClaudeDriverDeps, spec: SessionSpec, host: DriverHost
     ledger.cancelled(inbox.dropWaiting().map((message) => String(message.uuid)));
     await inbox.flushed();
     if (!isOpen()) return;
+    // No turn runs and nothing handed over waits to start one: there is nothing to stop. The
+    // process is not asked, so one that is slow or stuck holds nothing up and is not taken for a
+    // turn that does not end. A request that is open now was raised between turns, by a command
+    // in the background; the process would leave it open (measured), so the driver voids it.
+    // Only a turn that starts at this very moment goes on, and is reported like any other.
+    if (!normalizer.inTurn && !ledger.pending) {
+      voidRequests();
+      return;
+    }
     const stopped = ledger.stop(normalizer.inTurn);
     try {
       const receipt = await (stream.interrupt as CancellingInterrupt).call(stream, { cancelQueued: true });
@@ -1326,6 +1450,9 @@ function openSession(deps: ClaudeDriverDeps, spec: SessionSpec, host: DriverHost
       ledger.cancelled([]);
     }
     await stopped;
+    // The process has voided the requests of the turn it stopped. One that a command in the
+    // background raised between turns is still open (measured), and void all the same.
+    voidRequests();
   };
 
   const interrupt = (): Promise<void> => {

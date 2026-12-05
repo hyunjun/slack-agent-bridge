@@ -17,6 +17,12 @@
  *   times out, and a long outage ends in an unhandled rejection. The sending client rejects rate
  *   limits at once and does not retry; the receiving clients retry for ever at a capped interval.
  *
+ * What goes out follows `ChatPort` in `ports.ts`. Not everything about it was measured on the real
+ * service. The error codes Slack answers with and what each of them means are written from memory
+ * (`SLACK_ERROR_CODES`). The sizes Slack accepts and what `verbatim` does to the text of a card are
+ * taken from its documentation. Whether Markdown that replaces a card removes the card's blocks and
+ * buttons is not known.
+ *
  * The adapter installs no signal handlers and writes nothing to stdout or stderr: everything Bolt
  * and the Slack clients would print goes to the injected logger.
  */
@@ -37,8 +43,9 @@ import {
   WebClient,
 } from '@slack/web-api';
 
+import { outgoingProblem } from '../core/cards.ts';
 import type { Button, Card, Inbound, MessageRef, Outgoing } from '../core/types.ts';
-import type { ChatPort, Logger, PostTarget } from '../ports.ts';
+import type { ChatErrorCode, ChatPort, Logger, PostTarget } from '../ports.ts';
 import { ChatError } from '../ports.ts';
 import type { SlackPayload } from './slack-text.ts';
 import { toInboundAction, toInboundMessage } from './slack-text.ts';
@@ -118,45 +125,15 @@ const STOPPED = 'the Slack adapter was stopped';
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
-/** Longest text of one section block. */
-const SECTION_TEXT_LIMIT = 3000;
 /**
  * Longest code in one rich_text block. Slack documents no limit for these blocks, so this stays at
  * the limit that is documented for section text.
  */
 const CODE_BLOCK_LIMIT = 3000;
+/** Longest text of a button, as Slack documents it. */
 const BUTTON_LABEL_LIMIT = 75;
-/** Longest text of a ChatError. */
+/** Longest text of a ChatError that quotes an answer of Slack or a failure of the client. */
 const ERROR_TEXT_LIMIT = 300;
-
-/**
- * Platform errors that mean Slack will never accept this message as it is. Everything else, from an
- * unknown channel to a revoked token, is reported as `unavailable`.
- */
-const REJECTED_BY_SLACK: ReadonlySet<string> = new Set([
-  'msg_too_long',
-  'msg_blocks_too_long',
-  'no_text',
-  'invalid_blocks',
-  'invalid_blocks_format',
-  'block_mismatch',
-  'markdown_text_conflict',
-  'invalid_arguments',
-  'invalid_arg_name',
-  'invalid_array_arg',
-  'invalid_charset',
-  'invalid_form_data',
-  'invalid_post_type',
-  'missing_post_type',
-  'invalid_attachments',
-  'too_many_attachments',
-  'invalid_metadata_format',
-  'invalid_metadata_schema',
-  'metadata_too_large',
-  'invalid_name',
-  'too_many_emoji',
-  'too_many_reactions',
-]);
 
 /** The API base URL to use. Throws unless it is `https:`, or `http:` on a loopback host. */
 function resolveApiUrl(value: string | undefined): string {
@@ -333,7 +310,10 @@ async function settledWithin(promise: Promise<unknown>, ms: number): Promise<boo
 
 type SlackBlock = types.KnownBlock;
 
-/** Split `text` into pieces of at most `limit` characters whose concatenation is `text` again. */
+/**
+ * Split `text` into pieces of at most `limit` characters whose concatenation is `text` again.
+ * Every piece but the last is longer than half of `limit`.
+ */
 function pieces(text: string, limit: number): string[] {
   const out: string[] = [];
   let rest = text;
@@ -348,10 +328,13 @@ function pieces(text: string, limit: number): string[] {
 /** Where to cut: after a line break in the second half of the piece, else at the limit. */
 function cutPoint(text: string, limit: number): number {
   const lineEnd = text.lastIndexOf('\n', limit - 1);
-  if (lineEnd >= limit / 2) return lineEnd + 1;
+  return lineEnd >= limit / 2 ? lineEnd + 1 : wholeCharacters(text, limit);
+}
+
+/** `limit`, or one less when a cut at `limit` would split a surrogate pair. */
+function wholeCharacters(text: string, limit: number): number {
   const last = text.charCodeAt(limit - 1);
-  const splitsSurrogatePair = last >= 0xd800 && last <= 0xdbff;
-  return splitsSurrogatePair ? limit - 1 : limit;
+  return last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
 }
 
 /** Escape the three characters Slack treats as markup control, so plain text stays plain text. */
@@ -359,11 +342,14 @@ function escapeMrkdwn(plain: string): string {
   return plain.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
-function sections(mrkdwn: string): SlackBlock[] {
-  return pieces(mrkdwn, SECTION_TEXT_LIMIT).map((text) => ({
-    type: 'section',
-    text: { type: 'mrkdwn', text },
-  }));
+/**
+ * One section of chat markup. `verbatim` asks Slack to show the text as it is written: by its
+ * documentation Slack otherwise links the URLs and channel names it finds in the text and parses
+ * some mentions, so a bare `@here`, `@channel` or `#general` could notify or link. What is spelled
+ * out as a token, such as `<@U0000000001>`, works either way.
+ */
+function section(mrkdwn: string): SlackBlock {
+  return { type: 'section', text: { type: 'mrkdwn', text: mrkdwn, verbatim: true } };
 }
 
 /** Code as preformatted rich text: shown as typed, never read as markup, and complete. */
@@ -378,10 +364,14 @@ function plainText(text: string): types.PlainTextElement {
   return { type: 'plain_text', text, emoji: true };
 }
 
+/**
+ * A label of at most `BUTTON_LABEL_LIMIT` characters, counted in UTF-16 code units as `core/cards.ts`
+ * counts every other size of a card. A longer label is cut between two characters and ends in an
+ * ellipsis.
+ */
 function buttonLabel(label: string): string {
-  const characters = [...label];
-  if (characters.length <= BUTTON_LABEL_LIMIT) return label;
-  return `${characters.slice(0, BUTTON_LABEL_LIMIT - 1).join('')}…`;
+  if (label.length <= BUTTON_LABEL_LIMIT) return label;
+  return `${label.slice(0, wholeCharacters(label, BUTTON_LABEL_LIMIT - 1))}…`;
 }
 
 function buttonElement(button: Button): types.Button {
@@ -407,14 +397,21 @@ function buttonElement(button: Button): types.Button {
  * The blocks of a card: the header as a bold section, one section per line, the code as
  * preformatted rich text, and the buttons in one actions block. The header is plain text; lines
  * are already chat-formatted. Empty lines are left out because Slack refuses an empty section.
+ *
+ * The card is within `CARD_LIMITS`: `post` and `update` refuse any other before they get here.
+ * The layout needs that to stay inside what Slack documents for a message. A section holds 3,000
+ * characters: a line of `lineLength`, or a header of `headerLength` in which every character had
+ * to be escaped. An actions block holds 25 elements, more than a card has `buttons`. A message
+ * holds 50 blocks, and the largest card makes 49: the header, `lines` lines, the buttons, and
+ * seven blocks of code, because `pieces` cuts `codeLength` characters into no more than that.
  */
 function cardBlocks(card: Card): SlackBlock[] {
   const blocks: SlackBlock[] = [];
   if (card.header !== undefined && card.header !== '') {
-    blocks.push(...sections(`*${escapeMrkdwn(card.header)}*`));
+    blocks.push(section(`*${escapeMrkdwn(card.header)}*`));
   }
   for (const line of card.lines) {
-    if (line.trim() !== '') blocks.push(...sections(line));
+    if (line.trim() !== '') blocks.push(section(line));
   }
   if (card.code !== undefined) blocks.push(...codeBlocks(card.code));
   if (card.buttons !== undefined && card.buttons.length > 0) {
@@ -458,6 +455,106 @@ function uploadArguments(
   return to.threadTs === undefined ? base : { ...base, thread_ts: to.threadTs };
 }
 
+// ----------------------------------------------------------------------------- error codes
+
+/** The `ChatError` codes that Slack's error codes are listed under. `unavailable` is for all the others. */
+type ListedCode = Exclude<ChatErrorCode, 'unavailable'>;
+
+/**
+ * What an error code of the Web API means to the caller: each list holds the codes that are
+ * reported with the `ChatError` code it is named after, as `ports.ts` defines them. A code that is
+ * in none of the lists is reported as `unavailable`. The one exception is `already_reacted`, which
+ * `react` takes for success.
+ *
+ * The names are written from memory of the error lists Slack publishes for `chat.postMessage`,
+ * `chat.update`, `reactions.add`, `files.getUploadURLExternal` and `files.completeUploadExternal`.
+ * None of them was observed on the real service, and neither was the meaning given to them here.
+ */
+export const SLACK_ERROR_CODES: Readonly<Record<ListedCode, readonly string[]>> = {
+  /** A rate limit that came as an error code. Slack normally answers with HTTP 429 instead. */
+  rate_limited: ['ratelimited', 'rate_limited'],
+
+  /** Slack will never accept this message, reaction or request as it is. */
+  rejected: [
+    'msg_too_long',
+    'msg_blocks_too_long',
+    'no_text',
+    'invalid_blocks',
+    'invalid_blocks_format',
+    'block_mismatch',
+    'markdown_text_conflict',
+    'invalid_arguments',
+    'invalid_arg_name',
+    'invalid_array_arg',
+    'invalid_charset',
+    'invalid_form_data',
+    'invalid_post_type',
+    'missing_post_type',
+    'invalid_attachments',
+    'too_many_attachments',
+    'invalid_metadata_format',
+    'invalid_metadata_schema',
+    'metadata_too_large',
+    'invalid_name',
+    'too_many_emoji',
+    'too_many_reactions',
+  ],
+
+  /** The conversation, the thread or the message does not exist or is closed to the app. */
+  gone: [
+    // The conversation.
+    'channel_not_found',
+    'invalid_channel',
+    'not_in_channel',
+    'is_archived',
+    'is_inactive',
+    'restricted_action_read_only_channel',
+    'restricted_action_thread_only_channel',
+    'restricted_action_non_threadable_channel',
+    // The thread.
+    'thread_not_found',
+    'invalid_thread_ts',
+    'cannot_reply_to_message',
+    'restricted_action_thread_locked',
+    // The message to change or to react to.
+    'message_not_found',
+    'bad_timestamp',
+    'cant_update_message',
+    'edit_window_closed',
+    // The file an upload was to become.
+    'file_not_found',
+  ],
+
+  /** The app itself is not accepted: its token, its scopes, or what the workspace lets it do. */
+  unauthorized: [
+    // The token.
+    'not_authed',
+    'invalid_auth',
+    'account_inactive',
+    'token_revoked',
+    'token_expired',
+    'not_allowed_token_type',
+    // What the app may do.
+    'missing_scope',
+    'no_permission',
+    'access_denied',
+    'team_access_not_granted',
+    'enterprise_is_restricted',
+    'two_factor_setup_required',
+    // What the workspace or the app's own settings allow.
+    'ekm_access_denied',
+    'restricted_action',
+    'messages_tab_disabled',
+  ],
+};
+
+/** The `ChatError` code of every error code in `SLACK_ERROR_CODES`. */
+const CHAT_ERROR_CODE_OF: ReadonlyMap<string, ChatErrorCode> = new Map(
+  (Object.keys(SLACK_ERROR_CODES) as ListedCode[]).flatMap((code) =>
+    SLACK_ERROR_CODES[code].map((slackCode): [string, ChatErrorCode] => [slackCode, code]),
+  ),
+);
+
 // ----------------------------------------------------------------------------- sending
 
 function platformCode(error: unknown): string | undefined {
@@ -478,22 +575,24 @@ function errorText(text: string, redact: (line: string) => string): string {
   return safe.length <= ERROR_TEXT_LIMIT ? safe : `${safe.slice(0, ERROR_TEXT_LIMIT)}…`;
 }
 
+/** An answer of Slack that carries an error code, as the `ChatError` its code is listed under. */
 function platformChatError(
   method: string,
   error: WebAPIPlatformError,
   redact: (line: string) => string,
 ): ChatError {
-  const code = error.data.error;
-  const message = errorText(`${method}: ${code}`, redact);
-  if (code === 'ratelimited' || code === 'rate_limited') {
-    return new ChatError('rate_limited', message, retryAfterMs(error.data.response_metadata?.retryAfter));
-  }
-  return new ChatError(REJECTED_BY_SLACK.has(code) ? 'rejected' : 'unavailable', message);
+  const slackCode = error.data.error;
+  const code = CHAT_ERROR_CODE_OF.get(slackCode) ?? 'unavailable';
+  const message = errorText(`${method}: ${slackCode}`, redact);
+  if (code !== 'rate_limited') return new ChatError(code, message);
+  return new ChatError(code, message, retryAfterMs(error.data.response_metadata?.retryAfter));
 }
 
 /**
- * Map a failed Web API call to the three outcomes the outbox knows. Anything that is not clearly a
- * rate limit or a refused message is `unavailable`: network errors, timeouts, HTTP errors.
+ * Turn a failed Web API call into a `ChatError` with one of the five codes of `ports.ts`. An
+ * answer with an error code gets the code that `SLACK_ERROR_CODES` lists it under. Whatever is not
+ * clearly one of the other four is `unavailable`: an error code in none of the lists, network
+ * errors, timeouts, HTTP errors.
  */
 function toChatError(method: string, error: unknown, redact: (line: string) => string): ChatError {
   if (error instanceof ChatError) return error;
@@ -509,9 +608,39 @@ function toChatError(method: string, error: unknown, redact: (line: string) => s
 }
 
 /**
- * The outbound side. Each operation is one request through a client that belongs to this adapter:
- * it rejects a rate limit at once instead of holding back its other calls, gives up after a
- * timeout and never retries. Pacing and retries belong to the outbox.
+ * Throws `rejected` with the reason when `message` does not fit into one chat message. `post` and
+ * `update` call it before they make a request, so nothing of such a message is sent.
+ */
+function refuseUnfit(message: Outgoing): void {
+  const problem = outgoingProblem(message);
+  if (problem !== undefined) throw new ChatError('rejected', problem);
+}
+
+/**
+ * The arguments of a Web API call with every string in them as well-formed Unicode: each lone
+ * surrogate becomes U+FFFD, the character any UTF-8 encoder writes in its place. Nothing else
+ * changes, and no string changes its length.
+ *
+ * The pinned Web API client does not encode a lone surrogate that way in the fields of a form. At
+ * the end of a field it throws before it makes a request, on every attempt. Anywhere else it sends
+ * one wrong character in place of the surrogate and the character after it, so markup the core
+ * left alone because it stood inside a code span would lose the backtick that opens the span.
+ */
+function wellFormed<T>(args: T): T {
+  if (typeof args === 'string') return args.toWellFormed() as T;
+  if (Array.isArray(args)) return args.map((part: unknown) => wellFormed(part)) as T;
+  if (!isRecord(args)) return args;
+  return Object.fromEntries(Object.entries(args).map(([key, part]) => [key, wellFormed(part)])) as T;
+}
+
+/**
+ * The outbound side, `ChatPort` as `ports.ts` describes it. Each operation is one attempt through
+ * a client that belongs to this adapter: it rejects a rate limit at once instead of holding back
+ * its other calls, gives up after a timeout and never retries. An upload is three requests in a
+ * row, none of them repeated. Every failure is a `ChatError`; pacing, retries and what to do about
+ * each of its codes belong to the outbox.
+ *
+ * Every string of a request is well-formed Unicode when it leaves (`wellFormed`).
  */
 function createChatPort(client: WebClient, redact: (line: string) => string): ChatPort {
   async function call<T>(method: string, request: () => Promise<T>): Promise<T> {
@@ -524,8 +653,9 @@ function createChatPort(client: WebClient, redact: (line: string) => string): Ch
 
   return {
     async post(to, message) {
+      refuseUnfit(message);
       const result = await call('chat.postMessage', () =>
-        client.chat.postMessage(postArguments(to, message)),
+        client.chat.postMessage(wellFormed(postArguments(to, message))),
       );
       if (typeof result.ts !== 'string' || result.ts === '') {
         throw new ChatError('unavailable', 'chat.postMessage: the answer names no message');
@@ -534,13 +664,14 @@ function createChatPort(client: WebClient, redact: (line: string) => string): Ch
     },
 
     async update(ref, message) {
-      await call('chat.update', () => client.chat.update(updateArguments(ref, message)));
+      refuseUnfit(message);
+      await call('chat.update', () => client.chat.update(wellFormed(updateArguments(ref, message))));
     },
 
     async react(ref, emoji) {
       const name = emoji.replace(/^:|:$/g, '');
       try {
-        await client.reactions.add({ channel: ref.channel, timestamp: ref.ts, name });
+        await client.reactions.add(wellFormed({ channel: ref.channel, timestamp: ref.ts, name }));
       } catch (error) {
         // The reaction is already there, which is what was asked for.
         if (platformCode(error) === 'already_reacted') return;
@@ -551,7 +682,7 @@ function createChatPort(client: WebClient, redact: (line: string) => string): Ch
     async upload(to, file) {
       // Three steps inside the client: files.getUploadURLExternal, the upload itself, then
       // files.completeUploadExternal with the channel and thread.
-      await call('files.upload', () => client.filesUploadV2(uploadArguments(to, file)));
+      await call('files.upload', () => client.filesUploadV2(wellFormed(uploadArguments(to, file))));
     },
   };
 }

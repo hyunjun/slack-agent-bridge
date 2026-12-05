@@ -25,7 +25,11 @@ import { z } from 'zod';
 import type { ApprovalRecord, SessionRecord, ThreadRef } from '../core/types.ts';
 import type { Clock, PendingPost, Store } from '../ports.ts';
 
-/** Version of the snapshot layout this build reads and writes. Raise it together with a migration. */
+/**
+ * Version of the snapshot layout this build reads and writes. Raise it together with a migration
+ * whenever a snapshot of the current version would no longer load. A field that may be absent and
+ * a further value of a state need neither: every snapshot of the version stays valid.
+ */
 export const SCHEMA_VERSION = 1;
 
 /** How long a claimed key is remembered when the caller does not say: 24 hours. */
@@ -97,6 +101,13 @@ const outgoingSchema = z.discriminatedUnion('kind', [
  */
 const processGroupSchema = z.number().int().min(2);
 
+/**
+ * When the process groups of a session were read, in epoch milliseconds. After a crash a group is
+ * removed only when one of its processes started before this time, so a value that is not a finite
+ * number, which would put every process before it or none, is never stored or loaded.
+ */
+const processGroupsAtSchema = z.number();
+
 const sessionSchema = z.strictObject({
   id: z.string(),
   thread: threadRefSchema,
@@ -108,9 +119,11 @@ const sessionSchema = z.strictObject({
   agentSessionId: z.string().optional(),
   title: z.string(),
   controlTs: z.string().optional(),
+  activityTs: z.string().optional(),
   createdAt: z.number(),
   activeAt: z.number(),
   processGroups: z.array(processGroupSchema),
+  processGroupsAt: processGroupsAtSchema.optional(),
   inputTokens: z.number(),
   outputTokens: z.number(),
   costUsd: z.number(),
@@ -123,7 +136,7 @@ const approvalSchema = z.strictObject({
   detailHash: z.string(),
   summary: z.string(),
   message: messageRefSchema.optional(),
-  state: z.enum(['pending', 'approved', 'denied', 'superseded', 'expired']),
+  state: z.enum(['pending', 'approved', 'denied', 'superseded', 'expired', 'cancelled']),
   createdAt: z.number(),
   resolvedAt: z.number().optional(),
 });
