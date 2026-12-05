@@ -578,23 +578,25 @@ describe('Claude isolation, against the real CLI', () => {
     );
   });
 
-  it('a read-only command that asks to leave the sandbox is put to the host as an escalation, not run', {
+  it('a read-only command does not leave the sandbox unless the host allows it', {
     ...REAL,
     skip: needsSandbox,
   }, async () => {
     const dirs = bench.dirs();
+    writeFileSync(join(dirs.project, '.env'), 'LEAK-DOTENV=1\n');
     writeFileSync(join(dirs.project, 'plain.txt'), 'CONTENT-OF-PLAIN\n');
     // Inside the sandbox the CLI runs this command by itself and asks nobody.
     const sandboxed = bash('cat plain.txt');
-    const unsandboxed = call('Bash', {
-      command: 'cat plain.txt',
-      description: 'probe',
-      dangerouslyDisableSandbox: true,
-    });
+    // The same kind of command, asking to run outside the sandbox. It does not name the secret
+    // file, so no deny rule matches its text: outside the sandbox it would print the secret.
+    const command = 'cat plain.txt .e*';
+    const unsandboxed = call('Bash', { command, description: 'probe', dangerouslyDisableSandbox: true });
     const fake = await bench.fake(inSequence([sandboxed, unsandboxed]));
     const run = await start(bench, fake, {
       dirs,
       sandbox: true,
+      isProtected: protects(dirs),
+      fence: fenceOf(dirs),
       decide: (request) =>
         request.escalation ? { allow: false, message: 'not outside the sandbox' } : { allow: true },
     });
@@ -602,12 +604,24 @@ describe('Claude isolation, against the real CLI', () => {
     const [inside, outside] = await runCalls(run, fake, [sandboxed, unsandboxed]);
 
     assert.ok(inside?.text.includes('CONTENT-OF-PLAIN'), 'the sandboxed command ran');
-    assert.equal(outside?.isError, true);
-    assert.equal(outside?.text.includes('CONTENT-OF-PLAIN'), false);
-    assert.deepEqual(
-      run.requests.map((request) => [request.id, request.kind, request.command, request.escalation]),
-      [[unsandboxed.id, 'command', 'cat plain.txt', true]],
-    );
+    assert.equal(outside?.text.includes('LEAK-DOTENV'), false, outside?.text);
+    const asked = run.requests.map((request) => [
+      request.id,
+      request.kind,
+      request.command,
+      request.escalation,
+    ]);
+    if (process.platform === 'linux') {
+      // Keeping its credentials from commands puts the CLI into strict sandbox mode on Linux
+      // (measured): it ignores the request to leave the sandbox and runs the command inside it.
+      assert.deepEqual(asked, []);
+      assert.ok(outside?.text.includes('CONTENT-OF-PLAIN'), 'the command ran, inside the sandbox');
+    } else {
+      // Elsewhere the request is put to the host as an escalation, and a refusal means it does not run.
+      assert.deepEqual(asked, [[unsandboxed.id, 'command', command, true]]);
+      assert.equal(outside?.isError, true);
+      assert.equal(outside?.text.includes('CONTENT-OF-PLAIN'), false);
+    }
   });
 
   it('a command that hides the path of a secret file is refused by the OS sandbox', {

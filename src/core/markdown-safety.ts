@@ -80,8 +80,10 @@
  * The function is idempotent, so applying it once more to each chunk costs nothing when nothing
  * was moved and neutralises what was.
  *
- * Not measured: whether the chat service resolves reference-style links at all. Rule 3 does not
- * depend on the answer.
+ * Measured afterwards (docs/probes.md): the chat service does resolve reference-style links, and
+ * shows a definition whose colon is escaped as plain text. It also reads tilde fences, unclosed
+ * fences and code spans on one line as code, and a code span that runs over two lines, a table
+ * cell, a quote, a list item and an HTML block as prose in which a mention is live.
  *
  * Pure: no I/O, no state between calls.
  */
