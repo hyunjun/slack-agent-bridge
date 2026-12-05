@@ -1,0 +1,15 @@
+#!/bin/sh
+# Guards for a public repository: commit identity and a scan for secrets and personal data.
+set -e
+
+email=$(git config user.email || true)
+case "$email" in
+  *@users.noreply.github.com) ;;
+  *)
+    echo "pre-commit: set a GitHub noreply address for this repository first:" >&2
+    echo "  git config user.email '<id>+<login>@users.noreply.github.com'" >&2
+    exit 1
+    ;;
+esac
+
+node scripts/check-no-personal.ts --staged

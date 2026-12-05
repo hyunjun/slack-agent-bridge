@@ -1,0 +1,14 @@
+node_modules/
+coverage/
+*.log
+.DS_Store
+
+# Machine-specific configuration and secrets never belong in this repository.
+# Real files live under ~/.config/slack-agent-bridge/.
+/config.json
+*.env
+!*.example.env
+
+# Throwaway experiments and unsanitized recordings stay local.
+/spikes/
+/fixtures-staging/
