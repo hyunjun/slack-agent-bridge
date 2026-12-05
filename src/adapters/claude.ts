@@ -1,0 +1,1373 @@
+/**
+ * The Claude driver: one Claude Code process per session, started through the Claude Agent SDK
+ * with streaming input, inside the bridge's isolation profile.
+ *
+ * Every choice below that looks arbitrary was measured against the pinned SDK and CLI: see
+ * docs/probes.md, and the comments here where a finding is newer than that document.
+ *  - `settingSources: []` keeps personal, project and local settings, hooks and MCP servers out.
+ *  - Tools are opened with `tools`, never `allowedTools` (which hides calls from `canUseTool`).
+ *  - Two gates see tool calls. Gate 1, a host PreToolUse hook, sees every call and denies protected
+ *    paths. Gate 2, `canUseTool`, asks the bridge. Gate 1 never answers "allow", because that
+ *    would skip gate 2, and never throws, because by default a throwing hook lets the call run.
+ *  - Protected paths are also `permissions.deny` rules (the CLI enforces them for file tools,
+ *    search and commands that name the path) and sandbox `denyRead` entries (the OS enforces
+ *    them for commands that do not).
+ *  - Chat text is delivered verbatim: the CLI neither expands "@path" nor runs "/commands".
+ *  - The init message of every turn is checked against the profile; a deviation ends the session.
+ *  - An interrupt is a stop the owner asked for. A process that does not end its turn in time is
+ *    killed and the session ends with a resumable `fatal` event, instead of waiting for ever.
+ */
+
+import { execFile, spawn } from 'node:child_process';
+import { createHash, randomUUID, type UUID } from 'node:crypto';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+
+import type {
+  CanUseTool,
+  HookCallback,
+  HookJSONOutput,
+  Options,
+  PermissionResult,
+  Query,
+  SDKMessage,
+  SDKUserMessage,
+  SpawnedProcess,
+  SpawnOptions,
+} from '@anthropic-ai/claude-agent-sdk';
+import { query } from '@anthropic-ai/claude-agent-sdk';
+
+import type { AgentEvent, ErrorClass, Fence, PermissionRequest } from '../core/types.ts';
+import type { AgentDriver, AgentSession, DriverHost, Logger, SessionSpec } from '../ports.ts';
+
+// ----------------------------------------------------------------------------- public surface
+
+/** The only tools a bridge session offers the model. The init message must report exactly these. */
+export const CLAUDE_TOOLS: readonly string[] = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'WebFetch'];
+
+/**
+ * What the driver saw when it started the Claude process. Values are exactly what the child got:
+ * `env` holds the credentials of the agent and must never be logged or stored.
+ */
+export type ClaudeSpawnInfo = {
+  pid: number | undefined;
+  command: string;
+  args: readonly string[];
+  env: Readonly<Record<string, string>>;
+};
+
+/** What the driver needs from the bridge. */
+export type ClaudeDriverDeps = {
+  /** The bridge's single path judgement: true for protected paths and secret file names. */
+  isProtected(absolutePath: string): boolean;
+  logger: Logger;
+  /** The bridge-owned CLAUDE_CONFIG_DIR. Never the owner's personal one. */
+  claudeConfigDir: string;
+  /**
+   * Run shell commands in the OS sandbox. Default true. Only tests switch it off (a test machine
+   * may not provide one): without it a command that does not name a secret file can still read it.
+   */
+  sandbox?: boolean;
+  /** Observer of each process start, for audits and for tests of the child environment. */
+  onSpawn?(info: ClaudeSpawnInfo): void;
+  /**
+   * How long `interrupt()` waits for the process to end its turn before the driver gives the
+   * process up: it is killed and the session ends with a `fatal` event. Default 10 000 ms; tests
+   * shorten it.
+   */
+  interruptGraceMs?: number;
+};
+
+/** Create the `AgentDriver` for Claude Code. */
+export function createClaudeDriver(deps: ClaudeDriverDeps): AgentDriver {
+  return {
+    agent: 'claude',
+    open: async (spec, host) => openSession(deps, spec, host),
+  };
+}
+
+// ----------------------------------------------------------------------------- paths
+
+const FILE_TOOLS: ReadonlySet<string> = new Set(['Read', 'Edit', 'Write']);
+const SEARCH_TOOLS: ReadonlySet<string> = new Set(['Glob', 'Grep']);
+
+/**
+ * Where relative and home-relative tool paths resolve, mirroring the agent process. `cwd` is where
+ * the agent's shell stands: it starts in the working directory of the session and moves with `cd`
+ * (measured: `cd sub` needs no approval, and every tool then resolves relative paths from there).
+ * Gate 1 updates it from each tool call the CLI reports. Unknown values are undefined.
+ */
+export type PathBase = { cwd?: string; home?: string };
+
+/**
+ * Resolve a path the way the CLI does (measured): surrounding whitespace is dropped, `~` and `~/…`
+ * are the agent's home (`~name` is not expanded), anything relative hangs off the working
+ * directory, and `..` is resolved lexically. The CLI resolves the path of Read, Edit and Write
+ * before the gates see it, but hands them the path of Glob and Grep as the model wrote it.
+ * Judging a different path than the one the CLI will open would be a hole, so input that cannot
+ * be resolved with certainty returns undefined.
+ */
+export function resolveToolPath(raw: unknown, base: PathBase): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const path = raw.trim();
+  if (path === '' || path.includes('\0')) return undefined;
+  if (path === '~' || path.startsWith('~/')) {
+    return base.home === undefined ? undefined : resolve(join(base.home, path.slice(1)));
+  }
+  if (isAbsolute(path)) return resolve(path);
+  return base.cwd === undefined ? undefined : resolve(base.cwd, path);
+}
+
+/**
+ * The part of a glob pattern before its first wildcard segment, as a directory prefix: "" when the
+ * pattern starts below the search root, "/" when it starts at the root of the file system.
+ * Undefined when a later segment is "..": where such a pattern leads cannot be told from its text.
+ */
+function globPrefix(pattern: string): string | undefined {
+  const segments = pattern.split('/');
+  const firstWild = segments.findIndex((segment) => /[*?[\]{}!]/.test(segment));
+  const literal = firstWild === -1 ? segments.slice(0, -1) : segments.slice(0, firstWild);
+  if (firstWild !== -1 && segments.slice(firstWild).includes('..')) return undefined;
+  const prefix = literal.join('/');
+  return prefix === '' && pattern.startsWith('/') ? '/' : prefix;
+}
+
+/**
+ * Absolute paths a tool call names. An empty list means the tool takes no path; undefined means
+ * the input of a path tool was malformed, which callers must treat as not classifiable.
+ */
+export function touchedPaths(toolName: string, input: unknown, base: PathBase): string[] | undefined {
+  if (!FILE_TOOLS.has(toolName) && !SEARCH_TOOLS.has(toolName)) return [];
+  if (typeof input !== 'object' || input === null) return undefined;
+  const fields = input as Record<string, unknown>;
+  if (FILE_TOOLS.has(toolName)) {
+    const path = resolveToolPath(fields.file_path, base);
+    return path === undefined ? undefined : [path];
+  }
+  const root = fields.path === undefined ? base.cwd : resolveToolPath(fields.path, base);
+  if (root === undefined) return undefined;
+  if (toolName !== 'Glob') return [root];
+  if (typeof fields.pattern !== 'string') return undefined;
+  // A pattern can leave the search root ("../other/**") or be absolute. Braces are not expanded:
+  // for patterns this is best effort, and the deny rules are what holds.
+  const prefix = globPrefix(fields.pattern);
+  if (prefix === undefined) return undefined;
+  const reach = prefix === '' ? root : resolveToolPath(prefix, { ...base, cwd: root });
+  if (reach === undefined) return undefined;
+  return reach === root ? [root] : [root, reach];
+}
+
+// ----------------------------------------------------------------------------- settings
+
+const RULE_UNSAFE = /[()[\]{}*?!\\\n\r]/;
+
+function rulePath(path: string): string {
+  if (!isAbsolute(path) || RULE_UNSAFE.test(path)) {
+    throw new Error(`protected path cannot be written as a deny rule: ${path}`);
+  }
+  // In permission rules "//" starts an absolute file-system path.
+  return `/${resolve(path)}`;
+}
+
+/** A glob for `name` that matches it in any letter case: the fence compares names without case. */
+function anyCase(name: string): string {
+  const classes = [...name].map((char) => {
+    const lower = char.toLowerCase();
+    const upper = char.toUpperCase();
+    return lower !== upper && lower.length === 1 && upper.length === 1 ? `[${lower}${upper}]` : char;
+  });
+  return classes.join('');
+}
+
+/**
+ * Globs for one entry of `secretNames`, by the rules of the fence: an exact name, or a prefix
+ * when the entry ends in `*`; `.env.*` covers `.env` too; an empty entry matches nothing.
+ */
+function nameGlobs(entry: string): string[] {
+  if (entry === '') return [];
+  const prefix = entry.endsWith('*') ? entry.slice(0, -1) : entry;
+  if (prefix.includes('/') || RULE_UNSAFE.test(prefix)) {
+    throw new Error(`secret name cannot be written as a deny rule: ${entry}`);
+  }
+  const names = prefix === entry ? [prefix] : [`${prefix}*`];
+  if (prefix !== entry && prefix.length > 1 && prefix.endsWith('.')) names.push(prefix.slice(0, -1));
+  // As written and in any case: the CLI ignores case on a volume that does, this covers the rest.
+  return [...new Set(names.flatMap((name) => [name, anyCase(name)]))];
+}
+
+/**
+ * Deny rules that cover every protected path and secret name, for reading and for editing.
+ * Throws when an entry cannot be expressed as a rule: starting without it would fail open.
+ */
+export function buildDenyRules(fence: Pick<Fence, 'protectedPaths' | 'secretNames'>): string[] {
+  const targets: string[] = [];
+  for (const path of fence.protectedPaths) {
+    const absolute = rulePath(path);
+    targets.push(absolute, `${absolute}/**`);
+  }
+  for (const glob of fence.secretNames.flatMap(nameGlobs)) {
+    // Below the working directory, and anywhere on the file system.
+    targets.push(`**/${glob}`, `//**/${glob}`);
+  }
+  return targets.flatMap((target) => [`Read(${target})`, `Edit(${target})`]);
+}
+
+function buildSandbox(fence: Fence): NonNullable<Options['sandbox']> {
+  return {
+    enabled: true,
+    autoAllowBashIfSandboxed: false,
+    failIfUnavailable: true,
+    filesystem: { allowWrite: [...fence.allowWrite], denyRead: [...fence.protectedPaths] },
+    network: { allowedDomains: [...fence.allowedDomains] },
+  };
+}
+
+function buildEnv(spec: SessionSpec, claudeConfigDir: string): Record<string, string> {
+  // The SDK replaces the child environment with this object. Nothing comes from process.env.
+  return {
+    ...spec.env,
+    CLAUDE_CONFIG_DIR: claudeConfigDir,
+    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  };
+}
+
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+type EffortLevel = (typeof EFFORT_LEVELS)[number];
+
+function effortOf(spec: SessionSpec): EffortLevel | undefined {
+  if (spec.effort === undefined) return undefined;
+  const level = EFFORT_LEVELS.find((candidate) => candidate === spec.effort);
+  if (level === undefined) throw new Error(`unsupported effort for Claude: ${spec.effort}`);
+  return level;
+}
+
+// ----------------------------------------------------------------------------- labels
+
+const LABEL_LIMIT = 80;
+
+function firstLine(text: string, limit = LABEL_LIMIT): string {
+  const line = text.trim().split('\n', 1)[0] ?? '';
+  return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
+}
+
+function displayPath(path: string, cwd: string | undefined): string {
+  if (cwd === undefined) return path;
+  const inside = relative(cwd, path);
+  return inside !== '' && !inside.startsWith('..') && !isAbsolute(inside) ? inside : path;
+}
+
+function text(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+/** A short one-line label for a tool call, such as "Bash: npm test". */
+export function toolLabel(toolName: string, input: unknown, base: PathBase): string {
+  const fields = typeof input === 'object' && input !== null ? (input as Record<string, unknown>) : {};
+  let subject = '';
+  if (toolName === 'Bash') subject = text(fields.command);
+  else if (FILE_TOOLS.has(toolName)) {
+    const path = resolveToolPath(fields.file_path, base);
+    subject = path === undefined ? text(fields.file_path) : displayPath(path, base.cwd);
+  } else if (SEARCH_TOOLS.has(toolName)) subject = text(fields.pattern);
+  else if (toolName === 'WebFetch') subject = text(fields.url);
+  else if (toolName === 'SandboxNetworkAccess') subject = text(fields.host);
+  const line = firstLine(subject, LABEL_LIMIT - toolName.length - 2);
+  return line === '' ? toolName : `${toolName}: ${line}`;
+}
+
+// ----------------------------------------------------------------------------- gate 2: requests
+
+/** What `canUseTool` knows about a call besides its name and input. */
+export type PermissionContext = PathBase & {
+  /** Request id: the tool-use id when the CLI gave one. */
+  id: string;
+  /** The path the CLI says triggered the request, when it named one. */
+  blockedPath?: string;
+};
+
+function webHost(url: unknown): string | undefined {
+  if (typeof url !== 'string') return undefined;
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === '' ? undefined : host;
+  } catch {
+    return undefined;
+  }
+}
+
+function editDetail(path: string, fields: Record<string, unknown>): string {
+  const scope = fields.replace_all === true ? ' (every occurrence)' : '';
+  return [path, `--- old${scope}`, text(fields.old_string), '+++ new', text(fields.new_string)].join('\n');
+}
+
+function searchDetail(toolName: string, fields: Record<string, unknown>, paths: readonly string[]): string {
+  const filter = typeof fields.glob === 'string' ? `, files matching ${fields.glob}` : '';
+  return `${toolName} ${JSON.stringify(text(fields.pattern))} in ${paths.join(', ')}${filter}`;
+}
+
+/**
+ * Classify a `canUseTool` call for the bridge's policy. Anything that cannot be classified with
+ * certainty becomes kind "other", which the policy always asks about.
+ */
+export function describePermission(
+  toolName: string,
+  input: Record<string, unknown>,
+  context: PermissionContext,
+): PermissionRequest {
+  const base = { id: context.id, tool: toolName, summary: toolLabel(toolName, input, context) };
+  const other: PermissionRequest = {
+    ...base,
+    kind: 'other',
+    detail: `${toolName} ${JSON.stringify(input, null, 2)}`,
+    escalation: false,
+  };
+  const paths = touchedPaths(toolName, input, context);
+  if (paths === undefined) return other;
+
+  if (toolName === 'Bash') {
+    if (typeof input.command !== 'string') return other;
+    const blocked = resolveToolPath(context.blockedPath, context);
+    return {
+      ...base,
+      kind: 'command',
+      detail: input.command,
+      command: input.command,
+      escalation: input.dangerouslyDisableSandbox === true,
+      // Where the command runs, and the path the CLI stopped it for: the policy judges the
+      // command text against the session's working directory, which the shell may have left.
+      ...(context.cwd === undefined ? {} : { cwd: context.cwd }),
+      ...(blocked === undefined ? {} : { paths: [blocked] }),
+    };
+  }
+  if (toolName === 'Edit' || toolName === 'Write') {
+    // The detail must show what changes. Text it cannot show as it is makes the call unreadable.
+    const changes = toolName === 'Edit' ? [input.old_string, input.new_string] : [input.content];
+    if (changes.some((change) => typeof change !== 'string')) return other;
+    const path = paths[0] ?? '';
+    const detail =
+      toolName === 'Edit'
+        ? editDetail(path, input)
+        : [path, '+++ new content', text(input.content)].join('\n');
+    return { ...base, kind: 'edit', detail, paths, escalation: false };
+  }
+  if (toolName === 'Read') {
+    return { ...base, kind: 'read', detail: `Read ${paths.join(', ')}`, paths, escalation: false };
+  }
+  if (toolName === 'Glob' || toolName === 'Grep') {
+    return { ...base, kind: 'read', detail: searchDetail(toolName, input, paths), paths, escalation: false };
+  }
+  if (toolName === 'WebFetch') {
+    const host = webHost(input.url);
+    if (host === undefined) return other;
+    const detail = [text(input.url), text(input.prompt)].filter((part) => part !== '').join('\n\n');
+    return { ...base, kind: 'network', detail, host, escalation: false };
+  }
+  if (toolName === 'SandboxNetworkAccess') {
+    if (typeof input.host !== 'string' || input.host === '') return other;
+    const host = input.host.toLowerCase();
+    return {
+      ...base,
+      kind: 'network',
+      detail: `A sandboxed command wants to reach ${host}`,
+      host,
+      escalation: false,
+    };
+  }
+  return other;
+}
+
+// ----------------------------------------------------------------------------- gates
+
+function safeLog(
+  logger: Logger,
+  level: 'info' | 'warn' | 'error',
+  message: string,
+  fields?: Record<string, unknown>,
+): void {
+  try {
+    logger[level](message, fields);
+  } catch {
+    // A failing logger must not turn a denial into an exception.
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function hookDeny(reason: string): HookJSONOutput {
+  return {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason: reason,
+    },
+  };
+}
+
+type HookCall = { hook_event_name?: unknown; tool_name?: unknown; tool_input?: unknown; cwd?: unknown };
+
+/**
+ * Gate 1: the PreToolUse hook. Sees every tool call, including the ones the CLI allows by itself
+ * (reads and searches inside the working directory). Denies protected paths; has no opinion on
+ * anything else, so gate 2 still runs. Any exception or unexpected input is a denial.
+ *
+ * @param place Shared with gate 2. This gate records in it where the CLI says its shell stands
+ *   with each call, so both gates resolve relative paths where the CLI will.
+ */
+export function createPathGate(
+  place: PathBase,
+  isProtected: (absolutePath: string) => boolean,
+  logger: Logger,
+  isOpen: () => boolean = () => true,
+): HookCallback {
+  const judge = (input: unknown): HookJSONOutput => {
+    if (!isOpen()) return hookDeny('The session has ended.');
+    const call = input as HookCall | null;
+    if (call?.hook_event_name !== 'PreToolUse' || typeof call.tool_name !== 'string') {
+      return hookDeny('The bridge could not read this tool call, so it was denied.');
+    }
+    place.cwd = typeof call.cwd === 'string' && isAbsolute(call.cwd) ? call.cwd : undefined;
+    const paths = touchedPaths(call.tool_name, call.tool_input, place);
+    if (paths === undefined)
+      return hookDeny('The bridge could not read the path of this call, so it was denied.');
+    const hit = paths.find((path) => isProtected(path));
+    return hit === undefined ? {} : hookDeny(`${hit} is protected and cannot be read or changed.`);
+  };
+  return async (input) => {
+    try {
+      return judge(input);
+    } catch (error) {
+      safeLog(logger, 'error', 'claude path gate failed; denying the tool call', { error: errorText(error) });
+      return hookDeny('The bridge failed to check this call, so it was denied.');
+    }
+  };
+}
+
+function untilAborted(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    const abort = (): void => reject(new Error('the turn was interrupted'));
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+/**
+ * Gate 2: `canUseTool`. Builds a permission request and waits for the bridge. An approval hands
+ * the input back untouched; a changed input would change what runs. Every failure is a denial.
+ *
+ * @param place Where relative paths resolve at the moment of each call; gate 1 keeps it current.
+ */
+export function createPermissionGate(
+  place: PathBase,
+  host: DriverHost,
+  logger: Logger,
+  isOpen: () => boolean = () => true,
+): CanUseTool {
+  return async (toolName, input, options): Promise<PermissionResult> => {
+    try {
+      if (!isOpen()) return { behavior: 'deny', message: 'The session has ended.' };
+      const { signal, toolUseID, blockedPath } = options;
+      // Without it an interrupt could not be told from an approval that came too late.
+      if (!(signal instanceof AbortSignal)) throw new Error('the permission call carries no abort signal');
+      const id = typeof toolUseID === 'string' && toolUseID !== '' ? toolUseID : randomUUID();
+      const request = describePermission(toolName, input, { ...place, id, blockedPath });
+      // An interrupt aborts the signal; the bridge's answer no longer matters then.
+      const decision = await Promise.race([host.decide(request, signal), untilAborted(signal)]);
+      if (signal.aborted || !isOpen()) {
+        return { behavior: 'deny', message: 'The turn ended before this request was decided.' };
+      }
+      if (decision.allow === true) return { behavior: 'allow', updatedInput: input };
+      const message =
+        typeof decision.message === 'string' && decision.message !== '' ? decision.message : 'Denied.';
+      return { behavior: 'deny', message };
+    } catch (error) {
+      // Read with care: this handler must not throw, whatever the CLI handed over.
+      if (options?.signal?.aborted !== true) {
+        safeLog(logger, 'error', 'claude permission gate failed; denying the tool call', {
+          tool: toolName,
+          error: errorText(error),
+        });
+      }
+      return { behavior: 'deny', message: 'The bridge could not decide this request, so it was denied.' };
+    }
+  };
+}
+
+// ----------------------------------------------------------------------------- normalization
+
+const CREDENTIAL_ERRORS =
+  /authenticat|unauthori[sz]ed|invalid (x-)?api[ -]?key|credential|expired ?token|token (is |has )?expired|security token|access ?denied|forbidden|not authori[sz]ed/i;
+const THROTTLE_ERRORS = /\b(429|529)\b|rate[ _-]?limit|throttl|too many requests|overloaded/i;
+const NETWORK_ERRORS =
+  /ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|EPIPE|connection (error|refused|reset|closed)|network|socket hang up|fetch failed|timed out|timeout/i;
+
+/**
+ * The error class of a failed turn. The HTTP status of the model API decides when the CLI
+ * reported one; otherwise the text does.
+ */
+export function classifyError(message: string, status?: number): ErrorClass {
+  if (status === 401 || status === 403) return 'credentials';
+  if (status === 429 || status === 503 || status === 529) return 'throttled';
+  if (status === 408 || status === 502 || status === 504) return 'network';
+  if (CREDENTIAL_ERRORS.test(message)) return 'credentials';
+  if (THROTTLE_ERRORS.test(message)) return 'throttled';
+  if (NETWORK_ERRORS.test(message)) return 'network';
+  return 'unknown';
+}
+
+type RawBlock = { type?: unknown; [key: string]: unknown };
+
+function blocksOf(message: unknown): RawBlock[] {
+  const content = (message as { content?: unknown } | null)?.content;
+  return Array.isArray(content) ? (content as RawBlock[]) : [];
+}
+
+function sameSet(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && [...left].sort().join('\n') === [...right].sort().join('\n');
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+/** What the session was started with, as far as it changes how messages are read. */
+export type NormalizerProfile = PathBase & {
+  /** The OS sandbox must be on; an init message that says otherwise ends the session. */
+  sandbox: boolean;
+  /** The session continues an earlier one, so the first cost total has no known baseline. */
+  resumed: boolean;
+};
+
+/** Translates raw SDK messages into bridge events. Holds only what that translation needs. */
+export type ClaudeNormalizer = {
+  /** Translate one SDK message. A returned `fatal` event means the session must be closed. */
+  accept(message: SDKMessage): AgentEvent[];
+  /** While true, the error result of a turn means the bridge's own interrupt, not a failure. */
+  setInterrupting(interrupting: boolean): void;
+  /** The events that end the stream: open steps are closed, then `fatal`. */
+  fail(message: string): AgentEvent[];
+  readonly agentSessionId: string | undefined;
+  readonly inTurn: boolean;
+  /** How many messages of each kind were ignored, for spotting new kinds after an upgrade. */
+  readonly ignored: ReadonlyMap<string, number>;
+};
+
+/** Create the normalizer of one session. */
+export function createNormalizer(profile: NormalizerProfile): ClaudeNormalizer {
+  let agentSessionId: string | undefined;
+  let model: string | undefined;
+  let inTurn = false;
+  let interrupting = false;
+  // total_cost_usd is a running total of the process and, after a resume, of the whole transcript.
+  let costSoFar: number | undefined = profile.resumed ? undefined : 0;
+  /** The newest assistant message of the turn that carried an error tag instead of an answer. */
+  let apiError: { text: string; tag: string } | undefined;
+  const openSteps = new Map<string, string>();
+  const ignored = new Map<string, number>();
+
+  const ignore = (kind: string): AgentEvent[] => {
+    ignored.set(kind, (ignored.get(kind) ?? 0) + 1);
+    return [];
+  };
+  const startTurn = (): AgentEvent[] => {
+    if (inTurn) return [];
+    inTurn = true;
+    apiError = undefined;
+    return [{ type: 'turn_start' }];
+  };
+  const closeSteps = (): AgentEvent[] => {
+    const events = [...openSteps].map(
+      ([id, label]): AgentEvent => ({ type: 'step', id, phase: 'end', label, ok: false }),
+    );
+    openSteps.clear();
+    return events;
+  };
+
+  const violationOf = (init: Record<string, unknown>): string | undefined => {
+    const tools = Array.isArray(init.tools) ? init.tools.map(String) : [];
+    if (!sameSet(tools, CLAUDE_TOOLS)) return `unexpected tool set: ${tools.join(', ')}`;
+    if (!Array.isArray(init.mcp_servers) || init.mcp_servers.length > 0) return 'an MCP server is attached';
+    if (init.permissionMode !== 'default') return `permission mode is ${String(init.permissionMode)}`;
+    if (profile.sandbox && init.sandbox_enabled !== true) return 'the sandbox is not enabled';
+    return undefined;
+  };
+
+  const onInit = (init: Record<string, unknown>): AgentEvent[] => {
+    const violation = violationOf(init);
+    if (violation !== undefined) {
+      const message = `Claude started outside the isolation profile: ${violation}.`;
+      return [...closeSteps(), { type: 'fatal', message, resumable: false }];
+    }
+    const events: AgentEvent[] = [];
+    const reportedId = text(init.session_id);
+    const reportedModel = text(init.model);
+    if (reportedId !== '' && (reportedId !== agentSessionId || reportedModel !== model)) {
+      agentSessionId = reportedId;
+      model = reportedModel;
+      events.push({ type: 'session', agentSessionId: reportedId, model: reportedModel });
+    }
+    return [...events, ...startTurn()];
+  };
+
+  const onAssistant = (message: Record<string, unknown>): AgentEvent[] => {
+    if (message.parent_tool_use_id != null) return ignore('assistant:subagent');
+    const events = startTurn();
+    const blocks = blocksOf(message.message);
+    if (typeof message.error === 'string') {
+      // A synthetic message that carries a model API failure: its text is the error, not an answer.
+      apiError = {
+        text: blocks
+          .map((block) => text(block.text))
+          .join(' ')
+          .trim(),
+        tag: message.error,
+      };
+      return events;
+    }
+    // A message cut off by an interrupt holds no complete block.
+    if (message.aborted === true) return events;
+    for (const block of blocks) {
+      if (block.type === 'text' && text(block.text).trim() !== '') {
+        events.push({ type: 'text', text: text(block.text) });
+      } else if (block.type === 'tool_use' && typeof block.id === 'string') {
+        const label = toolLabel(text(block.name), block.input, profile);
+        openSteps.set(block.id, label);
+        events.push({ type: 'step', id: block.id, phase: 'start', label });
+      }
+    }
+    return events;
+  };
+
+  const onUser = (message: Record<string, unknown>): AgentEvent[] => {
+    if (message.parent_tool_use_id != null) return ignore('user:subagent');
+    const events: AgentEvent[] = [];
+    for (const block of blocksOf(message.message)) {
+      if (block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
+      const label = openSteps.get(block.tool_use_id);
+      if (label === undefined) continue;
+      openSteps.delete(block.tool_use_id);
+      events.push({ type: 'step', id: block.tool_use_id, phase: 'end', label, ok: block.is_error !== true });
+    }
+    return events;
+  };
+
+  const usageOf = (result: Record<string, unknown>): AgentEvent => {
+    const usage = (typeof result.usage === 'object' && result.usage !== null ? result.usage : {}) as Record<
+      string,
+      unknown
+    >;
+    // Cached input is input the model processed; the API reports it apart from input_tokens.
+    const inputTokens =
+      count(usage.input_tokens) +
+      count(usage.cache_creation_input_tokens) +
+      count(usage.cache_read_input_tokens);
+    const event: AgentEvent = { type: 'usage', inputTokens, outputTokens: count(usage.output_tokens) };
+    if (typeof result.total_cost_usd === 'number' && Number.isFinite(result.total_cost_usd)) {
+      // Report what this turn added. Without a baseline (first turn after a resume) report nothing.
+      if (costSoFar !== undefined) event.costUsd = Math.max(0, result.total_cost_usd - costSoFar);
+      costSoFar = result.total_cost_usd;
+    }
+    return event;
+  };
+
+  const endOf = (result: Record<string, unknown>): AgentEvent => {
+    // A model API failure ends with subtype "success" and is_error true (measured).
+    if (result.subtype === 'success' && result.is_error !== true)
+      return { type: 'turn_end', outcome: 'completed' };
+    if (interrupting) return { type: 'turn_end', outcome: 'interrupted' };
+    if (result.subtype === 'error_max_turns' || result.subtype === 'error_max_budget_usd') {
+      const limit = result.subtype === 'error_max_turns' ? 'turn' : 'budget';
+      const error = { class: 'limit' as const, message: `The agent reached its ${limit} limit.` };
+      return { type: 'turn_end', outcome: 'limit', error };
+    }
+    const status = typeof result.api_error_status === 'number' ? result.api_error_status : undefined;
+    const reported = [
+      ...(Array.isArray(result.errors) ? result.errors.map(String) : []),
+      text(result.result),
+    ];
+    const said = reported.filter((part) => part !== '').join(' | ');
+    const fallback = apiError?.text || `The turn ended with ${String(result.subtype)}.`;
+    const message = said === '' ? fallback : said;
+    const error = { class: classifyError(`${message} ${apiError?.tag ?? ''}`, status), message };
+    return { type: 'turn_end', outcome: 'failed', error };
+  };
+
+  const onResult = (result: Record<string, unknown>): AgentEvent[] => {
+    // Without a turn there is nothing to end: the CLI reports a start-up failure this way and exits.
+    if (!inTurn) return ignore('result:outside-turn');
+    const end = endOf(result);
+    // A text that came with an error tag explains a failed turn. Should the turn complete after
+    // all, it is passed on as text rather than lost.
+    const completed = end.type === 'turn_end' && end.outcome === 'completed';
+    const held: AgentEvent[] = completed && apiError?.text ? [{ type: 'text', text: apiError.text }] : [];
+    inTurn = false;
+    return [...held, ...closeSteps(), usageOf(result), end];
+  };
+
+  return {
+    accept(message) {
+      const raw = message as unknown as Record<string, unknown>;
+      if (raw.type === 'system') {
+        return raw.subtype === 'init' ? onInit(raw) : ignore(`system:${String(raw.subtype)}`);
+      }
+      if (raw.type === 'assistant') return onAssistant(raw);
+      if (raw.type === 'user') return onUser(raw);
+      if (raw.type === 'result') return onResult(raw);
+      return ignore(String(raw.type));
+    },
+    setInterrupting(value) {
+      interrupting = value;
+    },
+    fail(message) {
+      inTurn = false;
+      return [...closeSteps(), { type: 'fatal', message, resumable: agentSessionId !== undefined }];
+    },
+    get agentSessionId() {
+      return agentSessionId;
+    },
+    get inTurn() {
+      return inTurn;
+    },
+    ignored,
+  };
+}
+
+/**
+ * Follows the bridge's own messages through the process, by uuid: when the process has taken a
+ * message, when the turn that consumed it ended, and what a running interrupt still waits for.
+ */
+type MessageLedger = {
+  /** A message is on its way to the process. Resolves once the process reports that it has it. */
+  track(uuid: string): Promise<void>;
+  /** Read what one raw SDK message says about tracked messages. `turnEnded`: it ended a turn. */
+  note(message: SDKMessage, turnEnded: boolean): void;
+  /** These messages will never start a turn: dropped before delivery, or cancelled by the process. */
+  cancelled(uuids: readonly string[]): void;
+  /** Begin an interrupt. Resolves when the running turn and every message tracked so far ended. */
+  stop(turnRunning: boolean): Promise<void>;
+  /** True while an interrupt waits; the error result of a turn then means "interrupted". */
+  readonly stopping: boolean;
+  /** The session is over: pending sends fail with `reason`, a pending interrupt resolves. */
+  abandon(reason: Error): void;
+};
+
+function createMessageLedger(): MessageLedger {
+  const receipts = new Map<string, { resolve(): void; reject(error: Error): void }>();
+  /** Tracked messages that no ended turn consumed and that were not cancelled. */
+  const unsettled = new Set<string>();
+  let stop: { ids: Set<string>; turn: boolean; waiters: (() => void)[] } | undefined;
+
+  const received = (uuid: string): void => {
+    receipts.get(uuid)?.resolve();
+    receipts.delete(uuid);
+  };
+  const settle = (uuid: string): void => {
+    received(uuid);
+    unsettled.delete(uuid);
+  };
+  const release = (): void => {
+    const waiters = stop?.waiters ?? [];
+    stop = undefined;
+    for (const resolveStop of waiters) resolveStop();
+  };
+  const check = (): void => {
+    if (stop === undefined) return;
+    for (const id of stop.ids) if (!unsettled.has(id)) stop.ids.delete(id);
+    if (!stop.turn && stop.ids.size === 0) release();
+  };
+  return {
+    track(uuid) {
+      unsettled.add(uuid);
+      return new Promise((resolve, reject) => receipts.set(uuid, { resolve, reject }));
+    },
+    note(message, turnEnded) {
+      const raw = message as unknown as Record<string, unknown>;
+      if (raw.type === 'command_lifecycle' && typeof raw.command_uuid === 'string') {
+        // States seen: queued, started, completed, cancelled. Each proves the process has the message.
+        if (raw.state === 'completed' || raw.state === 'cancelled') settle(raw.command_uuid);
+        else received(raw.command_uuid);
+      } else if (raw.type === 'result') {
+        if (Array.isArray(raw.user_message_uuids)) {
+          // The messages the turn consumed.
+          for (const id of raw.user_message_uuids.map(String)) settle(id);
+        } else {
+          // A result that names no message (a start-up failure) is no receipt for any, but
+          // nothing sent before it will start a turn any more.
+          unsettled.clear();
+        }
+      }
+      if (turnEnded && stop !== undefined) stop.turn = false;
+      check();
+    },
+    cancelled(uuids) {
+      for (const id of uuids) settle(id);
+      check();
+    },
+    stop(turnRunning) {
+      const current = stop ?? { ids: new Set<string>(), turn: false, waiters: [] };
+      stop = current;
+      for (const id of unsettled) current.ids.add(id);
+      current.turn ||= turnRunning;
+      return new Promise((resolve) => current.waiters.push(resolve));
+    },
+    get stopping() {
+      return stop !== undefined;
+    },
+    abandon(reason) {
+      for (const receipt of receipts.values()) receipt.reject(reason);
+      receipts.clear();
+      unsettled.clear();
+      release();
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------- small queues
+
+type EventQueue<T> = { push(item: T): void; end(): void; readonly iterable: AsyncIterable<T> };
+
+function createEventQueue<T>(): EventQueue<T> {
+  const items: T[] = [];
+  let ended = false;
+  let wake: (() => void) | undefined;
+  const next = async (): Promise<IteratorResult<T>> => {
+    for (;;) {
+      const item = items.shift();
+      if (item !== undefined) return { value: item, done: false };
+      if (ended) return { value: undefined, done: true };
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+      });
+    }
+  };
+  return {
+    push(item) {
+      if (ended) return;
+      items.push(item);
+      wake?.();
+    },
+    end() {
+      ended = true;
+      wake?.();
+    },
+    iterable: {
+      [Symbol.asyncIterator]: () => ({ next, return: async () => ({ value: undefined, done: true }) }),
+    },
+  };
+}
+
+/** The streaming input of one session: what `send` pushes and the SDK pulls. */
+type Inbox = {
+  readonly stream: AsyncIterable<SDKUserMessage>;
+  push(message: SDKUserMessage): void;
+  /** Take back the messages the SDK has not pulled yet. */
+  dropWaiting(): SDKUserMessage[];
+  /** Resolves when no message is half-way into the SDK: what it pulled, it has written. */
+  flushed(): Promise<void>;
+  /** End the input; messages still waiting are discarded. */
+  end(): void;
+};
+
+function createInbox(): Inbox {
+  const waiting: SDKUserMessage[] = [];
+  let inFlight = false;
+  let ended = false;
+  let wake: (() => void) | undefined;
+  let idle: (() => void)[] = [];
+
+  const landed = (): void => {
+    inFlight = false;
+    for (const resolveIdle of idle) resolveIdle();
+    idle = [];
+  };
+  async function* stream(): AsyncGenerator<SDKUserMessage> {
+    try {
+      for (;;) {
+        const next = waiting.shift();
+        if (next === undefined) {
+          if (ended) return;
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          continue;
+        }
+        inFlight = true;
+        yield next;
+        // The SDK asked for the next message, so it has written this one to the process.
+        landed();
+      }
+    } finally {
+      ended = true;
+      landed();
+    }
+  }
+  return {
+    stream: stream(),
+    push(message) {
+      if (ended) return;
+      waiting.push(message);
+      wake?.();
+    },
+    dropWaiting: () => waiting.splice(0),
+    flushed() {
+      return inFlight ? new Promise<void>((resolve) => idle.push(resolve)) : Promise.resolve();
+    },
+    end() {
+      ended = true;
+      waiting.length = 0;
+      landed();
+      wake?.();
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------- process groups
+
+const PS_ENV = { PATH: '/usr/bin:/bin', LANG: 'C' } as const;
+/** How often the process table is read while a tool call runs. */
+const WATCH_BUSY_MS = 1_000;
+/** The longest pause between readings while only left-over processes of earlier calls remain. */
+const WATCH_IDLE_MS = 8_000;
+
+/** One living process: its id, its parent and its process group. */
+export type ProcessRow = { pid: number; ppid: number; pgid: number };
+
+/** Rows of `ps` output. A process that has exited and only waits to be reaped is left out. */
+function parseProcessTable(output: string): ProcessRow[] {
+  const rows: ProcessRow[] = [];
+  for (const line of output.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+    if (match === null || match[4]?.startsWith('Z')) continue;
+    rows.push({ pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]) });
+  }
+  return rows;
+}
+
+function readProcessTable(): Promise<ProcessRow[]> {
+  return new Promise((resolveTable, reject) => {
+    const args = ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'pgid=', '-o', 'stat='];
+    // The environment is fixed: nothing of the bridge's own environment reaches `ps`.
+    execFile('ps', args, { env: PS_ENV, timeout: 5_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
+      if (error === null) resolveTable(parseProcessTable(stdout));
+      else reject(error);
+    });
+  });
+}
+
+function killGroup(pgid: number): void {
+  try {
+    process.kill(-pgid, 'SIGKILL');
+  } catch {
+    // The group is already gone.
+  }
+}
+
+/** Process ids below `root`, found by following parent links. */
+function familyOf(root: number, table: readonly ProcessRow[]): Set<number> {
+  const family = new Set([root]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const row of table) {
+      if (!family.has(row.ppid) || family.has(row.pid)) continue;
+      family.add(row.pid);
+      grew = true;
+    }
+  }
+  return family;
+}
+
+/**
+ * Follows the process groups of one Claude process and of everything it starts. Tool commands run
+ * in groups of their own and outlive the Claude process when it is killed (measured), so the
+ * bridge needs their ids to clean up.
+ */
+export type ProcessTracker = {
+  /** The Claude process started. Spawned detached, it leads a group of its own. */
+  setRoot(pid: number): void;
+  /** A tool call is running (or no longer). Its command starts some time after the call is seen. */
+  setBusy(busy: boolean): void;
+  /** Groups that had a living member when the process table was last read. */
+  groups(): number[];
+  /** Kill every tracked group and report the groups that still have members afterwards. */
+  killAll(): Promise<number[]>;
+};
+
+/**
+ * Create the tracker of one session.
+ * @param readTable Reads the process table; replaced in tests, which have no processes to show.
+ */
+export function createProcessTracker(
+  logger: Logger,
+  readTable: () => Promise<ProcessRow[]> = readProcessTable,
+): ProcessTracker {
+  let root: number | undefined;
+  const tracked = new Set<number>();
+  let reading: Promise<void> | undefined;
+  let rereading: Promise<void> | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let busy = false;
+  let idleDelay = WATCH_BUSY_MS;
+  let stopped = false;
+  let warned = false;
+
+  const update = (table: readonly ProcessRow[]): void => {
+    // The group of the bridge itself is never tracked: signalling it would kill the bridge.
+    const own = table.find((row) => row.pid === process.pid)?.pgid;
+    const family = root === undefined ? new Set<number>() : familyOf(root, table);
+    for (const row of table) {
+      if (family.has(row.pid) && row.pgid !== own && row.pgid > 1) tracked.add(row.pgid);
+    }
+    // Process ids are reused: a group without a living member must never be signalled later.
+    const alive = new Set(table.map((row) => row.pgid));
+    for (const pgid of tracked) if (!alive.has(pgid)) tracked.delete(pgid);
+  };
+  const read = (): Promise<void> =>
+    readTable().then(update, (error: unknown) => {
+      if (!warned)
+        safeLog(logger, 'warn', 'claude driver cannot read the process table', { error: errorText(error) });
+      warned = true;
+    });
+  /** Resolves once the table has been read at some time after this call. */
+  const sample = (): Promise<void> => {
+    if (reading === undefined) {
+      reading = read().finally(() => {
+        reading = undefined;
+      });
+      return reading;
+    }
+    // The reading under way began before this call and may miss what the caller wants seen (a
+    // command that started between the start and the end of a short step): read once more.
+    rereading ??= reading.then(() => {
+      rereading = undefined;
+      return sample();
+    });
+    return rereading;
+  };
+  const schedule = (): void => {
+    clearTimeout(timer);
+    timer = undefined;
+    // Keep looking while a call runs, and afterwards until its left-over groups are gone.
+    const leftovers = [...tracked].some((pgid) => pgid !== root);
+    if (stopped || (!busy && !leftovers)) return;
+    timer = setTimeout(() => void sample().then(schedule), busy ? WATCH_BUSY_MS : idleDelay);
+    timer.unref();
+    // Left-overs usually die at once; the ones that stay are looked at less and less often.
+    if (!busy) idleDelay = Math.min(idleDelay * 2, WATCH_IDLE_MS);
+  };
+  return {
+    setRoot(pid) {
+      root = pid;
+      tracked.add(pid);
+    },
+    setBusy(value) {
+      busy = value;
+      idleDelay = WATCH_BUSY_MS;
+      void sample().then(schedule);
+    },
+    groups: () => [...tracked],
+    async killAll() {
+      stopped = true;
+      clearTimeout(timer);
+      // Read, signal, and look again: a command can fork between the reading and the signal.
+      for (let round = 0; round < 3; round += 1) {
+        await sample();
+        if (tracked.size === 0) break;
+        for (const pgid of tracked) killGroup(pgid);
+      }
+      await sample();
+      return [...tracked];
+    },
+  };
+}
+
+// ----------------------------------------------------------------------------- the session
+
+const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL/i;
+
+/**
+ * Replace the values of secret-looking variables of the agent environment in text that leaves the
+ * driver: the log and error messages, which quote what the CLI printed.
+ */
+export function scrubSecrets(text: string, env: Readonly<Record<string, string>>): string {
+  let scrubbed = text;
+  for (const [name, value] of Object.entries(env)) {
+    if (SECRET_NAME.test(name) && value.length >= 6) scrubbed = scrubbed.replaceAll(value, `[${name}]`);
+  }
+  return scrubbed;
+}
+
+/** `promise`, or nothing after `ms`: for waits that must not hold up a close. */
+function within(promise: Promise<void>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<void>((resolveLimit) => {
+    timer = setTimeout(resolveLimit, ms);
+  });
+  return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+
+/** UUID (version 5 layout) for one message of one session object. An identifier, not a secret. */
+function messageUuid(nonce: string, id: string): UUID {
+  const bytes = createHash('sha1').update(`${nonce}:${id}`).digest().subarray(0, 16);
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * `interrupt({ cancelQueued: true })` is accepted by the SDK runtime and honoured by the CLI
+ * (capability `interrupt_cancel_queued_v1`), but the typings of SDK 0.3.336 declare no parameter.
+ * Without it a follow-up that was queued during the turn starts a turn of its own after the stop.
+ */
+type CancellingInterrupt = (
+  this: Query,
+  options: { cancelQueued: true },
+) => Promise<{ still_queued?: string[]; cancelled?: string[] } | undefined>;
+
+/** How long `close` waits for the process to exit by itself, and then for the SDK to wind up. */
+const EXIT_GRACE_MS = 5_000;
+
+/** How long `interrupt` waits for the turn to end, unless the driver was created with another value. */
+const INTERRUPT_GRACE_MS = 10_000;
+
+/** The two gates of a session, as the SDK takes them. */
+export type ClaudeGates = { hook: HookCallback; canUseTool: CanUseTool };
+
+/**
+ * The SDK options of a bridge session: the isolation profile. Exported so that tests can assert
+ * the profile itself, not only its effects.
+ */
+export function buildClaudeOptions(
+  deps: Pick<ClaudeDriverDeps, 'claudeConfigDir' | 'sandbox'>,
+  spec: SessionSpec,
+  gates: ClaudeGates,
+  spawnProcess: (options: SpawnOptions) => SpawnedProcess,
+): Options {
+  const effort = effortOf(spec);
+  return {
+    cwd: spec.fence.cwd,
+    // Never anything else: "project" runs project hooks without trust, "local" skips approvals.
+    settingSources: [],
+    permissionMode: 'default',
+    model: spec.model,
+    ...(effort === undefined ? {} : { effort }),
+    ...(spec.resume === undefined ? {} : { resume: spec.resume }),
+    // `tools`, never `allowedTools`: an allowed tool is not shown to canUseTool.
+    tools: [...CLAUDE_TOOLS],
+    systemPrompt: { type: 'preset', preset: 'claude_code', append: spec.instructions },
+    // Chat text is delivered as written. Without this the CLI expands "@path" mentions by reading
+    // the file with no permission check at all (measured: files outside the working directory
+    // too) and runs prompts that start with "/" as its own commands ("/clear" drops the session).
+    verbatimPrompts: true,
+    env: buildEnv(spec, deps.claudeConfigDir),
+    settings: { permissions: { deny: buildDenyRules(spec.fence) }, skipWebFetchPreflight: true },
+    ...(deps.sandbox === false ? {} : { sandbox: buildSandbox(spec.fence) }),
+    // The hook itself never throws. "block" is the second layer: should it ever fail, or answer
+    // something invalid, the CLI refuses the call instead of running it (measured).
+    hooks: { PreToolUse: [{ hooks: [gates.hook], onFailure: 'block' }] },
+    canUseTool: gates.canUseTool,
+    spawnClaudeCodeProcess: spawnProcess,
+  };
+}
+
+function openSession(deps: ClaudeDriverDeps, spec: SessionSpec, host: DriverHost): AgentSession {
+  const { logger } = deps;
+  /** Where the shell of the process stands. Gate 1 moves it; both gates resolve paths from it. */
+  const place: PathBase = { cwd: spec.fence.cwd, home: spec.env.HOME };
+  const events = createEventQueue<AgentEvent>();
+  const inbox = createInbox();
+  const normalizer = createNormalizer({
+    cwd: spec.fence.cwd,
+    home: spec.env.HOME,
+    sandbox: deps.sandbox !== false,
+    resumed: spec.resume !== undefined,
+  });
+  const tracker = createProcessTracker(logger);
+  const nonce = randomUUID();
+
+  /** Bridge message ids already sent: the CLI silently drops a message whose uuid it has seen. */
+  const sentIds = new Set<string>();
+  const ledger = createMessageLedger();
+  let openSteps = 0;
+  let dead = false;
+  let closing: Promise<void> | undefined;
+  /** The interrupt under way. Messages sent meanwhile wait for it. */
+  let interrupting: Promise<void> | undefined;
+  let announceOver: () => void = () => {};
+  /** Resolves when the session starts to close, for waits that must not outlive it. */
+  const over = new Promise<void>((resolveOver) => {
+    announceOver = resolveOver;
+  });
+  let exited: Promise<void> = Promise.resolve();
+  let stderrTail = '';
+
+  const isOpen = (): boolean => !dead && closing === undefined;
+
+  const spawnProcess = (options: SpawnOptions): SpawnedProcess => {
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(options.env)) if (value !== undefined) env[key] = value;
+    // Detached: the process leads its own group, so the whole group can be signalled.
+    const child = spawn(options.command, options.args, {
+      cwd: options.cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      signal: options.signal,
+      detached: true,
+    });
+    // Nobody else reads stderr; an unread pipe would block the process once it fills.
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-2_000);
+    });
+    exited = new Promise((resolveExit) => {
+      child.once('exit', () => resolveExit());
+      child.once('error', () => resolveExit());
+    });
+    if (child.pid !== undefined) tracker.setRoot(child.pid);
+    deps.onSpawn?.({ pid: child.pid, command: options.command, args: [...options.args], env });
+    return child;
+  };
+
+  const gates: ClaudeGates = {
+    hook: createPathGate(place, deps.isProtected, logger, isOpen),
+    canUseTool: createPermissionGate(place, host, logger, isOpen),
+  };
+  const stream = query({
+    prompt: inbox.stream,
+    options: buildClaudeOptions(deps, spec, gates, spawnProcess),
+  });
+
+  const publish = (produced: readonly AgentEvent[]): void => {
+    for (const event of produced) {
+      // Error text quotes the CLI; the answer of the model is passed on as it is.
+      if (event.type === 'fatal') event.message = scrubSecrets(event.message, spec.env);
+      if (event.type === 'turn_end' && event.error !== undefined) {
+        event.error.message = scrubSecrets(event.error.message, spec.env);
+      }
+      events.push(event);
+      if (event.type === 'step') {
+        openSteps += event.phase === 'start' ? 1 : -1;
+        tracker.setBusy(openSteps > 0);
+      } else if (event.type === 'fatal') {
+        dead = true;
+      }
+    }
+  };
+
+  /** @param exitGraceMs How long the process gets to exit by itself before its groups are killed. */
+  const shutdown = (exitGraceMs: number): Promise<void> => {
+    closing ??= (async () => {
+      announceOver();
+      inbox.end();
+      ledger.abandon(new Error('the Claude session is closed'));
+      try {
+        stream.close();
+      } catch (error) {
+        safeLog(logger, 'warn', 'closing the Claude query failed', { error: errorText(error) });
+      }
+      if (exitGraceMs > 0) await within(exited, exitGraceMs);
+      const survivors = await tracker.killAll();
+      if (survivors.length > 0) {
+        safeLog(logger, 'error', 'claude processes survived close', { groups: survivors });
+      }
+      await within(pumped, EXIT_GRACE_MS);
+      if (normalizer.ignored.size > 0) {
+        safeLog(logger, 'info', 'claude session ignored messages', {
+          kinds: Object.fromEntries(normalizer.ignored),
+        });
+      }
+      events.end();
+    })();
+    return closing;
+  };
+  const close = (): Promise<void> => shutdown(EXIT_GRACE_MS);
+
+  const fail = (message: string, exitGraceMs = EXIT_GRACE_MS): void => {
+    if (!isOpen()) return;
+    safeLog(logger, 'error', 'claude session failed', {
+      message: scrubSecrets(message, spec.env),
+      stderr: scrubSecrets(stderrTail, spec.env),
+    });
+    publish(normalizer.fail(message));
+    void shutdown(exitGraceMs);
+  };
+
+  const pumped = (async () => {
+    try {
+      for await (const message of stream) {
+        if (!isOpen()) continue;
+        normalizer.setInterrupting(ledger.stopping);
+        const produced = normalizer.accept(message);
+        publish(produced);
+        ledger.note(
+          message,
+          produced.some((event) => event.type === 'turn_end'),
+        );
+        if (dead) void close();
+      }
+      fail('The Claude process ended unexpectedly.');
+    } catch (error) {
+      fail(`The Claude process failed: ${errorText(error)}`);
+    }
+  })();
+
+  /** Ask the process to stop, and wait until the running turn and the input sent so far are done. */
+  const stopTurn = async (): Promise<void> => {
+    ledger.cancelled(inbox.dropWaiting().map((message) => String(message.uuid)));
+    await inbox.flushed();
+    if (!isOpen()) return;
+    const stopped = ledger.stop(normalizer.inTurn);
+    try {
+      const receipt = await (stream.interrupt as CancellingInterrupt).call(stream, { cancelQueued: true });
+      ledger.cancelled(receipt?.cancelled ?? []);
+    } catch (error) {
+      safeLog(logger, 'warn', 'claude interrupt request failed', { error: errorText(error) });
+      ledger.cancelled([]);
+    }
+    await stopped;
+  };
+
+  const interrupt = (): Promise<void> => {
+    if (!isOpen()) return Promise.resolve();
+    interrupting ??= (async () => {
+      const graceMs = deps.interruptGraceMs ?? INTERRUPT_GRACE_MS;
+      // The owner asked for a stop. A process that does not end its turn is not waited for
+      // forever and not left running: it is killed, and the session can be resumed.
+      const giveUp = setTimeout(() => {
+        fail(`The Claude process did not end its turn within ${graceMs} ms of an interrupt.`, 0);
+      }, graceMs);
+      try {
+        await Promise.race([stopTurn(), over]);
+      } finally {
+        clearTimeout(giveUp);
+        interrupting = undefined;
+      }
+    })();
+    return interrupting;
+  };
+
+  return {
+    events: events.iterable,
+    async send(text, id) {
+      if (!isOpen()) throw new Error('the Claude session is closed');
+      if (sentIds.has(id)) throw new Error(`message ${id} was already sent to this Claude session`);
+      sentIds.add(id);
+      // A message sent while an interrupt is under way belongs to what comes after it. Handed
+      // over now, it would be cancelled as queued input or hold the interrupt up for a whole turn.
+      while (interrupting !== undefined) await interrupting;
+      if (!isOpen()) throw new Error('the Claude session is closed');
+      const uuid = messageUuid(nonce, id);
+      const received = ledger.track(uuid);
+      inbox.push({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid });
+      await received;
+    },
+    async setMode() {
+      // The bridge decides by mode inside host.decide; the process has nothing to change.
+      return 'now';
+    },
+    interrupt,
+    close,
+    processGroups: () => tracker.groups(),
+  };
+}

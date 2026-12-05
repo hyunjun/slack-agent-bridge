@@ -1,0 +1,553 @@
+/**
+ * Durable state behind the `Store` port: one JSON snapshot per machine.
+ *
+ * State lives in memory. With a file, every mutation writes the whole snapshot to a temporary file in
+ * the same directory, flushes it and renames it over the target before the call returns. A crash
+ * therefore loses at most the mutation in flight and never leaves a half-written file. Without a file
+ * the same class is the in-memory store that tests use.
+ */
+
+import {
+  closeSync,
+  fchmodSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname } from 'node:path';
+
+import { z } from 'zod';
+
+import type { ApprovalRecord, SessionRecord, ThreadRef } from '../core/types.ts';
+import type { Clock, PendingPost, Store } from '../ports.ts';
+
+/** Version of the snapshot layout this build reads and writes. Raise it together with a migration. */
+export const SCHEMA_VERSION = 1;
+
+/** How long a claimed key is remembered when the caller does not say: 24 hours. */
+export const DEFAULT_DEDUPE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Options of `createStore`. */
+export type StoreOptions = {
+  /** Snapshot file. Absent means the state is kept in memory only. */
+  file?: string;
+  /** Tells `claim` how old its entries are; tests inject a fake. */
+  clock: Clock;
+  /** How long a claimed key is remembered. Defaults to `DEFAULT_DEDUPE_TTL_MS`. */
+  dedupeTtlMs?: number;
+};
+
+/**
+ * Upgrades a snapshot by exactly one schema version. Pure: it returns a new value and never changes
+ * its argument. The runner stamps the new `schemaVersion`, so a step only reshapes the data.
+ */
+export type Migration = (snapshot: Readonly<Record<string, unknown>>) => Record<string, unknown>;
+
+/**
+ * Thrown when the snapshot file cannot be read, understood or written. The bridge never falls back to
+ * empty state on its own, because that would forget sessions and approvals.
+ */
+export class StateFileError extends Error {
+  /** The snapshot file the error is about. */
+  readonly file: string;
+
+  constructor(file: string, problem: string, options?: ErrorOptions) {
+    super(`state file ${file} ${problem}`, options);
+    this.name = 'StateFileError';
+    this.file = file;
+  }
+}
+
+// ----------------------------------------------------------------------------- snapshot layout
+
+const messageRefSchema = z.strictObject({ channel: z.string(), ts: z.string() });
+const threadRefSchema = z.strictObject({ channel: z.string(), threadTs: z.string() });
+const postTargetSchema = z.strictObject({ channel: z.string(), threadTs: z.string().optional() });
+
+const buttonSchema = z.strictObject({
+  actionId: z.string(),
+  value: z.string(),
+  label: z.string(),
+  style: z.enum(['primary', 'danger']).optional(),
+  confirm: z
+    .strictObject({ title: z.string(), text: z.string(), confirm: z.string(), deny: z.string() })
+    .optional(),
+});
+
+const cardSchema = z.strictObject({
+  fallback: z.string(),
+  header: z.string().optional(),
+  lines: z.array(z.string()),
+  code: z.string().optional(),
+  buttons: z.array(buttonSchema).optional(),
+});
+
+const outgoingSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('markdown'), text: z.string() }),
+  z.strictObject({ kind: z.literal('card'), card: cardSchema }),
+]);
+
+/**
+ * A process group the bridge may later signal. Signalling group 0 hits the daemon's own group and
+ * group 1 hits every process of the account, so neither is ever stored or loaded.
+ */
+const processGroupSchema = z.number().int().min(2);
+
+const sessionSchema = z.strictObject({
+  id: z.string(),
+  thread: threadRefSchema,
+  agent: z.enum(['claude', 'codex']),
+  project: z.string().optional(),
+  cwd: z.string(),
+  mode: z.enum(['ask', 'auto']),
+  phase: z.enum(['queued', 'starting', 'running', 'waiting_approval', 'idle', 'dormant', 'failed']),
+  agentSessionId: z.string().optional(),
+  title: z.string(),
+  controlTs: z.string().optional(),
+  createdAt: z.number(),
+  activeAt: z.number(),
+  processGroups: z.array(processGroupSchema),
+  inputTokens: z.number(),
+  outputTokens: z.number(),
+  costUsd: z.number(),
+});
+
+const approvalSchema = z.strictObject({
+  id: z.string(),
+  sessionId: z.string(),
+  requestId: z.string(),
+  detailHash: z.string(),
+  summary: z.string(),
+  message: messageRefSchema.optional(),
+  state: z.enum(['pending', 'approved', 'denied', 'superseded', 'expired']),
+  createdAt: z.number(),
+  resolvedAt: z.number().optional(),
+});
+
+const pendingPostSchema = z.strictObject({
+  id: z.string(),
+  to: postTargetSchema,
+  message: outgoingSchema,
+  createdAt: z.number(),
+});
+
+const claimSchema = z.strictObject({ key: z.string(), at: z.number() });
+const valueSchema = z.strictObject({ key: z.string(), value: z.string() });
+
+const snapshotSchema = z.strictObject({
+  schemaVersion: z.literal(SCHEMA_VERSION),
+  claims: z.array(claimSchema),
+  sessions: z.array(sessionSchema),
+  approvals: z.array(approvalSchema),
+  pendingPosts: z.array(pendingPostSchema),
+  values: z.array(valueSchema),
+});
+
+type Snapshot = z.output<typeof snapshotSchema>;
+
+type DeepRequired<T> = T extends readonly (infer Item)[]
+  ? DeepRequired<Item>[]
+  : T extends object
+    ? { [Key in keyof T]-?: DeepRequired<T[Key]> }
+    : T;
+
+/** `true` only while a schema has exactly the keys of a shared type, nested and optional ones included. */
+type Mirrors<Schema extends z.ZodType, Shared> = [DeepRequired<z.output<Schema>>] extends [
+  DeepRequired<Shared>,
+]
+  ? [DeepRequired<Shared>] extends [DeepRequired<z.output<Schema>>]
+    ? true
+    : false
+  : false;
+
+type Assert<Proof extends true> = Proof;
+
+/**
+ * Compile-time guard: a field added to a shared record type without a matching schema change (and a
+ * migration) fails `tsc` here instead of producing a snapshot the next start cannot load.
+ */
+type _SnapshotMirrorsSharedTypes = [
+  Assert<Mirrors<typeof sessionSchema, SessionRecord>>,
+  Assert<Mirrors<typeof approvalSchema, ApprovalRecord>>,
+  Assert<Mirrors<typeof pendingPostSchema, PendingPost>>,
+];
+
+// ----------------------------------------------------------------------------- migrations
+
+/**
+ * One entry per version step: `MIGRATIONS[n]` turns a version `n` snapshot into version `n + 1`.
+ * Empty while version 1 is the only layout.
+ */
+const MIGRATIONS: Readonly<Record<number, Migration>> = {};
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Bring a parsed snapshot of any older version up to `target`, one version step at a time.
+ * A snapshot that is already at `target` is returned as it is. The argument is never modified.
+ *
+ * Throws when the snapshot has no usable version, is newer than `target`, or a step is missing.
+ * The message is a clause without a subject (`has no valid schemaVersion`); the caller puts the
+ * file name in front of it.
+ */
+export function migrateSnapshot(
+  raw: unknown,
+  migrations: Readonly<Record<number, Migration>> = MIGRATIONS,
+  target: number = SCHEMA_VERSION,
+): Record<string, unknown> {
+  if (!isPlainObject(raw)) throw new Error('is not a JSON object');
+  const found = raw.schemaVersion;
+  if (typeof found !== 'number' || !Number.isInteger(found) || found < 1) {
+    throw new Error('has no valid schemaVersion');
+  }
+  if (found > target) {
+    throw new Error(
+      `was written by a newer version of the bridge (schema ${found}; this version reads up to ${target})`,
+    );
+  }
+  let snapshot = raw;
+  for (let version = found; version < target; version += 1) {
+    const step = migrations[version];
+    if (step === undefined) throw new Error(`cannot be upgraded: no migration from schema ${version}`);
+    snapshot = { ...step(snapshot), schemaVersion: version + 1 };
+  }
+  return snapshot;
+}
+
+// ----------------------------------------------------------------------------- state
+
+type State = {
+  readonly claims: ReadonlyMap<string, number>;
+  readonly sessions: ReadonlyMap<string, SessionRecord>;
+  readonly approvals: ReadonlyMap<string, ApprovalRecord>;
+  readonly pendingPosts: ReadonlyMap<string, PendingPost>;
+  readonly values: ReadonlyMap<string, string>;
+};
+
+function emptyState(): State {
+  return {
+    claims: new Map(),
+    sessions: new Map(),
+    approvals: new Map(),
+    pendingPosts: new Map(),
+    values: new Map(),
+  };
+}
+
+/** Index pairs by key, keeping their order. A repeated key means the file was edited or damaged. */
+function indexUnique<Value>(what: string, pairs: readonly (readonly [string, Value])[]): Map<string, Value> {
+  const index = new Map<string, Value>();
+  for (const [key, value] of pairs) {
+    if (index.has(key)) throw new Error(`holds two ${what} entries with the same key`);
+    index.set(key, value);
+  }
+  return index;
+}
+
+function byId<Entry extends { id: string }>(entry: Entry): readonly [string, Entry] {
+  return [entry.id, entry];
+}
+
+function stateFromSnapshot(snapshot: Snapshot): State {
+  return {
+    claims: indexUnique(
+      'claims',
+      snapshot.claims.map((entry) => [entry.key, entry.at] as const),
+    ),
+    sessions: indexUnique('sessions', snapshot.sessions.map(byId)),
+    approvals: indexUnique('approvals', snapshot.approvals.map(byId)),
+    pendingPosts: indexUnique('pendingPosts', snapshot.pendingPosts.map(byId)),
+    values: indexUnique(
+      'values',
+      snapshot.values.map((entry) => [entry.key, entry.value] as const),
+    ),
+  };
+}
+
+function snapshotFromState(state: State): Snapshot {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    claims: [...state.claims].map(([key, at]) => ({ key, at })),
+    sessions: [...state.sessions.values()],
+    approvals: [...state.approvals.values()],
+    pendingPosts: [...state.pendingPosts.values()],
+    values: [...state.values].map(([key, value]) => ({ key, value })),
+  };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The value exactly as a restart would read it back: a deep copy that went through JSON and the
+ * snapshot schema. Throws for anything a reload would reject or change, such as `NaN` or unknown keys.
+ */
+function storable<Schema extends z.ZodType>(schema: Schema, value: unknown, what: string): z.output<Schema> {
+  const json = JSON.stringify(value);
+  const result = schema.safeParse(json === undefined ? undefined : JSON.parse(json));
+  if (!result.success) {
+    throw new TypeError(`refusing to store an invalid ${what}: ${z.prettifyError(result.error)}`);
+  }
+  return result.data;
+}
+
+// ----------------------------------------------------------------------------- file
+
+function readIfPresent(file: string): string | undefined {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new StateFileError(file, `cannot be read: ${messageOf(error)}`, { cause: error });
+  }
+}
+
+function parseJson(file: string, text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new StateFileError(file, 'is not valid JSON; restore a backup or move the file away', {
+      cause: error,
+    });
+  }
+}
+
+/** Read the snapshot. A missing file is empty state; anything unreadable or unknown throws. */
+function loadState(file: string): State {
+  const text = readIfPresent(file);
+  if (text === undefined) return emptyState();
+  const raw = parseJson(file, text);
+  try {
+    const parsed = snapshotSchema.safeParse(migrateSnapshot(raw));
+    if (!parsed.success) {
+      throw new Error(`does not match schema ${SCHEMA_VERSION}: ${z.prettifyError(parsed.error)}`);
+    }
+    return stateFromSnapshot(parsed.data);
+  } catch (error) {
+    throw new StateFileError(file, messageOf(error), { cause: error });
+  }
+}
+
+function removeQuietly(path: string): void {
+  try {
+    rmSync(path, { force: true });
+  } catch {
+    // Best effort: the caller is already reporting the failure that matters.
+  }
+}
+
+/** Create `path` with mode 0600 and return only after its content reached the disk. */
+function writeFlushed(path: string, text: string): void {
+  // Exclusive create: never write through a link or into a file somebody else made.
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, text);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Flush a directory entry so a completed rename survives a power loss. */
+function flushDirectory(directory: string): void {
+  let fd: number | undefined;
+  try {
+    fd = openSync(directory, 'r');
+    fsyncSync(fd);
+  } catch {
+    // Some file systems cannot flush a directory. The new file is complete either way.
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/** Replace the snapshot file atomically. On failure the old file is untouched and no temp file remains. */
+function writeState(file: string, state: State): void {
+  const directory = dirname(file);
+  const temp = `${file}.tmp`;
+  try {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    // A writer that crashed mid-write may have left its temp file behind.
+    rmSync(temp, { force: true });
+    writeFlushed(temp, `${JSON.stringify(snapshotFromState(state))}\n`);
+    renameSync(temp, file);
+  } catch (error) {
+    removeQuietly(temp);
+    throw new StateFileError(file, `cannot be written: ${messageOf(error)}`, { cause: error });
+  }
+  flushDirectory(directory);
+}
+
+// ----------------------------------------------------------------------------- store
+
+function copy<Value>(value: Value): Value {
+  return structuredClone(value);
+}
+
+function sameThread(a: ThreadRef, b: ThreadRef): boolean {
+  return a.channel === b.channel && a.threadTs === b.threadTs;
+}
+
+/** A copy of `index` without `key`, in the same order. Undefined when the key is not there. */
+function without<Value>(index: ReadonlyMap<string, Value>, key: string): Map<string, Value> | undefined {
+  if (!index.has(key)) return undefined;
+  const rest = new Map(index);
+  rest.delete(key);
+  return rest;
+}
+
+class SnapshotStore implements Store {
+  readonly #file: string | undefined;
+  readonly #clock: Clock;
+  readonly #dedupeTtlMs: number;
+  /** Replaced as a whole, and only after the new snapshot is on disk. Never edited in place. */
+  #state: State;
+
+  constructor(options: StoreOptions) {
+    const ttl = options.dedupeTtlMs ?? DEFAULT_DEDUPE_TTL_MS;
+    if (!Number.isFinite(ttl) || ttl <= 0) {
+      throw new RangeError('dedupeTtlMs must be a positive number of milliseconds');
+    }
+    this.#file = options.file;
+    this.#clock = options.clock;
+    this.#dedupeTtlMs = ttl;
+    this.#state = options.file === undefined ? emptyState() : loadState(options.file);
+  }
+
+  /** Persist, then adopt. A failed write throws and leaves memory exactly as it was. */
+  #commit(change: Partial<State>): void {
+    const next: State = { ...this.#state, ...change };
+    if (this.#file !== undefined) writeState(this.#file, next);
+    this.#state = next;
+  }
+
+  claim(key: string, at: number): boolean {
+    const entry = storable(claimSchema, { key, at }, 'claim');
+    const now = this.#now();
+    const oldest = now - this.#dedupeTtlMs;
+    const claims = new Map<string, number>();
+    for (const [seenKey, seenAt] of this.#state.claims) {
+      if (seenAt >= oldest) claims.set(seenKey, seenAt);
+    }
+    const first = !claims.has(entry.key);
+    // Never dated before the moment the store saw it: an `at` from another timeline (a chat
+    // timestamp in seconds, a delivery that arrives late) would otherwise be pruned by the next
+    // call and let the same message through twice.
+    if (first) claims.set(entry.key, Math.max(entry.at, now));
+    if (first || claims.size !== this.#state.claims.size) this.#commit({ claims });
+    return first;
+  }
+
+  /** The clock's present. A clock without a usable time must not decide what is forgotten. */
+  #now(): number {
+    const now = this.#clock.now();
+    if (!Number.isFinite(now)) throw new RangeError(`the clock reported ${now} instead of a time`);
+    return now;
+  }
+
+  getSession(id: string): SessionRecord | undefined {
+    return copy(this.#state.sessions.get(id));
+  }
+
+  findSessionByThread(thread: ThreadRef): SessionRecord | undefined {
+    let latest: SessionRecord | undefined;
+    for (const session of this.#state.sessions.values()) {
+      if (!sameThread(session.thread, thread)) continue;
+      if (latest === undefined || session.createdAt >= latest.createdAt) latest = session;
+    }
+    return copy(latest);
+  }
+
+  listSessions(): SessionRecord[] {
+    return copy([...this.#state.sessions.values()]);
+  }
+
+  putSession(record: SessionRecord): void {
+    const stored = storable(sessionSchema, record, 'session record');
+    this.#commit({ sessions: new Map(this.#state.sessions).set(stored.id, stored) });
+  }
+
+  removeSession(id: string): void {
+    const sessions = without(this.#state.sessions, id);
+    if (sessions !== undefined) this.#commit({ sessions });
+  }
+
+  getApproval(id: string): ApprovalRecord | undefined {
+    return copy(this.#state.approvals.get(id));
+  }
+
+  listApprovals(): ApprovalRecord[] {
+    return copy([...this.#state.approvals.values()]);
+  }
+
+  putApproval(record: ApprovalRecord): void {
+    const stored = storable(approvalSchema, record, 'approval record');
+    this.#commit({ approvals: new Map(this.#state.approvals).set(stored.id, stored) });
+  }
+
+  removeApproval(id: string): void {
+    const approvals = without(this.#state.approvals, id);
+    if (approvals !== undefined) this.#commit({ approvals });
+  }
+
+  listPendingPosts(): PendingPost[] {
+    return copy([...this.#state.pendingPosts.values()]);
+  }
+
+  putPendingPost(post: PendingPost): void {
+    const stored = storable(pendingPostSchema, post, 'pending post');
+    this.#commit({ pendingPosts: new Map(this.#state.pendingPosts).set(stored.id, stored) });
+  }
+
+  removePendingPost(id: string): void {
+    const pendingPosts = without(this.#state.pendingPosts, id);
+    if (pendingPosts !== undefined) this.#commit({ pendingPosts });
+  }
+
+  getValue(key: string): string | undefined {
+    return this.#state.values.get(key);
+  }
+
+  setValue(key: string, value: string): void {
+    const entry = storable(valueSchema, { key, value }, 'value');
+    if (this.#state.values.get(entry.key) === entry.value) return;
+    this.#commit({ values: new Map(this.#state.values).set(entry.key, entry.value) });
+  }
+}
+
+/**
+ * Open the bridge's durable state.
+ *
+ * With `file`, the snapshot is loaded now and rewritten atomically (temp file, flush, rename; mode
+ * 0600, parent directory created with 0700) before each mutating call returns; a failed write throws
+ * and changes nothing. A missing file is empty state. A file that is damaged, fails validation or was
+ * written by a newer version throws `StateFileError` instead of starting empty.
+ *
+ * Guarantees of the returned store:
+ * - `claim` is true once per key and false for at least `dedupeTtlMs` afterwards. A key is dated
+ *   `at` or the clock's present, whichever is later, and forgotten on a later call once that lies
+ *   more than `dedupeTtlMs` in the past, so the set stays bounded. `at` is meant to be epoch
+ *   milliseconds on the clock's timeline; a value from another timeline cannot shorten the memory,
+ *   and one ahead of the clock lengthens it by that much. A clock that reports no finite time makes
+ *   `claim` throw without forgetting anything.
+ * - Records go in and come out as deep copies, identical to what a restart would read back. A
+ *   record a restart would refuse (a non-finite number, an unknown key, a process group below 2)
+ *   is refused with a `TypeError` and changes nothing.
+ * - Lists keep insertion order; replacing a record keeps its position.
+ * - `removeSession`, `removeApproval` and `removePendingPost` delete one record by id and are on disk
+ *   before they return, like every other mutation. Removing an id the store does not hold does
+ *   nothing and writes nothing. A record put again after its removal goes to the end of its list.
+ * - `findSessionByThread` returns the most recently created session of that thread that is still
+ *   stored.
+ */
+export function createStore(options: StoreOptions): Store {
+  return new SnapshotStore(options);
+}

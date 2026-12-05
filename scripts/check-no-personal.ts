@@ -8,6 +8,9 @@
  *   node scripts/check-no-personal.ts            scan every file git would track
  *   node scripts/check-no-personal.ts --staged   scan only staged files (pre-commit)
  *   node scripts/check-no-personal.ts a.ts b.md  scan the given files
+ *
+ * Exit status 1 when anything was found, and also when a file named on the command line does not
+ * exist or is not a file: a mistyped list must not pass as clean.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -114,38 +117,69 @@ function git(args: string[]): string[] {
   return output.split('\0').filter((entry) => entry !== '');
 }
 
-function filesToScan(argv: string[]): string[] {
+/** The files to scan, and whether the caller named them (as opposed to git listing them). */
+function filesToScan(argv: readonly string[]): { files: string[]; named: boolean } {
   const explicit = argv.filter((arg) => !arg.startsWith('--'));
-  if (explicit.length > 0) return explicit;
+  if (explicit.length > 0) return { files: explicit, named: true };
   if (argv.includes('--staged')) {
-    return git(['diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z']);
+    return { files: git(['diff', '--cached', '--name-only', '--diff-filter=ACMR', '-z']), named: false };
   }
-  return git(['ls-files', '--cached', '--others', '--exclude-standard', '-z']);
+  return { files: git(['ls-files', '--cached', '--others', '--exclude-standard', '-z']), named: false };
 }
 
 function looksBinary(buffer: Buffer): boolean {
   return buffer.subarray(0, 8000).includes(0);
 }
 
-function main(argv: string[]): number {
-  const denyList = loadDenyList(join(homedir(), '.config', 'slack-agent-bridge', 'denylist.txt'));
+/** Why a path cannot be scanned; undefined when it is a file. */
+function unreadable(file: string): string | undefined {
+  if (!existsSync(file)) return 'no such file';
+  return statSync(file).isFile() ? undefined : 'not a file';
+}
+
+/** What `main` uses in place of the owner's private deny list and the error stream; for tests. */
+export type MainOptions = {
+  denyList?: readonly string[];
+  report?: (line: string) => void;
+};
+
+/**
+ * Run the check and return the exit status: 0 when every file is clean, 1 otherwise.
+ *
+ * A path named in `argv` that does not exist or is not a regular file counts as a failure and is
+ * reported; the other files are still scanned. Files that git lists are different: one that is gone
+ * from the working tree is skipped, because there is nothing left to publish.
+ */
+export function main(argv: readonly string[], options: MainOptions = {}): number {
+  const denyList =
+    options.denyList ?? loadDenyList(join(homedir(), '.config', 'slack-agent-bridge', 'denylist.txt'));
+  const report = options.report ?? ((line: string) => console.error(line));
+  const { files, named } = filesToScan(argv);
   const findings: Finding[] = [];
-  for (const file of filesToScan(argv)) {
-    if (!existsSync(file) || !statSync(file).isFile()) continue;
+  const notScanned: string[] = [];
+  for (const file of files) {
+    const problem = unreadable(file);
+    if (problem !== undefined) {
+      if (named) notScanned.push(`${file}  not-scanned  ${problem}`);
+      continue;
+    }
     const buffer = readFileSync(file);
     if (looksBinary(buffer)) continue;
     findings.push(...scanText(file, buffer.toString('utf8'), denyList));
   }
   for (const finding of findings) {
-    console.error(`${finding.file}:${finding.line}  ${finding.rule}  ${finding.excerpt}`);
+    report(`${finding.file}:${finding.line}  ${finding.rule}  ${finding.excerpt}`);
   }
+  for (const line of notScanned) report(line);
   if (findings.length > 0) {
-    console.error(
+    report(
       `\ncheck-no-personal: ${findings.length} finding(s). Nothing personal or secret may be committed.`,
     );
-    return 1;
   }
-  return 0;
+  if (notScanned.length > 0) {
+    report(`\ncheck-no-personal: ${notScanned.length} path(s) could not be scanned. Check the file list.`);
+  }
+  return findings.length > 0 || notScanned.length > 0 ? 1 : 0;
 }
 
 if (import.meta.main) {

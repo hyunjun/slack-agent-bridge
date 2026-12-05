@@ -114,17 +114,22 @@ export type PendingPost = {
  * before it returns.
  */
 export interface Store {
-  /** Record that an inbound message or click was seen. False when it was seen before. */
+  /**
+   * Record that an inbound message or click was seen. False when it was seen before.
+   * @param at Epoch milliseconds on the Clock's timeline, normally `clock.now()`.
+   */
   claim(key: string, at: number): boolean;
 
   getSession(id: string): SessionRecord | undefined;
   findSessionByThread(thread: ThreadRef): SessionRecord | undefined;
   listSessions(): SessionRecord[];
   putSession(record: SessionRecord): void;
+  removeSession(id: string): void;
 
   getApproval(id: string): ApprovalRecord | undefined;
   listApprovals(): ApprovalRecord[];
   putApproval(record: ApprovalRecord): void;
+  removeApproval(id: string): void;
 
   listPendingPosts(): PendingPost[];
   putPendingPost(post: PendingPost): void;

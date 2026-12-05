@@ -11,7 +11,8 @@ machine. One daemon and one Slack app per machine; there is no central server.
 
 ## Rules
 
-1. **No change without tests.** A bug fix starts with a failing test under `test/scenarios/regressions/`.
+1. **No change without tests.** A bug fix starts with a failing test, placed with the module's own
+   tests, or under `test/scenarios/regressions/` when the behaviour spans modules.
 2. **Tests are hermetic.** They never call real Slack or a real model. A child process gets an
    environment built from an allowlist, never a copy of the parent environment. Live tests live under
    `test/live/` and run only when a person asks for them.
@@ -22,5 +23,7 @@ machine. One daemon and one Slack app per machine; there is no central server.
    Import with explicit `.ts` extensions and use `import type` for types.
 5. **Core code does no I/O.** `src/core/` imports no SDK; everything external sits behind an interface
    in `src/ports.ts` and is injected.
-6. **Security-relevant behaviour changes together with a test** under `test/security/`: authorization,
-   policy decisions, the child-process environment, protected paths and approvals.
+6. **Security-relevant behaviour changes only together with a test**: authorization, policy decisions,
+   the child-process environment, protected paths, approvals and text sent to chat. Decision tables
+   live with the module in `test/unit/`; invariants that need the real agent binaries live in
+   `test/security/`.

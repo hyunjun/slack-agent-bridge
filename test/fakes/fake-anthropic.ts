@@ -1,0 +1,789 @@
+/**
+ * A localhost fake of the Anthropic Messages API, for tests that run the real Claude Agent SDK and
+ * its bundled CLI without a model.
+ *
+ * The technique (point the real CLI at a scripted Messages API server through ANTHROPIC_BASE_URL)
+ * comes from the MIT-licensed sample slack-samples/bolt-js-coding-agent
+ * (claude-agent-sdk/tests/fake-model.js).
+ *
+ * Replies are chosen by the CONTENT of each request, never by call order: the CLI sends extra
+ * requests of its own (titles, summaries, token counts) at times a test does not control.
+ *
+ * The second half of this file holds what every real-binary test needs next to a fake model:
+ * a temporary directory layout, a hermetic base environment, process-table checks and a bench
+ * that opens sessions of any `AgentDriver`, collects their events and proves at teardown that no
+ * process is left. It knows the ports only, never a concrete driver.
+ */
+
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import type { BaseEnv } from '../../src/adapters/env.ts';
+import type { AgentEvent, Fence, PermissionDecision, PermissionRequest } from '../../src/core/types.ts';
+import type { AgentDriver, AgentSession, DriverHost, Logger } from '../../src/ports.ts';
+
+// ----------------------------------------------------------------------------- scripted replies
+
+/** A text block the fake model "says". */
+export type FakeText = { type: 'text'; text: string };
+
+/** A tool call the fake model "makes". */
+export type FakeToolUse = { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> };
+
+/** One content block of a scripted reply. */
+export type FakeBlock = FakeText | FakeToolUse;
+
+/** An HTTP error answered instead of a model reply, shaped like the real API's error body. */
+export type FakeFailure = { failure: { status: number; type: string; message: string } };
+
+/** What a router may return. `undefined` selects the harmless default reply. */
+export type FakeReply = FakeBlock | FakeBlock[] | FakeFailure | undefined;
+
+let toolUseCounter = 0;
+
+/** A text reply. */
+export function say(text: string): FakeText {
+  return { type: 'text', text };
+}
+
+/** A tool call with a fresh tool-use id. Keep the returned block to look up its result later. */
+export function call(name: string, input: Record<string, unknown>): FakeToolUse {
+  toolUseCounter += 1;
+  return { type: 'tool_use', id: `toolu_fake_${String(toolUseCounter).padStart(4, '0')}`, name, input };
+}
+
+/** An API error reply, for example `fail(401, 'authentication_error', 'invalid x-api-key')`. */
+export function fail(status: number, type: string, message: string): FakeFailure {
+  return { failure: { status, type, message } };
+}
+
+// ----------------------------------------------------------------------------- request view
+
+/** A tool result as the model received it. */
+export type SeenToolResult = { toolUseId: string; isError: boolean; text: string };
+
+/** One Messages API request, reduced to what routers and assertions need. */
+export type RequestView = {
+  /** Tool names offered to the model, without the CLI's DeferredToolPlaceholder entry. */
+  tools: string[];
+  /** The system prompt: the top-level `system` field. */
+  system: string;
+  /**
+   * Every text the conversation gives the model as input, in order: the text blocks of user
+   * messages and of role "system" entries inside `messages`. The CLI uses such entries for its
+   * own reminders and to deliver a message that was sent while a turn was running.
+   */
+  inputTexts: string[];
+  /** Every text block of every assistant message, in order. */
+  assistantTexts: string[];
+  /** Every tool call of the conversation so far. */
+  toolUses: FakeToolUse[];
+  /** Every tool result of the conversation so far. */
+  toolResults: SeenToolResult[];
+  /** True when any input text contains `marker`. */
+  has(marker: string): boolean;
+  /** The result of one tool call, when the conversation already carries it. */
+  resultOf(toolUse: FakeToolUse): SeenToolResult | undefined;
+};
+
+/** Chooses the reply for one model request. May wait, for example until a test releases it. */
+export type FakeRouter = (view: RequestView) => FakeReply | Promise<FakeReply>;
+
+type RawBlock = { type?: string; [key: string]: unknown };
+type RawMessage = { role?: string; content?: unknown };
+type RawBody = {
+  model?: string;
+  stream?: boolean;
+  system?: unknown;
+  tools?: { name?: string }[];
+  messages?: RawMessage[];
+  [field: string]: unknown;
+};
+
+const PLACEHOLDER_TOOL = 'DeferredToolPlaceholder';
+
+function blocksOf(content: unknown): RawBlock[] {
+  if (typeof content === 'string') return [{ type: 'text', text: content }];
+  return Array.isArray(content) ? (content as RawBlock[]) : [];
+}
+
+function textOf(content: unknown): string {
+  return blocksOf(content)
+    .map((block) => (block.type === 'text' ? String(block.text ?? '') : `<${String(block.type)}>`))
+    .join('');
+}
+
+/** Reduce a raw request body to a {@link RequestView}. Unknown roles and block types are skipped. */
+export function viewRequest(body: RawBody): RequestView {
+  const inputTexts: string[] = [];
+  const assistantTexts: string[] = [];
+  const toolUses: FakeToolUse[] = [];
+  const toolResults: SeenToolResult[] = [];
+  for (const message of body.messages ?? []) {
+    for (const block of blocksOf(message.content)) {
+      if ((message.role === 'user' || message.role === 'system') && block.type === 'text') {
+        inputTexts.push(String(block.text ?? ''));
+      } else if (message.role === 'user' && block.type === 'tool_result') {
+        toolResults.push({
+          toolUseId: String(block.tool_use_id),
+          isError: block.is_error === true,
+          text: textOf(block.content),
+        });
+      } else if (message.role === 'assistant' && block.type === 'text') {
+        assistantTexts.push(String(block.text ?? ''));
+      } else if (message.role === 'assistant' && block.type === 'tool_use') {
+        toolUses.push({
+          type: 'tool_use',
+          id: String(block.id),
+          name: String(block.name),
+          input: (block.input ?? {}) as Record<string, unknown>,
+        });
+      }
+    }
+  }
+  return {
+    tools: (body.tools ?? []).map((tool) => String(tool.name)).filter((name) => name !== PLACEHOLDER_TOOL),
+    system: textOf(body.system),
+    inputTexts,
+    assistantTexts,
+    toolUses,
+    toolResults,
+    has: (marker) => inputTexts.some((text) => text.includes(marker)),
+    resultOf: (toolUse) => toolResults.find((result) => result.toolUseId === toolUse.id),
+  };
+}
+
+/**
+ * A router that plays `calls` in order, one per model request, keyed by how many tool results the
+ * conversation already carries (content, not call order), and then answers `finalText`.
+ */
+export function inSequence(calls: readonly FakeToolUse[], finalText = 'done'): FakeRouter {
+  return (view) => calls[view.toolResults.length] ?? say(finalText);
+}
+
+// ----------------------------------------------------------------------------- the server
+
+/** One request the fake received. Header values are never stored, only whether the fake key was used. */
+export type RecordedRequest = {
+  method: string;
+  path: string;
+  /**
+   * `model`: a Messages request that offers tools (the agent loop). `auxiliary`: a Messages request
+   * without tools (titles, summaries). `count_tokens` and `other`: everything else.
+   */
+  kind: 'model' | 'auxiliary' | 'count_tokens' | 'other';
+  /** True when the request carried the fake API key and no bearer token. */
+  usedFakeKey: boolean;
+  model?: string;
+  tools: string[];
+  /** The raw `messages` array, to assert exactly what the model saw. */
+  messages: unknown[];
+  /** The whole parsed request body, for assertions beyond tools and messages. */
+  body: Readonly<Record<string, unknown>>;
+  view?: RequestView;
+  /** What the fake answered. */
+  reply?: FakeBlock[] | FakeFailure;
+};
+
+/** Token counts every scripted reply reports, so tests can assert the usage mapping exactly. */
+export const FAKE_USAGE = { inputTokens: 11, outputTokens: 7 } as const;
+
+const FAKE_API_KEY = 'test';
+
+function streamEvents(blocks: readonly FakeBlock[], model: string, id: string): object[] {
+  const usesTool = blocks.some((block) => block.type === 'tool_use');
+  const events: object[] = [
+    {
+      type: 'message_start',
+      message: {
+        id,
+        type: 'message',
+        role: 'assistant',
+        model,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: FAKE_USAGE.inputTokens, output_tokens: 1 },
+      },
+    },
+  ];
+  blocks.forEach((block, index) => {
+    const start = block.type === 'tool_use' ? { ...block, input: {} } : { type: 'text', text: '' };
+    const delta =
+      block.type === 'tool_use'
+        ? { type: 'input_json_delta', partial_json: JSON.stringify(block.input) }
+        : { type: 'text_delta', text: block.text };
+    events.push({ type: 'content_block_start', index, content_block: start });
+    events.push({ type: 'content_block_delta', index, delta });
+    events.push({ type: 'content_block_stop', index });
+  });
+  events.push({
+    type: 'message_delta',
+    delta: { stop_reason: usesTool ? 'tool_use' : 'end_turn', stop_sequence: null },
+    usage: { output_tokens: FAKE_USAGE.outputTokens },
+  });
+  events.push({ type: 'message_stop' });
+  return events;
+}
+
+function isFailure(reply: FakeReply): reply is FakeFailure {
+  return reply !== undefined && !Array.isArray(reply) && 'failure' in reply;
+}
+
+/** The fake server. Binds 127.0.0.1 on an ephemeral port. */
+export class FakeAnthropic {
+  /** Every request received, in arrival order. */
+  readonly requests: RecordedRequest[] = [];
+  private readonly routerErrors: unknown[] = [];
+  private readonly router: FakeRouter;
+  private readonly server: http.Server;
+  private port = 0;
+  private messageCounter = 0;
+
+  /** @param router Chooses replies for model requests. Without one, every request gets the default. */
+  constructor(router: FakeRouter = () => undefined) {
+    this.router = router;
+    this.server = http.createServer((request, response) => {
+      this.handle(request, response).catch(() => {
+        if (!response.headersSent) response.writeHead(500);
+        response.end();
+      });
+    });
+  }
+
+  /** Start a fake and wait until it listens. */
+  static async start(router?: FakeRouter): Promise<FakeAnthropic> {
+    const fake = new FakeAnthropic(router);
+    await new Promise<void>((resolve) => fake.server.listen(0, '127.0.0.1', resolve));
+    fake.port = (fake.server.address() as AddressInfo).port;
+    return fake;
+  }
+
+  /** Base URL of the fake. */
+  get url(): string {
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  /** The environment additions that point an agent process at this fake. */
+  env(): Record<string, string> {
+    return { ANTHROPIC_BASE_URL: this.url, ANTHROPIC_API_KEY: FAKE_API_KEY };
+  }
+
+  /** Requests of the agent loop (Messages requests that offer tools). */
+  modelRequests(): RecordedRequest[] {
+    return this.requests.filter((request) => request.kind === 'model');
+  }
+
+  /** The newest agent-loop request. Fails when there is none. */
+  lastModelRequest(): RecordedRequest & { view: RequestView } {
+    const last = this.modelRequests().at(-1);
+    assert.ok(last?.view, 'the fake received no model request');
+    return last as RecordedRequest & { view: RequestView };
+  }
+
+  /**
+   * Every test that runs an agent calls this: the model traffic reached this fake, with the fake
+   * key, so it cannot have gone to a real provider.
+   */
+  assertReceivedModelRequest(): void {
+    assert.deepEqual(this.routerErrors, [], 'the router of the fake threw');
+    assert.ok(this.modelRequests().length > 0, 'the fake received no model request');
+    const foreign = this.requests.filter((request) => request.kind !== 'other' && !request.usedFakeKey);
+    assert.equal(foreign.length, 0, 'a request reached the fake without the fake API key');
+  }
+
+  /** Stop listening and drop open connections. */
+  async close(): Promise<void> {
+    this.server.closeAllConnections();
+    await new Promise<void>((resolve) => this.server.close(() => resolve()));
+  }
+
+  private async handle(request: http.IncomingMessage, response: http.ServerResponse): Promise<void> {
+    // Decoded as a whole: a multi-byte character may be split between two chunks.
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk as Buffer);
+    const raw = Buffer.concat(chunks).toString('utf8');
+    const path = (request.url ?? '').split('?')[0] ?? '';
+    const record: RecordedRequest = {
+      method: request.method ?? '',
+      path: request.url ?? '',
+      kind: 'other',
+      usedFakeKey:
+        request.headers['x-api-key'] === FAKE_API_KEY && request.headers.authorization === undefined,
+      tools: [],
+      messages: [],
+      body: {},
+    };
+    this.requests.push(record);
+
+    if (request.method === 'POST' && path === '/v1/messages') {
+      await this.answerMessages(record, parseBody(raw), response);
+    } else if (request.method === 'POST' && path === '/v1/messages/count_tokens') {
+      record.kind = 'count_tokens';
+      sendJson(response, 200, { input_tokens: FAKE_USAGE.inputTokens });
+    } else if (request.method === 'HEAD') {
+      // The CLI probes HEAD /api/hello before its first request.
+      response.writeHead(200);
+      response.end();
+    } else {
+      sendJson(response, 200, {});
+    }
+  }
+
+  /** Ask the router. A router that throws must fail the test at once, not start the CLI's retries. */
+  private async route(view: RequestView): Promise<FakeReply> {
+    try {
+      return await this.router(view);
+    } catch (error) {
+      this.routerErrors.push(error);
+      return say(`the fake router failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private async answerMessages(
+    record: RecordedRequest,
+    body: RawBody,
+    response: http.ServerResponse,
+  ): Promise<void> {
+    const view = viewRequest(body);
+    record.view = view;
+    record.model = body.model;
+    record.tools = view.tools;
+    record.messages = body.messages ?? [];
+    record.body = body;
+    // Requests without tools are the CLI's own side requests; a router never sees them.
+    record.kind = view.tools.length > 0 ? 'model' : 'auxiliary';
+    const chosen = record.kind === 'model' ? await this.route(view) : undefined;
+
+    if (isFailure(chosen)) {
+      record.reply = chosen;
+      const { status, type, message } = chosen.failure;
+      sendJson(response, status, { type: 'error', error: { type, message } });
+      return;
+    }
+    const fallback = say(record.kind === 'model' ? 'default reply' : 'ok');
+    const blocks = chosen === undefined ? [fallback] : Array.isArray(chosen) ? chosen : [chosen];
+    record.reply = blocks;
+    this.messageCounter += 1;
+    const id = `msg_fake_${String(this.messageCounter).padStart(4, '0')}`;
+    const model = body.model ?? '';
+    if (body.stream === true) {
+      response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      for (const event of streamEvents(blocks, model, id)) {
+        response.write(`event: ${(event as { type: string }).type}\ndata: ${JSON.stringify(event)}\n\n`);
+      }
+      response.end();
+      return;
+    }
+    sendJson(response, 200, {
+      id,
+      type: 'message',
+      role: 'assistant',
+      model,
+      content: blocks,
+      stop_reason: blocks.some((block) => block.type === 'tool_use') ? 'tool_use' : 'end_turn',
+      stop_sequence: null,
+      usage: { input_tokens: FAKE_USAGE.inputTokens, output_tokens: FAKE_USAGE.outputTokens },
+    });
+  }
+}
+
+function parseBody(raw: string): RawBody {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === 'object' && parsed !== null ? (parsed as RawBody) : {};
+  } catch {
+    return {};
+  }
+}
+
+function sendJson(response: http.ServerResponse, status: number, body: object): void {
+  response.writeHead(status, { 'content-type': 'application/json' });
+  response.end(JSON.stringify(body));
+}
+
+// ----------------------------------------------------------------------------- test directories
+
+/** Directories of one real-binary test, all under one temporary root. */
+export type TestDirs = {
+  root: string;
+  /** HOME of the agent process. */
+  home: string;
+  /** A fresh agent configuration directory, so no real settings file can load. */
+  config: string;
+  /** The session's working directory. */
+  project: string;
+  /** A directory outside the working directory. */
+  outside: string;
+  /** A directory tests declare protected. */
+  secret: string;
+};
+
+/**
+ * Create the directory layout under a fresh temporary root. Paths are canonical (no symlinks),
+ * because the CLI compares canonical paths.
+ */
+export function makeTestDirs(prefix = 'bridge-agent-'): TestDirs {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const dirs: TestDirs = {
+    root,
+    home: join(root, 'home'),
+    config: join(root, 'config'),
+    project: join(root, 'project'),
+    outside: join(root, 'outside'),
+    secret: join(root, 'secret'),
+  };
+  for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
+  return dirs;
+}
+
+/**
+ * Remove a test's directories, including the scratch directory the Claude CLI keeps outside every
+ * directory a test controls (`/tmp/claude-<uid>/<working directory with dashes>`).
+ */
+export function removeTestDirs(dirs: TestDirs): void {
+  rmSync(dirs.root, { recursive: true, force: true });
+  const uid = process.getuid?.();
+  if (uid === undefined) return;
+  rmSync(join(`/tmp/claude-${uid}`, dirs.project.replaceAll('/', '-')), { recursive: true, force: true });
+}
+
+/** Fixed search path for agent processes in tests: system directories only. */
+export const TEST_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
+
+/** The allowlisted base environment of a test's agent process. Nothing comes from `process.env`. */
+export function testBaseEnv(dirs: TestDirs): BaseEnv {
+  return { path: TEST_PATH, home: dirs.home, tmpdir: realpathSync(tmpdir()) };
+}
+
+// ----------------------------------------------------------------------------- process hygiene
+
+/** One live row of the process table. */
+export type ProcessRow = { pid: number; ppid: number; pgid: number; command: string };
+
+const PS_ENV = { PATH: '/usr/bin:/bin', LANG: 'C' } as const;
+
+/**
+ * Read the process table, without processes that have exited and only wait to be reaped.
+ * Independent of any driver's own sampling on purpose.
+ */
+export function processTable(): ProcessRow[] {
+  const columns = ['pid=', 'ppid=', 'pgid=', 'stat=', 'command='].flatMap((column) => ['-o', column]);
+  const output = execFileSync('ps', ['-A', ...columns], { encoding: 'utf8', env: PS_ENV, timeout: 10_000 });
+  const rows: ProcessRow[] = [];
+  for (const line of output.split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+    if (match === null || match[4]?.startsWith('Z')) continue;
+    rows.push({
+      pid: Number(match[1]),
+      ppid: Number(match[2]),
+      pgid: Number(match[3]),
+      command: match[5] ?? '',
+    });
+  }
+  return rows;
+}
+
+/** Every process below `rootPid`, found by following parent links. */
+export function descendantsOf(rootPid: number, table: readonly ProcessRow[] = processTable()): ProcessRow[] {
+  const found: ProcessRow[] = [];
+  const queue = [rootPid];
+  for (let parent = queue.shift(); parent !== undefined; parent = queue.shift()) {
+    for (const row of table) {
+      if (row.ppid !== parent || found.includes(row)) continue;
+      found.push(row);
+      queue.push(row.pid);
+    }
+  }
+  return found;
+}
+
+/** Processes started below this test process that are still running, without the `ps` that looked. */
+export function strayProcesses(table: readonly ProcessRow[] = processTable()): ProcessRow[] {
+  return descendantsOf(process.pid, table).filter((row) => !/^(\S*\/)?ps\b/.test(row.command));
+}
+
+/**
+ * Kill processes and the process groups they belong to. Used in teardown only, after the checks
+ * ran. The group of this test process is never signalled: a stray process that still shares it is
+ * killed by pid alone.
+ */
+export function killProcesses(
+  rows: readonly ProcessRow[],
+  table: readonly ProcessRow[] = processTable(),
+): void {
+  const ownGroup = table.find((row) => row.pid === process.pid)?.pgid;
+  const targets = new Set<number>();
+  for (const row of rows) {
+    targets.add(row.pid);
+    if (ownGroup !== undefined && row.pgid !== ownGroup && row.pgid > 1) targets.add(-row.pgid);
+  }
+  for (const target of targets) {
+    try {
+      process.kill(target, 'SIGKILL');
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+/**
+ * Wait for a condition that no event announces (a file appearing, a process starting), with a
+ * hard deadline. Awaitable events must be awaited instead of polled.
+ */
+export async function eventually<T>(
+  probe: () => T | undefined | false,
+  what: string,
+  timeoutMs = 15_000,
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = probe();
+    if (value !== undefined && value !== false) return value;
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs} ms waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+// ----------------------------------------------------------------------------- recorders
+
+/** One line a driver logged. */
+export type LogEntry = {
+  level: 'info' | 'warn' | 'error';
+  message: string;
+  fields?: Record<string, unknown>;
+};
+
+/** A logger that keeps what it is told, for assertions. */
+export function recordingLogger(): Logger & { readonly entries: LogEntry[] } {
+  const entries: LogEntry[] = [];
+  const at =
+    (level: LogEntry['level']) =>
+    (message: string, fields?: Record<string, unknown>): void => {
+      entries.push({ level, message, ...(fields === undefined ? {} : { fields }) });
+    };
+  return { entries, info: at('info'), warn: at('warn'), error: at('error') };
+}
+
+/** Decides a permission request in a test. The default approves everything. */
+export type TestDecide = (
+  request: PermissionRequest,
+  signal: AbortSignal,
+) => PermissionDecision | Promise<PermissionDecision>;
+
+/** A session opened by a {@link Bench}, with everything it reported so far. */
+export type RunningSession = {
+  session: AgentSession;
+  /** Every event so far, in order. */
+  readonly events: AgentEvent[];
+  /** Every permission request the host received, in order. */
+  readonly requests: PermissionRequest[];
+  /**
+   * The events of the next turn: everything not yet taken, up to and including the next
+   * `turn_end` or `fatal`. Rejects when the events end first or the deadline passes.
+   */
+  turn(timeoutMs?: number): Promise<AgentEvent[]>;
+  /** Resolves when the events iterable has ended. */
+  readonly ended: Promise<void>;
+};
+
+/** What a test chooses when it opens a session. Everything else is a fixed, synthetic default. */
+export type OpenOptions = {
+  dirs: TestDirs;
+  /** The complete environment of the agent process, built from an allowlist. */
+  env: Record<string, string>;
+  fence?: Partial<Omit<Fence, 'cwd'>>;
+  model?: string;
+  effort?: string;
+  instructions?: string;
+  resume?: string;
+  decide?: TestDecide;
+};
+
+/** Model name tests pass; the fake accepts any. */
+export const TEST_MODEL = 'claude-test-model';
+/** Text tests append to the system prompt, to find it again in the model request. */
+export const TEST_INSTRUCTIONS = 'BRIDGE-TEST-INSTRUCTIONS: answer briefly.';
+
+/** A session that outlives this is stopped, so a stuck test fails instead of hanging. */
+const SESSION_HARD_TIMEOUT_MS = 50_000;
+const TURN_TIMEOUT_MS = 30_000;
+
+function collectEvents(session: AgentSession): Pick<RunningSession, 'events' | 'turn' | 'ended'> {
+  const events: AgentEvent[] = [];
+  let cursor = 0;
+  let over = false;
+  let wake: (() => void) | undefined;
+  const ended = (async () => {
+    try {
+      for await (const event of session.events) {
+        events.push(event);
+        wake?.();
+      }
+    } finally {
+      over = true;
+      wake?.();
+    }
+  })();
+  const turn = async (timeoutMs = TURN_TIMEOUT_MS): Promise<AgentEvent[]> => {
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      wake?.();
+    }, timeoutMs);
+    try {
+      for (;;) {
+        const end = events.findIndex(
+          (event, index) => index >= cursor && (event.type === 'turn_end' || event.type === 'fatal'),
+        );
+        if (end !== -1) {
+          const taken = events.slice(cursor, end + 1);
+          cursor = end + 1;
+          return taken;
+        }
+        const seen = JSON.stringify(events.slice(cursor));
+        if (over) throw new Error(`the events ended before the turn did; seen: ${seen}`);
+        if (timedOut) throw new Error(`no turn end within ${timeoutMs} ms; seen: ${seen}`);
+        await new Promise<void>((resolve) => {
+          wake = resolve;
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  return { events, turn, ended };
+}
+
+// ----------------------------------------------------------------------------- the bench
+
+/**
+ * Everything one real-binary test starts. `teardown` closes it all and then fails the test when a
+ * process it started is still running (after killing it), so no test can leak a process.
+ */
+export class Bench {
+  private readonly allDirs: TestDirs[] = [];
+  private readonly fakes: FakeAnthropic[] = [];
+  private readonly sessions: AgentSession[] = [];
+  private readonly timers: NodeJS.Timeout[] = [];
+  private readonly watchedGroups = new Set<number>();
+
+  /** A fresh directory layout, removed at teardown. */
+  dirs(): TestDirs {
+    const dirs = makeTestDirs();
+    this.allDirs.push(dirs);
+    return dirs;
+  }
+
+  /** A fake model server, closed at teardown. */
+  async fake(router?: FakeRouter): Promise<FakeAnthropic> {
+    const fake = await FakeAnthropic.start(router);
+    this.fakes.push(fake);
+    return fake;
+  }
+
+  /** Open a session of `driver` with synthetic defaults and start collecting its events. */
+  async open(driver: AgentDriver, options: OpenOptions): Promise<RunningSession> {
+    const requests: PermissionRequest[] = [];
+    const decide = options.decide ?? (() => ({ allow: true }));
+    const host: DriverHost = {
+      decide: async (request, signal) => {
+        requests.push(request);
+        return decide(request, signal);
+      },
+    };
+    const session = await driver.open(
+      {
+        sessionId: 'session-0001',
+        agent: driver.agent,
+        mode: 'ask',
+        fence: {
+          cwd: options.dirs.project,
+          allowWrite: [],
+          allowedDomains: [],
+          protectedPaths: [],
+          secretNames: [],
+          ...options.fence,
+        },
+        model: options.model ?? TEST_MODEL,
+        ...(options.effort === undefined ? {} : { effort: options.effort }),
+        instructions: options.instructions ?? TEST_INSTRUCTIONS,
+        ...(options.resume === undefined ? {} : { resume: options.resume }),
+        env: options.env,
+      },
+      host,
+    );
+    this.sessions.push(session);
+    const timer = setTimeout(() => void session.close(), SESSION_HARD_TIMEOUT_MS);
+    timer.unref();
+    this.timers.push(timer);
+    return { session, requests, ...collectEvents(session) };
+  }
+
+  /**
+   * Remember the process groups running below this test right now. Teardown proves they are gone,
+   * also the ones whose parent died first and that no parent link leads to any more.
+   */
+  observeProcesses(): ProcessRow[] {
+    const table = processTable();
+    const own = table.find((row) => row.pid === process.pid)?.pgid;
+    const rows = strayProcesses(table);
+    for (const row of rows) if (row.pgid !== own) this.watchedGroups.add(row.pgid);
+    return rows;
+  }
+
+  private leftovers(): ProcessRow[] {
+    const table = processTable();
+    const stray = new Set(strayProcesses(table));
+    return table.filter((row) => stray.has(row) || this.watchedGroups.has(row.pgid));
+  }
+
+  /** Close everything this test opened, then fail if a process it started is still running. */
+  async teardown(): Promise<void> {
+    for (const timer of this.timers.splice(0)) clearTimeout(timer);
+    this.observeProcesses();
+    await Promise.all(this.sessions.splice(0).map((session) => session.close()));
+    const left = this.leftovers();
+    killProcesses(left);
+    this.watchedGroups.clear();
+    await Promise.all(this.fakes.splice(0).map((fake) => fake.close()));
+    for (const dirs of this.allDirs.splice(0)) removeTestDirs(dirs);
+    assert.deepEqual(
+      left.map((row) => `${row.pid} ${row.command.slice(0, 80)}`),
+      [],
+      'processes were still running after every session was closed',
+    );
+  }
+}
+
+/** What the OS sandbox of each platform needs, as commands that must succeed. */
+const SANDBOX_PROBES: Readonly<Record<string, readonly (readonly [string, readonly string[]])[]>> = {
+  darwin: [['/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']]],
+  linux: [
+    ['bwrap', ['--ro-bind', '/', '/', '--unshare-net', 'true']],
+    ['socat', ['-V']],
+  ],
+};
+
+/**
+ * Whether a sandboxed no-op runs on this machine, asked of the OS directly and not through an
+ * agent: a driver that breaks its own sandbox must fail the sandbox tests, not skip them.
+ */
+export function sandboxedNoOpRuns(): { ok: true } | { ok: false; reason: string } {
+  const probes = SANDBOX_PROBES[process.platform];
+  if (probes === undefined) return { ok: false, reason: `no OS sandbox is known for ${process.platform}` };
+  for (const [command, args] of probes) {
+    try {
+      execFileSync(command, [...args], { env: PS_ENV, timeout: 10_000, stdio: 'ignore' });
+    } catch (error) {
+      const why = error instanceof Error ? error.message.split('\n', 1)[0] : String(error);
+      return { ok: false, reason: `${command} does not run (${why})` };
+    }
+  }
+  return { ok: true };
+}

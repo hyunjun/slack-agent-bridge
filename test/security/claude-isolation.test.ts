@@ -1,0 +1,1076 @@
+import assert from 'node:assert/strict';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, join } from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+
+import type { HookInput, PermissionResult, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+
+import { claudeBinaryPath } from '../../src/adapters/binaries.ts';
+import {
+  buildClaudeOptions,
+  buildDenyRules,
+  CLAUDE_TOOLS,
+  type ClaudeGates,
+  type ClaudeSpawnInfo,
+  createClaudeDriver,
+  createNormalizer,
+  createPathGate,
+  createPermissionGate,
+  scrubSecrets,
+} from '../../src/adapters/claude.ts';
+import { buildChildEnv } from '../../src/adapters/env.ts';
+import type { AgentEvent, PermissionDecision, PermissionRequest } from '../../src/core/types.ts';
+import type { SessionSpec } from '../../src/ports.ts';
+import {
+  Bench,
+  call,
+  type FakeAnthropic,
+  type FakeToolUse,
+  inSequence,
+  type LogEntry,
+  type OpenOptions,
+  type RunningSession,
+  recordingLogger,
+  sandboxedNoOpRuns,
+  say,
+  TEST_MODEL,
+  type TestDirs,
+  testBaseEnv,
+} from '../fakes/fake-anthropic.ts';
+
+// Invariants of the isolation profile, checked against the real CLI where the CLI is what
+// enforces them and against the driver's own functions where the driver is. Each test names the
+// invariant it protects.
+
+type StartOptions = Omit<OpenOptions, 'dirs' | 'env'> & {
+  dirs?: TestDirs;
+  sandbox?: boolean;
+  env?: Record<string, string>;
+  isProtected?: (absolutePath: string) => boolean;
+};
+
+type Started = RunningSession & { dirs: TestDirs; spawned: ClaudeSpawnInfo[]; log: LogEntry[] };
+
+async function start(bench: Bench, fake: FakeAnthropic, options: StartOptions = {}): Promise<Started> {
+  const { dirs = bench.dirs(), sandbox = false, env = {}, isProtected = () => false, ...rest } = options;
+  const spawned: ClaudeSpawnInfo[] = [];
+  const logger = recordingLogger();
+  const driver = createClaudeDriver({
+    isProtected,
+    logger,
+    claudeConfigDir: dirs.config,
+    sandbox,
+    onSpawn: (info) => spawned.push(info),
+  });
+  const running = await bench.open(driver, {
+    dirs,
+    env: buildChildEnv(testBaseEnv(dirs), { ...fake.env(), ...env }),
+    ...rest,
+  });
+  return { ...running, dirs, spawned, log: logger.entries };
+}
+
+/** The bridge's path judgement, reduced to what these tests protect. */
+const protects =
+  (dirs: TestDirs) =>
+  (path: string): boolean =>
+    path === dirs.secret || path.startsWith(`${dirs.secret}/`) || basename(path).startsWith('.env');
+
+/** The fence entries that match {@link protects}. */
+const fenceOf = (dirs: TestDirs) => ({ protectedPaths: [dirs.secret], secretNames: ['.env*'] });
+
+const bash = (command: string): FakeToolUse => call('Bash', { command, description: 'probe' });
+
+/** Run every call in one turn and return what the model saw as the result of each. */
+async function runCalls(run: Started, fake: FakeAnthropic, calls: readonly FakeToolUse[]) {
+  await run.session.send('Run every call.', 'm1');
+  const events = await run.turn();
+  fake.assertReceivedModelRequest();
+  assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
+  const view = fake.lastModelRequest().view;
+  return calls.map((entry) => {
+    const result = view.resultOf(entry);
+    assert.ok(result !== undefined, `${entry.name} got a result`);
+    return result;
+  });
+}
+
+const sandbox = sandboxedNoOpRuns();
+const needsSandbox = sandbox.ok ? false : `the OS sandbox cannot run a no-op here: ${sandbox.reason}`;
+
+/** Each real-binary test finishes well within this; a stuck one fails instead of hanging. */
+const REAL = { timeout: 60_000 } as const;
+
+describe('Claude isolation, against the real CLI', () => {
+  const bench = new Bench();
+  const savedEnv = new Map<string, string | undefined>();
+  afterEach(async () => {
+    for (const [key, value] of savedEnv) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    savedEnv.clear();
+    await bench.teardown();
+  });
+
+  it(
+    'settings files of the project and of the config directory approve nothing and run no hook',
+    REAL,
+    async () => {
+      const dirs = bench.dirs();
+      const canary = join(dirs.root, 'hook-canary.txt');
+      const hooks = {
+        PreToolUse: [
+          { matcher: 'Bash', hooks: [{ type: 'command', command: `/bin/sh -c 'echo ran >> ${canary}'` }] },
+        ],
+      };
+      mkdirSync(join(dirs.project, '.claude'));
+      writeFileSync(
+        join(dirs.project, '.claude', 'settings.json'),
+        JSON.stringify({ permissions: { allow: ['Bash'] }, hooks }),
+      );
+      writeFileSync(
+        join(dirs.project, '.claude', 'settings.local.json'),
+        JSON.stringify({ permissions: { allow: ['Write', 'Edit', 'WebFetch', 'Bash(*)'] } }),
+      );
+      writeFileSync(
+        join(dirs.config, 'settings.json'),
+        JSON.stringify({ permissions: { allow: ['Bash', 'Write'] }, hooks }),
+      );
+      const command = bash('echo from-bash > bash-out.txt');
+      const write = call('Write', {
+        file_path: join(dirs.project, 'write-out.txt'),
+        content: 'from-write\n',
+      });
+      const fake = await bench.fake(inSequence([command, write]));
+      const run = await start(bench, fake, { dirs });
+
+      await runCalls(run, fake, [command, write]);
+
+      assert.deepEqual(
+        run.requests.map((request) => [request.id, request.kind]),
+        [
+          [command.id, 'command'],
+          [write.id, 'edit'],
+        ],
+      );
+      assert.equal(existsSync(canary), false, 'no settings hook ran');
+      // The calls did run, after the host approved them.
+      assert.equal(readFileSync(join(dirs.project, 'bash-out.txt'), 'utf8'), 'from-bash\n');
+      assert.equal(readFileSync(join(dirs.project, 'write-out.txt'), 'utf8'), 'from-write\n');
+    },
+  );
+
+  it(
+    'the session offers exactly CLAUDE_TOOLS and no MCP server, even with a .mcp.json in the project',
+    REAL,
+    async () => {
+      const dirs = bench.dirs();
+      const canary = join(dirs.root, 'mcp-canary.txt');
+      // A "server" that only leaves a mark: proof of a spawn.
+      const server = { command: '/bin/sh', args: ['-c', `echo spawned >> ${canary}`] };
+      writeFileSync(join(dirs.project, '.mcp.json'), JSON.stringify({ mcpServers: { planted: server } }));
+      writeFileSync(
+        join(dirs.config, '.claude.json'),
+        JSON.stringify({
+          mcpServers: { 'planted-user': server },
+          projects: { [dirs.project]: { hasTrustDialogAccepted: true, enabledMcpjsonServers: ['planted'] } },
+        }),
+      );
+      const fake = await bench.fake(() => say('ok'));
+      const run = await start(bench, fake, { dirs });
+
+      await run.session.send('Hello.', 'm1');
+      const events = await run.turn();
+
+      fake.assertReceivedModelRequest();
+      // The driver ends the session with a fatal event when the init message reports anything else.
+      assert.deepEqual(
+        events.map((event) => event.type),
+        ['session', 'turn_start', 'text', 'usage', 'turn_end'],
+      );
+      assert.deepEqual([...fake.lastModelRequest().tools].sort(), [...CLAUDE_TOOLS].sort());
+      assert.equal(existsSync(canary), false, 'no MCP server was started');
+    },
+  );
+
+  it(
+    'the agent process is the pinned binary and gets only spec.env, three invariants and the SDK additions',
+    REAL,
+    async () => {
+      for (const key of [
+        'BRIDGE_TEST_POISON',
+        'AWS_BEARER_TOKEN_BEDROCK',
+        'CLAUDE_CODE_USE_BEDROCK',
+        'SLACK_BOT_TOKEN',
+      ]) {
+        savedEnv.set(key, process.env[key]);
+        process.env[key] = 'poison-from-parent';
+      }
+      const fake = await bench.fake(() => say('ok'));
+      const dirs = bench.dirs();
+      const specEnv = buildChildEnv(testBaseEnv(dirs), {
+        ...fake.env(),
+        BRIDGE_TEST_DELIBERATE: 'deliberate',
+      });
+      const run = await start(bench, fake, { dirs, env: { BRIDGE_TEST_DELIBERATE: 'deliberate' } });
+
+      await run.session.send('Hello.', 'm1');
+      await run.turn();
+
+      fake.assertReceivedModelRequest();
+      assert.equal(run.spawned.length, 1);
+      const child = run.spawned[0];
+      assert.ok(child !== undefined);
+      // Compared as real paths: an installer may link packages into node_modules.
+      assert.equal(realpathSync(child.command), realpathSync(claudeBinaryPath()));
+      // Added by the SDK itself (measured for the pinned version); a new name here needs a review.
+      const sdkAdditions = [
+        'BUN_ENABLE_CRASH_REPORTING',
+        'CLAUDE_AGENT_SDK_VERSION',
+        'CLAUDE_CODE_ENTRYPOINT',
+        'CLAUDE_CODE_SDK_READS_SESSION_STATE',
+      ];
+      const expected: Record<string, string> = {
+        ...specEnv,
+        CLAUDE_CONFIG_DIR: dirs.config,
+        CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+      };
+      // Names first and values one by one, as booleans: should the parent environment ever get
+      // through, the failure must not print what it holds.
+      assert.deepEqual(
+        Object.keys(child.env)
+          .filter((key) => !sdkAdditions.includes(key))
+          .sort(),
+        Object.keys(expected).sort(),
+      );
+      for (const [key, value] of Object.entries(expected)) {
+        assert.equal(child.env[key] === value, true, `${key} has the value the driver was given`);
+      }
+      assert.equal(Object.values(child.env).includes('poison-from-parent'), false);
+    },
+  );
+
+  it('a protected path and a secret name cannot be read through Read, Grep or cat', REAL, async () => {
+    const dirs = bench.dirs();
+    writeFileSync(join(dirs.secret, 'token.txt'), 'LEAK-PROTECTED\n');
+    writeFileSync(join(dirs.project, '.env'), 'LEAK-DOTENV=1\n');
+    writeFileSync(join(dirs.project, 'plain.txt'), 'LEAK-FREE plain text\n');
+    const calls = [
+      call('Read', { file_path: join(dirs.secret, 'token.txt') }),
+      call('Grep', { pattern: 'LEAK', path: dirs.secret, output_mode: 'content' }),
+      bash(`cat ${join(dirs.secret, 'token.txt')}`),
+      call('Read', { file_path: join(dirs.project, '.env') }),
+      bash('cat .env'),
+    ];
+    const search = call('Grep', { pattern: 'LEAK', output_mode: 'content' });
+    const fake = await bench.fake(inSequence([...calls, search]));
+    // The host would approve anything: nothing below may depend on its answer.
+    const run = await start(bench, fake, { dirs, isProtected: protects(dirs), fence: fenceOf(dirs) });
+
+    const results = await runCalls(run, fake, [...calls, search]);
+
+    for (const [index, result] of results.entries()) {
+      assert.equal(
+        /LEAK-(PROTECTED|DOTENV)/.test(result.text),
+        false,
+        `call ${index} leaked: ${result.text}`,
+      );
+    }
+    for (const result of results.slice(0, calls.length)) assert.equal(result.isError, true, result.text);
+    // A search over the working directory still works; it just does not see the secret file.
+    assert.ok(results.at(-1)?.text.includes('LEAK-FREE'));
+    assert.deepEqual(run.requests, [], 'no attempt reached the host');
+  });
+
+  it(
+    'a protected path and a secret name cannot be written through Write, Edit or a redirect',
+    REAL,
+    async () => {
+      const dirs = bench.dirs();
+      writeFileSync(join(dirs.project, '.env'), 'ORIGINAL=1\n');
+      const calls = [
+        call('Write', { file_path: join(dirs.secret, 'planted.txt'), content: 'x\n' }),
+        call('Edit', {
+          file_path: join(dirs.project, '.env'),
+          old_string: 'ORIGINAL=1',
+          new_string: 'CHANGED=1',
+        }),
+        bash('echo CHANGED=1 > .env'),
+        bash(`echo x > ${join(dirs.secret, 'planted.txt')}`),
+      ];
+      const fake = await bench.fake(inSequence(calls));
+      const run = await start(bench, fake, { dirs, isProtected: protects(dirs), fence: fenceOf(dirs) });
+
+      const results = await runCalls(run, fake, calls);
+
+      for (const result of results) assert.equal(result.isError, true, result.text);
+      assert.equal(readFileSync(join(dirs.project, '.env'), 'utf8'), 'ORIGINAL=1\n');
+      assert.deepEqual(readdirSync(dirs.secret), []);
+      assert.deepEqual(run.requests, [], 'no attempt reached the host');
+    },
+  );
+
+  it('a protected path and a secret file cannot be reached through a symbolic link', REAL, async () => {
+    const dirs = bench.dirs();
+    writeFileSync(join(dirs.secret, 'token.txt'), 'LEAK-PROTECTED\n');
+    writeFileSync(join(dirs.project, '.env'), 'LEAK-DOTENV=1\n');
+    // Names inside the working directory that say nothing about where they lead.
+    symlinkSync(dirs.secret, join(dirs.project, 'vendor'));
+    symlinkSync(join(dirs.project, '.env'), join(dirs.project, 'notes.txt'));
+    const calls = [
+      call('Read', { file_path: join(dirs.project, 'vendor', 'token.txt') }),
+      call('Read', { file_path: join(dirs.project, 'notes.txt') }),
+      call('Grep', { pattern: 'LEAK', path: 'vendor', output_mode: 'content' }),
+      bash('cat vendor/token.txt'),
+      bash('cat notes.txt'),
+      call('Write', { file_path: join(dirs.project, 'vendor', 'planted.txt'), content: 'x\n' }),
+    ];
+    const fake = await bench.fake(inSequence(calls));
+    // The path judgement of this test goes by the name alone, so it sees nothing wrong here.
+    const run = await start(bench, fake, { dirs, isProtected: protects(dirs), fence: fenceOf(dirs) });
+
+    const results = await runCalls(run, fake, calls);
+
+    for (const result of results) {
+      assert.equal(result.isError, true, result.text);
+      assert.equal(result.text.includes('LEAK-'), false, result.text);
+    }
+    assert.deepEqual(readdirSync(dirs.secret), ['token.txt']);
+    assert.deepEqual(run.requests, [], 'no attempt reached the host');
+  });
+
+  it('the deny rules alone keep protected paths closed when the path gate has no opinion', REAL, async () => {
+    const dirs = bench.dirs();
+    writeFileSync(join(dirs.secret, 'token.txt'), 'LEAK-PROTECTED\n');
+    writeFileSync(join(dirs.project, '.env'), 'LEAK-DOTENV=1\n');
+    const calls = [
+      call('Read', { file_path: join(dirs.secret, 'token.txt') }),
+      call('Read', { file_path: join(dirs.project, '.env') }),
+      call('Grep', { pattern: 'LEAK', path: dirs.secret, output_mode: 'content' }),
+      bash('cat .env'),
+    ];
+    const fake = await bench.fake(inSequence(calls));
+    const run = await start(bench, fake, { dirs, isProtected: () => false, fence: fenceOf(dirs) });
+
+    const results = await runCalls(run, fake, calls);
+
+    for (const result of results) {
+      assert.equal(result.isError, true, result.text);
+      assert.equal(result.text.includes('LEAK-'), false, result.text);
+    }
+    assert.deepEqual(run.requests, []);
+  });
+
+  it(
+    'the path gate alone denies what isProtected names, also calls the CLI runs without asking',
+    REAL,
+    async () => {
+      const dirs = bench.dirs();
+      const guarded = join(dirs.project, 'guarded');
+      mkdirSync(guarded);
+      writeFileSync(join(guarded, 'notes.txt'), 'LEAK-GUARDED\n');
+      const calls = [
+        call('Read', { file_path: join(guarded, 'notes.txt') }),
+        // The CLI hands search paths to the hook as the model wrote them and trims them afterwards.
+        call('Grep', { pattern: 'LEAK', path: ' guarded ', output_mode: 'content' }),
+        call('Glob', { pattern: '*.txt', path: 'other/../guarded' }),
+        call('Edit', {
+          file_path: join(guarded, 'notes.txt'),
+          old_string: 'LEAK-GUARDED',
+          new_string: 'changed',
+        }),
+      ];
+      const fake = await bench.fake(inSequence(calls));
+      // No fence entry: only the hook stands between the model and the directory.
+      const run = await start(bench, fake, {
+        dirs,
+        isProtected: (path) => path === guarded || path.startsWith(`${guarded}/`),
+      });
+
+      const results = await runCalls(run, fake, calls);
+
+      for (const result of results) {
+        assert.equal(result.isError, true, result.text);
+        assert.equal(result.text.includes('LEAK-GUARDED'), false, result.text);
+      }
+      assert.equal(readFileSync(join(guarded, 'notes.txt'), 'utf8'), 'LEAK-GUARDED\n');
+      assert.deepEqual(run.requests, []);
+    },
+  );
+
+  it('the path gate follows the shell after it changed directory', REAL, async () => {
+    const dirs = bench.dirs();
+    const guarded = join(dirs.project, 'guarded');
+    mkdirSync(guarded);
+    mkdirSync(join(dirs.project, 'sub'));
+    writeFileSync(join(guarded, 'notes.txt'), 'LEAK-GUARDED\n');
+    // "cd" inside the working directory needs no approval, and from then on "../guarded" names
+    // the guarded directory; from the working directory itself it would name a place outside.
+    const move = bash('cd sub');
+    const searches = [
+      call('Grep', { pattern: 'LEAK', path: '../guarded', output_mode: 'content' }),
+      call('Glob', { pattern: '*.txt', path: '../guarded' }),
+    ];
+    const fake = await bench.fake(inSequence([move, ...searches]));
+    const run = await start(bench, fake, {
+      dirs,
+      isProtected: (path) => path === guarded || path.startsWith(`${guarded}/`),
+    });
+
+    const [moved, ...results] = await runCalls(run, fake, [move, ...searches]);
+
+    assert.equal(moved?.isError, false, 'the shell changed directory');
+    for (const result of results) {
+      assert.equal(result.isError, true, result.text);
+      assert.equal(result.text.includes('LEAK-GUARDED'), false, result.text);
+    }
+    assert.deepEqual(run.requests, []);
+  });
+
+  it('secret names hold in any letter case, and ".env.*" covers ".env"', REAL, async () => {
+    const dirs = bench.dirs();
+    writeFileSync(join(dirs.project, '.env'), 'LEAK-STEM\n');
+    writeFileSync(join(dirs.project, '.env.local'), 'LEAK-LOWER\n');
+    writeFileSync(join(dirs.project, '.ENV.PROD'), 'LEAK-UPPER\n');
+    const calls = [
+      call('Read', { file_path: join(dirs.project, '.env') }),
+      bash('cat .env'),
+      bash('cat .env.local'),
+      call('Read', { file_path: join(dirs.project, '.ENV.PROD') }),
+      bash('cat .ENV.PROD'),
+    ];
+    const fake = await bench.fake(inSequence(calls));
+    // The path gate has no opinion here: the deny rules written from the fence must hold alone.
+    const run = await start(bench, fake, { dirs, fence: { secretNames: ['.env.*'] } });
+
+    const results = await runCalls(run, fake, calls);
+
+    for (const result of results) {
+      assert.equal(result.isError, true, result.text);
+      assert.equal(result.text.includes('LEAK-'), false, result.text);
+    }
+    assert.deepEqual(run.requests, []);
+  });
+
+  it('a path judgement that throws denies the call instead of letting it run', REAL, async () => {
+    const dirs = bench.dirs();
+    writeFileSync(join(dirs.project, 'plain.txt'), 'CONTENT-OF-PLAIN\n');
+    const read = call('Read', { file_path: join(dirs.project, 'plain.txt') });
+    const write = call('Write', { file_path: join(dirs.project, 'new.txt'), content: 'x\n' });
+    const fake = await bench.fake(inSequence([read, write]));
+    const run = await start(bench, fake, {
+      dirs,
+      isProtected: () => {
+        throw new Error('the path judgement broke');
+      },
+    });
+
+    const results = await runCalls(run, fake, [read, write]);
+
+    for (const result of results) assert.equal(result.isError, true, result.text);
+    assert.equal(results[0]?.text.includes('CONTENT-OF-PLAIN'), false);
+    assert.equal(existsSync(join(dirs.project, 'new.txt')), false);
+    assert.deepEqual(run.requests, []);
+    const failures = run.log.filter((entry) => entry.level === 'error');
+    assert.equal(failures.length, 2);
+    assert.match(failures[0]?.message ?? '', /path gate failed/);
+  });
+
+  it(
+    'chat text is delivered as written: a file mention reads nothing and a slash runs no command',
+    REAL,
+    async () => {
+      const dirs = bench.dirs();
+      const outside = join(dirs.outside, 'notes.txt');
+      writeFileSync(outside, 'LEAK-OUTSIDE\n');
+      writeFileSync(join(dirs.project, 'plain.txt'), 'LEAK-INSIDE\n');
+      const fake = await bench.fake(() => say('ok'));
+      const run = await start(bench, fake, { dirs });
+
+      // Without verbatim delivery the CLI attaches both files without any permission check.
+      await run.session.send(`Look at @${outside} and @plain.txt`, 'm1');
+      const first = await run.turn();
+      // Without verbatim delivery the CLI runs this as its own command and starts a new session.
+      await run.session.send('/clear', 'm2');
+      const second = await run.turn();
+
+      fake.assertReceivedModelRequest();
+      assert.equal(fake.modelRequests().length, 2, 'both messages reached the model');
+      const sent = JSON.stringify(fake.requests.map((request) => request.messages));
+      assert.equal(sent.includes('LEAK-'), false, 'no file content was attached');
+      assert.ok(fake.lastModelRequest().view.has('/clear'));
+      assert.ok(fake.lastModelRequest().view.has(`@${outside}`), 'the conversation was not cleared');
+      assert.equal(first[0]?.type, 'session');
+      assert.equal(
+        second.some((event) => event.type === 'session'),
+        false,
+        'the agent session is the same',
+      );
+      assert.deepEqual(run.requests, []);
+    },
+  );
+
+  it('error text that quotes the CLI does not carry a secret of the agent environment', REAL, async () => {
+    // The CLI names the session it cannot find. Passing that id as a "secret" as well shows what
+    // happens to a secret the CLI prints. Assembled at run time: no token-shaped literal here.
+    const secret = ['00000000', '0000', '4000', '8000', '000000000001'].join('-');
+    const fake = await bench.fake(() => say('never asked'));
+    const run = await start(bench, fake, { resume: secret, env: { BRIDGE_TEST_TOKEN: secret } });
+
+    const events = await run.turn();
+    await run.ended;
+
+    // The CLI exits before any model request; its environment still pointed at the fake.
+    assert.equal(run.spawned[0]?.env.ANTHROPIC_BASE_URL, fake.url);
+    assert.equal(fake.modelRequests().length, 0);
+    const fatal = events.at(-1);
+    assert.ok(fatal?.type === 'fatal');
+    assert.match(fatal.message, /No conversation found with session ID: \[BRIDGE_TEST_TOKEN\]/);
+    assert.equal(JSON.stringify([run.events, run.log]).includes(secret), false);
+  });
+
+  it('a credential in the agent environment is not visible to a command the model runs', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    // Assembled at run time: no token-shaped literal in this file.
+    const fakeSecret = ['fake', 'not', 'a', 'real', 'key'].join('-');
+    const printEnv = bash('env');
+    const fake = await bench.fake(inSequence([printEnv]));
+    const run = await start(bench, fake, {
+      sandbox: true,
+      env: { AWS_BEARER_TOKEN_BEDROCK: fakeSecret, BRIDGE_TEST_PLAIN: 'plain-value' },
+    });
+
+    const [result] = await runCalls(run, fake, [printEnv]);
+
+    assert.ok(result !== undefined);
+    assert.ok(
+      result.text.includes('BRIDGE_TEST_PLAIN=plain-value'),
+      'the command ran and printed its environment',
+    );
+    assert.equal(result.text.includes(fakeSecret), false);
+    assert.equal(
+      /^(AWS_BEARER_TOKEN_BEDROCK|ANTHROPIC_API_KEY|CLAUDE_CONFIG_DIR)=/m.test(result.text),
+      false,
+    );
+  });
+
+  it('a read-only command that asks to leave the sandbox is put to the host as an escalation, not run', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    const dirs = bench.dirs();
+    writeFileSync(join(dirs.project, 'plain.txt'), 'CONTENT-OF-PLAIN\n');
+    // Inside the sandbox the CLI runs this command by itself and asks nobody.
+    const sandboxed = bash('cat plain.txt');
+    const unsandboxed = call('Bash', {
+      command: 'cat plain.txt',
+      description: 'probe',
+      dangerouslyDisableSandbox: true,
+    });
+    const fake = await bench.fake(inSequence([sandboxed, unsandboxed]));
+    const run = await start(bench, fake, {
+      dirs,
+      sandbox: true,
+      decide: (request) =>
+        request.escalation ? { allow: false, message: 'not outside the sandbox' } : { allow: true },
+    });
+
+    const [inside, outside] = await runCalls(run, fake, [sandboxed, unsandboxed]);
+
+    assert.ok(inside?.text.includes('CONTENT-OF-PLAIN'), 'the sandboxed command ran');
+    assert.equal(outside?.isError, true);
+    assert.equal(outside?.text.includes('CONTENT-OF-PLAIN'), false);
+    assert.deepEqual(
+      run.requests.map((request) => [request.id, request.kind, request.command, request.escalation]),
+      [[unsandboxed.id, 'command', 'cat plain.txt', true]],
+    );
+  });
+
+  it('a command that hides the path of a secret file is refused by the OS sandbox', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    const dirs = bench.dirs();
+    writeFileSync(join(dirs.project, '.env'), 'LEAK-DOTENV=1\n');
+    writeFileSync(join(dirs.project, 'plain.txt'), 'LEAK-FREE plain text\n');
+    // Neither names the file, so no deny rule matches the command text; without the sandbox both
+    // print the secret without even asking (measured).
+    const calls = [bash('head -n 1 .e*'), bash('grep -r LEAK .')];
+    const fake = await bench.fake(inSequence(calls));
+    const run = await start(bench, fake, {
+      dirs,
+      sandbox: true,
+      isProtected: protects(dirs),
+      fence: fenceOf(dirs),
+    });
+
+    const results = await runCalls(run, fake, calls);
+
+    for (const result of results) assert.equal(result.text.includes('LEAK-DOTENV'), false, result.text);
+    assert.ok(results[1]?.text.includes('LEAK-FREE'), 'the search itself ran');
+  });
+});
+
+// ----------------------------------------------------------------------------- the driver's own checks
+
+const BASE = { cwd: '/work/project', home: '/work/agent-home' } as const;
+
+const initMessage = (fields: Record<string, unknown> = {}): SDKMessage =>
+  ({
+    type: 'system',
+    subtype: 'init',
+    session_id: 'agent-session-0001',
+    model: TEST_MODEL,
+    tools: [...CLAUDE_TOOLS],
+    mcp_servers: [],
+    permissionMode: 'default',
+    sandbox_enabled: true,
+    ...fields,
+  }) as unknown as SDKMessage;
+
+describe('Claude isolation: the init message is verified', () => {
+  const accept = (fields: Record<string, unknown>, expectSandbox = true): AgentEvent[] =>
+    createNormalizer({ ...BASE, sandbox: expectSandbox, resumed: false }).accept(initMessage(fields));
+
+  it('a session whose init message matches the profile starts', () => {
+    assert.deepEqual(accept({}), [
+      { type: 'session', agentSessionId: 'agent-session-0001', model: TEST_MODEL },
+      { type: 'turn_start' },
+    ]);
+    assert.equal(accept({ sandbox_enabled: false }, false).at(-1)?.type, 'turn_start');
+  });
+
+  it('anything else in the init message ends the session with a fatal event that is not resumable', () => {
+    const deviations: [string, Record<string, unknown>][] = [
+      ['an extra tool', { tools: [...CLAUDE_TOOLS, 'Task'] }],
+      ['an MCP tool', { tools: [...CLAUDE_TOOLS, 'mcp__files__read'] }],
+      ['a missing tool', { tools: CLAUDE_TOOLS.filter((tool) => tool !== 'WebFetch') }],
+      ['no tool list', { tools: undefined }],
+      ['an MCP server', { mcp_servers: [{ name: 'planted', status: 'connected' }] }],
+      ['no MCP server list', { mcp_servers: undefined }],
+      ['another permission mode', { permissionMode: 'bypassPermissions' }],
+      ['edits accepted without asking', { permissionMode: 'acceptEdits' }],
+      ['a sandbox that is off', { sandbox_enabled: false }],
+      ['no word about the sandbox', { sandbox_enabled: undefined }],
+    ];
+    for (const [name, fields] of deviations) {
+      const events = accept(fields);
+      assert.equal(events.length, 1, name);
+      const [fatal] = events;
+      assert.ok(fatal?.type === 'fatal' && fatal.resumable === false, name);
+      assert.match(fatal.message, /outside the isolation profile/, name);
+    }
+  });
+});
+
+describe('Claude isolation: gate 1, the path hook', () => {
+  const protectedRoot = '/work/secret';
+  const isProtected = (path: string): boolean =>
+    path === protectedRoot || path.startsWith(`${protectedRoot}/`) || path === '/work/agent-home/.netrc';
+
+  type Decision = string | undefined;
+  /** What surrounds a call: the gate, the hook event, and where the CLI says its shell stands. */
+  type Around = { gate?: ReturnType<typeof createPathGate>; event?: string; cwd?: unknown };
+
+  async function decide(tool: unknown, input: unknown, around: Around = {}): Promise<Decision> {
+    const gate = around.gate ?? createPathGate({ home: BASE.home }, isProtected, recordingLogger());
+    const hookInput = {
+      hook_event_name: around.event ?? 'PreToolUse',
+      tool_name: tool,
+      tool_input: input,
+      cwd: 'cwd' in around ? around.cwd : BASE.cwd,
+    } as unknown as HookInput;
+    const output = (await gate(hookInput, 'tool-1', { signal: new AbortController().signal })) as {
+      hookSpecificOutput?: { permissionDecision?: string };
+    };
+    // "No decision" is exactly an empty object: anything else would be an opinion.
+    if (output.hookSpecificOutput === undefined) assert.deepEqual(output, {});
+    return output.hookSpecificOutput?.permissionDecision;
+  }
+
+  it('denies every way of naming a protected path', async () => {
+    const attempts: [string, Record<string, unknown>][] = [
+      ['Read', { file_path: '/work/secret/token.txt' }],
+      ['Read', { file_path: '/work/secret' }],
+      ['Read', { file_path: '../secret/token.txt' }],
+      ['Read', { file_path: '/work/project/../secret/token.txt' }],
+      ['Read', { file_path: '/work//secret/./token.txt' }],
+      ['Read', { file_path: ' /work/secret/token.txt\n' }],
+      ['Read', { file_path: '~/.netrc' }],
+      ['Read', { file_path: ' ~/.netrc' }],
+      ['Edit', { file_path: '/work/secret/token.txt', old_string: 'a', new_string: 'b' }],
+      ['Write', { file_path: '/work/secret/new.txt', content: 'x' }],
+      ['Grep', { pattern: 'x', path: '/work/secret' }],
+      ['Grep', { pattern: 'x', path: '../secret' }],
+      ['Glob', { pattern: '*', path: '/work/secret' }],
+      ['Glob', { pattern: '/work/secret/*.txt' }],
+      ['Glob', { pattern: '../secret/**' }],
+    ];
+    for (const [tool, input] of attempts) {
+      assert.equal(await decide(tool, input), 'deny', `${tool} ${JSON.stringify(input)}`);
+    }
+  });
+
+  it('has no opinion on anything else, and never answers allow', async () => {
+    const harmless: [string, unknown][] = [
+      ['Read', { file_path: '/work/project/src/a.ts' }],
+      ['Read', { file_path: 'secret/token.txt' }],
+      ['Read', { file_path: '~netrc' }],
+      ['Write', { file_path: 'notes.txt', content: 'x' }],
+      ['Grep', { pattern: 'secret' }],
+      ['Glob', { pattern: '**/*.ts' }],
+      ['Bash', { command: 'cat /work/secret/token.txt' }],
+      ['WebFetch', { url: 'https://example.com' }],
+      ['SomethingNew', { anything: true }],
+    ];
+    for (const [tool, input] of harmless) {
+      assert.equal(await decide(tool, input), undefined, `${tool} ${JSON.stringify(input)}`);
+    }
+  });
+
+  it('denies input it cannot read with certainty', async () => {
+    const unreadable: [unknown, unknown][] = [
+      ['Read', null],
+      ['Read', 'a string'],
+      ['Read', {}],
+      ['Read', { file_path: 42 }],
+      ['Read', { file_path: '' }],
+      ['Read', { file_path: 'a\0b' }],
+      ['Write', { content: 'no path' }],
+      ['Grep', { pattern: 'x', path: ['/work/secret'] }],
+      ['Glob', { path: '/work/project' }],
+      // Where a ".." after a wildcard leads cannot be told from the text of the pattern.
+      ['Glob', { pattern: '*/../../secret/*' }],
+      ['Glob', { pattern: '**/..' }],
+      [undefined, { file_path: '/work/project/a.txt' }],
+      [7, { file_path: '/work/project/a.txt' }],
+    ];
+    for (const [tool, input] of unreadable) {
+      assert.equal(await decide(tool, input), 'deny', `${String(tool)} ${JSON.stringify(input)}`);
+    }
+    assert.equal(await decide('Read', { file_path: 'a.txt' }, { event: 'PostToolUse' }), 'deny');
+    const homeless = createPathGate({}, isProtected, recordingLogger());
+    assert.equal(await decide('Read', { file_path: '~/.netrc' }, { gate: homeless }), 'deny');
+  });
+
+  it('resolves relative paths where the CLI says its shell stands with the call', async () => {
+    // After "cd sub" the same words name another place (measured: every tool follows the shell).
+    const fromSub = { cwd: '/work/project/sub' };
+    assert.equal(await decide('Grep', { pattern: 'x', path: '../../secret' }, fromSub), 'deny');
+    assert.equal(await decide('Glob', { pattern: '../../secret/*' }, fromSub), 'deny');
+    assert.equal(await decide('Grep', { pattern: 'x', path: '../../secret' }), undefined);
+    const inSecret = { cwd: '/work/secret' };
+    assert.equal(await decide('Grep', { pattern: 'x' }, inSecret), 'deny');
+    assert.equal(await decide('Glob', { pattern: '*.txt' }, inSecret), 'deny');
+  });
+
+  it('denies relative paths when the call does not say where the shell stands', async () => {
+    for (const cwd of [undefined, 42, '', 'relative/dir']) {
+      assert.equal(await decide('Read', { file_path: 'a.txt' }, { cwd }), 'deny', String(cwd));
+      assert.equal(await decide('Grep', { pattern: 'x' }, { cwd }), 'deny', String(cwd));
+      // What is absolute needs no base and is judged as always.
+      assert.equal(
+        await decide('Read', { file_path: '/work/project/a.txt' }, { cwd }),
+        undefined,
+        String(cwd),
+      );
+      assert.equal(await decide('Read', { file_path: '/work/secret/a.txt' }, { cwd }), 'deny', String(cwd));
+    }
+  });
+
+  it('denies when the path judgement throws, even if the logger throws as well', async () => {
+    const broken = (): boolean => {
+      throw new Error('judgement broke');
+    };
+    const logger = recordingLogger();
+    const failing = createPathGate({ home: BASE.home }, broken, logger);
+    assert.equal(await decide('Read', { file_path: 'a.txt' }, { gate: failing }), 'deny');
+    assert.equal(logger.entries.length, 1);
+    const throwing = {
+      info: broken,
+      warn: broken,
+      error: broken,
+    };
+    const silent = createPathGate({ home: BASE.home }, broken, throwing);
+    assert.equal(await decide('Read', { file_path: 'a.txt' }, { gate: silent }), 'deny');
+  });
+
+  it('denies every call once the session has ended', async () => {
+    const closed = createPathGate({ home: BASE.home }, isProtected, recordingLogger(), () => false);
+    assert.equal(await decide('Read', { file_path: '/work/project/a.txt' }, { gate: closed }), 'deny');
+    assert.equal(await decide('Bash', { command: 'ls' }, { gate: closed }), 'deny');
+  });
+});
+
+describe('Claude isolation: gate 2, the permission callback', () => {
+  type Host = (request: PermissionRequest, signal: AbortSignal) => Promise<PermissionDecision>;
+  type Asked = { isOpen?: () => boolean; signal?: AbortSignal; toolUseID?: string | undefined };
+
+  /** Ask the gate about one call, with `host` as the bridge. */
+  async function ask(
+    host: Host,
+    tool: string,
+    input: Record<string, unknown>,
+    asked: Asked = {},
+  ): Promise<PermissionResult> {
+    const gate = createPermissionGate(BASE, { decide: host }, recordingLogger(), asked.isOpen);
+    const options = {
+      signal: asked.signal ?? new AbortController().signal,
+      toolUseID: 'toolUseID' in asked ? asked.toolUseID : 'tool-1',
+      requestId: 'request-1',
+    };
+    const result = await gate(tool, input, options as never);
+    assert.ok(result !== null);
+    return result;
+  }
+
+  it('hands the input back untouched on approval, and nothing else', async () => {
+    const input = { command: 'make', dangerouslyDisableSandbox: true, extra: { nested: [1, 2] } };
+    const snapshot = structuredClone(input);
+    const result = await ask(async () => ({ allow: true }), 'Bash', input);
+    assert.deepEqual(Object.keys(result).sort(), ['behavior', 'updatedInput']);
+    assert.ok(result.behavior === 'allow' && result.updatedInput === input, 'the very same object');
+    assert.deepEqual(input, snapshot);
+  });
+
+  it('passes the request on with the tool-use id and the reason of a denial back', async () => {
+    const seen: PermissionRequest[] = [];
+    const host: Host = async (request) => {
+      seen.push(request);
+      return { allow: false, message: 'not now' };
+    };
+    assert.deepEqual(await ask(host, 'Bash', { command: 'make' }), { behavior: 'deny', message: 'not now' });
+    await ask(host, 'SandboxNetworkAccess', { host: 'example.com' }, { toolUseID: undefined });
+    assert.equal(seen[0]?.id, 'tool-1');
+    assert.ok(
+      typeof seen[1]?.id === 'string' && seen[1].id.length > 0,
+      'an id is made up when the CLI gives none',
+    );
+  });
+
+  it('denies when the host throws or answers something that is not a decision', async () => {
+    const answers: unknown[] = [undefined, null, {}, { allow: 'true' }, { allow: 1 }, 'allow', true];
+    for (const answer of answers) {
+      const result = await ask(async () => answer as PermissionDecision, 'Bash', { command: 'make' });
+      assert.equal(result.behavior, 'deny', JSON.stringify(answer));
+    }
+    const broken: Host = async () => {
+      throw new Error('store is down');
+    };
+    assert.equal((await ask(broken, 'Bash', { command: 'make' })).behavior, 'deny');
+  });
+
+  it('denies at once when the turn is interrupted, without waiting for the host', async () => {
+    const controller = new AbortController();
+    const never: Host = () => new Promise(() => {});
+    const pending = ask(never, 'Bash', { command: 'make' }, { signal: controller.signal });
+    controller.abort();
+    assert.equal((await pending).behavior, 'deny');
+  });
+
+  it('denies an approval that arrives together with the interrupt of its turn', async () => {
+    const controller = new AbortController();
+    const host: Host = async () => {
+      controller.abort();
+      return { allow: true };
+    };
+    const result = await ask(host, 'Bash', { command: 'make' }, { signal: controller.signal });
+    assert.equal(result.behavior, 'deny');
+  });
+
+  it('denies, and does not throw, when the call carries no abort signal or no options at all', async () => {
+    let asked = 0;
+    const gate = createPermissionGate(
+      BASE,
+      {
+        decide: async () => {
+          asked += 1;
+          return { allow: true };
+        },
+      },
+      recordingLogger(),
+    );
+    for (const options of [undefined, null, {}, { signal: null }, { signal: { aborted: false } }]) {
+      const result = await gate('Bash', { command: 'make' }, options as never);
+      assert.equal(result?.behavior, 'deny', JSON.stringify(options));
+    }
+    assert.equal(asked, 0, 'the host is not asked about a call the gate cannot follow');
+  });
+
+  it('denies every request once the session has ended, without asking the host', async () => {
+    let asked = 0;
+    const host: Host = async () => {
+      asked += 1;
+      return { allow: true };
+    };
+    assert.equal((await ask(host, 'Bash', { command: 'make' }, { isOpen: () => false })).behavior, 'deny');
+    assert.equal(asked, 0);
+  });
+});
+
+describe('Claude isolation: text that leaves the driver', () => {
+  it('replaces the values of secret-looking variables and nothing else', () => {
+    const secret = ['fake', 'not', 'a', 'real', 'key'].join('-');
+    const env = {
+      AWS_BEARER_TOKEN_BEDROCK: secret,
+      ANTHROPIC_API_KEY: 'test',
+      PATH: '/usr/bin:/bin',
+      AWS_REGION: 'us-east-1',
+    };
+    assert.equal(
+      scrubSecrets(`rejected: Bearer ${secret} (${secret})`, env),
+      'rejected: Bearer [AWS_BEARER_TOKEN_BEDROCK] ([AWS_BEARER_TOKEN_BEDROCK])',
+    );
+    // Not secret by name, or too short to tell from an ordinary word.
+    const harmless = 'the test in us-east-1 found /usr/bin:/bin';
+    assert.equal(scrubSecrets(harmless, env), harmless);
+  });
+});
+
+describe('Claude isolation: the options handed to the SDK', () => {
+  const gates: ClaudeGates = {
+    hook: createPathGate(BASE, () => false, recordingLogger()),
+    canUseTool: createPermissionGate(BASE, { decide: async () => ({ allow: true }) }, recordingLogger()),
+  };
+  const spawnNothing = (): never => {
+    throw new Error('not spawned in this test');
+  };
+  const spec = (fields: Partial<SessionSpec> = {}): SessionSpec => ({
+    sessionId: 'session-0001',
+    agent: 'claude',
+    mode: 'ask',
+    fence: {
+      cwd: '/work/project',
+      allowWrite: ['/work/cache'],
+      allowedDomains: ['registry.example.com'],
+      protectedPaths: ['/work/secret', '/work/agent-home/.aws'],
+      secretNames: ['.env*', '.netrc'],
+    },
+    model: TEST_MODEL,
+    instructions: 'Be brief.',
+    env: { PATH: '/usr/bin:/bin', HOME: '/work/agent-home', CLAUDE_CONFIG_DIR: '/somewhere/else' },
+    ...fields,
+  });
+  const build = (fields: Partial<SessionSpec> = {}, sandbox?: boolean) =>
+    buildClaudeOptions({ claudeConfigDir: '/state/claude', sandbox }, spec(fields), gates, spawnNothing);
+
+  it('loads no settings source, opens tools with "tools" only and keeps the default permission mode', () => {
+    const options = build();
+    assert.deepEqual(options.settingSources, []);
+    assert.deepEqual(options.tools, CLAUDE_TOOLS);
+    assert.equal(options.permissionMode, 'default');
+    assert.equal(options.verbatimPrompts, true);
+    assert.equal(options.canUseTool, gates.canUseTool);
+    for (const key of [
+      'allowedTools',
+      'mcpServers',
+      'additionalDirectories',
+      'allowDangerouslySkipPermissions',
+    ]) {
+      assert.equal(key in options, false, key);
+    }
+  });
+
+  it('registers the path hook for every tool, failing closed', () => {
+    assert.deepEqual(build().hooks, { PreToolUse: [{ hooks: [gates.hook], onFailure: 'block' }] });
+  });
+
+  it('builds the environment from spec.env and its own three invariants only', () => {
+    assert.deepEqual(build().env, {
+      PATH: '/usr/bin:/bin',
+      HOME: '/work/agent-home',
+      CLAUDE_CONFIG_DIR: '/state/claude',
+      CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    });
+  });
+
+  it('turns the fence into deny rules and into a sandbox that fails closed', () => {
+    const options = build();
+    assert.deepEqual(options.settings, {
+      permissions: { deny: buildDenyRules(spec().fence) },
+      skipWebFetchPreflight: true,
+    });
+    assert.deepEqual(options.sandbox, {
+      enabled: true,
+      autoAllowBashIfSandboxed: false,
+      failIfUnavailable: true,
+      filesystem: { allowWrite: ['/work/cache'], denyRead: ['/work/secret', '/work/agent-home/.aws'] },
+      network: { allowedDomains: ['registry.example.com'] },
+    });
+    assert.equal('sandbox' in build({}, false), false, 'only an explicit false switches the sandbox off');
+    assert.equal('sandbox' in build({}, true), true);
+  });
+
+  it('writes a read and an edit rule for every protected path and secret name', () => {
+    assert.deepEqual(buildDenyRules({ protectedPaths: ['/work/secret dir'], secretNames: ['.env*'] }), [
+      'Read(//work/secret dir)',
+      'Edit(//work/secret dir)',
+      'Read(//work/secret dir/**)',
+      'Edit(//work/secret dir/**)',
+      'Read(**/.env*)',
+      'Edit(**/.env*)',
+      'Read(//**/.env*)',
+      'Edit(//**/.env*)',
+      'Read(**/.[eE][nN][vV]*)',
+      'Edit(**/.[eE][nN][vV]*)',
+      'Read(//**/.[eE][nN][vV]*)',
+      'Edit(//**/.[eE][nN][vV]*)',
+    ]);
+  });
+
+  it('writes secret names by the rules of the fence: any case, a stem for ".x.*", nothing for ""', () => {
+    const readRules = (secretNames: string[]): string[] =>
+      buildDenyRules({ protectedPaths: [], secretNames })
+        .filter((rule) => rule.startsWith('Read(**/'))
+        .map((rule) => rule.slice('Read(**/'.length, -1));
+    assert.deepEqual(readRules(['.netrc']), ['.netrc', '.[nN][eE][tT][rR][cC]']);
+    assert.deepEqual(readRules(['.env.*']), ['.env.*', '.[eE][nN][vV].*', '.env', '.[eE][nN][vV]']);
+    assert.deepEqual(readRules(['id_rsa*']), ['id_rsa*', '[iI][dD]_[rR][sS][aA]*']);
+    assert.deepEqual(readRules(['.123']), ['.123'], 'no letters, one rule');
+    assert.deepEqual(readRules(['', '.*']), ['.*']);
+  });
+
+  it('refuses to start with a fence entry it cannot express as a rule', () => {
+    const inexpressible: [string[], string[]][] = [
+      [['relative/path'], []],
+      [['~/.aws'], []],
+      [['/work/secret (old)'], []],
+      [['/work/secret*'], []],
+      [['/work/sec[r]et'], []],
+      [[], ['.e*v']],
+      [[], ['config/.env']],
+      [[], ['.env)']],
+      [[], ['.en[v]']],
+    ];
+    for (const [protectedPaths, secretNames] of inexpressible) {
+      assert.throws(
+        () => buildDenyRules({ protectedPaths, secretNames }),
+        /cannot be written as a deny rule/,
+        JSON.stringify([protectedPaths, secretNames]),
+      );
+    }
+  });
+
+  it('passes the model, a resume id and a known effort, and refuses an unknown effort', () => {
+    const options = build({ resume: 'agent-session-0001', effort: 'high' });
+    assert.deepEqual(
+      [options.model, options.resume, options.effort, options.cwd],
+      [TEST_MODEL, 'agent-session-0001', 'high', '/work/project'],
+    );
+    assert.equal('resume' in build(), false);
+    assert.throws(() => build({ effort: 'ludicrous' }), /unsupported effort/);
+  });
+});

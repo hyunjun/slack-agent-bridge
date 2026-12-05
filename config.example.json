@@ -1,0 +1,28 @@
+{
+  "machine": { "name": "mbp" },
+  "slack": { "teamId": "T0000000001", "ownerUserId": "U0000000001", "logChannelId": null },
+  "defaults": { "agent": "claude", "project": "scratch" },
+  "projects": {
+    "scratch": { "path": "~/agent-scratch" },
+    "website": {
+      "path": "~/projects/website",
+      "network": { "allowedDomains": ["registry.npmjs.org"] },
+      "allowWrite": ["~/.npm"],
+      "secretNames": [".env", ".env.*", "credentials.json"],
+      "instructions": true
+    }
+  },
+  "agents": {
+    "claude": { "model": "<bedrock-inference-profile-id>", "effort": "medium", "region": "us-east-1" },
+    "codex": { "model": "<bedrock-model-id>", "effort": "medium", "region": "us-east-1" }
+  },
+  "limits": {
+    "maxRunningTurns": 3,
+    "idleCloseSec": 300,
+    "approvalReminderSec": 600,
+    "approvalTtlSec": 7200,
+    "turnTimeoutMin": 60,
+    "dailyTokenCap": 20000000
+  },
+  "notify": { "mentionAfterSec": 60 }
+}

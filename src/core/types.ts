@@ -84,9 +84,15 @@ export type Card = {
   /** Plain text for notifications and clients that cannot show the card. Required. */
   fallback: string;
   header?: string;
-  /** Short lines of chat-formatted text. */
+  /**
+   * Short lines of chat markup, sent as they are. The renderer has already made text that came from
+   * an agent or a file inert; the adapter adds no escaping and never asks the service to parse names.
+   */
   lines: string[];
-  /** Preformatted detail such as a command or a diff. Never truncated by the renderer. */
+  /**
+   * Raw preformatted detail such as a command or a diff. Never truncated by the renderer.
+   * The adapter shows it as preformatted rich text, so nothing inside it can act as markup.
+   */
   code?: string;
   buttons?: Button[];
 };
@@ -123,9 +129,15 @@ export type PermissionRequest = {
   summary: string;
   /** Full text of what will run or change. Shown to the owner unabridged. */
   detail: string;
-  /** Absolute paths the request touches, when known. */
+  /**
+   * Paths the request touches, when known: absolute, and spelled the way the tool will open them.
+   * For a command, any attached path outside the working directory removes its automatic approval.
+   */
   paths?: string[];
   command?: string;
+  /** The directory a command runs in, when the driver knows it. Defaults to the session's working directory. */
+  cwd?: string;
+  /** A bare host name, lower or mixed case, without scheme, port or path. */
   host?: string;
   /**
    * True when approving lets the action leave the agent's sandbox boundary
@@ -141,15 +153,21 @@ export type PermissionDecision =
 
 /** What the working directory boundary of a session looks like. */
 export type Fence = {
-  /** Absolute, canonical working directory. */
+  /**
+   * Absolute working directory. Whoever starts a session canonicalises it (symbolic links resolved)
+   * and checks it against the home directory and the protected paths before use.
+   */
   cwd: string;
   /** Extra directories commands may write to, such as package caches. */
   allowWrite: string[];
   /** Hosts commands may reach without asking. */
   allowedDomains: string[];
-  /** Paths no agent may read or write, in any mode. */
+  /** Paths no agent may read or write, in any mode. Plain absolute paths: no wildcards. */
   protectedPaths: string[];
-  /** File names that hold secrets wherever they appear, such as `.env`. A trailing `*` matches any suffix. */
+  /**
+   * File names that hold secrets wherever they appear, such as `.env`. Matched case-insensitively.
+   * Only a trailing `*` is a wildcard; `.env.*` also matches `.env` itself.
+   */
   secretNames: string[];
 };
 
@@ -197,7 +215,7 @@ export type SessionRecord = {
   controlTs?: string;
   createdAt: number;
   activeAt: number;
-  /** Process groups started for this session that the bridge must clean up. */
+  /** Process groups started for this session that the bridge must clean up. Integers of at least 2. */
   processGroups: number[];
   inputTokens: number;
   outputTokens: number;
