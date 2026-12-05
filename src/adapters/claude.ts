@@ -17,14 +17,23 @@
  *  - An interrupt is a stop the owner asked for. A process that does not end its turn in time is
  *    killed and the session ends with a resumable `fatal` event, instead of waiting for ever.
  *    With nothing running there is nothing to stop, and the process is not even asked.
- *  - The process starts turns of its own, when a command it left in the background ends. They are
- *    reported like every other turn.
- *  - A command is left in the background when its call asks for that, and also when it is still
- *    running at its timeout, the default one when the call names none: the process moves it
- *    there instead of stopping it. An interrupt does not stop such a command; a close does.
- *  - The process voids the permission requests of a turn it stops, but not one that a background
- *    command raised between turns. The driver voids what an interrupt leaves open, and every
- *    open request when the session ends.
+ *  - No command is left running in the background. Left to itself the process moves a command
+ *    there that is still running at its timeout (two minutes when its call names none) or whose
+ *    call asks for it. Such a command runs on after its turn has ended, the process starts a
+ *    turn of its own when it ends, and it can raise a permission request while no turn runs
+ *    (all measured). The profile switches that off (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`): the
+ *    process then stops a command at its timeout and refuses a call that asks for the
+ *    background before either gate sees it. Commands get more time instead
+ *    (`BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`), and both gates refuse a call that asks
+ *    for the background, should a process ever hand one over. What a command has detached from
+ *    itself into a process group of its own is not stopped with it (measured on macOS), and not
+ *    found by the driver either: see `ProcessTracker`.
+ *  - The driver does not count on the process for the rest. A turn that the process starts on
+ *    its own is reported like every other turn. The process withdraws the request of a tool
+ *    call when it stops the turn of that call, but never the request of a command for a host:
+ *    that one stays open when the command has ended or was stopped at its timeout, when its
+ *    turn is interrupted and when its turn has ended (all measured). The driver voids what an
+ *    interrupt leaves open, and every open request when the session ends.
  *  - A message that is sent while a turn runs joins that turn where one of its tool calls ends.
  *    A turn that makes no further call ends without the message, which then starts a turn of
  *    its own at once, as does a message that was still on its way. The `turn_end` before such a
@@ -51,13 +60,33 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 
+import type { PathIo } from '../core/paths.ts';
+import { canonicalize } from '../core/paths.ts';
 import type { AgentEvent, ErrorClass, Fence, PermissionRequest } from '../core/types.ts';
 import type { AgentDriver, AgentSession, DriverHost, Logger, SessionSpec } from '../ports.ts';
+import { createPathIo } from './path-io.ts';
 
 // ----------------------------------------------------------------------------- public surface
 
 /** The only tools a bridge session offers the model. The init message must report exactly these. */
 export const CLAUDE_TOOLS: readonly string[] = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'WebFetch'];
+
+/**
+ * How long a command of a session may run, in milliseconds. A command that is still running
+ * when its time is up is stopped, never left running.
+ */
+export type CommandTimeouts = {
+  /** What a call gets that names no timeout. */
+  default: number;
+  /** The most a call gets, whatever timeout it names. Not less than `default`. */
+  max: number;
+};
+
+/**
+ * What commands get unless the driver was created with other values: ten minutes, and an hour
+ * for a call that asks for it. An hour is also how long the bridge lets a turn run by default.
+ */
+export const COMMAND_TIMEOUTS: CommandTimeouts = { default: 10 * 60_000, max: 60 * 60_000 };
 
 /**
  * What the driver saw when it started the Claude process. Values are exactly what the child got:
@@ -72,8 +101,11 @@ export type ClaudeSpawnInfo = {
 
 /** What the driver needs from the bridge. */
 export type ClaudeDriverDeps = {
-  /** The bridge's single path judgement: true for protected paths and secret file names. */
-  isProtected(absolutePath: string): boolean;
+  /**
+   * The bridge's single path judgement: true for a protected path and for a secret file name.
+   * `fence` is the session's own, which says which file names are secrets in its project.
+   */
+  isProtected(absolutePath: string, fence: Fence): boolean;
   logger: Logger;
   /** The bridge-owned CLAUDE_CONFIG_DIR. Never the owner's personal one. */
   claudeConfigDir: string;
@@ -95,6 +127,18 @@ export type ClaudeDriverDeps = {
    * left of it, and then once more for the SDK to wind up. Default 5 000 ms; tests shorten it.
    */
   exitGraceMs?: number;
+  /**
+   * How long a command may run before the process stops it. Whole milliseconds from 1 to
+   * 2 147 483 647 (about 25 days), the default not above the maximum: a driver cannot be created
+   * with anything else. Default `COMMAND_TIMEOUTS`; tests shorten it.
+   */
+  commandTimeoutMs?: CommandTimeouts;
+  /**
+   * The bridge's canonical spelling of an absolute path, the one the working directory of a
+   * session is spelled in: symbolic links resolved. Throws when the path cannot be resolved.
+   * Default: `canonicalize` of the core over the file system of this machine.
+   */
+  canonicalize?(absolutePath: string): string;
 };
 
 /** What the driver uses of the SDK's `Query`: the messages of the process, an interrupt and a close. */
@@ -125,11 +169,45 @@ function commandsCanLeaveSandbox(platform: NodeJS.Platform): boolean {
   return platform !== 'linux';
 }
 
-/** Create the `AgentDriver` for Claude Code. */
+/**
+ * The longest time a command can be given: 2^31 - 1 milliseconds, about 25 days. The runtime of
+ * the process says of a timer that is set for longer that it cuts the time down to this. A
+ * longer time does not stop a command early (measured); when it does stop one was not measured.
+ */
+const LONGEST_COMMAND_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * The command timeouts of a driver, checked. The process reads these values in its own way
+ * (measured): it ignores one that is not a whole number above zero and keeps its own (two
+ * minutes, ten minutes), reads `1500.7` as 1500, and raises a maximum below the default to the
+ * default. What it would read otherwise than the driver says on an approval card is refused,
+ * and so is a time of which nobody knows how the process keeps it.
+ * @throws when a value is not a whole number of milliseconds from 1 to
+ *   `LONGEST_COMMAND_TIMEOUT_MS`, or the default is above the maximum.
+ */
+function commandTimeoutsOf(given: CommandTimeouts | undefined): CommandTimeouts {
+  const { default: byDefault, max } = given ?? COMMAND_TIMEOUTS;
+  const whole = (value: unknown): value is number =>
+    Number.isSafeInteger(value) && Number(value) > 0 && Number(value) <= LONGEST_COMMAND_TIMEOUT_MS;
+  if (!whole(byDefault) || !whole(max) || byDefault > max) {
+    // A number is shown as it is and anything else by its type: the message never fails itself.
+    const shown = (value: unknown): string => (typeof value === 'number' ? String(value) : typeof value);
+    throw new Error(
+      `command timeouts must be whole milliseconds from 1 to ${LONGEST_COMMAND_TIMEOUT_MS}, the default not above the maximum: default ${shown(byDefault)}, max ${shown(max)}`,
+    );
+  }
+  return { default: byDefault, max };
+}
+
+/**
+ * Create the `AgentDriver` for Claude Code.
+ * @throws when `deps.commandTimeoutMs` holds values no session could run with.
+ */
 export function createClaudeDriver(
   deps: ClaudeDriverDeps,
   runtime: Partial<ClaudeRuntime> = {},
 ): AgentDriver {
+  commandTimeoutsOf(deps.commandTimeoutMs);
   return {
     agent: 'claude',
     unsandboxed: commandsCanLeaveSandbox(runtime.platform ?? process.platform),
@@ -147,6 +225,10 @@ const SEARCH_TOOLS: ReadonlySet<string> = new Set(['Glob', 'Grep']);
  * the agent's shell stands: it starts in the working directory of the session and moves with `cd`
  * (measured: `cd sub` needs no approval, and every tool then resolves relative paths from there).
  * Gate 1 updates it from each tool call the CLI reports. Unknown values are undefined.
+ *
+ * The CLI reads that directory from the shell at the end of each command, with symbolic links
+ * resolved, and puts a shell that a command has left outside the working directory back into it
+ * (measured). It is kept here as the CLI names it: that is what the CLI resolves from.
  */
 export type PathBase = { cwd?: string; home?: string };
 
@@ -273,13 +355,29 @@ function buildSandbox(fence: Fence): NonNullable<Options['sandbox']> {
   };
 }
 
-function buildEnv(spec: SessionSpec, claudeConfigDir: string): Record<string, string> {
+/**
+ * The environment of the agent process: what the session was given, and on top of it what makes
+ * the profile. A variable of the profile cannot be set from `spec.env`.
+ */
+function buildEnv(
+  spec: SessionSpec,
+  claudeConfigDir: string,
+  timeouts: CommandTimeouts,
+): Record<string, string> {
   // The SDK replaces the child environment with this object. Nothing comes from process.env.
   return {
     ...spec.env,
     CLAUDE_CONFIG_DIR: claudeConfigDir,
     CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    // A command runs to its end inside its turn or is stopped (measured): with this, a command
+    // that is still running at its timeout is ended instead of being moved to the background,
+    // and the Bash tool takes no `run_in_background` at all.
+    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
+    // The time commands get instead (measured: both are honoured, and the tool description tells
+    // the model the two numbers).
+    BASH_DEFAULT_TIMEOUT_MS: String(timeouts.default),
+    BASH_MAX_TIMEOUT_MS: String(timeouts.max),
   };
 }
 
@@ -335,6 +433,8 @@ export type PermissionContext = PathBase & {
   id: string;
   /** The path the CLI says triggered the request, when it named one. */
   blockedPath?: string;
+  /** How long commands of the session may run. `COMMAND_TIMEOUTS` when absent. */
+  timeouts?: CommandTimeouts;
 };
 
 function webHost(url: unknown): string | undefined {
@@ -357,42 +457,73 @@ function searchDetail(toolName: string, fields: Record<string, unknown>, paths: 
   return `${toolName} ${JSON.stringify(text(fields.pattern))} in ${paths.join(', ')}${filter}`;
 }
 
+/** What the model is told when a call asks to leave its command running in the background. */
+const NO_BACKGROUND =
+  'This session runs no command in the background. Run the command in the foreground and give it the timeout it needs: it is stopped when that time is up.';
+
 /**
- * What a Bash call asks for besides its command, one line each: that the command is left running
- * in the background, and the timeout it carries. They stand in front of the command in the
- * detail, where the owner sees them even when only the beginning of a long command is shown.
+ * Why the driver refuses a tool call by itself, whoever might approve it; undefined when it has
+ * no such reason.
  *
- * A timeout does not mean that the command is stopped (measured). A command in the foreground
- * that is still running at its timeout is moved to the background and runs on there, like one
- * that was started there. Only a command that begins with `sleep` is stopped, and every command
- * when the environment of the process switches background commands off
- * (`CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`). A command that was started in the background is
- * stopped at its timeout. The line of a timeout in the foreground therefore says what may
- * become of the command.
- *
- * Undefined when one of the two cannot be read with certainty. (Measured: the CLI turns "true"
- * and "600000" into a boolean and a number before it asks, and refuses any other type itself.)
+ * A Bash call that asks to leave its command running in the background is refused: in a bridge
+ * session a command runs to its end inside its turn or is stopped. As long as the profile holds,
+ * the process refuses such a call before either gate sees it, whatever its flag says ("An
+ * unexpected parameter `run_in_background` was provided", measured). Both gates ask here all
+ * the same, so that a process which hands one over does not get it run, approved or not. A flag
+ * that does not plainly say no counts as asking.
  */
-function commandNotes(fields: Record<string, unknown>): string[] | undefined {
+function refusalOf(toolName: string, input: unknown): string | undefined {
+  if (toolName !== 'Bash' || typeof input !== 'object' || input === null) return undefined;
+  const background = (input as Record<string, unknown>).run_in_background;
+  return background === undefined || background === false ? undefined : NO_BACKGROUND;
+}
+
+/**
+ * What a gate logs when it refuses a call by itself. The process was expected to refuse that
+ * call first, so a line of this kind says that the profile no longer holds what was measured.
+ */
+const PROFILE_BREACH =
+  'claude process handed over a call that the profile switches off; the driver refused it';
+
+/**
+ * What a Bash call says about how its command is run besides the command itself: the timeout it
+ * names, in one line that says when the command is stopped because of it. The line stands in
+ * front of the command in the detail, where the owner sees it even when only the beginning of a
+ * long command is shown. A call that names no timeout gets no line: its command runs like every
+ * command of the session, which is stopped after the default of the session.
+ *
+ * A command that is still running at its timeout is stopped (measured, with background commands
+ * switched off: the process ends the command with what runs below it and in its process group,
+ * kills what ignores that about a second and a half later, and reports the call as failed,
+ * "Command timed out after …"). Which timeout applies was measured too: the one the call names
+ * and never more than the maximum of the session; the default of the session when the call
+ * names 0; and a number below zero stops the command as soon as it has started.
+ *
+ * Undefined when the call cannot be read with certainty: a timeout that is no finite number, or
+ * a background flag that does not plainly say no (`refusalOf`). (Measured: the CLI turns
+ * "600000" into a number before it asks, and refuses any other type itself.)
+ */
+function commandNotes(fields: Record<string, unknown>, timeouts: CommandTimeouts): string[] | undefined {
   const { run_in_background: background, timeout } = fields;
-  if (background !== undefined && typeof background !== 'boolean') return undefined;
-  if (timeout !== undefined && (typeof timeout !== 'number' || !Number.isFinite(timeout))) return undefined;
-  const notes: string[] = [];
-  // An interrupt does not stop a command in the background (measured): a close does, or its timeout.
-  if (background === true) notes.push('# Runs in the background: it keeps running after the turn has ended.');
-  if (timeout !== undefined) {
-    const after =
-      background === true
-        ? ''
-        : '. A command that takes longer may be moved to the background, where it keeps running.';
-    notes.push(`# Timeout: ${timeout} ms${after}`);
+  if (background !== undefined && background !== false) return undefined;
+  if (timeout === undefined) return [];
+  if (typeof timeout !== 'number' || !Number.isFinite(timeout)) return undefined;
+  const named = `# Timeout: ${timeout} ms`;
+  if (timeout === 0) {
+    return [`${named}, which counts as none: the command is stopped after ${timeouts.default} ms.`];
   }
-  return notes;
+  if (timeout < 0) return [`${named}. The command is stopped as soon as it has started.`];
+  if (timeout > timeouts.max) {
+    return [`${named}. That is more than a command gets here: it is stopped after ${timeouts.max} ms.`];
+  }
+  return [`${named}. The command is stopped when it has run that long.`];
 }
 
 /**
  * Classify a `canUseTool` call for the bridge's policy. Anything that cannot be classified with
  * certainty becomes kind "other", which the policy always asks about.
+ *
+ * The directory of a command is reported as `context.cwd` spells it; gate 2 makes it canonical.
  */
 export function describePermission(
   toolName: string,
@@ -414,7 +545,7 @@ export function describePermission(
     // turns "true" into one before it asks, and refuses any other type itself).
     const leaves = input.dangerouslyDisableSandbox;
     const plain = leaves === undefined || typeof leaves === 'boolean';
-    const notes = commandNotes(input);
+    const notes = commandNotes(input, context.timeouts ?? COMMAND_TIMEOUTS);
     if (typeof input.command !== 'string' || notes === undefined || !plain) {
       // A call that cannot be read is handed back as it is, and what the CLI makes of it is not
       // known: it asks to leave the sandbox unless its flag plainly says that it does not.
@@ -425,8 +556,8 @@ export function describePermission(
     return {
       ...base,
       kind: 'command',
-      // The approval is bound to the detail: a command approved to run in the foreground, or
-      // with one timeout, is not approved to run in the background or with another.
+      // The approval is bound to the detail: a command approved with one timeout is not approved
+      // with another.
       detail: [...notes, input.command].join('\n'),
       command: input.command,
       escalation,
@@ -465,7 +596,15 @@ export function describePermission(
     return {
       ...base,
       kind: 'network',
-      detail: `A sandboxed command wants to reach ${host}`,
+      // The process asks about a host, not about one command (measured). The request stays open
+      // when the command that reached for the host has ended or was stopped at its timeout, and
+      // a command that reaches for the host meanwhile waits for the same answer. An approval
+      // opens the host to every later command until the process ends; a denial is forgotten,
+      // and the next command that reaches for the host asks again.
+      detail: [
+        `A sandboxed command wants to reach ${host}.`,
+        `An approval lets every command of this agent process reach ${host}, until the process ends.`,
+      ].join('\n'),
       host,
       escalation: false,
     };
@@ -506,8 +645,9 @@ type HookCall = { hook_event_name?: unknown; tool_name?: unknown; tool_input?: u
 
 /**
  * Gate 1: the PreToolUse hook. Sees every tool call, including the ones the CLI allows by itself
- * (reads and searches inside the working directory). Denies protected paths; has no opinion on
- * anything else, so gate 2 still runs. Any exception or unexpected input is a denial.
+ * (reads and searches inside the working directory, and commands that only read). Denies
+ * protected paths and what the driver refuses by itself (`refusalOf`); has no opinion on anything
+ * else, so gate 2 still runs. Any exception or unexpected input is a denial.
  *
  * @param place Shared with gate 2. This gate records in it where the CLI says its shell stands
  *   with each call, so both gates resolve relative paths where the CLI will.
@@ -525,6 +665,11 @@ export function createPathGate(
       return hookDeny('The bridge could not read this tool call, so it was denied.');
     }
     place.cwd = typeof call.cwd === 'string' && isAbsolute(call.cwd) ? call.cwd : undefined;
+    const refusal = refusalOf(call.tool_name, call.tool_input);
+    if (refusal !== undefined) {
+      safeLog(logger, 'warn', PROFILE_BREACH, { tool: call.tool_name });
+      return hookDeny(refusal);
+    }
     const paths = touchedPaths(call.tool_name, call.tool_input, place);
     if (paths === undefined)
       return hookDeny('The bridge could not read the path of this call, so it was denied.');
@@ -550,8 +695,42 @@ function untilAborted(signal: AbortSignal): Promise<never> {
 }
 
 /**
+ * The core's `canonicalize` over the file system of this machine: the spelling the bridge gives
+ * the working directory of a session. The file system is first looked at when a path is asked for.
+ * @param home What `~` stands for. No path the driver asks about begins with it.
+ */
+function canonicalizeOnDisk(home: string | undefined): (absolutePath: string) => string {
+  let io: PathIo | undefined;
+  return (path) => {
+    io ??= createPathIo({ home: home ?? '/' });
+    return canonicalize(path, io);
+  };
+}
+
+/** What gate 2 knows of the session besides where its shell stands. */
+export type GateSession = {
+  /** How long commands of the session may run. Default `COMMAND_TIMEOUTS`. */
+  timeouts?: CommandTimeouts;
+  /**
+   * The bridge's canonical spelling of an absolute path; throws when the path cannot be
+   * resolved. Default: `canonicalize` of the core over the file system of this machine.
+   */
+  canonicalize?: (absolutePath: string) => string;
+};
+
+/**
  * Gate 2: `canUseTool`. Builds a permission request and waits for the bridge. An approval hands
- * the input back untouched; a changed input would change what runs. Every failure is a denial.
+ * the input back untouched; a changed input would change what runs. Every failure is a denial,
+ * and what the driver refuses by itself (`refusalOf`) is denied without asking the bridge.
+ *
+ * The directory a command runs in is reported in the bridge's canonical spelling, the one the
+ * working directory of the session has, so that the two can be compared as text. The CLI names
+ * the directory its shell stands in with symbolic links resolved (measured: after `cd` through a
+ * link, and when the working directory itself was given through one), but as it was when the
+ * command before ended. The next command follows a link that has taken the place of that name
+ * since (measured: it then runs where the link leads, while the CLI still names the old place),
+ * so the directory is resolved here, at the moment of the request. One that cannot be resolved
+ * is reported as the CLI spelled it: the policy resolves it again, fails likewise and denies.
  *
  * @param place Where relative paths resolve at the moment of each call; gate 1 keeps it current.
  */
@@ -560,7 +739,19 @@ export function createPermissionGate(
   host: DriverHost,
   logger: Logger,
   isOpen: () => boolean = () => true,
+  session: GateSession = {},
 ): CanUseTool {
+  const { timeouts = COMMAND_TIMEOUTS, canonicalize: canonical = canonicalizeOnDisk(place.home) } = session;
+  const spelled = (directory: string): string => {
+    try {
+      return canonical(directory);
+    } catch (error) {
+      safeLog(logger, 'warn', 'claude driver cannot resolve the directory of a command', {
+        error: errorText(error),
+      });
+      return directory;
+    }
+  };
   return async (toolName, input, options): Promise<PermissionResult> => {
     try {
       if (!isOpen()) return { behavior: 'deny', message: 'The session has ended.' };
@@ -571,8 +762,14 @@ export function createPermissionGate(
       if (signal.aborted) {
         return { behavior: 'deny', message: 'The turn ended before this request was decided.' };
       }
+      const refusal = refusalOf(toolName, input);
+      if (refusal !== undefined) {
+        safeLog(logger, 'warn', PROFILE_BREACH, { tool: toolName });
+        return { behavior: 'deny', message: refusal };
+      }
       const id = typeof toolUseID === 'string' && toolUseID !== '' ? toolUseID : randomUUID();
-      const request = describePermission(toolName, input, { ...place, id, blockedPath });
+      const request = describePermission(toolName, input, { ...place, id, blockedPath, timeouts });
+      if (request.cwd !== undefined) request.cwd = spelled(request.cwd);
       // An interrupt aborts the signal; the bridge's answer no longer matters then.
       const decision = await Promise.race([host.decide(request, signal), untilAborted(signal)]);
       if (signal.aborted || !isOpen()) {
@@ -1170,7 +1367,10 @@ function familyOf(root: number, table: readonly ProcessRow[]): Set<number> {
  * A group is found through the parent links of its processes, at a reading of the process table.
  * What a command leaves behind when it ends before a reading saw it is therefore not found
  * (measured on macOS with `(sleep 300 &)`: the process is then a child of the init process, in a
- * group no reading ever saw, and survives the close of the session).
+ * group no reading ever saw, and survives the close of the session). Neither is a process that
+ * a command has detached into a group of its own, even while the command runs on: the parent of
+ * such a process ended at once, so no parent link leads to it (measured on macOS, where it also
+ * survives the timeout of its command).
  */
 export type ProcessTracker = {
   /** The Claude process started. Spawned detached, it leads a group of its own. */
@@ -1365,12 +1565,13 @@ export type ClaudeGates = { hook: HookCallback; canUseTool: CanUseTool };
  * the profile itself, not only its effects.
  */
 export function buildClaudeOptions(
-  deps: Pick<ClaudeDriverDeps, 'claudeConfigDir' | 'sandbox'>,
+  deps: Pick<ClaudeDriverDeps, 'claudeConfigDir' | 'sandbox' | 'commandTimeoutMs'>,
   spec: SessionSpec,
   gates: ClaudeGates,
   spawnProcess: (options: SpawnOptions) => SpawnedProcess,
 ): Options {
   const effort = effortOf(spec);
+  const timeouts = commandTimeoutsOf(deps.commandTimeoutMs);
   return {
     cwd: spec.fence.cwd,
     // Never anything else: "project" runs project hooks without trust, "local" skips approvals.
@@ -1386,7 +1587,7 @@ export function buildClaudeOptions(
     // the file with no permission check at all (measured: files outside the working directory
     // too) and runs prompts that start with "/" as its own commands ("/clear" drops the session).
     verbatimPrompts: true,
-    env: buildEnv(spec, deps.claudeConfigDir),
+    env: buildEnv(spec, deps.claudeConfigDir, timeouts),
     settings: { permissions: { deny: buildDenyRules(spec.fence) }, skipWebFetchPreflight: true },
     ...(deps.sandbox === false ? {} : { sandbox: buildSandbox(spec.fence) }),
     // The hook itself never throws. "block" is the second layer: should it ever fail, or answer
@@ -1470,9 +1671,12 @@ function openSession(
   const voidRequests = (): void => {
     for (const request of [...openRequests]) request.abort();
   };
-  const askBridge = createPermissionGate(place, host, logger, isOpen);
+  const askBridge = createPermissionGate(place, host, logger, isOpen, {
+    timeouts: commandTimeoutsOf(deps.commandTimeoutMs),
+    canonicalize: deps.canonicalize ?? canonicalizeOnDisk(spec.env.HOME),
+  });
   const gates: ClaudeGates = {
-    hook: createPathGate(place, deps.isProtected, logger, isOpen),
+    hook: createPathGate(place, (path) => deps.isProtected(path, spec.fence), logger, isOpen),
     // The signal the SDK hands over fires when the process drops a request and when the SDK winds
     // up. The bridge is given one that also fires when the driver itself voids the request.
     canUseTool: async (toolName, input, options) => {
@@ -1581,8 +1785,10 @@ function openSession(
     if (!isOpen()) return;
     // No turn runs and nothing handed over waits to start one: there is nothing to stop. The
     // process is not asked, so one that is slow or stuck holds nothing up and is not taken for a
-    // turn that does not end. A request that is open now was raised between turns, by a command
-    // in the background; the process would leave it open (measured), so the driver voids it.
+    // turn that does not end. A request can be open all the same: that of a command for a host,
+    // which the process leaves open when the command is gone and when its turn has ended
+    // (measured), or one that was raised while no turn ran. The owner asked for a stop, so the
+    // driver voids it.
     // Only a turn that starts at this very moment goes on, and is reported like any other.
     if (!normalizer.inTurn && !ledger.pending) {
       voidRequests();
@@ -1597,8 +1803,8 @@ function openSession(
       ledger.cancelled([]);
     }
     await stopped;
-    // The process has voided the requests of the turn it stopped. One that a command in the
-    // background raised between turns is still open (measured), and void all the same.
+    // The process has withdrawn the requests of the tool calls of the turn it stopped. The
+    // request of a command for a host is still open (measured), and void all the same.
     voidRequests();
   };
 

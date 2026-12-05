@@ -44,13 +44,20 @@ export type InboundMessage = {
   userId?: string;
   /**
    * Present when a bot or app authored the message: its bot id or, when the event names only an
-   * app, its app id. Either way the message was not typed by a person.
+   * app, its app id. Either way the message was not typed by a person. When the event marks an
+   * author of that kind in a way that cannot be read, the adapter still sets this, to a mark that
+   * is no id.
    */
   botId?: string;
+  /** The kind of event when it is not a plain new message. A mark that is no subtype when it cannot be read. */
   subtype?: string;
   /** Prompt text restored from the event, with chat markup decoded. */
   text: string;
-  /** User ids mentioned in the message, in order of appearance. */
+  /**
+   * User ids mentioned in the message, in order of appearance. A mention that names nobody
+   * readable, or a part of the message that may hold one and cannot be read, stands in the list
+   * as a mark that is no user id, so that it still counts as somebody else being addressed.
+   */
   mentions: string[];
   hasFiles: boolean;
 };

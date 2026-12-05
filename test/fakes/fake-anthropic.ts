@@ -17,6 +17,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomInt } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -41,8 +42,25 @@ export type FakeBlock = FakeText | FakeToolUse;
 /** An HTTP error answered instead of a model reply, shaped like the real API's error body. */
 export type FakeFailure = { failure: { status: number; type: string; message: string } };
 
+/**
+ * The token counts one reply reports. The Messages API counts input in three parts that do not
+ * overlap: read from a cache, written to a cache, and neither.
+ */
+export type FakeUsage = {
+  /** Input that was neither read from a cache nor written to one: `input_tokens`. */
+  inputTokens: number;
+  outputTokens: number;
+  /** Input read from a cache: `cache_read_input_tokens`. Not reported at all when absent. */
+  cacheReadTokens?: number;
+  /** Input written to a cache: `cache_creation_input_tokens`. Not reported at all when absent. */
+  cacheCreationTokens?: number;
+};
+
+/** A reply that reports token counts of its own instead of {@link FAKE_USAGE}. */
+export type FakeMetered = { blocks: FakeBlock[]; usage: FakeUsage };
+
 /** What a router may return. `undefined` selects the harmless default reply. */
-export type FakeReply = FakeBlock | FakeBlock[] | FakeFailure | undefined;
+export type FakeReply = FakeBlock | FakeBlock[] | FakeMetered | FakeFailure | undefined;
 
 let toolUseCounter = 0;
 
@@ -60,6 +78,11 @@ export function call(name: string, input: Record<string, unknown>): FakeToolUse 
 /** An API error reply, for example `fail(401, 'authentication_error', 'invalid x-api-key')`. */
 export function fail(status: number, type: string, message: string): FakeFailure {
   return { failure: { status, type, message } };
+}
+
+/** `reply`, reporting `usage` as its token counts. */
+export function withUsage(reply: FakeBlock | readonly FakeBlock[], usage: FakeUsage): FakeMetered {
+  return { blocks: 'type' in reply ? [reply] : [...reply], usage: { ...usage } };
 }
 
 // ----------------------------------------------------------------------------- request view
@@ -188,14 +211,35 @@ export type RecordedRequest = {
   view?: RequestView;
   /** What the fake answered. */
   reply?: FakeBlock[] | FakeFailure;
+  /** The token counts the fake reported with a reply that was not a failure. */
+  usage?: FakeUsage;
 };
 
-/** Token counts every scripted reply reports, so tests can assert the usage mapping exactly. */
-export const FAKE_USAGE = { inputTokens: 11, outputTokens: 7 } as const;
+/**
+ * Token counts a scripted reply reports unless it sets its own ({@link withUsage}), so tests can
+ * assert the usage mapping exactly. Nothing is read from a cache and nothing written to one.
+ */
+export const FAKE_USAGE: Readonly<FakeUsage> = { inputTokens: 11, outputTokens: 7 };
 
 const FAKE_API_KEY = 'test';
 
-function streamEvents(blocks: readonly FakeBlock[], model: string, id: string): object[] {
+/**
+ * `usage` as the Messages API reports it. A part that is absent is left out, as a service does
+ * that knows no cache.
+ * @param outputTokens The output counted so far, when the reply is still being streamed.
+ */
+function apiUsage(usage: FakeUsage, outputTokens = usage.outputTokens): Record<string, number> {
+  return {
+    input_tokens: usage.inputTokens,
+    ...(usage.cacheCreationTokens === undefined
+      ? {}
+      : { cache_creation_input_tokens: usage.cacheCreationTokens }),
+    ...(usage.cacheReadTokens === undefined ? {} : { cache_read_input_tokens: usage.cacheReadTokens }),
+    output_tokens: outputTokens,
+  };
+}
+
+function streamEvents(blocks: readonly FakeBlock[], model: string, id: string, usage: FakeUsage): object[] {
   const usesTool = blocks.some((block) => block.type === 'tool_use');
   const events: object[] = [
     {
@@ -208,7 +252,8 @@ function streamEvents(blocks: readonly FakeBlock[], model: string, id: string): 
         content: [],
         stop_reason: null,
         stop_sequence: null,
-        usage: { input_tokens: FAKE_USAGE.inputTokens, output_tokens: 1 },
+        // The input is counted when the reply starts; the output is still to come.
+        usage: apiUsage(usage, 1),
       },
     },
   ];
@@ -225,7 +270,7 @@ function streamEvents(blocks: readonly FakeBlock[], model: string, id: string): 
   events.push({
     type: 'message_delta',
     delta: { stop_reason: usesTool ? 'tool_use' : 'end_turn', stop_sequence: null },
-    usage: { output_tokens: FAKE_USAGE.outputTokens },
+    usage: { output_tokens: usage.outputTokens },
   });
   events.push({ type: 'message_stop' });
   return events;
@@ -233,6 +278,10 @@ function streamEvents(blocks: readonly FakeBlock[], model: string, id: string): 
 
 function isFailure(reply: FakeReply): reply is FakeFailure {
   return reply !== undefined && !Array.isArray(reply) && 'failure' in reply;
+}
+
+function isMetered(reply: FakeReply): reply is FakeMetered {
+  return reply !== undefined && !Array.isArray(reply) && 'usage' in reply;
 }
 
 /** The fake server. Binds 127.0.0.1 on an ephemeral port. */
@@ -367,14 +416,17 @@ export class FakeAnthropic {
       return;
     }
     const fallback = say(record.kind === 'model' ? 'default reply' : 'ok');
-    const blocks = chosen === undefined ? [fallback] : Array.isArray(chosen) ? chosen : [chosen];
+    const said = isMetered(chosen) ? chosen.blocks : chosen;
+    const blocks = said === undefined ? [fallback] : Array.isArray(said) ? said : [said];
+    const usage = isMetered(chosen) ? chosen.usage : FAKE_USAGE;
     record.reply = blocks;
+    record.usage = usage;
     this.messageCounter += 1;
     const id = `msg_fake_${String(this.messageCounter).padStart(4, '0')}`;
     const model = body.model ?? '';
     if (body.stream === true) {
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-      for (const event of streamEvents(blocks, model, id)) {
+      for (const event of streamEvents(blocks, model, id, usage)) {
         response.write(`event: ${(event as { type: string }).type}\ndata: ${JSON.stringify(event)}\n\n`);
       }
       response.end();
@@ -388,7 +440,7 @@ export class FakeAnthropic {
       content: blocks,
       stop_reason: blocks.some((block) => block.type === 'tool_use') ? 'tool_use' : 'end_turn',
       stop_sequence: null,
-      usage: { input_tokens: FAKE_USAGE.inputTokens, output_tokens: FAKE_USAGE.outputTokens },
+      usage: apiUsage(usage),
     });
   }
 }
@@ -530,6 +582,18 @@ export function killProcesses(
       // Already gone.
     }
   }
+}
+
+/**
+ * A `sleep` that no other process on the machine runs: digits drawn for this call follow
+ * `seconds`. A test that looks for it in the whole process table finds its own command alone,
+ * also while the same tests run a second time on the machine.
+ * @param seconds How long to sleep at least, as a decimal with a fraction such as `5.1`. The
+ *   digits make it longer by less than one unit of its last digit.
+ */
+export function uniqueSleep(seconds: string): { command: string; ms: number } {
+  const duration = `${seconds}${randomInt(1_000, 10_000)}`;
+  return { command: `sleep ${duration}`, ms: Number(duration) * 1_000 };
 }
 
 /**

@@ -20,6 +20,8 @@ describe('agentInstructions', () => {
       'ask in plain text and end your turn',
       'the message says which and why',
       'none can be left running in the background',
+      'nothing looks after a process you detach with "&" or nohup',
+      'A command that takes longer than its time limit is stopped',
       'belongs in your last message of the turn',
     ]) {
       assert.ok(text.includes(expected), expected);

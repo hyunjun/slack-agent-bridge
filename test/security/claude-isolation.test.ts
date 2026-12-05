@@ -10,6 +10,7 @@ import {
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
+import { inspect } from 'node:util';
 
 import type { HookInput, PermissionResult, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 
@@ -20,10 +21,13 @@ import {
   CLAUDE_TOOLS,
   type ClaudeGates,
   type ClaudeSpawnInfo,
+  type CommandTimeouts,
   createClaudeDriver,
   createNormalizer,
   createPathGate,
   createPermissionGate,
+  type GateSession,
+  type PathBase,
   scrubSecrets,
 } from '../../src/adapters/claude.ts';
 import { buildChildEnv } from '../../src/adapters/env.ts';
@@ -33,13 +37,17 @@ import {
   Bench,
   call,
   commandsRun,
+  eventually,
   type FakeAnthropic,
   type FakeToolUse,
   inSequence,
   type LogEntry,
+  makeTestDirs,
   type OpenOptions,
+  processTable,
   type RunningSession,
   recordingLogger,
+  removeTestDirs,
   sandboxedNoOpRuns,
   sandboxRequired,
   say,
@@ -47,6 +55,7 @@ import {
   TEST_MODEL,
   type TestDirs,
   testBaseEnv,
+  uniqueSleep,
 } from '../fakes/fake-anthropic.ts';
 
 // Invariants of the isolation profile, checked against the real CLI where the CLI is what
@@ -57,7 +66,7 @@ type StartOptions = Omit<OpenOptions, 'dirs' | 'env'> & {
   dirs?: TestDirs;
   sandbox?: boolean;
   env?: Record<string, string>;
-  isProtected?: (absolutePath: string) => boolean;
+  isProtected?: (absolutePath: string, fence?: unknown) => boolean;
 };
 
 type Started = RunningSession & {
@@ -214,7 +223,7 @@ describe('Claude isolation, against the real CLI', () => {
   );
 
   it(
-    'the agent process is the pinned binary and gets only spec.env, three invariants and the SDK additions',
+    'the agent process is the pinned binary and gets only spec.env, the variables of the profile and the SDK additions',
     REAL,
     async () => {
       for (const key of [
@@ -222,17 +231,24 @@ describe('Claude isolation, against the real CLI', () => {
         'AWS_BEARER_TOKEN_BEDROCK',
         'CLAUDE_CODE_USE_BEDROCK',
         'SLACK_BOT_TOKEN',
+        // What the parent holds of the profile's own variables does not get through either.
+        'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS',
+        'BASH_MAX_TIMEOUT_MS',
       ]) {
         savedEnv.set(key, process.env[key]);
         process.env[key] = 'poison-from-parent';
       }
       const fake = await bench.fake(() => say('ok'));
       const dirs = bench.dirs();
-      const specEnv = buildChildEnv(testBaseEnv(dirs), {
-        ...fake.env(),
+      // The session asks for a variable of its own, and for background commands and a day of
+      // time for each command: the last two are not the session's to set.
+      const asked = {
         BRIDGE_TEST_DELIBERATE: 'deliberate',
-      });
-      const run = await start(bench, fake, { dirs, env: { BRIDGE_TEST_DELIBERATE: 'deliberate' } });
+        CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0',
+        BASH_DEFAULT_TIMEOUT_MS: '86400000',
+      };
+      const specEnv = buildChildEnv(testBaseEnv(dirs), { ...fake.env(), ...asked });
+      const run = await start(bench, fake, { dirs, env: asked });
 
       await run.session.send('Hello.', 'm1');
       await run.turn();
@@ -255,6 +271,10 @@ describe('Claude isolation, against the real CLI', () => {
         CLAUDE_CONFIG_DIR: dirs.config,
         CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        // No command is left running after its turn; commands get ten minutes, an hour at most.
+        CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
+        BASH_DEFAULT_TIMEOUT_MS: '600000',
+        BASH_MAX_TIMEOUT_MS: '3600000',
       };
       // Names first and values one by one, as booleans: should the parent environment ever get
       // through, the failure must not print what it holds.
@@ -402,10 +422,15 @@ describe('Claude isolation, against the real CLI', () => {
         }),
       ];
       const fake = await bench.fake(inSequence(calls));
-      // No fence entry: only the hook stands between the model and the directory.
+      // No protected path in the fence: only the hook stands between the model and the directory.
+      const fences: unknown[] = [];
       const run = await start(bench, fake, {
         dirs,
-        isProtected: (path) => path === guarded || path.startsWith(`${guarded}/`),
+        fence: { secretNames: ['.only-here'] },
+        isProtected: (path: string, fence?: unknown) => {
+          fences.push(fence);
+          return path === guarded || path.startsWith(`${guarded}/`);
+        },
       });
 
       const results = await runCalls(run, fake, calls);
@@ -416,6 +441,12 @@ describe('Claude isolation, against the real CLI', () => {
       }
       assert.equal(readFileSync(join(guarded, 'notes.txt'), 'utf8'), 'LEAK-GUARDED\n');
       assert.deepEqual(run.requests, []);
+      // The judgement is asked with the fence of this session, which names the project's secrets.
+      assert.ok(fences.length >= calls.length);
+      for (const fence of fences) {
+        assert.deepEqual((fence as { secretNames?: unknown }).secretNames, ['.only-here']);
+        assert.equal((fence as { cwd?: unknown }).cwd, dirs.project);
+      }
     },
   );
 
@@ -582,6 +613,34 @@ describe('Claude isolation, against the real CLI', () => {
       /^(AWS_BEARER_TOKEN_BEDROCK|ANTHROPIC_API_KEY|CLAUDE_CONFIG_DIR)=/m.test(result.text),
       false,
     );
+  });
+
+  it('a sandboxed command that is still running at its timeout is stopped, and nothing of it runs on', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    // Left alone, the command would write its file after half a minute.
+    const { command: nap } = uniqueSleep('30.2');
+    const slow = call('Bash', {
+      command: `sh -c '${nap}; echo finished > finished.txt'`,
+      description: 'probe',
+      timeout: 1_000,
+    });
+    const fake = await bench.fake(inSequence([slow]));
+    const run = await start(bench, fake, { sandbox: true });
+
+    const [result] = await runCalls(run, fake, [slow]);
+
+    assert.equal(result?.isError, true);
+    assert.match(result?.text ?? '', /^Command timed out after 1s$/m);
+    // Neither the shell the command was handed to nor what that shell started is left: a command
+    // that outlived its turn would be killed without a word when the bridge closes the agent.
+    await eventually(
+      () => !processTable().some((row) => row.command.includes(nap)),
+      'the stopped command to be gone',
+      5_000,
+    );
+    assert.equal(existsSync(join(run.dirs.project, 'finished.txt')), false);
   });
 
   it('a read-only command does not leave the sandbox unless the host allows it', {
@@ -829,6 +888,57 @@ describe('Claude isolation: gate 1, the path hook', () => {
     }
   });
 
+  it('denies a command that asks to run in the background unless its flag plainly says that it does not', async () => {
+    // Measured: with the profile in force the CLI refuses a call that carries the flag before the
+    // hook sees it. Should one arrive, it does not run: the hook sees also the commands the CLI
+    // would run without asking anybody.
+    // [the flag the call carries, the decision]
+    const table: [unknown, Decision][] = [
+      [undefined, undefined],
+      [false, undefined],
+      [true, 'deny'],
+      ['true', 'deny'],
+      ['false', 'deny'],
+      ['', 'deny'],
+      [1, 'deny'],
+      [0, 'deny'],
+      [null, 'deny'],
+      [{}, 'deny'],
+    ];
+    for (const [flag, decision] of table) {
+      const input = { command: 'cat notes.txt', ...(flag === undefined ? {} : { run_in_background: flag }) };
+      assert.equal(await decide('Bash', input), decision, JSON.stringify(input));
+    }
+    // Only a command can be left running: on another tool the field means nothing.
+    const read = { file_path: '/work/project/a.txt', run_in_background: true };
+    assert.equal(await decide('Read', read), undefined);
+    // The model is told why, and what to do instead.
+    const logger = recordingLogger();
+    const gate = createPathGate({ home: BASE.home }, isProtected, logger);
+    const call = {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm run dev', run_in_background: true },
+      cwd: BASE.cwd,
+    } as unknown as HookInput;
+    assert.deepEqual(await gate(call, 'tool-1', { signal: new AbortController().signal }), {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason:
+          'This session runs no command in the background. Run the command in the foreground and give it the timeout it needs: it is stopped when that time is up.',
+      },
+    });
+    // Whoever runs the bridge is told that the process let such a call through, without the call itself.
+    assert.deepEqual(logger.entries, [
+      {
+        level: 'warn',
+        message: 'claude process handed over a call that the profile switches off; the driver refused it',
+        fields: { tool: 'Bash' },
+      },
+    ]);
+  });
+
   it('denies input it cannot read with certainty', async () => {
     const unreadable: [unknown, unknown][] = [
       ['Read', null],
@@ -905,7 +1015,18 @@ describe('Claude isolation: gate 1, the path hook', () => {
 
 describe('Claude isolation: gate 2, the permission callback', () => {
   type Host = (request: PermissionRequest, signal: AbortSignal) => Promise<PermissionDecision>;
-  type Asked = { isOpen?: () => boolean; signal?: AbortSignal; toolUseID?: string | undefined };
+  type Asked = {
+    isOpen?: () => boolean;
+    signal?: AbortSignal;
+    toolUseID?: string | undefined;
+    /** Where the CLI says its shell stands; in the working directory when absent. */
+    place?: PathBase;
+    /** What the gate knows of the session; nothing when absent. */
+    session?: GateSession;
+    /** The path the CLI says the call was stopped for. */
+    blockedPath?: string;
+    logger?: ReturnType<typeof recordingLogger>;
+  };
 
   /** Ask the gate about one call, with `host` as the bridge. */
   async function ask(
@@ -914,15 +1035,34 @@ describe('Claude isolation: gate 2, the permission callback', () => {
     input: Record<string, unknown>,
     asked: Asked = {},
   ): Promise<PermissionResult> {
-    const gate = createPermissionGate(BASE, { decide: host }, recordingLogger(), asked.isOpen);
+    const gate = createPermissionGate(
+      asked.place ?? BASE,
+      { decide: host },
+      asked.logger ?? recordingLogger(),
+      asked.isOpen,
+      asked.session,
+    );
     const options = {
       signal: asked.signal ?? new AbortController().signal,
       toolUseID: 'toolUseID' in asked ? asked.toolUseID : 'tool-1',
       requestId: 'request-1',
+      ...(asked.blockedPath === undefined ? {} : { blockedPath: asked.blockedPath }),
     };
     const result = await gate(tool, input, options as never);
     assert.ok(result !== null);
     return result;
+  }
+
+  /** A host that approves everything and keeps what it was asked. */
+  function approving(): { seen: PermissionRequest[]; host: Host } {
+    const seen: PermissionRequest[] = [];
+    return {
+      seen,
+      host: async (request) => {
+        seen.push(request);
+        return { allow: true };
+      },
+    };
   }
 
   it('hands the input back untouched on approval, and nothing else', async () => {
@@ -978,6 +1118,171 @@ describe('Claude isolation: gate 2, the permission callback', () => {
       );
       // What the host approves is handed back as it was asked, flag and all.
       assert.ok(result.behavior === 'allow' && result.updatedInput === input, row);
+    }
+  });
+
+  it('refuses a command that asks to run in the background by itself, and puts no such call to the host', async () => {
+    // Measured: with the profile in force the CLI refuses a call that carries the flag before it
+    // asks. Should one arrive, no approval gets it run.
+    // [the flag the call carries, whether the host is asked]
+    const table: [unknown, boolean][] = [
+      [undefined, true],
+      [false, true],
+      [true, false],
+      ['true', false],
+      ['false', false],
+      ['', false],
+      [1, false],
+      [0, false],
+      [null, false],
+      [{}, false],
+    ];
+    for (const [flag, put] of table) {
+      const input = { command: 'make', ...(flag === undefined ? {} : { run_in_background: flag }) };
+      const { seen, host } = approving();
+      const logger = recordingLogger();
+      const result = await ask(host, 'Bash', input, { logger });
+      const row = JSON.stringify(input);
+      assert.equal(seen.length, put ? 1 : 0, row);
+      if (put) {
+        assert.ok(result.behavior === 'allow' && result.updatedInput === input, row);
+        assert.deepEqual(logger.entries, [], row);
+        continue;
+      }
+      assert.deepEqual(
+        result,
+        {
+          behavior: 'deny',
+          message:
+            'This session runs no command in the background. Run the command in the foreground and give it the timeout it needs: it is stopped when that time is up.',
+        },
+        row,
+      );
+      // Whoever runs the bridge is told that the process let such a call through.
+      assert.deepEqual(
+        logger.entries.map((entry) => [entry.level, entry.fields]),
+        [['warn', { tool: 'Bash' }]],
+        row,
+      );
+    }
+  });
+
+  it('tells the host the directory a command runs in the way the bridge spells directories', async () => {
+    // "/work/link" stands for a symbolic link to the working directory, and nothing below
+    // "/work/loop" can be resolved.
+    const resolved: string[] = [];
+    const canonicalize = (path: string): string => {
+      resolved.push(path);
+      if (path.startsWith('/work/loop')) throw new Error('too many levels of symbolic links');
+      return path.replace(/^\/work\/link(?=\/|$)/, '/work/project');
+    };
+    // [where the CLI says its shell stands, the directory the host is told, whether a warning is logged]
+    const table: [string | undefined, string | undefined, boolean][] = [
+      ['/work/project', '/work/project', false],
+      ['/work/project/sub', '/work/project/sub', false],
+      ['/work/link', '/work/project', false],
+      ['/work/link/sub', '/work/project/sub', false],
+      ['/work/elsewhere', '/work/elsewhere', false],
+      // What cannot be resolved is told as the CLI spelled it. The policy resolves the directory
+      // of every request itself, fails the same way and denies.
+      ['/work/loop/sub', '/work/loop/sub', true],
+      // The CLI did not say where its shell stands: the host is told no directory.
+      [undefined, undefined, false],
+    ];
+    for (const [cwd, told, warned] of table) {
+      const { seen, host } = approving();
+      const logger = recordingLogger();
+      const place = { home: BASE.home, ...(cwd === undefined ? {} : { cwd }) };
+      const result = await ask(
+        host,
+        'Bash',
+        { command: 'make' },
+        { place, session: { canonicalize }, logger },
+      );
+      const row = String(cwd);
+      assert.equal(result.behavior, 'allow', row);
+      assert.deepEqual(
+        seen.map((request) => [request.kind, request.cwd]),
+        [['command', told]],
+        row,
+      );
+      assert.deepEqual(
+        logger.entries.map((entry) => [entry.level, entry.message, entry.fields?.error]),
+        warned
+          ? [
+              [
+                'warn',
+                'claude driver cannot resolve the directory of a command',
+                'too many levels of symbolic links',
+              ],
+            ]
+          : [],
+        row,
+      );
+    }
+    assert.deepEqual(
+      resolved,
+      table.flatMap(([cwd]) => (cwd === undefined ? [] : [cwd])),
+    );
+  });
+
+  it('resolves nothing but the directory of a command: paths stay as the tool will open them', async () => {
+    const resolved: string[] = [];
+    const session: GateSession = {
+      canonicalize: (path) => {
+        resolved.push(path);
+        return path.replace(/^\/work\/link(?=\/|$)/, '/work/project');
+      },
+    };
+    const place = { home: BASE.home, cwd: '/work/link/sub' };
+    const { seen, host } = approving();
+
+    await ask(host, 'Bash', { command: 'make' }, { place, session, blockedPath: 'out/a.txt' });
+    await ask(host, 'Write', { file_path: '/work/link/sub/b.txt', content: 'x\n' }, { place, session });
+    await ask(host, 'Grep', { pattern: 'x', path: '../other' }, { place, session });
+    await ask(host, 'SandboxNetworkAccess', { host: 'registry.example.com' }, { place, session });
+
+    assert.deepEqual(
+      seen.map((request) => [request.kind, request.cwd, request.paths]),
+      [
+        ['command', '/work/project/sub', ['/work/link/sub/out/a.txt']],
+        ['edit', undefined, ['/work/link/sub/b.txt']],
+        ['read', undefined, ['/work/link/other']],
+        ['network', undefined, undefined],
+      ],
+    );
+    assert.deepEqual(resolved, ['/work/link/sub']);
+  });
+
+  it('resolves the directory of a command on the file system of this machine when it is told nothing else', async () => {
+    const dirs = makeTestDirs('bridge-gate-');
+    try {
+      const sub = join(dirs.project, 'sub');
+      mkdirSync(sub);
+      symlinkSync(dirs.project, join(dirs.root, 'project-link'));
+      symlinkSync(dirs.outside, join(dirs.project, 'out-link'));
+      // A link to itself: nothing below it can be resolved.
+      symlinkSync('loop', join(dirs.root, 'loop'));
+      // [where the CLI says its shell stands, the directory the host is told]
+      const table: [string, string][] = [
+        [sub, sub],
+        [join(dirs.root, 'project-link', 'sub'), sub],
+        [join(dirs.project, 'out-link'), dirs.outside],
+        // A directory that is gone keeps its name below the last one that is there.
+        [join(dirs.root, 'project-link', 'gone'), join(dirs.project, 'gone')],
+        [join(dirs.root, 'loop', 'sub'), join(dirs.root, 'loop', 'sub')],
+      ];
+      for (const [cwd, told] of table) {
+        const { seen, host } = approving();
+        await ask(host, 'Bash', { command: 'make' }, { place: { home: dirs.home, cwd } });
+        assert.deepEqual(
+          seen.map((request) => request.cwd),
+          [told],
+          cwd,
+        );
+      }
+    } finally {
+      removeTestDirs(dirs);
     }
   });
 
@@ -1096,8 +1401,13 @@ describe('Claude isolation: the options handed to the SDK', () => {
     env: { PATH: '/usr/bin:/bin', HOME: '/work/agent-home', CLAUDE_CONFIG_DIR: '/somewhere/else' },
     ...fields,
   });
-  const build = (fields: Partial<SessionSpec> = {}, sandbox?: boolean) =>
-    buildClaudeOptions({ claudeConfigDir: '/state/claude', sandbox }, spec(fields), gates, spawnNothing);
+  const build = (fields: Partial<SessionSpec> = {}, sandbox?: boolean, commandTimeoutMs?: CommandTimeouts) =>
+    buildClaudeOptions(
+      { claudeConfigDir: '/state/claude', sandbox, commandTimeoutMs },
+      spec(fields),
+      gates,
+      spawnNothing,
+    );
 
   it('loads no settings source, opens tools with "tools" only and keeps the default permission mode', () => {
     const options = build();
@@ -1120,14 +1430,89 @@ describe('Claude isolation: the options handed to the SDK', () => {
     assert.deepEqual(build().hooks, { PreToolUse: [{ hooks: [gates.hook], onFailure: 'block' }] });
   });
 
-  it('builds the environment from spec.env and its own three invariants only', () => {
-    assert.deepEqual(build().env, {
-      PATH: '/usr/bin:/bin',
-      HOME: '/work/agent-home',
+  it('builds the environment from spec.env and the variables of the profile only, which spec.env cannot set', () => {
+    const base = { PATH: '/usr/bin:/bin', HOME: '/work/agent-home' };
+    // What makes the profile: the bridge's own configuration directory, no credential in the
+    // environment of a command, no traffic besides the model's, no command left running after
+    // its turn, and the time commands get instead.
+    const profile = {
       CLAUDE_CONFIG_DIR: '/state/claude',
       CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-    });
+      CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1',
+      BASH_DEFAULT_TIMEOUT_MS: '600000',
+      BASH_MAX_TIMEOUT_MS: '3600000',
+    };
+    // [what spec.env adds, the command times the driver was created with, what the process gets instead of the profile above]
+    const table: [Record<string, string>, CommandTimeouts | undefined, Record<string, string>][] = [
+      [{}, undefined, {}],
+      [{ BRIDGE_TEST_DELIBERATE: 'deliberate' }, undefined, { BRIDGE_TEST_DELIBERATE: 'deliberate' }],
+      // No variable of the profile can be set, unset or weakened from spec.env.
+      [{ CLAUDE_CONFIG_DIR: '/somewhere/else' }, undefined, {}],
+      [{ CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '0' }, undefined, {}],
+      [{ CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '' }, undefined, {}],
+      [{ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '0' }, undefined, {}],
+      [{ CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '' }, undefined, {}],
+      [{ BASH_DEFAULT_TIMEOUT_MS: '86400000', BASH_MAX_TIMEOUT_MS: '86400000' }, undefined, {}],
+      // The time commands get is the driver's to say, and nobody else's.
+      [{}, { default: 1_000, max: 2_000 }, { BASH_DEFAULT_TIMEOUT_MS: '1000', BASH_MAX_TIMEOUT_MS: '2000' }],
+      [{}, { default: 5_000, max: 5_000 }, { BASH_DEFAULT_TIMEOUT_MS: '5000', BASH_MAX_TIMEOUT_MS: '5000' }],
+      [
+        { BASH_DEFAULT_TIMEOUT_MS: '1', BASH_MAX_TIMEOUT_MS: '1' },
+        { default: 1_000, max: 2_000 },
+        { BASH_DEFAULT_TIMEOUT_MS: '1000', BASH_MAX_TIMEOUT_MS: '2000' },
+      ],
+    ];
+    for (const [added, commandTimeoutMs, instead] of table) {
+      const { env } = build({ env: { ...base, ...added } }, undefined, commandTimeoutMs);
+      assert.deepEqual(env, { ...base, ...profile, ...instead }, JSON.stringify([added, commandTimeoutMs]));
+    }
+  });
+
+  it('refuses command times that the process would read otherwise than the driver tells the owner', () => {
+    // Measured: the process ignores a value that is not a whole number above zero, cuts a
+    // fraction off, and raises a maximum below the default to the default. A time longer than a
+    // timer of the process holds does not stop a command early; when it stops it was not measured.
+    const deps = { isProtected: () => false, logger: recordingLogger(), claudeConfigDir: '/state/claude' };
+    // [the command times, whether a driver can be created with them]
+    const table: [unknown, boolean][] = [
+      [undefined, true],
+      // Nothing given, as a configuration that leaves the setting out hands it over.
+      [null, true],
+      [{ default: 600_000, max: 3_600_000 }, true],
+      [{ default: 1, max: 1 }, true],
+      [{ default: 2_147_483_647, max: 2_147_483_647 }, true],
+      [{ default: 1_000, max: 2_147_483_648 }, false],
+      [{ default: 3_000_000_000, max: 4_000_000_000 }, false],
+      [{ default: 1_000, max: 999 }, false],
+      [{ default: 0, max: 1_000 }, false],
+      [{ default: -1, max: 1_000 }, false],
+      [{ default: 1.5, max: 1_000 }, false],
+      [{ default: 1_000, max: 1_000.5 }, false],
+      [{ default: Number.NaN, max: 1_000 }, false],
+      [{ default: 1_000, max: Number.POSITIVE_INFINITY }, false],
+      [{ default: '1000', max: 2_000 }, false],
+      [{ default: 1_000n, max: 2_000n }, false],
+      [{ default: [1_000], max: 2_000 }, false],
+      [{ default: null, max: 2_000 }, false],
+      [{ default: 1_000 }, false],
+      [{ max: 1_000 }, false],
+      [{}, false],
+      [[1_000, 2_000], false],
+      [1_000, false],
+      ['1000', false],
+    ];
+    for (const [times, accepted] of table) {
+      const commandTimeoutMs = times as CommandTimeouts | undefined;
+      const row = inspect(times);
+      if (accepted) {
+        assert.equal(createClaudeDriver({ ...deps, commandTimeoutMs }).agent, 'claude', row);
+        continue;
+      }
+      // Neither a driver nor the options of a session come into being.
+      assert.throws(() => createClaudeDriver({ ...deps, commandTimeoutMs }), /command timeouts must be/, row);
+      assert.throws(() => build({}, undefined, commandTimeoutMs), /command timeouts must be/, row);
+    }
   });
 
   it('turns the fence into deny rules and into a sandbox that fails closed', () => {

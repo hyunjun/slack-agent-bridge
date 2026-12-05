@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
 import type {
+  HookInput,
   Options,
   PermissionResult,
   SDKMessage,
@@ -17,6 +26,8 @@ import {
   CLAUDE_TOOLS,
   type ClaudeRuntime,
   type ClaudeSpawnInfo,
+  COMMAND_TIMEOUTS,
+  type CommandTimeouts,
   classifyError,
   createClaudeDriver,
   createNormalizer,
@@ -36,6 +47,7 @@ import {
   eventually,
   FAKE_USAGE,
   FakeAnthropic,
+  type FakeToolUse,
   fail,
   inSequence,
   type OpenOptions,
@@ -52,6 +64,8 @@ import {
   type TestDecide,
   type TestDirs,
   testBaseEnv,
+  uniqueSleep,
+  withUsage,
 } from '../fakes/fake-anthropic.ts';
 
 // The real Claude Agent SDK and its bundled CLI against a local fake model. No test here reaches a
@@ -64,12 +78,21 @@ type StartOptions = Omit<OpenOptions, 'dirs' | 'env'> & {
   /** Additions to the allowlisted environment, on purpose. */
   env?: Record<string, string>;
   interruptGraceMs?: number;
+  /** How long commands may run; the defaults of the driver when absent. */
+  commandTimeoutMs?: CommandTimeouts;
 };
 
 type Started = RunningSession & { dirs: TestDirs; spawned: ClaudeSpawnInfo[] };
 
 async function start(bench: Bench, fake: FakeAnthropic, options: StartOptions = {}): Promise<Started> {
-  const { dirs = bench.dirs(), sandbox = false, env = {}, interruptGraceMs, ...rest } = options;
+  const {
+    dirs = bench.dirs(),
+    sandbox = false,
+    env = {},
+    interruptGraceMs,
+    commandTimeoutMs,
+    ...rest
+  } = options;
   const spawned: ClaudeSpawnInfo[] = [];
   const driver = createClaudeDriver({
     isProtected: () => false,
@@ -78,6 +101,7 @@ async function start(bench: Bench, fake: FakeAnthropic, options: StartOptions = 
     sandbox,
     onSpawn: (info) => spawned.push(info),
     ...(interruptGraceMs === undefined ? {} : { interruptGraceMs }),
+    ...(commandTimeoutMs === undefined ? {} : { commandTimeoutMs }),
   });
   const running = await bench.open(driver, {
     dirs,
@@ -94,6 +118,28 @@ const marksOf = (view: RequestView): string[] =>
   view.inputTexts.flatMap((text) => text.match(/MARK-[A-Z]+/g) ?? []);
 
 const LONG_COMMAND = "sh -c 'echo started > started.txt; sleep 30; echo finished > finished.txt'";
+
+/**
+ * The command lines of every living process that carry `mark`, wherever the process hangs in the
+ * process table: a command the CLI runs shows up as the shell it was handed to and as whatever
+ * that shell started.
+ */
+const runningWith = (mark: string): string[] =>
+  processTable()
+    .filter((row) => row.command.includes(mark))
+    .map((row) => row.command);
+
+/** The Bash tool as the newest request offered it to the model: its description and its parameters. */
+function offeredBash(fake: FakeAnthropic): { description: string; parameters: string[] } {
+  type Offered = { name?: unknown; description?: unknown; input_schema?: { properties?: object } };
+  const tools = fake.lastModelRequest().body.tools as Offered[] | undefined;
+  const bash = (tools ?? []).find((tool) => tool.name === 'Bash');
+  assert.ok(bash !== undefined, 'the model was offered the Bash tool');
+  return {
+    description: String(bash.description),
+    parameters: Object.keys(bash.input_schema?.properties ?? {}),
+  };
+}
 
 /** How a turn ends that the bridge interrupted. */
 const INTERRUPTED: AgentEvent = {
@@ -154,6 +200,14 @@ const needsSandbox = skipUnless(sandboxedNoOpRuns(), 'the OS sandbox');
 const REAL = { timeout: 60_000 } as const;
 /** For a test in which the agent really runs a command, which not every machine can do. */
 const SHELL = { ...REAL, skip: skipUnless(commandsRun(), 'running a command through the agent') } as const;
+/**
+ * For a test in which a sandboxed command reaches for a host: it needs the OS sandbox, which is
+ * what asks about the host, and a program that opens the connection.
+ */
+const REACHING = {
+  ...REAL,
+  skip: needsSandbox || (existsSync('/usr/bin/curl') ? false : 'needs /usr/bin/curl'),
+} as const;
 
 describe('Claude driver against the real CLI and a fake model', () => {
   const bench = new Bench();
@@ -212,6 +266,46 @@ describe('Claude driver against the real CLI and a fake model', () => {
     assert.ok(typeof first.costUsd === 'number' && first.costUsd > 0);
     assert.ok(typeof second.costUsd === 'number' && Math.abs(second.costUsd - first.costUsd) < 1e-9);
   });
+
+  it(
+    'reports all input of a turn as input tokens and the part that was read from a cache as cached input',
+    REAL,
+    async () => {
+      const bridge = bench.dirs();
+      const write = call('Write', { file_path: join(bridge.project, 'notes.txt'), content: 'x\n' });
+      // What the model service counts for the two requests of the first turn: input that was
+      // written to a cache, input that was read from one, and input that was neither.
+      const calling = { inputTokens: 13, cacheCreationTokens: 200, cacheReadTokens: 3_000, outputTokens: 9 };
+      const answering = { inputTokens: 5, cacheReadTokens: 3_200, outputTokens: 4 };
+      const fake = await bench.fake((view) => {
+        if (view.has('MARK-PLAIN')) return withUsage(say('plain'), { inputTokens: 21, outputTokens: 3 });
+        return view.resultOf(write) ? withUsage(say('Written.'), answering) : withUsage(write, calling);
+      });
+      const run = await start(bench, fake, { dirs: bridge });
+
+      await run.session.send('Write the notes.', 'm1');
+      const cached = (await run.turn()).find((event) => event.type === 'usage');
+      await run.session.send('MARK-PLAIN answer without a cache.', 'm2');
+      const plain = (await run.turn()).find((event) => event.type === 'usage');
+
+      fake.assertReceivedModelRequest();
+      assert.ok(cached?.type === 'usage' && plain?.type === 'usage');
+      // [all input, the part of it that was read from a cache, output]
+      const counts = (usage: typeof cached): unknown[] => [
+        usage.inputTokens,
+        usage.cachedInputTokens,
+        usage.outputTokens,
+      ];
+      // All three parts are input the model processed; only what was read from a cache is cached.
+      assert.deepEqual(counts(cached), [13 + 200 + 3_000 + 5 + 3_200, 3_000 + 3_200, 9 + 4]);
+      assert.ok(
+        (cached.cachedInputTokens ?? 0) <= cached.inputTokens,
+        'the part is never more than the whole',
+      );
+      // The counts are those of each turn: nothing of the first turn is counted again.
+      assert.deepEqual(counts(plain), [21, 0, 3]);
+    },
+  );
 
   it('asks the host before a Write, creates the file on approval and reports the step', REAL, async () => {
     const bridge = bench.dirs();
@@ -318,6 +412,131 @@ describe('Claude driver against the real CLI and a fake model', () => {
     );
     assert.equal(readFileSync(join(bridge.project, 'sub', 'written.txt'), 'utf8'), 'here\n');
   });
+
+  it(
+    'names the directory a command runs in with symbolic links resolved, and the shell does not stay outside the working directory',
+    SHELL,
+    async () => {
+      const bridge = bench.dirs();
+      const sub = join(bridge.project, 'sub');
+      mkdirSync(sub);
+      // A link to a directory inside the working directory, a link that leads out of it, and out
+      // there a link that leads back in.
+      symlinkSync(sub, join(bridge.project, 'inner-link'));
+      symlinkSync(bridge.outside, join(bridge.project, 'out-link'));
+      symlinkSync(sub, join(bridge.outside, 'back'));
+      const move = (to: string): FakeToolUse => call('Bash', { command: `cd ${to}`, description: 'move' });
+      const write = (name: string): FakeToolUse =>
+        call('Bash', { command: `echo here > ${name}.txt`, description: 'write' });
+      const [one, two, three] = [write('one'), write('two'), write('three')];
+      const leave = move('../out-link');
+      const fake = await bench.fake(
+        inSequence([
+          move('inner-link'),
+          one,
+          leave,
+          two,
+          move(join(bridge.project, 'out-link', 'back')),
+          three,
+        ]),
+      );
+      const run = await start(bench, fake, { dirs: bridge });
+
+      await run.session.send('Run every command.', 'm1');
+      await run.turn();
+
+      fake.assertReceivedModelRequest();
+      assert.deepEqual(
+        run.requests.map((request) => [request.id, request.cwd, request.paths]),
+        [
+          // Through the link the shell stands in the directory itself, and is reported there.
+          [one.id, sub, [join(sub, 'one.txt')]],
+          // The CLI asks before the shell follows a link out, and names where the link leads.
+          [leave.id, sub, [bridge.outside]],
+          // Approved, the shell still does not stay out there: the CLI puts it back.
+          [two.id, bridge.project, [join(bridge.project, 'two.txt')]],
+          // Out and back in through two links is the directory inside, under its own name.
+          [three.id, sub, [join(sub, 'three.txt')]],
+        ],
+      );
+      // Each command ran where the host was told.
+      assert.equal(readFileSync(join(sub, 'one.txt'), 'utf8'), 'here\n');
+      assert.equal(readFileSync(join(bridge.project, 'two.txt'), 'utf8'), 'here\n');
+      assert.equal(readFileSync(join(sub, 'three.txt'), 'utf8'), 'here\n');
+    },
+  );
+
+  it(
+    'names the directory of a command canonically when the working directory was given through a symbolic link',
+    SHELL,
+    async () => {
+      const bridge = bench.dirs();
+      mkdirSync(join(bridge.project, 'sub'));
+      const linked = join(bridge.root, 'project-link');
+      symlinkSync(bridge.project, linked);
+      const first = call('Bash', { command: 'echo here > first.txt', description: 'write' });
+      const second = call('Bash', { command: 'echo here > second.txt', description: 'write' });
+      const fake = await bench.fake(
+        inSequence([first, call('Bash', { command: 'cd sub', description: 'move' }), second]),
+      );
+      const run = await start(bench, fake, { dirs: { ...bridge, project: linked } });
+
+      await run.session.send('Run every command.', 'm1');
+      await run.turn();
+
+      fake.assertReceivedModelRequest();
+      // Not under the name the session was given: under the one the directory has on disk.
+      assert.deepEqual(
+        run.requests.map((request) => [request.id, request.cwd]),
+        [
+          [first.id, bridge.project],
+          [second.id, join(bridge.project, 'sub')],
+        ],
+      );
+    },
+  );
+
+  it(
+    'names the directory a command really runs in when a link has taken the place of the one the shell stood in',
+    SHELL,
+    async () => {
+      const bridge = bench.dirs();
+      const sub = join(bridge.project, 'sub');
+      mkdirSync(sub);
+      const move = call('Bash', { command: 'cd sub', description: 'move' });
+      // The command writes down where it runs, into the working directory.
+      const where = join(bridge.project, 'where.txt');
+      const look = call('Bash', { command: `pwd -P > ${where}`, description: 'look' });
+      let swapped = false;
+      const fake = await bench.fake((view) => {
+        if (!view.resultOf(move)) return move;
+        if (!swapped) {
+          // Between the two commands the name the shell stands in comes to lead somewhere else.
+          renameSync(sub, join(bridge.project, 'sub-moved'));
+          symlinkSync(bridge.outside, sub);
+          swapped = true;
+        }
+        return view.resultOf(look) ? say('done') : look;
+      });
+      const run = await start(bench, fake, { dirs: bridge });
+
+      await run.session.send('Run both commands.', 'm1');
+      await run.turn();
+
+      fake.assertReceivedModelRequest();
+      // The CLI still says that its shell stands in "sub" (measured), which reads as a place
+      // inside the working directory. The driver looks again when it is asked.
+      assert.deepEqual(
+        run.requests.map((request) => [request.id, request.cwd, request.paths]),
+        [[look.id, bridge.outside, [where]]],
+      );
+      assert.equal(
+        readFileSync(where, 'utf8'),
+        `${bridge.outside}\n`,
+        'the command ran where the host was told',
+      );
+    },
+  );
 
   it('lets a message sent during a turn join that turn', REAL, async () => {
     const bridge = bench.dirs();
@@ -648,58 +867,45 @@ describe('Claude driver against the real CLI and a fake model', () => {
   });
 
   it(
-    'tracks a command left running in the background and removes it when the process dies',
-    SHELL,
+    'runs no command in the background: the CLI refuses a call that asks for it before either gate sees it',
+    REAL,
     async () => {
       const background = call('Bash', {
         command: LONG_COMMAND,
         description: 'a long command',
         run_in_background: true,
       });
-      const fake = await bench.fake((view) => (view.resultOf(background) ? say('started') : background));
+      const fake = await bench.fake((view) => (view.resultOf(background) ? say('understood') : background));
       const run = await start(bench, fake);
 
       await run.session.send('Start the long command.', 'm1');
       const events = await run.turn();
-      // The step and the turn are over; the command runs on.
-      const command = await eventually(
-        () => bench.observeProcesses().find((row) => row.command === 'sleep 30'),
-        'the long command to run',
-      );
-      await eventually(
-        () => run.session.processGroups().groups.includes(command.pgid),
-        'the group of the background command to be tracked',
-      );
-      const pid = run.spawned[0]?.pid;
-      assert.ok(pid !== undefined);
-      process.kill(pid, 'SIGKILL');
-      await run.ended;
 
       fake.assertReceivedModelRequest();
-      // The host was asked about it as a command that stays behind.
-      assert.deepEqual(
-        run.requests.map((request) => [request.command, request.detail]),
-        [
-          [
-            LONG_COMMAND,
-            `# Runs in the background: it keeps running after the turn has ended.\n${LONG_COMMAND}`,
-          ],
-        ],
-      );
+      // The words are the CLI's own: with background commands switched off its Bash tool takes no
+      // such parameter. The gates of the driver would refuse the call in other words.
+      const told = fake.lastModelRequest().view.resultOf(background);
+      assert.equal(told?.isError, true);
+      assert.match(told?.text ?? '', /unexpected parameter `run_in_background`/);
+      assert.deepEqual(run.requests, [], 'the host was not asked');
+      assert.equal(existsSync(join(run.dirs.project, 'started.txt')), false, 'the command never started');
+      // The model is not offered the parameter in the first place: a timeout is all it can name.
+      const { parameters } = offeredBash(fake);
+      assert.equal(parameters.includes('run_in_background'), false);
+      assert.equal(parameters.includes('timeout'), true);
+      const stepEnd = events.find((event) => event.type === 'step' && event.phase === 'end');
+      assert.ok(stepEnd?.type === 'step' && stepEnd.ok === false);
       assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
-      assert.deepEqual(
-        processTable().filter((row) => row.pgid === command.pgid),
-        [],
-      );
-      assert.deepEqual(run.session.processGroups().groups, []);
     },
   );
 
   it(
-    'tells the host that a command may outlast its timeout, and the command does: it runs on in the background',
+    'tells the host that a command is stopped at its timeout, and it is: nothing of it runs on and no turn starts by itself',
     SHELL,
     async () => {
-      const command = "sh -c 'sleep 2; echo finished > finished.txt'";
+      // Left alone, the command would write its second file five seconds after its first.
+      const { command: nap, ms: napMs } = uniqueSleep('5.1');
+      const command = `sh -c 'echo started > started.txt; ${nap}; echo finished > finished.txt'`;
       const slow = call('Bash', { command, description: 'a slow command', timeout: 1_000 });
       const fake = await bench.fake((view) => (view.resultOf(slow) ? say('noted') : slow));
       const run = await start(bench, fake);
@@ -710,25 +916,94 @@ describe('Claude driver against the real CLI and a fake model', () => {
       fake.assertReceivedModelRequest();
       assert.deepEqual(
         run.requests.map((request) => [request.command, request.detail]),
-        [
-          [
-            command,
-            `# Timeout: 1000 ms. A command that takes longer may be moved to the background, where it keeps running.\n${command}`,
-          ],
-        ],
+        [[command, `# Timeout: 1000 ms. The command is stopped when it has run that long.\n${command}`]],
       );
-      // At its timeout the call ends without an error and the turn goes on to its end.
+      // At its timeout the call fails, in these words of the CLI, and the turn goes on to its end.
       const told = fake.lastModelRequest().view.resultOf(slow);
-      assert.equal(told?.isError, false);
-      assert.match(told?.text ?? '', /moved to the background/);
+      assert.equal(told?.isError, true);
+      assert.match(told?.text ?? '', /^Command timed out after 1s$/m);
+      const stepEnd = events.find((event) => event.type === 'step' && event.phase === 'end');
+      assert.ok(stepEnd?.type === 'step' && stepEnd.ok === false);
       assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
-      // The command was not stopped: it comes to its own end, a second after its timeout.
+      const startedFile = join(run.dirs.project, 'started.txt');
+      assert.ok(existsSync(startedFile), 'the command had started');
+      const started = statSync(startedFile).mtimeMs;
+
+      // Nothing of the command runs on: neither its shell nor what the shell started. A command
+      // that was left alone would still be asleep: the wait ends shortly before it would wake.
+      const untilItWouldWake = started + napMs - 750 - Date.now();
       await eventually(
-        () => existsSync(join(run.dirs.project, 'finished.txt')),
-        'the command to run to its end',
+        () => runningWith(nap).length === 0,
+        'the stopped command to be gone',
+        Math.max(2_500, untilItWouldWake),
       );
-      // The process then starts a turn of its own, as for every command that ends in the background.
-      assert.deepEqual(types(await run.turn()), ['turn_start', 'text', 'usage', 'turn_end']);
+      // No turn starts by itself. A process that moves a command to the background at its timeout
+      // starts one when the command ends (measured): wait until this command would have ended.
+      const reported = run.events.length;
+      await new Promise((resolve) => setTimeout(resolve, Math.max(0, started + napMs + 1_000 - Date.now())));
+      assert.equal(existsSync(join(run.dirs.project, 'finished.txt')), false, 'the command never finished');
+      assert.deepEqual(runningWith(nap), []);
+      assert.equal(run.events.length, reported, 'nothing was reported after the turn had ended');
+      assert.equal(fake.modelRequests().length, 2, 'the tool call and one answer: a single turn');
+    },
+  );
+
+  it(
+    'gives a command the time the driver was created with: its default when the call names no timeout or 0, never more than its maximum, and none for a timeout below zero',
+    SHELL,
+    async () => {
+      // Left alone, each command would write its file after half a minute.
+      const { command: nap } = uniqueSleep('30.5');
+      const sleepy = (name: string): string => `sh -c '${nap}; echo finished > ${name}.txt'`;
+      // [the name of the command, the timeout its call names, what the host is told about that
+      // timeout, the time the CLI says it stopped the command after]
+      const table: [string, number | undefined, string | undefined, string][] = [
+        ['unnamed', undefined, undefined, '1s'],
+        ['zero', 0, '# Timeout: 0 ms, which counts as none: the command is stopped after 1000 ms.', '1s'],
+        [
+          'greedy',
+          600_000,
+          '# Timeout: 600000 ms. That is more than a command gets here: it is stopped after 2000 ms.',
+          '2s',
+        ],
+        ['negative', -1, '# Timeout: -1 ms. The command is stopped as soon as it has started.', '-1ms'],
+      ];
+      const rows = table.map(([name, timeout, note, after]) => ({
+        name,
+        detail: [...(note === undefined ? [] : [note]), sleepy(name)].join('\n'),
+        after,
+        call: call('Bash', {
+          command: sleepy(name),
+          description: name,
+          ...(timeout === undefined ? {} : { timeout }),
+        }),
+      }));
+      const fake = await bench.fake(inSequence(rows.map((row) => row.call)));
+      const run = await start(bench, fake, { commandTimeoutMs: { default: 1_000, max: 2_000 } });
+
+      await run.session.send('Run every command.', 'm1');
+      const events = await run.turn();
+
+      fake.assertReceivedModelRequest();
+      // The host is told what becomes of the timeout each call names.
+      assert.deepEqual(
+        run.requests.map((request) => request.detail),
+        rows.map((row) => row.detail),
+      );
+      // The CLI says which timeout it applied, and it is the one the host was told.
+      const view = fake.lastModelRequest().view;
+      for (const row of rows) {
+        const told = view.resultOf(row.call);
+        assert.equal(told?.isError, true, row.name);
+        assert.match(told?.text ?? '', new RegExp(`^Command timed out after ${row.after}$`, 'm'), row.name);
+      }
+      // The model is told both numbers with the tool, so it can ask for the time a command needs.
+      assert.match(offeredBash(fake).description, /default 1000, max 2000\b/);
+      assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
+      await eventually(() => runningWith(nap).length === 0, 'the stopped commands to be gone', 5_000);
+      for (const row of rows) {
+        assert.equal(existsSync(join(run.dirs.project, `${row.name}.txt`)), false, row.name);
+      }
     },
   );
 
@@ -864,6 +1139,114 @@ describe('Claude driver against the real CLI and a fake model', () => {
       [['SandboxNetworkAccess', 'blocked.invalid', false]],
     );
   });
+
+  it(
+    'keeps the request for a network host open when the command that reached for it was stopped at its timeout, until an interrupt voids it',
+    REACHING,
+    async () => {
+      // The command waits for the answer about the host it reaches for, a reserved name that
+      // never resolves, for longer than its timeout lets it run. Nobody approves the request, so
+      // nothing is looked up.
+      const fetch = call('Bash', {
+        command: 'curl -sS -m 20 -o /dev/null http://blocked.invalid/',
+        description: 'fetch',
+        timeout: 1_000,
+      });
+      const fake = await bench.fake(inSequence([fetch]));
+      const host = lateHost();
+      const run = await start(bench, fake, {
+        sandbox: true,
+        decide: (request, signal) =>
+          request.kind === 'network' ? host.decide(request, signal) : { allow: true },
+      });
+
+      await run.session.send('Fetch the page.', 'm1');
+      const events = await run.turn();
+
+      fake.assertReceivedModelRequest();
+      // The command was stopped and its turn has ended.
+      const told = fake.lastModelRequest().view.resultOf(fetch);
+      assert.match(told?.text ?? '', /^Command timed out after 1s$/m);
+      assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
+      // The process withdraws no request for a network host, whatever became of the command that
+      // reached for it (measured): this one is still open, and whoever was asked still holds it.
+      assert.deepEqual(
+        host.asked.map((asked) => [asked.request.kind, asked.request.host, asked.signal.aborted]),
+        [['network', 'blocked.invalid', false]],
+      );
+
+      await run.session.interrupt();
+
+      assert.equal(
+        host.asked[0]?.signal.aborted,
+        true,
+        'the request is void once the interrupt has resolved',
+      );
+      assert.equal(run.events.at(-1), events.at(-1), 'an interrupt with no turn running reports nothing');
+    },
+  );
+
+  it(
+    'reaches a network host that was approved once from every later command of the process without a request, and asks again in a new process',
+    REACHING,
+    async () => {
+      const bridge = bench.dirs();
+      // This machine itself, at a port where nothing listens. The sandbox asks about it as about
+      // any host it was not told to allow, and once it is approved the connection is refused at
+      // once: nothing leaves the machine.
+      const target = '0.0.0.0';
+      const fetch = (page: string): FakeToolUse =>
+        call('Bash', {
+          command: `curl -sS -m 4 -o /dev/null http://${target}:9/${page}`,
+          description: 'fetch',
+        });
+      const [one, two, three, four] = [fetch('one'), fetch('two'), fetch('three'), fetch('four')];
+      const fake = await bench.fake((view) => {
+        const turn = marksOf(view).at(-1);
+        const calls = turn === 'MARK-FIRST' ? [one, two] : turn === 'MARK-SECOND' ? [three] : [four];
+        return calls.find((fetching) => !view.resultOf(fetching)) ?? say('done');
+      });
+      /** What was put to the bridge, in order: a command by the id of its call, a network host by its name. */
+      const asked = (run: Started): unknown[] =>
+        run.requests.map((request) => [request.kind, request.kind === 'network' ? request.host : request.id]);
+
+      const first = await start(bench, fake, { dirs: bridge, sandbox: true });
+      await first.session.send('MARK-FIRST fetch two pages.', 'm1');
+      const [opened] = await first.turn();
+      await first.session.send('MARK-SECOND fetch one more.', 'm2');
+      await first.turn();
+
+      fake.assertReceivedModelRequest();
+      assert.ok(opened?.type === 'session');
+      // One approval: the next command of the turn and the command of the next turn reach the
+      // network host without a request.
+      assert.deepEqual(asked(first), [
+        ['command', one.id],
+        ['network', target],
+        ['command', two.id],
+        ['command', three.id],
+      ]);
+      // The request says how far an approval reaches.
+      assert.equal(
+        first.requests[1]?.detail,
+        [
+          `A sandboxed command wants to reach ${target}.`,
+          `An approval lets every command of this agent process reach ${target}, until the process ends.`,
+        ].join('\n'),
+      );
+      await first.session.close();
+
+      // The approval ended with the process. The conversation goes on in a new one, which asks again.
+      const second = await start(bench, fake, { dirs: bridge, sandbox: true, resume: opened.agentSessionId });
+      await second.session.send('MARK-THIRD fetch another page.', 'm1');
+      await second.turn();
+
+      assert.deepEqual(asked(second), [
+        ['command', four.id],
+        ['network', target],
+      ]);
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- fixtures, no process
@@ -1352,7 +1735,8 @@ describe('Claude driver: process groups', () => {
     tracker.setRoot(claude.pid);
 
     tracker.setBusy(true);
-    // The step ends before the first reading has come back: its command runs in the background.
+    // The step ends before the first reading has come back, and its command is not gone yet: one
+    // that ignores the signal it gets at its timeout lives on for a moment (measured).
     tracker.setBusy(false);
     await table.answer([claude]);
     await table.answer([claude, command]);
@@ -1628,6 +2012,16 @@ function scriptedClaude(play: { standIn?: boolean; lingers?: boolean } = {}) {
     },
     /** Put a permission request to the driver with whatever else the SDK might hand over. */
     askWith,
+    /**
+     * Put a tool call to the driver's hook the way the SDK does before it asks for permission,
+     * with the directory the process says its shell stands in. Resolves with what the hook decided.
+     */
+    async hook(tool: string, input: Record<string, unknown>, cwd: string): Promise<unknown> {
+      const hook = options?.hooks?.PreToolUse?.[0]?.hooks[0];
+      assert.ok(hook !== undefined, 'the driver handed over its hook');
+      const call = { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd };
+      return hook(call as unknown as HookInput, undefined, { signal: new AbortController().signal });
+    },
     /** What the driver passed with each interrupt it asked the process for. */
     interrupts,
     /** How often the driver closed the process. */
@@ -1675,6 +2069,10 @@ describe('Claude driver: the session, with a scripted process', () => {
     lingers?: boolean;
     /** How long a close waits for the process to exit, and then to wind up; the default when absent. */
     exitGraceMs?: number;
+    /** How long commands may run; the defaults of the driver when absent. */
+    commandTimeoutMs?: CommandTimeouts;
+    /** The bridge's spelling of a path; that of this machine's file system when absent. */
+    canonicalize?: (absolutePath: string) => string;
   };
   const opened: AgentSession[] = [];
   afterEach(async () => {
@@ -1692,6 +2090,8 @@ describe('Claude driver: the session, with a scripted process', () => {
         sandbox: false,
         interruptGraceMs: scripted.interruptGraceMs,
         exitGraceMs: scripted.exitGraceMs,
+        ...(scripted.commandTimeoutMs === undefined ? {} : { commandTimeoutMs: scripted.commandTimeoutMs }),
+        ...(scripted.canonicalize === undefined ? {} : { canonicalize: scripted.canonicalize }),
       },
       {
         startQuery: claude.startQuery,
@@ -1935,7 +2335,8 @@ describe('Claude driver: the session, with a scripted process', () => {
 
   it('asks the process to stop a turn that the process started on its own', FIXTURE, async () => {
     const run = await open();
-    // A command left in the background ended: the process starts a turn no message asked for.
+    // The process starts a turn no message asked for. A process does that when a command it left
+    // in the background ends (measured). The profile leaves none there; the driver does not count on it.
     run.claude.say(init());
     await settled();
 
@@ -2163,11 +2564,14 @@ describe('Claude driver: the session, with a scripted process', () => {
     assert.equal(run.isOver(), false);
   });
 
-  it('voids a request that was raised between turns without asking the process', FIXTURE, async () => {
+  it('voids a request that is open while no turn runs, without asking the process', FIXTURE, async () => {
     const host = lateHost();
     const run = await open({ decide: host.decide });
-    // A command left in the background reaches for a host while no turn runs. The process does
-    // not drop this request on an interrupt (measured): its own signal stays as it is.
+    // A request for a host is open while no turn runs. The process leaves one open when the
+    // command that reached for the host is gone and its turn has ended, and a command in the
+    // background raises one between turns (both measured; the profile leaves no command in the
+    // background). The process does not withdraw such a request on an interrupt (measured): its
+    // own signal stays as it is.
     const fromProcess = new AbortController();
     const answer = run.claude.ask(
       'SandboxNetworkAccess',
@@ -2194,7 +2598,7 @@ describe('Claude driver: the session, with a scripted process', () => {
     const taken = await deliver(run, 'Run it.', 'm1');
     run.claude.say(init());
     await settled();
-    // Not a request of the turn: the process stops the turn and keeps this request open.
+    // A request for a host: the process stops the turn and keeps this request open (measured).
     const fromProcess = new AbortController();
     const answer = run.claude.ask(
       'SandboxNetworkAccess',
@@ -2294,6 +2698,77 @@ describe('Claude driver: the session, with a scripted process', () => {
       [false],
     );
   });
+
+  it(
+    'tells the bridge where a command runs in the spelling of the bridge, and judges its timeout by the times of the driver',
+    FIXTURE,
+    async () => {
+      const asked: PermissionRequest[] = [];
+      const resolved: string[] = [];
+      const run = await open({
+        decide: (request) => {
+          asked.push(request);
+          return { allow: true };
+        },
+        // What the bridge answers where "/work/link" is a link to the working directory.
+        canonicalize: (path) => {
+          resolved.push(path);
+          return path.replace(/^\/work\/link(?=\/|$)/, BASE.cwd);
+        },
+        commandTimeoutMs: { default: 1_000, max: 2_000 },
+      });
+
+      // The process says with each call where its shell stands, and then asks for permission.
+      await run.claude.hook('Bash', { command: 'make' }, '/work/link/sub');
+      await run.claude.ask('Bash', { command: 'make', timeout: 60_000 });
+      await run.claude.hook('Bash', { command: 'make test' }, '/work/elsewhere');
+      await run.claude.ask('Bash', { command: 'make test' });
+
+      assert.deepEqual(
+        asked.map((request) => [request.cwd, request.detail]),
+        [
+          [
+            `${BASE.cwd}/sub`,
+            '# Timeout: 60000 ms. That is more than a command gets here: it is stopped after 2000 ms.\nmake',
+          ],
+          ['/work/elsewhere', 'make test'],
+        ],
+      );
+      // The directory is resolved at each request, and nothing else is.
+      assert.deepEqual(resolved, ['/work/link/sub', '/work/elsewhere']);
+    },
+  );
+
+  it(
+    'refuses a call that asks for the background at both gates, without asking the bridge',
+    FIXTURE,
+    async () => {
+      let asked = 0;
+      const run = await open({
+        decide: () => {
+          asked += 1;
+          return { allow: true };
+        },
+      });
+      const input = { command: 'npm run dev', run_in_background: true };
+
+      const hooked = (await run.claude.hook('Bash', input, BASE.cwd)) as {
+        hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string };
+      };
+      const answer = await run.claude.ask('Bash', input);
+
+      // The process refuses such a call before it reaches either gate (measured). One that
+      // reached them would not run, whoever approved it.
+      assert.equal(hooked.hookSpecificOutput?.permissionDecision, 'deny');
+      assert.match(hooked.hookSpecificOutput?.permissionDecisionReason ?? '', /no command in the background/);
+      assert.ok(answer?.behavior === 'deny' && /no command in the background/.test(answer.message));
+      assert.equal(asked, 0);
+      // The same command in the foreground is put to the bridge.
+      assert.deepEqual(await run.claude.hook('Bash', { command: 'npm run dev' }, BASE.cwd), {});
+      assert.equal((await run.claude.ask('Bash', { command: 'npm run dev' }))?.behavior, 'allow');
+      assert.equal(asked, 1);
+    },
+  );
 
   it(
     'gives up on a turn that does not end, resumably when the session continued a known conversation',
@@ -2514,42 +2989,64 @@ describe('Claude driver: tool calls to permission requests', () => {
     );
   });
 
-  it('says in the detail of a command that it runs in the background or carries a timeout', () => {
+  it('says in the detail of a command when the timeout it names stops it', () => {
     const command = 'npm run dev\nnpm test';
-    const background = '# Runs in the background: it keeps running after the turn has ended.';
-    // A timeout stops a command that was started in the background. One in the foreground is
-    // moved to the background instead and runs on (measured), which the owner has to be told.
-    const mayRunOn = '. A command that takes longer may be moved to the background, where it keeps running.';
-    // [what the call holds beside its command, the lines in front of the command in the detail]
-    const table: [Record<string, unknown>, string[]][] = [
-      [{}, []],
-      [{ description: 'start the server' }, []],
-      [{ run_in_background: false }, []],
-      [{ run_in_background: true }, [background]],
-      [{ timeout: 600_000 }, [`# Timeout: 600000 ms${mayRunOn}`]],
-      [{ timeout: 0 }, [`# Timeout: 0 ms${mayRunOn}`]],
-      [{ timeout: 1.5 }, [`# Timeout: 1.5 ms${mayRunOn}`]],
-      [{ timeout: -1 }, [`# Timeout: -1 ms${mayRunOn}`]],
-      [{ run_in_background: false, timeout: 5_000 }, [`# Timeout: 5000 ms${mayRunOn}`]],
-      [{ run_in_background: true, timeout: 5_000 }, [background, '# Timeout: 5000 ms']],
-      [{ run_in_background: true, dangerouslyDisableSandbox: true }, [background]],
-      [{ timeout: 5_000, dangerouslyDisableSandbox: true }, [`# Timeout: 5000 ms${mayRunOn}`]],
+    // Measured: a command that is still running at its timeout is stopped. The timeout is the one
+    // the call names, cut to the maximum; 0 counts as none; below zero the command is stopped at once.
+    const atThatTime = 'The command is stopped when it has run that long.';
+    const atTheMaximum = (max: number): string =>
+      `That is more than a command gets here: it is stopped after ${max} ms.`;
+    const byDefault = (ms: number): string => `which counts as none: the command is stopped after ${ms} ms.`;
+    const short: CommandTimeouts = { default: 1_000, max: 2_000 };
+    // [the times commands get, what the call holds beside its command, the lines in front of the command]
+    const table: [CommandTimeouts | undefined, Record<string, unknown>, string[]][] = [
+      [undefined, {}, []],
+      [undefined, { description: 'start the server' }, []],
+      [undefined, { run_in_background: false }, []],
+      [undefined, { timeout: 5_000 }, [`# Timeout: 5000 ms. ${atThatTime}`]],
+      [undefined, { timeout: 1.5 }, [`# Timeout: 1.5 ms. ${atThatTime}`]],
+      [undefined, { run_in_background: false, timeout: 5_000 }, [`# Timeout: 5000 ms. ${atThatTime}`]],
+      [undefined, { timeout: 5_000, dangerouslyDisableSandbox: true }, [`# Timeout: 5000 ms. ${atThatTime}`]],
+      [undefined, { timeout: 0 }, [`# Timeout: 0 ms, ${byDefault(COMMAND_TIMEOUTS.default)}`]],
+      [undefined, { timeout: -1 }, ['# Timeout: -1 ms. The command is stopped as soon as it has started.']],
+      // Unless the driver was created with other times, a command gets ten minutes, and an hour
+      // when its call asks for it.
+      [undefined, { timeout: 600_001 }, [`# Timeout: 600001 ms. ${atThatTime}`]],
+      [undefined, { timeout: 3_600_000 }, [`# Timeout: 3600000 ms. ${atThatTime}`]],
+      [undefined, { timeout: 3_600_001 }, [`# Timeout: 3600001 ms. ${atTheMaximum(3_600_000)}`]],
+      // The times the driver was created with decide.
+      [short, {}, []],
+      [short, { timeout: 1_500 }, [`# Timeout: 1500 ms. ${atThatTime}`]],
+      [short, { timeout: 2_000 }, [`# Timeout: 2000 ms. ${atThatTime}`]],
+      [short, { timeout: 2_001 }, [`# Timeout: 2001 ms. ${atTheMaximum(2_000)}`]],
+      [short, { timeout: 600_000 }, [`# Timeout: 600000 ms. ${atTheMaximum(2_000)}`]],
+      [short, { timeout: 0 }, [`# Timeout: 0 ms, ${byDefault(1_000)}`]],
+      [short, { timeout: -0.5 }, ['# Timeout: -0.5 ms. The command is stopped as soon as it has started.']],
     ];
-    for (const [beside, notes] of table) {
-      const request = describeCall('Bash', { command, ...beside });
-      const row = JSON.stringify(beside);
+    for (const [timeouts, beside, notes] of table) {
+      const request = describePermission(
+        'Bash',
+        { command, ...beside },
+        timeouts === undefined ? context : { ...context, timeouts },
+      );
+      const row = JSON.stringify([timeouts, beside]);
       assert.equal(request.kind, 'command', row);
-      // The approval is bound to the detail, so it is bound to the background and to the timeout.
+      // The approval is bound to the detail, so it is bound to the timeout.
       assert.equal(request.detail, [...notes, command].join('\n'), row);
       assert.equal(request.command, command, 'the command stays the command alone');
       assert.equal(request.summary, 'Bash: npm run dev', row);
       assert.equal(request.escalation, beside.dangerouslyDisableSandbox === true, row);
     }
+    assert.deepEqual(COMMAND_TIMEOUTS, { default: 600_000, max: 3_600_000 });
   });
 
-  it('classifies a command whose background flag or timeout it cannot read as other, escalation kept', () => {
-    // Measured: the CLI hands these over as a boolean and a number, or refuses the call itself.
+  it('classifies a command that asks for the background, or whose timeout it cannot read, as other, escalation kept', () => {
+    // Measured: the CLI hands a timeout over as a number, or refuses the call itself; a call
+    // that carries a background flag it refuses before anybody is asked. Both gates refuse a call
+    // that asks for the background, so none is described: one that is, is no command to wave through.
     const unreadable: Record<string, unknown>[] = [
+      { run_in_background: true },
+      { run_in_background: true, timeout: 5_000 },
       { run_in_background: 'true' },
       { run_in_background: 1 },
       { run_in_background: null },
@@ -2621,6 +3118,8 @@ describe('Claude driver: tool calls to permission requests', () => {
     const shows: Record<keyof BashInput, 'command' | 'detail' | 'escalation' | 'nowhere'> = {
       command: 'command',
       timeout: 'detail',
+      // The SDK declares it; in a bridge session the CLI takes no such parameter (measured). A
+      // call that carries it is shown whole, as a request of no known kind.
       run_in_background: 'detail',
       dangerouslyDisableSandbox: 'escalation',
       // What the model says the command is for. It is not what runs, and the owner is not shown it.
@@ -2691,6 +3190,23 @@ describe('Claude driver: tool calls to permission requests', () => {
     assert.deepEqual([sandboxed.kind, sandboxed.host], ['network', 'registry.example.com']);
   });
 
+  it('says in the detail of a request for a host how far an approval of it reaches', () => {
+    // Measured: the process asks about a host, not about one command, and an approval opens the
+    // host to every later command until the process ends.
+    assert.deepEqual(describeCall('SandboxNetworkAccess', { host: 'Registry.Example.com' }), {
+      id: 'request-1',
+      tool: 'SandboxNetworkAccess',
+      summary: 'SandboxNetworkAccess: Registry.Example.com',
+      kind: 'network',
+      detail: [
+        'A sandboxed command wants to reach registry.example.com.',
+        'An approval lets every command of this agent process reach registry.example.com, until the process ends.',
+      ].join('\n'),
+      host: 'registry.example.com',
+      escalation: false,
+    });
+  });
+
   it('classifies everything it cannot read with certainty as other', () => {
     const unreadable: [string, Record<string, unknown>][] = [
       ['mcp__files__delete', { path: '/x' }],
@@ -2748,6 +3264,73 @@ describe('The fake Anthropic server', () => {
 
       assert.equal(status, 200);
       assert.deepEqual(fake.lastModelRequest().view.inputTexts, [text]);
+    } finally {
+      await fake.close();
+    }
+  });
+
+  it('reports the token counts a scripted reply sets, and its usual ones where a reply sets none', async () => {
+    const counted = { inputTokens: 13, outputTokens: 9, cacheReadTokens: 3_000, cacheCreationTokens: 200 };
+    const fake = await FakeAnthropic.start((view) =>
+      view.has('MARK-COUNTED') ? withUsage(say('counted'), counted) : say('usual'),
+    );
+    /** Ask the fake as a model request with `text`, and resolve with the body of its answer. */
+    const ask = (text: string, stream: boolean): Promise<string> =>
+      new Promise((resolve, reject) => {
+        const request = http.request(
+          `${fake.url}/v1/messages`,
+          { method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'test' } },
+          (response) => {
+            const chunks: Buffer[] = [];
+            response.on('data', (chunk: Buffer) => chunks.push(chunk));
+            response.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+          },
+        );
+        request.on('error', reject);
+        const messages = [{ role: 'user', content: text }];
+        request.end(JSON.stringify({ model: TEST_MODEL, stream, tools: [{ name: 'Read' }], messages }));
+      });
+    /** The usage objects of a streamed answer, by the type of the event that carries them. */
+    const streamed = (body: string): Record<string, unknown> => {
+      const usages: Record<string, unknown> = {};
+      for (const line of body.split('\n')) {
+        if (!line.startsWith('data: ')) continue;
+        const event = JSON.parse(line.slice('data: '.length)) as {
+          type: string;
+          usage?: unknown;
+          message?: { usage?: unknown };
+        };
+        const usage = event.usage ?? event.message?.usage;
+        if (usage !== undefined) usages[event.type] = usage;
+      }
+      return usages;
+    };
+    try {
+      const asApi = {
+        input_tokens: 13,
+        cache_creation_input_tokens: 200,
+        cache_read_input_tokens: 3_000,
+        output_tokens: 9,
+      };
+      // Whole answers carry all counts at once. A part the reply does not set is not reported.
+      assert.deepEqual(JSON.parse(await ask('MARK-USUAL', false)).usage, {
+        input_tokens: 11,
+        output_tokens: 7,
+      });
+      assert.deepEqual(JSON.parse(await ask('MARK-COUNTED', false)).usage, asApi);
+      // A streamed answer counts the input when it starts and the output when it ends.
+      assert.deepEqual(streamed(await ask('MARK-USUAL', true)), {
+        message_start: { input_tokens: 11, output_tokens: 1 },
+        message_delta: { output_tokens: 7 },
+      });
+      assert.deepEqual(streamed(await ask('MARK-COUNTED', true)), {
+        message_start: { ...asApi, output_tokens: 1 },
+        message_delta: { output_tokens: 9 },
+      });
+      assert.deepEqual(
+        fake.requests.map((request) => request.usage),
+        [FAKE_USAGE, counted, FAKE_USAGE, counted],
+      );
     } finally {
       await fake.close();
     }

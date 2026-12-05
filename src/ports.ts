@@ -128,7 +128,9 @@ export interface DriverHost {
    *
    * `signal` fires when the request is void: the turn was interrupted, the session was closed,
    * the agent process died, or the agent itself withdrew the request while its turn goes on. The
-   * driver then ignores the result.
+   * driver then ignores the result. A request can outlive what asked for it: Claude Code keeps
+   * the request of a command for a network host open after the command has ended, and one
+   * approval of a host holds for every later command of that agent process.
    *
    * Must not reject. A driver treats a rejection as a denial.
    */
@@ -184,8 +186,8 @@ export interface AgentSession {
    *
    * A driver does not wait for ever: an agent process that does not end its turn in time is
    * killed, and the session ends with a `fatal` event that is resumable when the agent session
-   * id is known. Commands the agent left running in the background are not stopped by an
-   * interrupt; `close()` stops them.
+   * id is known. What a command of the turn left behind on purpose (a process it detached) is
+   * not stopped by an interrupt; `close()` stops what the driver saw start.
    */
   interrupt(): Promise<void>;
   /**

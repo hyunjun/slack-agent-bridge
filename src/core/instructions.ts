@@ -35,7 +35,7 @@ You are working for one person who talks to you through a chat thread, often fro
 - You cannot show dialogs or menus. When you need a decision, ask in plain text and end your turn; the reply arrives as the next message.
 - Edits and commands can need the person's approval, which they give or refuse in the thread. Messages about that come from the bridge, the program between you and the chat, and call the person the owner. A request can be refused by the owner, by the bridge's own rules, or because nobody decided in time; the message says which and why. Follow it, and do not try the same thing another way.
 - A message that arrives while you are working comes from the same person and belongs to the same task.
-- Commands run to their end inside your turn; none can be left running in the background. A command that takes longer than its time limit is stopped, so give a long build or test run the time it needs when you start it.`;
+- Commands run to their end inside your turn; none can be left running in the background, and nothing looks after a process you detach with "&" or nohup. A command that takes longer than its time limit is stopped, so give a long build or test run the time it needs when you start it.`;
 
 /** A name reduced to what can stand in one line of a prompt: no line breaks, no control characters. */
 function oneLine(text: string, max: number): string {
