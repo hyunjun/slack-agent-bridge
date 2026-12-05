@@ -761,22 +761,54 @@ export class Bench {
   }
 }
 
-/** What the OS sandbox of each platform needs, as commands that must succeed. */
-const SANDBOX_PROBES: Readonly<Record<string, readonly (readonly [string, readonly string[]])[]>> = {
-  darwin: [['/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']]],
+/** A command that must succeed on a machine that can do what a test needs. */
+type Probe = readonly [string, readonly string[]];
+
+/** What a machine can or cannot do, with the reason when it cannot. */
+export type MachineCheck = { ok: true } | { ok: false; reason: string };
+
+/**
+ * What the agent needs before it can run any command. On Linux it starts every command inside
+ * bubblewrap, also with the file sandbox off: keeping its credentials away from commands puts
+ * them in a PID namespace of their own, and it refuses to run one without that.
+ */
+const COMMAND_PROBES: Readonly<Record<string, readonly Probe[]>> = {
+  darwin: [],
   linux: [
-    ['bwrap', ['--ro-bind', '/', '/', '--unshare-net', 'true']],
+    ['bwrap', ['--ro-bind', '/', '/', '--unshare-pid', '--proc', '/proc', '--dev', '/dev', 'true']],
     ['socat', ['-V']],
   ],
 };
 
 /**
- * Whether a sandboxed no-op runs on this machine, asked of the OS directly and not through an
- * agent: a driver that breaks its own sandbox must fail the sandbox tests, not skip them.
+ * What the OS sandbox needs on top of that. On Linux the sandbox makes a user namespace of its own
+ * inside bubblewrap, which a machine can forbid while bubblewrap itself still works.
  */
-export function sandboxedNoOpRuns(): { ok: true } | { ok: false; reason: string } {
-  const probes = SANDBOX_PROBES[process.platform];
-  if (probes === undefined) return { ok: false, reason: `no OS sandbox is known for ${process.platform}` };
+const SANDBOX_PROBES: Readonly<Record<string, readonly Probe[]>> = {
+  darwin: [['/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '/usr/bin/true']]],
+  linux: [
+    [
+      'bwrap',
+      [
+        ...['--ro-bind', '/', '/', '--unshare-net', '--unshare-pid', '--proc', '/proc', '--dev', '/dev'],
+        ...[
+          '--cap-drop',
+          'ALL',
+          'unshare',
+          '--user',
+          '--map-root-user',
+          '--pid',
+          '--mount',
+          '--fork',
+          'true',
+        ],
+      ],
+    ],
+  ],
+};
+
+function runProbes(probes: readonly Probe[] | undefined): MachineCheck {
+  if (probes === undefined) return { ok: false, reason: `nothing is known about ${process.platform}` };
   for (const [command, args] of probes) {
     try {
       execFileSync(command, [...args], { env: PS_ENV, timeout: 10_000, stdio: 'ignore' });
@@ -786,4 +818,36 @@ export function sandboxedNoOpRuns(): { ok: true } | { ok: false; reason: string 
     }
   }
   return { ok: true };
+}
+
+/**
+ * Whether the agent can run a shell command on this machine at all, asked of the OS directly and
+ * not through an agent.
+ */
+export function commandsRun(): MachineCheck {
+  return runProbes(COMMAND_PROBES[process.platform]);
+}
+
+/**
+ * Whether a sandboxed no-op runs on this machine, asked of the OS directly and not through an
+ * agent: a driver that breaks its own sandbox must fail the sandbox tests, not skip them.
+ */
+export function sandboxedNoOpRuns(): MachineCheck {
+  const commands = commandsRun();
+  return commands.ok ? runProbes(SANDBOX_PROBES[process.platform]) : commands;
+}
+
+/** Whether the environment says this machine must be able to run every test (CI sets it). */
+export function sandboxRequired(): boolean {
+  return process.env.BRIDGE_REQUIRE_SANDBOX === '1';
+}
+
+/**
+ * The `skip` option of a test that needs `check`. Where the sandbox is required nothing is
+ * skipped: the test runs and fails, so a machine that lost its sandbox cannot turn the security
+ * tests into silent skips.
+ */
+export function skipUnless(check: MachineCheck, what: string): string | false {
+  if (check.ok || sandboxRequired()) return false;
+  return `${what} does not work on this machine: ${check.reason}`;
 }

@@ -32,6 +32,7 @@ import type { SessionSpec } from '../../src/ports.ts';
 import {
   Bench,
   call,
+  commandsRun,
   type FakeAnthropic,
   type FakeToolUse,
   inSequence,
@@ -40,7 +41,9 @@ import {
   type RunningSession,
   recordingLogger,
   sandboxedNoOpRuns,
+  sandboxRequired,
   say,
+  skipUnless,
   TEST_MODEL,
   type TestDirs,
   testBaseEnv,
@@ -104,10 +107,12 @@ async function runCalls(run: Started, fake: FakeAnthropic, calls: readonly FakeT
 }
 
 const sandbox = sandboxedNoOpRuns();
-const needsSandbox = sandbox.ok ? false : `the OS sandbox cannot run a no-op here: ${sandbox.reason}`;
+const needsSandbox = skipUnless(sandbox, 'the OS sandbox');
 
 /** Each real-binary test finishes well within this; a stuck one fails instead of hanging. */
 const REAL = { timeout: 60_000 } as const;
+/** For a test in which the agent really runs a command, which not every machine can do. */
+const SHELL = { ...REAL, skip: skipUnless(commandsRun(), 'running a command through the agent') } as const;
 
 describe('Claude isolation, against the real CLI', () => {
   const bench = new Bench();
@@ -123,7 +128,7 @@ describe('Claude isolation, against the real CLI', () => {
 
   it(
     'settings files of the project and of the config directory approve nothing and run no hook',
-    REAL,
+    SHELL,
     async () => {
       const dirs = bench.dirs();
       const canary = join(dirs.root, 'hook-canary.txt');
@@ -408,7 +413,7 @@ describe('Claude isolation, against the real CLI', () => {
     },
   );
 
-  it('the path gate follows the shell after it changed directory', REAL, async () => {
+  it('the path gate follows the shell after it changed directory', SHELL, async () => {
     const dirs = bench.dirs();
     const guarded = join(dirs.project, 'guarded');
     mkdirSync(guarded);
@@ -537,6 +542,13 @@ describe('Claude isolation, against the real CLI', () => {
     assert.ok(fatal?.type === 'fatal');
     assert.match(fatal.message, /No conversation found with session ID: \[BRIDGE_TEST_TOKEN\]/);
     assert.equal(JSON.stringify([run.events, run.log]).includes(secret), false);
+  });
+
+  it('has the OS sandbox on every machine that must have one', {
+    skip: process.platform === 'darwin' || sandboxRequired() ? false : 'the sandbox is optional here',
+  }, () => {
+    // Without this, a machine that lost its sandbox would only show failures of other tests.
+    assert.deepEqual(sandbox, { ok: true });
   });
 
   it('a credential in the agent environment is not visible to a command the model runs', {

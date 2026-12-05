@@ -22,6 +22,8 @@ import type { AgentEvent } from '../../src/core/types.ts';
 import {
   Bench,
   call,
+  commandsRun,
+  descendantsOf,
   eventually,
   FAKE_USAGE,
   FakeAnthropic,
@@ -34,6 +36,7 @@ import {
   recordingLogger,
   sandboxedNoOpRuns,
   say,
+  skipUnless,
   strayProcesses,
   TEST_INSTRUCTIONS,
   TEST_MODEL,
@@ -82,11 +85,12 @@ const marksOf = (view: RequestView): string[] =>
 
 const LONG_COMMAND = "sh -c 'echo started > started.txt; sleep 30; echo finished > finished.txt'";
 
-const sandbox = sandboxedNoOpRuns();
-const needsSandbox = sandbox.ok ? false : `the OS sandbox cannot run a no-op here: ${sandbox.reason}`;
+const needsSandbox = skipUnless(sandboxedNoOpRuns(), 'the OS sandbox');
 
 /** Each real-binary test finishes well within this; a stuck one fails instead of hanging. */
 const REAL = { timeout: 60_000 } as const;
+/** For a test in which the agent really runs a command, which not every machine can do. */
+const SHELL = { ...REAL, skip: skipUnless(commandsRun(), 'running a command through the agent') } as const;
 
 describe('Claude driver against the real CLI and a fake model', () => {
   const bench = new Bench();
@@ -225,7 +229,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
     });
   });
 
-  it('tells the host where a command runs once the shell has changed directory', REAL, async () => {
+  it('tells the host where a command runs once the shell has changed directory', SHELL, async () => {
     const bridge = bench.dirs();
     mkdirSync(join(bridge.project, 'sub'));
     // "cd" inside the working directory needs no approval; the next command runs in "sub".
@@ -273,7 +277,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
 
   it(
     'ends an interrupted turn as interrupted, drops the queued follow-up and stays usable',
-    REAL,
+    SHELL,
     async () => {
       const long = call('Bash', { command: LONG_COMMAND, description: 'a long command' });
       const fake = await bench.fake((view) =>
@@ -311,7 +315,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
 
   it(
     'starts a message sent during an interrupt as the next turn, and the interrupt does not wait for it',
-    REAL,
+    SHELL,
     async () => {
       const long = call('Bash', { command: LONG_COMMAND, description: 'a long command' });
       let release = (): void => {};
@@ -347,7 +351,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
 
   it(
     'gives up on a process that does not end its turn after an interrupt and leaves nothing running',
-    REAL,
+    SHELL,
     async () => {
       const long = call('Bash', { command: LONG_COMMAND, description: 'a long command' });
       const fake = await bench.fake((view) => (view.resultOf(long) ? say('done') : long));
@@ -404,21 +408,31 @@ describe('Claude driver against the real CLI and a fake model', () => {
     assert.ok(usage?.type === 'usage' && usage.costUsd === undefined);
   });
 
-  it('leaves no claude process and no command behind after close()', REAL, async () => {
+  it('leaves no claude process and no command behind after close()', SHELL, async () => {
     const long = call('Bash', { command: LONG_COMMAND, description: 'a long command' });
     const fake = await bench.fake((view) => (view.resultOf(long) ? say('done') : long));
     const run = await start(bench, fake);
 
     await run.session.send('Run the long command.', 'm1');
     await eventually(() => existsSync(join(run.dirs.project, 'started.txt')), 'the long command to start');
-    const groups = await eventually(
-      () => (run.session.processGroups().length >= 2 ? run.session.processGroups() : undefined),
-      'the group of the command to be tracked',
+    const command = await eventually(
+      () => bench.observeProcesses().find((row) => row.command === 'sleep 30'),
+      'the long command to run',
     );
-    const command = bench.observeProcesses().find((row) => row.command === 'sleep 30');
+    const groups = await eventually(() => {
+      const tracked = run.session.processGroups();
+      return tracked.includes(command.pgid) ? tracked : undefined;
+    }, 'the group of the command to be tracked');
     fake.assertReceivedModelRequest();
-    assert.ok(command !== undefined, 'the command is running');
-    assert.deepEqual([...groups].sort(), [run.spawned[0]?.pid, command.pgid].sort());
+    const cli = run.spawned[0]?.pid;
+    assert.ok(cli !== undefined && groups.includes(cli), 'the group of the CLI is tracked');
+    // Nothing else is tracked than groups of the CLI and of what runs below it. On Linux the CLI
+    // starts a command inside bubblewrap, whose processes lead groups of their own.
+    const below = new Set([cli, ...descendantsOf(cli).map((row) => row.pgid)]);
+    assert.deepEqual(
+      groups.filter((group) => !below.has(group)),
+      [],
+    );
 
     await run.session.close();
     await run.ended;
@@ -435,15 +449,21 @@ describe('Claude driver against the real CLI and a fake model', () => {
     await assert.rejects(run.session.send('Too late.', 'm2'), /closed/);
   });
 
-  it('reports the death of the process as a resumable fatal event and ends the events', REAL, async () => {
+  it('reports the death of the process as a resumable fatal event and ends the events', SHELL, async () => {
     const long = call('Bash', { command: LONG_COMMAND, description: 'a long command' });
     const fake = await bench.fake((view) => (view.resultOf(long) ? say('done') : long));
     const run = await start(bench, fake);
 
     await run.session.send('Run the long command.', 'm1');
     await eventually(() => existsSync(join(run.dirs.project, 'started.txt')), 'the long command to start');
-    await eventually(() => run.session.processGroups().length >= 2, 'the group of the command to be tracked');
-    bench.observeProcesses();
+    const command = await eventually(
+      () => bench.observeProcesses().find((row) => row.command === 'sleep 30'),
+      'the long command to run',
+    );
+    await eventually(
+      () => run.session.processGroups().includes(command.pgid),
+      'the group of the command to be tracked',
+    );
     const pid = run.spawned[0]?.pid;
     assert.ok(pid !== undefined);
     process.kill(pid, 'SIGKILL');
@@ -461,7 +481,7 @@ describe('Claude driver against the real CLI and a fake model', () => {
 
   it(
     'tracks a command left running in the background and removes it when the process dies',
-    REAL,
+    SHELL,
     async () => {
       const background = call('Bash', {
         command: LONG_COMMAND,

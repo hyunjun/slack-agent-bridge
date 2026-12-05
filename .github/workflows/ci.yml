@@ -16,6 +16,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    env:
+      # A test that needs the OS sandbox fails here instead of being skipped.
+      BRIDGE_REQUIRE_SANDBOX: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,15 +29,40 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: npm ci --ignore-scripts
-      # On Linux the agent runs every command inside bubblewrap (even with the file sandbox off,
-      # credential scrubbing puts commands in their own PID namespace), so the suite needs it too.
-      - name: Install the sandbox dependencies (Linux)
+      # On Linux the agent starts every command inside bubblewrap, and its sandbox makes a user
+      # namespace of its own inside that. Ubuntu restricts both through AppArmor, so this throwaway
+      # machine lifts the restriction; the last line fails the job early if that did not work.
+      - name: Prepare the command sandbox (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -y
           sudo apt-get install -y bubblewrap socat
-          # Ubuntu restricts unprivileged user namespaces through AppArmor; bubblewrap needs them.
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          bwrap --ro-bind / / --unshare-pid --proc /proc --dev /dev true
+          echo "--- before"
+          ls /etc/apparmor.d | grep -iE 'bwrap|userns' || true
+          sudo aa-status 2>/dev/null | grep -iE 'bwrap|userns' || true
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          echo "label of this shell: $(cat /proc/self/attr/current)"
+          echo "label inside bubblewrap: $(bwrap --ro-bind / / cat /proc/self/attr/current)"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # The stock profile lets bubblewrap start but takes every capability from what runs inside.
+          if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          fi
+          sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          echo "--- after"
+          sudo aa-status 2>/dev/null | grep -iE 'bwrap|userns' || true
+          echo "label inside bubblewrap: $(bwrap --ro-bind / / cat /proc/self/attr/current)"
+          bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-drop ALL \
+            unshare --user --map-root-user --pid --mount --fork true
       - name: Lint, typecheck, scan and test
         run: npm run verify
