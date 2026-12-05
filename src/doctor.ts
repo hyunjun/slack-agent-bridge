@@ -1,0 +1,1004 @@
+/**
+ * `doctor`: looks at one machine and says, check by check, whether the bridge can run here and
+ * what to do about it when it cannot.
+ *
+ * It is what a person runs after `init`, before and after a deploy, and when something is off.
+ * It changes nothing: no file is written, created or removed, no service is touched, no message
+ * is sent to chat. Unless `live` is given it costs nothing.
+ *
+ * # Checks
+ *
+ * `runDoctor` runs the checks below in this order and reports every one of them. A check never
+ * stops another: one that cannot run because an earlier one failed is reported as `skip` with the
+ * reason, and one that throws is reported as `fail` with the name of the error, never its message.
+ *
+ * | id              | passes when                                                                    | otherwise |
+ * | --------------- | ------------------------------------------------------------------------------ | --------- |
+ * | `node`          | the Node version is `MIN_NODE_MAJOR` or newer                                  | fail      |
+ * | `config`        | `config.json` is read and valid (`readConfigFile`)                             | fail, with every issue the reader names |
+ * | `secrets.slack` | `slack.env` is read (`loadSecrets`) and holds `SLACK_BOT_TOKEN` shaped like a bot token and `SLACK_APP_TOKEN` shaped like an app token | fail |
+ * | `secrets.agent` | `agent.env` is read and `agentEnvironment` builds an environment from it for every configured agent this version runs | fail. `warn` when it builds but names no Bedrock credential (`AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY`): a machine may get credentials another way |
+ * | `state`         | the state directory is absent or is a directory only the owner can enter, and `inspectStateFile` accepts `state.json` | fail |
+ * | `projects`      | every project of the configuration opens (`createProjects(...).open`) and its directory can be listed | fail, naming each alias with the reason |
+ * | `agent.claude`  | the pinned Claude binary runs `--version` and reports the pinned version (`deps.agentVersion`) | fail when it does not run, warn when the version differs |
+ * | `sandbox`       | `deps.sandbox` says the sandbox works                                          | fail, with its reason |
+ * | `service`       | the service is loaded and running                                              | warn when it is not installed, fail when it is loaded and not running; skip where `deps.service` is absent |
+ * | `health`        | the health file (`readHealth`) names a live process whose state is `connected` | warn when there is no file or the state is `starting`, `disconnected` or `stopping`; fail when the state is `failed` or the process is gone while the service runs |
+ * | `slack.bot`     | Slack confirms the bot token, the workspace is the configured one, the token carries every scope of the manifest, and the clocks agree | fail; for the clock see below; skip without `deps.slack` |
+ * | `slack.app`     | Slack confirms the app-level token                                             | fail; skip without `deps.slack` |
+ * | `live.claude`   | `deps.live` reports a turn that the configured model answered                  | fail; skip without `deps.live` |
+ *
+ * Dependencies between checks: `secrets.agent`, `projects`, `slack.bot` (its workspace part) and
+ * `live.claude` need the configuration; `slack.bot` and `slack.app` need the Slack secrets;
+ * `live.claude` needs the agent secrets, the sandbox and the binary. `agent.claude` is skipped
+ * when the configuration is read and names no `claude` agent.
+ *
+ * The clock: the bridge does not carry out a message that reaches it more than 30 seconds after
+ * it was sent, judged by this machine's clock (`LATE_MS` in `core/bridge.ts`). A clock that runs
+ * `CLOCK_FAIL_MS` or more ahead of Slack's therefore fails the check; one that is off by
+ * `CLOCK_WARN_MS` or more in either direction warns.
+ *
+ * # What a result may say
+ *
+ * `detail` and `hint` are Korean sentences for the owner of the machine. They may name aliases,
+ * file names, versions, scopes, a process id and error codes. They never hold a token, a key or
+ * any other value of a secrets file, the content of a line of such a file, or an identifier of
+ * the workspace or of a person. A path below the home directory is written with `~`.
+ *
+ * `formatReport` turns a report into the text the command prints: one line per check with a
+ * mark (✔ ok, ⚠ warn, ✖ fail, – skip), the title and the detail, the hint on a line of its own
+ * below, and a last line that counts failures and warnings. It adds nothing a result does not say.
+ */
+
+import { opendirSync, statSync } from 'node:fs';
+import { basename, join } from 'node:path';
+
+import type { BaseEnv } from './adapters/env.ts';
+import { buildChildEnv } from './adapters/env.ts';
+import { agentEnvironment, createProjects, type LaunchDeps, LaunchError } from './adapters/launch.ts';
+import { createPathIo } from './adapters/path-io.ts';
+import type { SandboxCheck } from './adapters/sandbox-probe.ts';
+import type { ServiceStatus } from './adapters/service-launchd.ts';
+import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './adapters/slack-check.ts';
+import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
+import { inspectStateFile, StateFileError, type StateSummary } from './adapters/store-file.ts';
+import type { Config } from './config.ts';
+import { bridgePaths, ConfigError, loadSecrets, readConfigFile } from './config.ts';
+import type { AgentKind } from './core/types.ts';
+import { healthFile, readHealth } from './health.ts';
+import type { Logger } from './ports.ts';
+
+/** The oldest major version of Node the bridge runs on: it relies on type stripping without a flag. */
+export const MIN_NODE_MAJOR = 26;
+
+/** A clock this far ahead of Slack's makes every message late: the check fails. */
+export const CLOCK_FAIL_MS = 20_000;
+
+/** A clock this far from Slack's, either way, is worth a warning. */
+export const CLOCK_WARN_MS = 5000;
+
+export type CheckStatus = 'ok' | 'warn' | 'fail' | 'skip';
+
+export type CheckResult = {
+  /** One of the ids of the table above. */
+  id: string;
+  /** What was checked, in a few Korean words. */
+  title: string;
+  status: CheckStatus;
+  /** What was found. One line. */
+  detail?: string;
+  /** What the owner can do about it. One line. Only with `warn` and `fail`. */
+  hint?: string;
+};
+
+export type DoctorReport = {
+  /** One result per check of the table, in its order. */
+  checks: CheckResult[];
+  /** True when no check failed. Warnings and skipped checks do not count. */
+  ok: boolean;
+};
+
+export type DoctorDeps = {
+  /** Home directory of the account. Configuration, secrets and state are looked for below it. */
+  home: string;
+  /** What the daemon would give every agent process. */
+  base: BaseEnv;
+  platform: NodeJS.Platform;
+  /** `process.versions.node`. */
+  nodeVersion: string;
+  /** The parsed app manifest (`manifest/slack-app.json`): the scopes the app needs. */
+  manifest: Manifest;
+  /** Whether the sandbox works with this PATH: `probeSandbox`. */
+  sandbox(path: string): Promise<SandboxCheck>;
+  /**
+   * The pinned binary of an agent: the version the bridge was built for, and what the binary
+   * itself reports when it is run in `env`. `reported` rejects when the binary is missing or
+   * does not run.
+   */
+  agentVersion(
+    agent: AgentKind,
+    env: Readonly<Record<string, string>>,
+  ): { pinned: string; reported(): Promise<string> };
+  /** Whether a process with that id exists. */
+  isAlive(pid: number): boolean;
+  /** The service of the bridge on this machine. Absent where the bridge knows no service manager. */
+  service?: { status(): Promise<ServiceStatus> };
+  /** Asks Slack. Absent for a run that must not use the network. */
+  slack?: {
+    askBotToken(botToken: string): Promise<BotTokenAnswer>;
+    askAppToken(appToken: string): Promise<AppTokenAnswer>;
+  };
+  /**
+   * One real turn of an agent with the machine's own credentials: it costs money, so it is only
+   * given when the person asked for it. Resolves with what the agent answered and the model that
+   * answered; rejects when the turn could not be made. The message of that rejection is shown,
+   * so it must be fit for the owner and hold no secret.
+   */
+  live?(agent: AgentKind, config: Config): Promise<{ model: string; answer: string }>;
+};
+
+// ----------------------------------------------------------------------------- what a check says
+
+/** What one check found. A hint goes with a warning or a failure only. */
+type Outcome =
+  | { status: 'ok' | 'skip'; detail?: string }
+  | { status: 'warn' | 'fail'; detail: string; hint?: string };
+
+const ok = (detail?: string): Outcome => (detail === undefined ? { status: 'ok' } : { status: 'ok', detail });
+const warn = (detail: string, hint: string): Outcome => ({ status: 'warn', detail, hint });
+const fail = (detail: string, hint?: string): Outcome =>
+  hint === undefined ? { status: 'fail', detail } : { status: 'fail', detail, hint };
+const skip = (detail: string): Outcome => ({ status: 'skip', detail });
+
+/** What stands in a result where a value was struck out of it. */
+const STRUCK = '[가림]';
+
+/** A value shorter than this is not struck out: it would turn up inside ordinary words. */
+const SHORTEST_STRUCK = 6;
+
+/** Text of any origin on one line: no line break, no control character. */
+function oneLine(text: string): string {
+  return text
+    .toWellFormed()
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Text the bridge did not write (a reason, an answer, a key), on one line and cut to `max`.
+ * @param strike Takes out of the text what no result may hold. It comes first: put on one line a
+ *   value can stand there in another spelling, and cut, in part.
+ */
+function shown(text: unknown, max: number, strike: (text: string) => string): string {
+  if (typeof text !== 'string') return '';
+  const line = oneLine(strike(text));
+  if (line.length <= max) return line;
+  const kept = line.slice(0, max - 1);
+  // Never half of a pair: the cut falls between two characters.
+  return `${/[\uD800-\uDBFF]$/.test(kept) ? kept.slice(0, -1) : kept}…`;
+}
+
+/** A version or a similar short word the bridge did not write: letters, digits and a few signs. */
+function word(text: unknown, max = 40): string {
+  const kept = typeof text === 'string' ? text.replace(/[^0-9A-Za-z.+_-]/g, '').slice(0, max) : '';
+  return kept === '' ? '?' : kept;
+}
+
+/** The name of what was thrown. Never its message: that can quote anything. Never throws. */
+function errorName(error: unknown): string {
+  try {
+    const name: unknown = error instanceof Error ? error.name : typeof error;
+    return typeof name === 'string' && /^[A-Za-z][A-Za-z0-9_$]{0,59}$/.test(name) ? name : 'Error';
+  } catch {
+    // What cannot even be read is an error all the same.
+    return 'Error';
+  }
+}
+
+/** The system's code of an error, such as `ENOENT`; its name when it has none. Never throws. */
+function errorCode(error: unknown): string {
+  try {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,39}$/.test(code)) return code;
+  } catch {
+    // An error whose code cannot be read is named instead.
+  }
+  return errorName(error);
+}
+
+/** Where the bridge's configuration directory lies below a home directory. */
+const CONFIG_DIR = '/.config/slack-agent-bridge';
+
+/** A path begins at the start of a text or after a space, a quote or a sign, never inside a longer path. */
+const PATH_BEGINS = String.raw`(?<![^\s'"(=:,;[])`;
+
+/** The home directory ends where a text, a segment or a word ends, never inside a longer name. */
+const HOME_ENDS = String.raw`(?=$|[/\s'"):,;\]])`;
+
+/**
+ * Writes paths below the home directory with `~`: the home directory as it was given and as the
+ * bridge spells it, wherever a path begins with it.
+ */
+function tildeFor(home: unknown): (text: string) => string {
+  const spellings = new Set<string>();
+  if (typeof home === 'string' && home.startsWith('/')) {
+    spellings.add(home.replace(/\/+$/, ''));
+    try {
+      spellings.add(bridgePaths(home).configDir.slice(0, -CONFIG_DIR.length));
+    } catch {
+      // A home directory the bridge cannot use has no other spelling.
+    }
+  }
+  const patterns = [...spellings]
+    .filter((root) => root !== '')
+    .sort((left, right) => right.length - left.length)
+    .map((root) => {
+      const literal = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp(`${PATH_BEGINS}${literal}${HOME_ENDS}`, 'g');
+    });
+  return (text) => patterns.reduce((out, pattern) => out.replace(pattern, '~'), text);
+}
+
+/**
+ * Strikes out every value that no result may hold, as it is and as one line spells it: a result
+ * is put on one line before it is struck for the last time. The longest goes first, so that a
+ * value that begins with another one is struck whole.
+ */
+function strikeFor(values: readonly unknown[]): (text: string) => string {
+  const texts = values.filter((value): value is string => typeof value === 'string');
+  const struck = [...new Set(texts.flatMap((value) => [value, oneLine(value)]))]
+    .filter((value) => value.length >= SHORTEST_STRUCK)
+    .sort((left, right) => right.length - left.length);
+  return (text) => struck.reduce((out, value) => out.replaceAll(value, STRUCK), text);
+}
+
+// ----------------------------------------------------------------------------- the machine
+
+/**
+ * What the checks of one run share: what the run was given, and what an earlier check read for
+ * the later ones.
+ */
+type Machine = {
+  deps: DoctorDeps;
+  config?: Config;
+  /** The two tokens of `slack.env`, once they have their shapes. */
+  tokens?: { bot: string; app: string };
+  /** The content of `agent.env`, once an agent environment was built from it. */
+  agentSecrets?: Record<string, string>;
+  /** What the service manager said. */
+  service?: ServiceStatus;
+  /**
+   * What no result may hold, collected as it is read: every value of a secrets file, and the
+   * identifiers of the workspace and of its people. A result is written from names, counts and
+   * codes alone; this list is the last line behind that, for text a dependency hands over.
+   */
+  struck: unknown[];
+};
+
+const QUIET: Logger = { info: () => {}, warn: () => {}, error: () => {} };
+
+/** The agents this version runs: the ones `startApp` has a driver for. */
+const AGENTS_RUN: readonly AgentKind[] = ['claude'];
+
+/** The configuration a check was promised by the table. */
+function configOf(machine: Machine): Config {
+  if (machine.config === undefined) throw new Error('the configuration was not read');
+  return machine.config;
+}
+
+function configFile(machine: Machine, name: string): string {
+  return join(bridgePaths(machine.deps.home).configDir, name);
+}
+
+/**
+ * Text a file or a dependency handed over, as a result quotes it: without what the run has read
+ * so far that no result may hold, on one line, cut to `max`.
+ */
+function quoted(machine: Machine, text: unknown, max: number): string {
+  return shown(text, max, strikeFor(machine.struck));
+}
+
+// ----------------------------------------------------------------------------- node
+
+function checkNode({ deps }: Machine): Outcome {
+  const version: unknown = deps.nodeVersion;
+  const major = typeof version === 'string' ? /^v?(\d{1,6})(?:\.|$)/.exec(version)?.[1] : undefined;
+  const hint = `Node ${MIN_NODE_MAJOR} 이상을 설치해 주세요.`;
+  if (major === undefined) return fail('Node 버전을 알 수 없습니다.', hint);
+  if (Number(major) < MIN_NODE_MAJOR) {
+    return fail(`Node ${word(version)}에서는 브리지를 실행할 수 없습니다.`, hint);
+  }
+  return ok(`Node ${word(version)}`);
+}
+
+// ----------------------------------------------------------------------------- config
+
+function checkConfig(machine: Machine): Outcome {
+  const { home } = machine.deps;
+  const file = configFile(machine, 'config.json');
+  let config: Config;
+  try {
+    config = readConfigFile(file, { home });
+  } catch (error) {
+    if (error instanceof ConfigError) return unusableConfig(machine, error, file);
+    throw error;
+  }
+  machine.config = config;
+  machine.struck.push(config.slack.teamId, config.slack.ownerUserId, config.slack.logChannelId);
+  return ok(file);
+}
+
+/** Why the configuration cannot be used: the file itself, or every key the reader names. */
+function unusableConfig(machine: Machine, error: ConfigError, file: string): Outcome {
+  const [first] = error.issues;
+  if (error.issues.length === 1 && first?.key === '(file)') {
+    const code = /^cannot be read \(([A-Za-z0-9_]+)\)$/.exec(first.message)?.[1];
+    if (code === 'ENOENT') {
+      return fail('config.json 파일이 없습니다.', 'init 명령으로 이 머신을 설정해 주세요.');
+    }
+    if (code !== undefined) {
+      return fail(
+        `config.json 파일을 읽을 수 없습니다 (${code}).`,
+        `${file} 파일의 소유자와 권한을 확인해 주세요.`,
+      );
+    }
+    const place = /^is not valid JSON(?: \(line (\d+) column (\d+)\))?$/.exec(first.message);
+    if (place !== null) {
+      const where = place[1] === undefined ? '' : ` (${place[1]}번째 줄 ${place[2]}번째 칸)`;
+      return fail(`config.json 파일이 올바른 JSON이 아닙니다${where}.`, `${file} 파일을 고쳐 주세요.`);
+    }
+  }
+  const issues = error.issues.map(
+    (issue) => `${quoted(machine, issue.key, 200)}: ${quoted(machine, issue.message, 300)}`,
+  );
+  return fail(
+    `설정에 문제가 ${issues.length}건 있습니다. ${issues.join('; ')}`,
+    `${file} 파일에서 위 항목을 고쳐 주세요.`,
+  );
+}
+
+// ----------------------------------------------------------------------------- secrets files
+
+type SecretsRead = { ok: true; values: Record<string, string> } | { ok: false; outcome: Outcome };
+
+/** What `loadSecrets` says about a line it cannot read, and how a result words it. */
+const LINE_PROBLEMS: readonly (readonly [RegExp, string])[] = [
+  [/^expected KEY=VALUE$/, 'KEY=VALUE 형식이 아닙니다'],
+  [/^the quote is not closed$/, '따옴표가 닫히지 않았습니다'],
+  [/^nothing may come after the closing quote/, '닫는 따옴표 뒤에 글자가 있습니다'],
+  [/^a value with spaces must be quoted/, '공백이 있는 값은 따옴표로 감싸야 합니다'],
+  [/ is set twice$/, '같은 이름이 두 번 나옵니다'],
+];
+
+/** Read a secrets file as the daemon does. What it holds is struck out of every result from here on. */
+function readSecrets(machine: Machine, file: string): SecretsRead {
+  let values: Record<string, string>;
+  try {
+    values = loadSecrets(file);
+  } catch (error) {
+    return { ok: false, outcome: unreadableSecrets(error, file) };
+  }
+  machine.struck.push(...Object.values(values));
+  return { ok: true, values };
+}
+
+/**
+ * Why a secrets file cannot be read, in the reader's own terms: the system's code, the mode, or
+ * the number of the line and the kind of mistake. Nothing of the message itself is passed on, not
+ * even the name a line sets twice: a line that holds only a key can read like `KEY=`.
+ * @throws what was thrown, when it is nothing the reader is known to say.
+ */
+function unreadableSecrets(error: unknown, file: string): Outcome {
+  const name = basename(file);
+  // The path is taken out first, so that no part of it is read as a part of the message.
+  const said = error instanceof Error ? error.message.replaceAll(file, '(file)') : '';
+  const code = /^cannot open secrets file \(file\): ([A-Za-z0-9_]+)$/.exec(said)?.[1];
+  if (code === 'ENOENT') {
+    return fail(`${name} 파일이 없습니다.`, `init 명령을 실행하거나 ${file} 파일을 만들어 주세요.`);
+  }
+  if (code !== undefined) {
+    return fail(`${name} 파일을 열 수 없습니다 (${code}).`, `${file} 파일의 소유자와 권한을 확인해 주세요.`);
+  }
+  if (said === 'secrets file (file) is not a regular file') {
+    return fail(
+      `${name} 자리에 일반 파일이 아닌 것이 있습니다.`,
+      `${file} 경로를 비우고 파일로 다시 만들어 주세요.`,
+    );
+  }
+  const mode = /^secrets file \(file\) has mode (\d{3,4});/.exec(said)?.[1];
+  if (mode !== undefined) {
+    return fail(
+      `${name} 파일에 소유자가 아닌 계정도 접근할 수 있습니다 (권한 ${mode}).`,
+      `chmod 600 ${file} 명령을 실행해 주세요.`,
+    );
+  }
+  const line = /^secrets file \(file\) line (\d+): (.*)$/s.exec(said);
+  if (line !== null) {
+    const problem =
+      LINE_PROBLEMS.find(([pattern]) => pattern.test(line[2] ?? ''))?.[1] ?? '읽을 수 없는 줄입니다';
+    return fail(
+      `${name} 파일의 ${line[1]}번째 줄: ${problem}.`,
+      `${file} 파일을 한 줄에 KEY=VALUE 하나씩 적도록 고쳐 주세요.`,
+    );
+  }
+  throw error;
+}
+
+function tokenProblem(name: string, value: string | undefined, shape: 'bot' | 'app', what: string): string[] {
+  if (value === undefined || value === '') return [`${name} 값이 없습니다.`];
+  return tokenShape(value) === shape ? [] : [`${name} 값이 ${what} 모양이 아닙니다.`];
+}
+
+function checkSlackSecrets(machine: Machine): Outcome {
+  const file = configFile(machine, 'slack.env');
+  const read = readSecrets(machine, file);
+  if (!read.ok) return read.outcome;
+  const bot = read.values.SLACK_BOT_TOKEN;
+  const app = read.values.SLACK_APP_TOKEN;
+  const problems = [
+    ...tokenProblem('SLACK_BOT_TOKEN', bot, 'bot', '봇 토큰(xoxb-)'),
+    ...tokenProblem('SLACK_APP_TOKEN', app, 'app', '앱 토큰(xapp-)'),
+  ];
+  if (problems.length > 0 || bot === undefined || app === undefined) {
+    return fail(
+      problems.join(' '),
+      `${file} 파일에 두 토큰을 다시 넣어 주세요 (받는 방법: docs/setup-slack-app.md).`,
+    );
+  }
+  machine.tokens = { bot, app };
+  return ok(file);
+}
+
+/** Whether an agent environment names a credential of Amazon Bedrock. An empty value names none. */
+function namesBedrockCredential(env: Readonly<Record<string, string>>): boolean {
+  const set = (name: string): boolean => typeof env[name] === 'string' && env[name] !== '';
+  return set('AWS_BEARER_TOKEN_BEDROCK') || (set('AWS_ACCESS_KEY_ID') && set('AWS_SECRET_ACCESS_KEY'));
+}
+
+/**
+ * Why no agent environment is built from `agent.env`, in the builder's own terms: the names of
+ * the variables it refuses, which are names the bridge knows, never a value.
+ * @throws what was thrown, when it is nothing the builder is known to say.
+ */
+function refusedEnvironment(error: unknown, file: string): Outcome {
+  const hint = `${file} 파일에서 그 줄을 지워 주세요.`;
+  const said = error instanceof Error ? error.message : '';
+  const kept = /^refusing to pass ([A-Z][A-Z0-9_]{0,63}) to an agent process$/.exec(said)?.[1];
+  if (kept !== undefined) return fail(`agent.env 파일의 ${kept} 변수는 에이전트에 넘길 수 없습니다.`, hint);
+  const others =
+    /^agent environment carries non-Bedrock credentials: ([A-Z][A-Z0-9_]*(?:, [A-Z][A-Z0-9_]*)*)$/.exec(
+      said,
+    )?.[1];
+  if (others !== undefined) {
+    return fail(`agent.env 파일에 Bedrock이 아닌 모델 서비스의 자격증명이 있습니다: ${others}`, hint);
+  }
+  throw error;
+}
+
+function checkAgentSecrets(machine: Machine): Outcome {
+  const config = configOf(machine);
+  const file = configFile(machine, 'agent.env');
+  const read = readSecrets(machine, file);
+  if (!read.ok) return read.outcome;
+  let credential = true;
+  for (const agent of AGENTS_RUN) {
+    const settings = Object.hasOwn(config.agents, agent) ? config.agents[agent] : undefined;
+    if (settings === undefined) continue;
+    try {
+      const env = agentEnvironment(machine.deps.base, agent, settings.region, read.values);
+      credential &&= namesBedrockCredential(env);
+    } catch (error) {
+      return refusedEnvironment(error, file);
+    }
+  }
+  machine.agentSecrets = read.values;
+  if (credential) return ok(file);
+  return warn(
+    'agent.env 파일에 Bedrock 자격증명이 없습니다.',
+    `이 머신이 자격증명을 다른 방법으로 얻지 않는다면 ${file} 파일에 AWS_BEARER_TOKEN_BEDROCK을 넣어 주세요.`,
+  );
+}
+
+// ----------------------------------------------------------------------------- state
+
+/** Why the daemon could not start from the state file, without a word of the file. */
+function unusableState(error: StateFileError, stateDir: string): Outcome {
+  const prefix = `state file ${error.file} `;
+  const problem = error.message.startsWith(prefix) ? error.message.slice(prefix.length) : '';
+  const restore = '백업을 복원하거나 state.json 파일을 다른 곳으로 옮겨 주세요.';
+  if (problem.startsWith('cannot be read')) {
+    return fail(
+      `state.json 파일을 읽을 수 없습니다 (${errorCode(error.cause)}).`,
+      `${stateDir} 디렉터리와 그 안 파일의 소유자와 권한을 확인해 주세요.`,
+    );
+  }
+  if (problem.startsWith('is not valid JSON')) {
+    return fail('state.json 파일이 올바른 JSON이 아닙니다.', restore);
+  }
+  if (problem.startsWith('was written by a newer version')) {
+    return fail(
+      'state.json 파일은 더 새로운 버전의 브리지가 쓴 것입니다.',
+      '그 버전 이상의 브리지를 배포해 주세요.',
+    );
+  }
+  return fail('state.json 파일의 내용을 이 버전이 읽을 수 없습니다.', restore);
+}
+
+function checkState({ deps }: Machine): Outcome {
+  const { stateDir } = bridgePaths(deps.home);
+  let entry: ReturnType<typeof statSync> | undefined;
+  try {
+    entry = statSync(stateDir);
+  } catch (error) {
+    // Absent is fine: the daemon makes the directory. Anything else stands in its way.
+    if (errorCode(error) !== 'ENOENT') {
+      return fail(
+        `상태 디렉터리를 확인할 수 없습니다 (${errorCode(error)}).`,
+        `${stateDir} 경로를 확인해 주세요.`,
+      );
+    }
+  }
+  if (entry !== undefined) {
+    if (!entry.isDirectory()) {
+      return fail('상태 디렉터리 자리에 디렉터리가 아닌 것이 있습니다.', `${stateDir} 경로를 비워 주세요.`);
+    }
+    const mode = Number(entry.mode) & 0o777;
+    if ((mode & 0o077) !== 0) {
+      return fail(
+        `상태 디렉터리에 소유자가 아닌 계정도 들어갈 수 있습니다 (권한 ${mode.toString(8).padStart(3, '0')}).`,
+        `chmod 700 ${stateDir} 명령을 실행해 주세요.`,
+      );
+    }
+  }
+  let summary: StateSummary;
+  try {
+    summary = inspectStateFile(join(stateDir, 'state.json'));
+  } catch (error) {
+    if (error instanceof StateFileError) return unusableState(error, stateDir);
+    throw error;
+  }
+  if (!summary.exists) return ok('저장된 상태가 아직 없습니다.');
+  const sessions = Object.values(summary.sessions).reduce((sum, count) => sum + (count ?? 0), 0);
+  return ok(`세션 ${sessions}개, 답을 기다리는 승인 ${summary.pendingApprovals}건`);
+}
+
+// ----------------------------------------------------------------------------- projects
+
+/** Why a project cannot be worked in; undefined when it opens and its directory can be listed. */
+function projectProblem(projects: ReturnType<typeof createProjects>, alias: string): string | undefined {
+  let cwd: string;
+  try {
+    cwd = projects.open(alias).cwd;
+  } catch (error) {
+    return error instanceof LaunchError ? error.message : `열 수 없습니다 (${errorName(error)}).`;
+  }
+  try {
+    opendirSync(cwd).closeSync();
+  } catch (error) {
+    return `디렉터리의 내용을 읽을 수 없습니다 (${errorCode(error)}).`;
+  }
+  return undefined;
+}
+
+function checkProjects(machine: Machine): Outcome {
+  const { home, base } = machine.deps;
+  const launch: LaunchDeps = {
+    config: configOf(machine),
+    env: { home },
+    io: createPathIo({ home }),
+    base,
+    agentSecrets: machine.agentSecrets ?? {},
+    logger: QUIET,
+  };
+  const projects = createProjects(launch);
+  const problems = projects.aliases.flatMap((alias) => {
+    const reason = projectProblem(projects, alias);
+    return reason === undefined ? [] : [`${alias}: ${reason}`];
+  });
+  if (problems.length > 0) {
+    return fail(
+      problems.join(' '),
+      'config.json의 projects에 적은 경로를 고치거나 그 디렉터리를 만들어 주세요.',
+    );
+  }
+  return ok(`${projects.aliases.length}개: ${projects.aliases.join(', ')}`);
+}
+
+// ----------------------------------------------------------------------------- agent binary
+
+const REINSTALL = '저장소에서 npm ci를 실행해 고정된 버전을 다시 설치해 주세요.';
+
+/** Whether what a binary reports names a version as a whole: 2.1.33 is not found in 2.1.336. */
+function namesVersion(reported: string, version: string): boolean {
+  const literal = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![0-9A-Za-z.+-])${literal}(?![0-9A-Za-z+-]|\\.[0-9A-Za-z])`).test(reported);
+}
+
+async function checkClaudeBinary(machine: Machine): Promise<Outcome> {
+  const { deps, config } = machine;
+  if (
+    config !== undefined &&
+    (!Object.hasOwn(config.agents, 'claude') || config.agents.claude === undefined)
+  ) {
+    return skip('설정에 claude 에이전트가 없습니다.');
+  }
+  let reported: unknown;
+  let pinned: unknown;
+  try {
+    // Asked with the machine's base variables alone: a version needs no credential.
+    const binary = deps.agentVersion('claude', buildChildEnv(deps.base));
+    pinned = binary.pinned;
+    reported = await binary.reported();
+  } catch (error) {
+    return fail(`고정된 Claude 바이너리가 실행되지 않습니다 (${errorCode(error)}).`, REINSTALL);
+  }
+  if (typeof reported !== 'string') throw new TypeError('the binary reported no text');
+  const version = typeof pinned === 'string' ? pinned.trim() : '';
+  if (version !== '' && namesVersion(reported, version)) return ok(`버전 ${word(version)}`);
+  return warn(
+    `고정된 버전은 ${word(version)}인데 바이너리는 "${quoted(machine, reported, 60)}"라고 답합니다.`,
+    REINSTALL,
+  );
+}
+
+// ----------------------------------------------------------------------------- sandbox
+
+const SANDBOX_HINTS: Readonly<Record<string, string>> = {
+  darwin: '/usr/bin/sandbox-exec이 실행되는지 확인해 주세요.',
+  linux: 'bubblewrap과 socat을 설치하고 docs/linux.md의 AppArmor 설정을 따라 주세요.',
+};
+
+async function checkSandbox(machine: Machine): Promise<Outcome> {
+  const { deps } = machine;
+  const check = await deps.sandbox(deps.base.path);
+  if (check.ok === true) return ok();
+  if (check.ok !== false) throw new TypeError('the sandbox check has an unknown shape');
+  const platform = String(deps.platform);
+  return fail(
+    `샌드박스가 동작하지 않습니다: ${quoted(machine, check.reason, 300) || '이유를 알 수 없습니다'}`,
+    Object.hasOwn(SANDBOX_HINTS, platform)
+      ? SANDBOX_HINTS[platform]
+      : '브리지는 macOS와 Linux에서만 에이전트를 실행합니다.',
+  );
+}
+
+// ----------------------------------------------------------------------------- service and daemon
+
+async function checkService(machine: Machine): Promise<Outcome> {
+  const { deps } = machine;
+  if (deps.service == null) throw new Error('no service was given');
+  const status = await deps.service.status();
+  if (status.loaded === false) {
+    machine.service = status;
+    return warn('서비스가 등록되어 있지 않습니다.', 'deploy 또는 service install로 서비스를 등록해 주세요.');
+  }
+  if (status.loaded !== true || typeof status.running !== 'boolean') {
+    throw new TypeError('the service status has an unknown shape');
+  }
+  machine.service = status;
+  if (status.running) {
+    return ok(Number.isSafeInteger(status.pid) ? `실행 중 (pid ${status.pid})` : '실행 중');
+  }
+  const exit = Number.isSafeInteger(status.lastExitCode) ? ` (마지막 종료 코드 ${status.lastExitCode})` : '';
+  return fail(
+    `서비스가 등록되어 있지만 실행 중이 아닙니다${exit}.`,
+    `${join(bridgePaths(deps.home).stateDir, 'logs')} 디렉터리의 로그를 확인한 뒤 service restart를 실행해 주세요.`,
+  );
+}
+
+/** What a daemon that lives and is not connected is doing, and what to do about it. */
+const NOT_CONNECTED: Readonly<Record<string, readonly [detail: string, hint: string]>> = {
+  starting: ['데몬이 시작하는 중입니다.', '잠시 뒤 다시 실행해 주세요.'],
+  disconnected: [
+    '데몬이 Slack과 연결이 끊긴 상태입니다.',
+    '데몬이 스스로 다시 연결하니 네트워크를 확인해 주세요.',
+  ],
+  stopping: ['데몬이 멈추는 중입니다.', '잠시 뒤 다시 실행해 주세요.'],
+};
+
+function checkHealth(machine: Machine): Outcome {
+  const { deps, service } = machine;
+  const { stateDir } = bridgePaths(deps.home);
+  const health = readHealth(healthFile(stateDir));
+  if (health === undefined) {
+    return warn('데몬이 남긴 상태 기록이 없습니다.', '서비스를 등록하고 시작했는지 확인해 주세요.');
+  }
+  // "While the service runs" is read as a condition of both failures. The record of a daemon
+  // that failed or is gone is history once nothing is meant to run: a machine whose service is
+  // stopped or not installed must still pass, or a deploy, which runs these checks before it
+  // starts anything, could never follow a start that failed.
+  const serviceRuns = service?.loaded === true && service.running === true;
+  const logs = `${join(stateDir, 'logs')} 디렉터리의 로그를 확인해 주세요.`;
+  const start = '데몬을 돌리려면 서비스를 등록하거나 시작해 주세요.';
+  if (health.state === 'failed') {
+    const detail = '데몬이 시작하지 못했다고 기록했습니다.';
+    return serviceRuns ? fail(detail, logs) : warn(detail, logs);
+  }
+  if (deps.isAlive(health.pid) !== true) {
+    const detail = `상태를 기록한 데몬(pid ${health.pid})이 실행 중이 아닙니다.`;
+    return serviceRuns ? fail(detail, logs) : warn(detail, start);
+  }
+  const waiting = Object.hasOwn(NOT_CONNECTED, health.state) ? NOT_CONNECTED[health.state] : undefined;
+  if (waiting !== undefined) return warn(waiting[0], waiting[1]);
+  return ok(`Slack에 연결되어 있습니다 (pid ${health.pid}, 버전 ${word(health.version, 60)}).`);
+}
+
+// ----------------------------------------------------------------------------- slack
+
+/** One thing found wrong with the bot token. */
+type Finding = { status: 'warn' | 'fail'; detail: string; hint: string };
+
+/** What a refusal of Slack means for a token of `slack.env`. */
+function refusedToken(answer: SlackRefusal, hint: string): Outcome {
+  if (answer.ok !== false) throw new TypeError('the answer of Slack has an unknown shape');
+  if (answer.problem === 'unreachable') {
+    return fail('Slack에서 쓸 수 있는 답을 받지 못했습니다.', '네트워크 연결을 확인하고 다시 실행해 주세요.');
+  }
+  if (answer.problem !== 'refused') throw new TypeError('the answer of Slack has an unknown shape');
+  const code =
+    typeof answer.code === 'string' && /^[a-z0-9_]{1,80}$/.test(answer.code) ? answer.code : undefined;
+  // An answer to too many requests counts as a refusal (`slack-check.ts`: a status from 400 to
+  // 499), and it says nothing about the token: the hint about the token would mislead.
+  if (code === 'ratelimited') {
+    return fail(
+      'Slack이 요청이 너무 많다며 토큰을 확인해 주지 않았습니다 (ratelimited).',
+      '잠시 뒤 다시 실행해 주세요.',
+    );
+  }
+  return fail(
+    code === undefined ? 'Slack이 토큰을 거부했습니다.' : `Slack이 토큰을 거부했습니다 (${code}).`,
+    hint,
+  );
+}
+
+/**
+ * What the difference between this machine's clock and Slack's means. The bridge does not carry
+ * out a message that looks late, so a clock far ahead fails; one that is off either way warns.
+ * @param skewMs This machine's clock minus Slack's.
+ */
+function clockFinding(skewMs: number): Finding | undefined {
+  const hint = '이 머신의 시계를 자동으로 맞추도록 설정해 주세요.';
+  const seconds = Math.round(Math.abs(skewMs) / 1000);
+  if (skewMs >= CLOCK_FAIL_MS) {
+    return {
+      status: 'fail',
+      detail: `이 머신의 시계가 Slack보다 ${seconds}초 빨라 메시지가 늦게 도착한 것으로 보여 실행되지 않습니다.`,
+      hint,
+    };
+  }
+  if (Math.abs(skewMs) >= CLOCK_WARN_MS) {
+    const direction = skewMs > 0 ? '빠릅니다' : '느립니다';
+    return { status: 'warn', detail: `이 머신의 시계가 Slack보다 ${seconds}초 ${direction}.`, hint };
+  }
+  return undefined;
+}
+
+async function checkBotToken(machine: Machine): Promise<Outcome> {
+  const { deps, config, tokens } = machine;
+  if (deps.slack == null || tokens === undefined) throw new Error('Slack or its tokens were not given');
+  const file = configFile(machine, 'slack.env');
+  const answer = await deps.slack.askBotToken(tokens.bot);
+  if (answer.ok !== true) return refusedToken(answer, `${file} 파일의 SLACK_BOT_TOKEN을 확인해 주세요.`);
+  machine.struck.push(answer.teamId, answer.botUserId, answer.appId);
+
+  const findings: Finding[] = [];
+  const notes: string[] = [];
+  if (config === undefined) {
+    notes.push('워크스페이스는 설정을 읽지 못해 비교하지 않았습니다.');
+  } else if (answer.teamId !== config.slack.teamId) {
+    findings.push({
+      status: 'fail',
+      detail: '토큰이 설정에 적힌 워크스페이스의 것이 아닙니다.',
+      hint: 'config.json의 slack.teamId와 slack.env의 토큰이 같은 워크스페이스의 것인지 확인해 주세요.',
+    });
+  }
+  const required = requiredBotScopes(deps.manifest);
+  const carried: readonly unknown[] = Array.isArray(answer.scopes) ? answer.scopes : [];
+  const missing = required.filter((scope) => !carried.includes(scope));
+  if (missing.length > 0) {
+    findings.push({
+      status: 'fail',
+      detail: `토큰에 권한 ${missing.length}개가 없습니다 (${missing.map((scope) => quoted(machine, scope, 80)).join(', ')}).`,
+      hint: 'manifest/slack-app.json으로 Slack 앱을 다시 설치해 주세요.',
+    });
+  }
+  // A skew Slack's answer did not tell is not judged: nothing says that the clocks differ.
+  const skewMs: unknown = answer.clockSkewMs;
+  const told = typeof skewMs === 'number' && Number.isFinite(skewMs);
+  const clock = told ? clockFinding(skewMs) : undefined;
+  if (clock !== undefined) findings.push(clock);
+  if (!told) notes.push('Slack의 시각을 받지 못해 시계는 비교하지 않았습니다.');
+
+  if (findings.length === 0) {
+    const checked = told
+      ? `권한 ${required.length}개와 시계를 확인했습니다.`
+      : `권한 ${required.length}개를 확인했습니다.`;
+    return ok([checked, ...notes].join(' '));
+  }
+  // Everything that was found is said; the status and the hint are those of the worst of it.
+  const worst = findings.some((finding) => finding.status === 'fail') ? 'fail' : 'warn';
+  const hints = new Set(
+    findings.filter((finding) => finding.status === worst).map((finding) => finding.hint),
+  );
+  return {
+    status: worst,
+    detail: [...findings.map((finding) => finding.detail), ...notes].join(' '),
+    hint: [...hints].join(' '),
+  };
+}
+
+async function checkAppToken(machine: Machine): Promise<Outcome> {
+  const { deps, tokens } = machine;
+  if (deps.slack == null || tokens === undefined) throw new Error('Slack or its tokens were not given');
+  const answer = await deps.slack.askAppToken(tokens.app);
+  if (answer.ok === true) return ok('Socket Mode 연결을 열 수 있습니다.');
+  return refusedToken(
+    answer,
+    `${configFile(machine, 'slack.env')} 파일의 SLACK_APP_TOKEN과 그 토큰의 connections:write 범위를 확인해 주세요.`,
+  );
+}
+
+// ----------------------------------------------------------------------------- live turn
+
+async function checkLiveClaude(machine: Machine): Promise<Outcome> {
+  const { deps } = machine;
+  const config = configOf(machine);
+  if (deps.live == null) throw new Error('no live turn was given');
+  const hint = 'agent.env의 자격증명과 config.json의 agents.claude(모델, 리전)를 확인해 주세요.';
+  let turn: { model: string; answer: string };
+  try {
+    turn = await deps.live('claude', config);
+  } catch (error) {
+    // The one place where the message of a rejection is shown: it is written for the owner.
+    const said = error instanceof Error ? quoted(machine, error.message, 300) : '';
+    return fail(said === '' ? `실제 턴을 실행하지 못했습니다 (${errorName(error)}).` : said, hint);
+  }
+  if (typeof turn?.model !== 'string' || typeof turn.answer !== 'string') {
+    throw new TypeError('the live turn reported no model and answer');
+  }
+  if (turn.model !== config.agents.claude.model) {
+    return fail(
+      '설정한 모델이 아닌 다른 모델이 답했습니다.',
+      'config.json의 agents.claude.model을 확인해 주세요.',
+    );
+  }
+  const answer = quoted(machine, turn.answer, 200);
+  if (answer === '') return fail('모델이 아무 답도 하지 않았습니다.', hint);
+  return ok(`설정한 모델(${quoted(machine, turn.model, 100)})이 답했습니다: ${answer}`);
+}
+
+// ----------------------------------------------------------------------------- the table
+
+/** What a check needs an earlier one to have found, and what a check finds for the later ones. */
+type Fact = 'config' | 'slack secrets' | 'agent secrets' | 'sandbox' | 'binary';
+
+/** A part of the machine a run is given or not. */
+type Asked = 'service' | 'slack' | 'live';
+
+type Check = {
+  id: string;
+  title: string;
+  /** The check is skipped unless every one of these was found, in the words of the first that was not. */
+  needs: readonly Fact[];
+  /** The check is skipped where the run was not given this. */
+  asks?: Asked;
+  /** What the check has found when it passes or only warns. */
+  finds?: Fact;
+  run(machine: Machine): Outcome | Promise<Outcome>;
+};
+
+/** Every check, in the order of the report. The dependencies between them are these columns. */
+const CHECKS: readonly Check[] = [
+  { id: 'node', title: 'Node 버전', needs: [], run: checkNode },
+  { id: 'config', title: '설정 파일', needs: [], finds: 'config', run: checkConfig },
+  {
+    id: 'secrets.slack',
+    title: 'Slack 토큰 파일',
+    needs: [],
+    finds: 'slack secrets',
+    run: checkSlackSecrets,
+  },
+  {
+    id: 'secrets.agent',
+    title: '에이전트 자격증명 파일',
+    needs: ['config'],
+    finds: 'agent secrets',
+    run: checkAgentSecrets,
+  },
+  { id: 'state', title: '상태 저장소', needs: [], run: checkState },
+  { id: 'projects', title: '프로젝트', needs: ['config'], run: checkProjects },
+  { id: 'agent.claude', title: 'Claude 바이너리', needs: [], finds: 'binary', run: checkClaudeBinary },
+  { id: 'sandbox', title: '샌드박스', needs: [], finds: 'sandbox', run: checkSandbox },
+  { id: 'service', title: '서비스', needs: [], asks: 'service', run: checkService },
+  { id: 'health', title: '데몬 상태', needs: [], run: checkHealth },
+  { id: 'slack.bot', title: 'Slack 봇 토큰', needs: ['slack secrets'], asks: 'slack', run: checkBotToken },
+  { id: 'slack.app', title: 'Slack 앱 토큰', needs: ['slack secrets'], asks: 'slack', run: checkAppToken },
+  {
+    id: 'live.claude',
+    title: 'Claude 실제 응답',
+    needs: ['config', 'agent secrets', 'sandbox', 'binary'],
+    asks: 'live',
+    run: checkLiveClaude,
+  },
+];
+
+/** Why a check is skipped when a fact it needs was not found. */
+const WITHOUT: Readonly<Record<Fact, string>> = {
+  config: '설정 파일을 읽지 못해 건너뜁니다.',
+  'slack secrets': 'slack.env의 토큰을 쓸 수 없어 건너뜁니다.',
+  'agent secrets': 'agent.env를 쓸 수 없어 건너뜁니다.',
+  sandbox: '샌드박스가 동작하지 않아 건너뜁니다.',
+  binary: 'Claude 바이너리를 쓸 수 없어 건너뜁니다.',
+};
+
+/** Why a check is skipped when the run was not given what it asks. */
+const NOT_GIVEN: Readonly<Record<Asked, string>> = {
+  service: '이 운영체제의 서비스 관리자는 아직 다루지 않습니다.',
+  slack: '네트워크를 쓰지 않는 실행이라 Slack에 묻지 않았습니다.',
+  live: '실제 턴은 비용이 들어 --live를 줄 때만 실행합니다.',
+};
+
+/** One check: skipped by the table, or run; whatever it throws is a failure named by its error. */
+async function outcomeOf(check: Check, machine: Machine, found: ReadonlySet<Fact>): Promise<Outcome> {
+  try {
+    if (check.asks !== undefined && machine.deps[check.asks] == null) return skip(NOT_GIVEN[check.asks]);
+    const missing = check.needs.find((fact) => !found.has(fact));
+    if (missing !== undefined) return skip(WITHOUT[missing]);
+    return await check.run(machine);
+  } catch (error) {
+    return fail(`검사를 실행하지 못했습니다 (${errorName(error)}).`);
+  }
+}
+
+/**
+ * Run every check. Never rejects and never throws, whatever the machine looks like.
+ * See the header for the checks and for what a result may say.
+ */
+export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
+  const machine: Machine = { deps, struck: [] };
+  const found = new Set<Fact>();
+  const outcomes: Outcome[] = [];
+  for (const check of CHECKS) {
+    const outcome = await outcomeOf(check, machine, found);
+    if (check.finds !== undefined && (outcome.status === 'ok' || outcome.status === 'warn')) {
+      found.add(check.finds);
+    }
+    outcomes.push(outcome);
+  }
+  // Written once everything was read: a value learned late is struck out of early results too.
+  const strike = strikeFor(machine.struck);
+  const tilde = tildeFor((deps as { home?: unknown } | null)?.home);
+  const said = (text: string): string => tilde(oneLine(strike(text)));
+  const checks = CHECKS.map((check, index): CheckResult => {
+    const outcome = outcomes[index] ?? fail('검사를 실행하지 못했습니다.');
+    const result: CheckResult = { id: check.id, title: check.title, status: outcome.status };
+    if (typeof outcome.detail === 'string' && outcome.detail !== '') result.detail = said(outcome.detail);
+    if ('hint' in outcome && typeof outcome.hint === 'string' && outcome.hint !== '') {
+      result.hint = said(outcome.hint);
+    }
+    return result;
+  });
+  return { checks, ok: checks.every((check) => check.status !== 'fail') };
+}
+
+const MARKS: Readonly<Record<CheckStatus, string>> = { ok: '✔', warn: '⚠', fail: '✖', skip: '–' };
+
+/** The report as the text the command prints. See the header. Ends with a line break. */
+export function formatReport(report: DoctorReport): string {
+  const lines: string[] = [];
+  let failures = 0;
+  let warnings = 0;
+  for (const check of report.checks) {
+    if (check.status === 'fail') failures += 1;
+    if (check.status === 'warn') warnings += 1;
+    const mark = Object.hasOwn(MARKS, check.status) ? MARKS[check.status] : MARKS.skip;
+    const detail = typeof check.detail === 'string' ? oneLine(check.detail) : '';
+    const head = `${mark} ${oneLine(String(check.title))}`;
+    lines.push(detail === '' ? head : `${head}: ${detail}`);
+    const hint = typeof check.hint === 'string' ? oneLine(check.hint) : '';
+    if (hint !== '') lines.push(`  ${hint}`);
+  }
+  lines.push(`실패 ${failures}건, 경고 ${warnings}건`);
+  return `${lines.join('\n')}\n`;
+}

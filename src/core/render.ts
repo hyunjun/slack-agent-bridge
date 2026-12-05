@@ -1109,6 +1109,71 @@ export function stoppedCard(reason: StoppedReason, sessionId: string, undelivere
   });
 }
 
+/** Why the runner itself, and not the driver of an agent, did not open the agent of a session. */
+export type OpenRefusal =
+  /** The driver did not answer in time. */
+  | 'timeout'
+  /** Processes an earlier run of the session left behind survived being stopped. */
+  | 'leftovers'
+  /** An earlier attempt to open the agent has not finished. */
+  | 'pending'
+  /** The session already has an agent. */
+  | 'running'
+  /** The session holds no slot. */
+  | 'noSlot'
+  /** The machine has no driver for the session's agent. */
+  | 'noDriver'
+  /** The bridge is shutting down. */
+  | 'shutdown'
+  /** Something failed that left no reason behind. */
+  | 'unknown';
+
+const OPEN_REFUSALS: Readonly<Record<OpenRefusal, string>> = {
+  timeout: '에이전트가 제한 시간 안에 시작되지 않았습니다.',
+  leftovers: '이 작업이 이전에 남긴 프로세스가 아직 실행 중이고, 종료하지 못했습니다.',
+  pending: '이 작업의 에이전트를 시작하려던 이전 시도가 아직 끝나지 않았습니다.',
+  running: '이 작업의 에이전트가 이미 실행 중입니다.',
+  noSlot: '이 작업에 배정된 실행 자리가 없습니다.',
+  noDriver: '이 머신에는 이 작업의 에이전트를 실행할 드라이버가 없습니다.',
+  shutdown: '브리지가 종료되는 중입니다.',
+  // Not the sentence of `openFailedCard`, which stands right above it: the card would say it twice.
+  unknown: '시작하지 못한 원인을 알 수 없습니다.',
+};
+
+/** A name that came from an agent or an error, on one line and cut; says so when there is none. */
+function shownName(text: unknown): string {
+  const name = clip(oneLine(textOf(text)), 120);
+  return name === '' ? '알 수 없음' : name;
+}
+
+/**
+ * What the session runner says in the place of a driver's reason when it is the runner that
+ * found the failure. Each is plain text for the `message` of `openFailedCard` or `diedCard`,
+ * which show it as preformatted text: nothing in it acts as markup there.
+ *
+ * Guarantees: one line each, of fixed Korean text and, where named, names on one line of at most
+ * 120 characters. Never throws.
+ */
+export const agentFailures = {
+  /**
+   * Why the runner did not open the agent. A reason that is none of the known ones reads as
+   * `unknown`. None of the lines is the sentence of `openFailedCard`, under which each is shown.
+   */
+  open(reason: OpenRefusal): string {
+    return own(OPEN_REFUSALS, reason, OPEN_REFUSALS.unknown);
+  },
+
+  /** The agent reports another model than the one it was opened with, and the bridge closed it. */
+  wrongModel(reported: string, opened: string): string {
+    return `에이전트가 보고한 모델(${shownName(reported)})이 설정한 모델(${shownName(opened)})과 달라 브리지가 에이전트를 닫았습니다.`;
+  },
+
+  /** The events of the agent could not be read any further. `errorName` is the kind of the error. */
+  brokenStream(errorName: string): string {
+    return `에이전트의 이벤트를 읽는 중 오류가 발생했습니다 (${shownName(errorName)}).`;
+  },
+};
+
 /**
  * The message posted when the agent process ended without being asked to.
  *
@@ -1165,7 +1230,7 @@ export function openFailedCard(message: string, sessionId: string, undelivered: 
 
 /**
  * The message posted once the bridge is back from a crash or a restart, in the thread of a session
- * that was busy when it went away.
+ * that the run before left at work: busy, or with a turn whose end the owner was never told.
  *
  * Guarantees: says that the bridge restarted, and that the turn in progress was interrupted unless
  * `what.cut` is exactly `false`: a turn that may have been cut is not passed over in silence. With
@@ -1252,8 +1317,10 @@ function cutMark(total: number, shown: number): string {
  * - The fallback is the first line of the text that is not blank, made inert.
  * - A blank text, and a value that is not text, gives a card that says there is nothing to show.
  *
- * @param text The answer as the agent wrote it. It need not be neutralised first, and a text that
- *   was neutralised would show its entities as they are written.
+ * @param text The answer, a piece of it, or the summary that goes with its file. It need not be
+ *   neutralised first. `present.ts` hands in a piece or a summary as it would have been posted,
+ *   which is neutralised: where the agent wrote a chat token outside code, the card then shows
+ *   the entity that took its place, as it is written.
  */
 export function plainTextCard(text: string): Card {
   const body = withoutBlankEdges(sanitizeCode(text).text);
@@ -1341,10 +1408,12 @@ function notDelivered(subject: string): string {
 /**
  * Short replies that explain why nothing was started, or what just happened to a session.
  *
- * Guarantees: every notice is a card of at most three lines whose first line is also its fallback.
- * Names typed by a person or read from configuration, and names an agent reports, are shown as
- * inert inline code; a summary written by an agent and a reason found by a check are shown as one
- * inert line. A notice has no button, except the one that offers to start afresh.
+ * Guarantees: every notice is a card whose first line is also its fallback. It has at most three
+ * lines, and a fourth only where it tells of messages that wait at the daily cap. Names typed by
+ * a person or read from configuration, and names an agent reports, are shown as inert inline
+ * code; a summary written by an agent and a reason found by a check are shown as one inert line.
+ * A notice has no button, except the one that offers to start afresh and, where messages wait at
+ * the daily cap, the one that offers to continue.
  */
 export const notices = {
   /** The bot was addressed in a thread that holds no session of this machine. */
@@ -1400,6 +1469,15 @@ export const notices = {
   /** The task was accepted and waits for a free slot. */
   queued(position: number): Card {
     return notice(`대기열 ${count(position)}번째입니다. 자리가 나면 자동으로 시작합니다.`);
+  },
+
+  /**
+   * The bridge of this machine is up: after a boot, a restart or a deploy.
+   * Machine name and version are shown as inert code; a version that is blank is left out.
+   */
+  started(machine: string, version: string): Card {
+    const which = oneLine(textOf(version)) === '' ? '' : ` · 버전 ${codeSpan(version, 40)}`;
+    return notice(`🟢 머신 ${codeSpan(machine, 60)}의 브리지가 시작되었습니다${which}`);
   },
 
   /** The bridge restarted while a turn was running. */
@@ -1537,14 +1615,40 @@ export const notices = {
   },
 
   /**
-   * The tokens this machine may use in a day are used up, so no turn was started and the message
-   * was not kept. A day is a calendar day in UTC (`usage.ts`), and the notice says so.
+   * The tokens this machine may use in a day are used up, so no turn was started. A day is a
+   * calendar day in UTC (`usage.ts`), and the notice says so.
+   *
+   * With `kept` naming at least one message, those messages were accepted and wait in the
+   * session: the notice says how many, that continuing hands them over, and carries the continue
+   * button of that session, so that nobody sends them a second time. Without `kept` nothing
+   * waits (the owner asked to continue a session that holds no message), and the notice says to
+   * try again once the cap is lifted.
+   *
+   * @param kept `undelivered`: how many messages wait; less than one, or no number, is none and
+   *   gives the notice without `kept`, and so does a `kept` that is no object. `sessionId`: the
+   *   session they wait in, which the continue button carries.
    */
-  dailyCapReached(usedTokens: number, capTokens: number): Card {
-    return notice('이 머신의 오늘 토큰 한도를 모두 써서 작업을 시작하지 않았습니다.', [
-      `오늘 사용량 ${count(usedTokens)} 토큰 · 한도 ${count(capTokens)} 토큰`,
-      '한도는 UTC 자정에 다시 채워집니다. 그 뒤에 메시지를 다시 보내 주세요.',
-    ]);
+  dailyCapReached(
+    usedTokens: number,
+    capTokens: number,
+    kept: { sessionId: string; undelivered: number } = { sessionId: '', undelivered: 0 },
+  ): Card {
+    const text = '이 머신의 오늘 토큰 한도를 모두 써서 작업을 시작하지 않았습니다.';
+    const usage = `오늘 사용량 ${count(usedTokens)} 토큰 · 한도 ${count(capTokens)} 토큰`;
+    const fields = fieldsOf(kept);
+    const held = heldLine(fields.undelivered, HELD_GO_FIRST);
+    if (held === undefined) {
+      return notice(text, [usage, '한도는 UTC 자정에 다시 채워집니다. 그 뒤에 다시 시도해 주세요.']);
+    }
+    return notice(
+      text,
+      [
+        usage,
+        held,
+        '한도는 UTC 자정에 다시 채워집니다. 그 뒤에 계속 버튼을 누르거나 이 스레드에 답글을 달아 주세요.',
+      ],
+      sessionButtons(fields.sessionId, true, false),
+    );
   },
 
   /**
@@ -1596,9 +1700,17 @@ export const notices = {
     return notice('에이전트가 답변 없이 턴을 마쳤습니다.');
   },
 
-  /** A message that was still waiting was changed or deleted by the owner: it will not be carried out. */
-  retracted(): Card {
+  /**
+   * A message that was still waiting was changed or deleted by the owner: it will not be carried
+   * out.
+   * @param alsoDropped How many other waiting messages were dropped with it, because the message
+   *   was the one their task began with; the notice then says so. Less than one, or no number, is
+   *   none.
+   */
+  retracted(alsoDropped: number = 0): Card {
+    const others = whole(alsoDropped);
     return notice('대기 중이던 메시지가 수정되거나 삭제되어 처리하지 않습니다.', [
+      others > 0 ? `그 작업에 이어 받아 둔 메시지 ${count(others)}개도 함께 취소했습니다.` : undefined,
       '아직 필요하면 새 메시지로 다시 보내 주세요.',
     ]);
   },
@@ -1946,8 +2058,13 @@ export type ProjectsView = {
   home?: string;
   /** The project a direct message without a directive runs in. */
   defaultAlias: string;
-  /** Every configured project with its working directory, in the order they are to be listed. */
-  projects: readonly { alias: string; cwd: string }[];
+  /**
+   * Every configured project with its working directory, in the order they are to be listed.
+   * `problem`: present when the project cannot be used right now, with the reason as the check
+   * of the configuration says it; such a project is listed as unusable, with the reason when it
+   * has words, in place of a directory.
+   */
+  projects: readonly { alias: string; cwd: string; problem?: string }[];
 };
 
 /**
@@ -1955,10 +2072,19 @@ export type ProjectsView = {
  *
  * Guarantees: names the machine, counts the projects, names the default one and lists at most 40
  * of them with alias and directory (relative to home as `~/...` when it lies inside it), the
- * default marked; the rest are counted, not dropped silently. It ends with how a project is
- * chosen. Aliases and paths are inert code, and the text is a fixed point of `neutralizeMarkdown`
- * whatever they hold. The text fits into one message.
+ * default marked; the rest are counted, not dropped silently. A project with a `problem` is
+ * listed as unusable with the reason, on one inert line of at most 160 characters, in place of
+ * its directory; a problem that is blank, or no text, is none. It ends with how a project is
+ * chosen. Aliases, paths and reasons are inert, and the text is a fixed point of
+ * `neutralizeMarkdown` whatever they hold. The text fits into one message.
  */
+/** What stands in place of the directory of a project that cannot be used; nothing for one that can. */
+function unusable(problem: unknown): string | undefined {
+  if (problem === undefined) return undefined;
+  const reason = oneLine(textOf(problem));
+  return reason === '' ? '⚠️ 사용할 수 없음' : `⚠️ 사용할 수 없음: ${markdownCode(reason, 160)}`;
+}
+
 export function projectsText(view: ProjectsView): string {
   const fields = fieldsOf(view);
   const projects = recordsOf(fields.projects);
@@ -1972,7 +2098,7 @@ export function projectsText(view: ProjectsView): string {
   ];
   const entries = projects.slice(0, PROJECTS_SHOWN).map((project) => {
     const mark = named && project.alias === fields.defaultAlias ? ' (기본)' : '';
-    const directory = markdownCode(displayPath(project.cwd, fields.home), 120);
+    const directory = unusable(project.problem) ?? markdownCode(displayPath(project.cwd, fields.home), 120);
     return `- ${markdownCode(project.alias, 60)}${mark}: ${directory}`;
   });
   const how = [
@@ -2034,9 +2160,9 @@ export function answerCutNote(dropped: number): string {
  * One line of Markdown that says an answer is too long for messages and is attached as a file.
  *
  * Guarantees: a single line of fixed Korean text, with nothing in it that `neutralizeMarkdown`
- * would change. It says that the file is in this thread, and not where in it: whether a shared
- * file lands above or below a message was never measured.
+ * would change. It is posted in front of the file and says that the file is being attached to
+ * this thread, so it is true before the file is there.
  */
 export function answerAsFile(): string {
-  return '📎 답변이 길어 전체 내용을 이 스레드에 파일로 첨부했습니다.';
+  return '📎 답변이 길어 전체 내용을 이 스레드에 파일로 첨부합니다.';
 }

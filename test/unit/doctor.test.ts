@@ -1,0 +1,2221 @@
+import assert from 'node:assert/strict';
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+
+import type { ServiceStatus } from '../../src/adapters/service-launchd.ts';
+import type { BotTokenAnswer } from '../../src/adapters/slack-check.ts';
+import {
+  type CheckResult,
+  type CheckStatus,
+  CLOCK_FAIL_MS,
+  CLOCK_WARN_MS,
+  type DoctorDeps,
+  type DoctorReport,
+  formatReport,
+  MIN_NODE_MAJOR,
+  runDoctor,
+} from '../../src/doctor.ts';
+import { type Health, healthFile, writeHealth } from '../../src/health.ts';
+
+/** Planted values that no result may hold. Assembled at run time: no token-shaped literal sits in this file. */
+const BOT_TOKEN = ['xoxb', 'planted', 'bot', 'marker'].join('-');
+const APP_TOKEN = ['xapp', '1', 'planted', 'app', 'marker'].join('-');
+const BEDROCK_KEY = ['planted', 'bedrock', 'key', 'marker'].join('-');
+const SECRETS: readonly string[] = [BOT_TOKEN, APP_TOKEN, BEDROCK_KEY];
+
+/** The workspace, its people and its places, as the configuration and Slack name them. */
+const TEAM = 'T0000000042';
+const OWNER = 'U0000000042';
+const LOG_CHANNEL = 'C0000000042';
+const BOT_USER = 'U0000000043';
+const OTHER_TEAM = 'T0000000099';
+const OTHER_APP = 'A0000000077';
+
+const MODEL = 'claude-test-model';
+const SCOPES: readonly string[] = ['chat:write', 'files:write', 'im:history', 'reactions:write'];
+const PID = 4242;
+
+/** The ids of the checks, in the order of the table. */
+const IDS: readonly string[] = [
+  'node',
+  'config',
+  'secrets.slack',
+  'secrets.agent',
+  'state',
+  'projects',
+  'agent.claude',
+  'sandbox',
+  'service',
+  'health',
+  'slack.bot',
+  'slack.app',
+  'live.claude',
+];
+
+/** A check that depends on a permission the system denies cannot be made by an account that is denied nothing. */
+const DENIED = { skip: process.getuid?.() === 0 ? 'this account reads everything' : false } as const;
+
+const validConfig = (changes: Record<string, unknown> = {}): Record<string, unknown> => ({
+  machine: { name: 'testbox' },
+  slack: { teamId: TEAM, ownerUserId: OWNER, logChannelId: LOG_CHANNEL },
+  defaults: { agent: 'claude', project: 'scratch' },
+  projects: { scratch: { path: '~/scratch' } },
+  agents: { claude: { model: MODEL, region: 'us-east-1' } },
+  ...changes,
+});
+
+const SLACK_ENV = `SLACK_BOT_TOKEN=${BOT_TOKEN}\nSLACK_APP_TOKEN=${APP_TOKEN}\n`;
+const AGENT_ENV = `AWS_BEARER_TOKEN_BEDROCK=${BEDROCK_KEY}\n`;
+
+const botAnswer = (fields: Partial<Extract<BotTokenAnswer, { ok: true }>> = {}): BotTokenAnswer => ({
+  ok: true,
+  teamId: TEAM,
+  botUserId: BOT_USER,
+  scopes: [...SCOPES],
+  clockSkewMs: 300,
+  ...fields,
+});
+
+const health = (fields: Partial<Health> = {}): Health => ({
+  pid: PID,
+  version: '0.1.0+abc1234',
+  startedAt: '2026-01-01T00:00:00.000Z',
+  state: 'connected',
+  updatedAt: '2026-01-01T00:00:05.000Z',
+  ...fields,
+});
+
+/** One machine: a home directory below the system's temporary directory, and what a run is given. */
+type Fixture = {
+  home: string;
+  configDir: string;
+  stateDir: string;
+  /** What the run asked of what it was given, in order. */
+  asked: string[];
+  deps: DoctorDeps;
+};
+
+type FixtureOptions = {
+  /** The content of `config.json`; null leaves the file out. */
+  config?: unknown;
+  /** The content of `slack.env`; null leaves the file out. */
+  slackEnv?: string | null;
+  /** The content of `agent.env`; null leaves the file out. */
+  agentEnv?: string | null;
+  /** The health record of a daemon; without it the state directory is absent. */
+  daemon?: Health;
+  deps?: Partial<DoctorDeps>;
+};
+
+const homes: string[] = [];
+
+/** Make every directory below `path` the owner's again, so that it can be removed. */
+function unlock(path: string): void {
+  if (!lstatSync(path).isDirectory()) return;
+  chmodSync(path, 0o700);
+  for (const name of readdirSync(path)) unlock(join(path, name));
+}
+
+afterEach(() => {
+  for (const home of homes.splice(0)) {
+    unlock(home);
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+function secretsFile(file: string, content: string, mode = 0o600): void {
+  writeFileSync(file, content, { mode: 0o600 });
+  chmodSync(file, mode);
+}
+
+function fixture(options: FixtureOptions = {}): Fixture {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-doctor-')));
+  homes.push(home);
+  const configDir = join(home, '.config', 'slack-agent-bridge');
+  const stateDir = join(home, '.local', 'state', 'slack-agent-bridge');
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(join(home, 'scratch'));
+  mkdirSync(join(home, 'tmp'));
+  if (options.config !== null) {
+    const config = options.config ?? validConfig();
+    writeFileSync(
+      join(configDir, 'config.json'),
+      typeof config === 'string' ? config : JSON.stringify(config),
+    );
+  }
+  if (options.slackEnv !== null) secretsFile(join(configDir, 'slack.env'), options.slackEnv ?? SLACK_ENV);
+  if (options.agentEnv !== null) secretsFile(join(configDir, 'agent.env'), options.agentEnv ?? AGENT_ENV);
+  if (options.daemon !== undefined) {
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    writeHealth(healthFile(stateDir), options.daemon);
+  }
+  const asked: string[] = [];
+  const deps: DoctorDeps = {
+    home,
+    base: { path: '/usr/bin:/bin', home, tmpdir: join(home, 'tmp') },
+    platform: 'darwin',
+    nodeVersion: '26.14.0',
+    manifest: { oauth_config: { scopes: { bot: [...SCOPES] } } },
+    sandbox: async (path) => {
+      asked.push(`sandbox ${path}`);
+      return { ok: true };
+    },
+    agentVersion: (agent) => {
+      asked.push(`version ${agent}`);
+      return { pinned: '2.1.336', reported: async () => '2.1.336 (Claude Code)' };
+    },
+    isAlive: (pid) => {
+      asked.push(`alive ${pid}`);
+      return true;
+    },
+    service: {
+      status: async () => {
+        asked.push('service');
+        return { loaded: true, running: true, pid: PID };
+      },
+    },
+    slack: {
+      askBotToken: async (token) => {
+        asked.push(`bot ${token}`);
+        return botAnswer();
+      },
+      askAppToken: async (token) => {
+        asked.push(`app ${token}`);
+        return { ok: true };
+      },
+    },
+    live: async (agent, config) => {
+      asked.push(`live ${agent} ${config.agents.claude.model}`);
+      return { model: MODEL, answer: 'OK' };
+    },
+    ...options.deps,
+  };
+  return { home, configDir, stateDir, asked, deps };
+}
+
+/** A machine on which everything is in place and a daemon runs. */
+const healthy = (options: FixtureOptions = {}): Fixture => fixture({ daemon: health(), ...options });
+
+function resultOf(report: DoctorReport, id: string): CheckResult {
+  const found = report.checks.filter((check) => check.id === id);
+  assert.equal(found.length, 1, `one result for ${id}`);
+  return found[0] as CheckResult;
+}
+
+/** Run the checks of a machine and return the result of one. */
+async function check(machine: Fixture, id: string): Promise<CheckResult> {
+  return resultOf(await runDoctor(machine.deps), id);
+}
+
+const statuses = (report: DoctorReport): Record<string, CheckStatus> =>
+  Object.fromEntries(report.checks.map((result) => [result.id, result.status]));
+
+/** A value as the message of a failed assertion names it. */
+const show = (value: unknown): string => String(JSON.stringify(value));
+
+/** Everything a report says to a person: every result, and the text the command prints. */
+const everythingSaid = (report: DoctorReport): string => `${JSON.stringify(report)}\n${formatReport(report)}`;
+
+/** What every result holds, whatever the machine looks like. */
+function assertWellFormed(report: DoctorReport): void {
+  assert.deepEqual(
+    report.checks.map((result) => result.id),
+    IDS,
+    'one result per check, in the order of the table',
+  );
+  assert.equal(
+    report.ok,
+    report.checks.every((result) => result.status !== 'fail'),
+  );
+  for (const result of report.checks) {
+    assert.match(result.title, /[가-힣]/, `${result.id} has a Korean title`);
+    for (const text of [result.detail, result.hint]) {
+      if (text === undefined) continue;
+      assert.ok(
+        text !== '' && !/[\n\r\p{Cc}]/u.test(text),
+        `${result.id} says one line: ${JSON.stringify(text)}`,
+      );
+    }
+    if (result.status === 'ok' || result.status === 'skip') {
+      assert.equal(result.hint, undefined, `${result.id} gives a hint only when it warns or fails`);
+    }
+    if (result.status !== 'ok') assert.ok(result.detail, `${result.id} says what it found`);
+  }
+}
+
+// ----------------------------------------------------------------------------- the report
+
+describe('runDoctor', () => {
+  it('reports every check of the table once, in its order, and passes a machine where all is in place', async () => {
+    const machine = healthy();
+    const report = await runDoctor(machine.deps);
+    assertWellFormed(report);
+    assert.deepEqual(
+      report.checks.map((result) => result.status),
+      IDS.map(() => 'ok'),
+      JSON.stringify(report.checks.filter((result) => result.status !== 'ok')),
+    );
+    assert.equal(report.ok, true);
+  });
+
+  it('is ok exactly when no check failed: warnings and skipped checks do not count', async () => {
+    const quiet = fixture({ deps: { service: undefined, slack: undefined, live: undefined } });
+    const without = await runDoctor(quiet.deps);
+    assertWellFormed(without);
+    assert.deepEqual(
+      [...new Set(Object.values(statuses(without)))].sort(),
+      ['ok', 'skip', 'warn'],
+      JSON.stringify(statuses(without)),
+    );
+    assert.equal(without.ok, true);
+
+    const broken = await runDoctor(healthy({ deps: { nodeVersion: '18.0.0' } }).deps);
+    assertWellFormed(broken);
+    assert.equal(resultOf(broken, 'node').status, 'fail');
+    assert.equal(broken.ok, false);
+  });
+
+  it('passes the same machine when its home directory is reached through a symbolic link', async () => {
+    const machine = healthy();
+    const elsewhere = mkdtempSync(join(tmpdir(), 'bridge-doctor-link-'));
+    homes.push(elsewhere);
+    const link = join(elsewhere, 'home');
+    symlinkSync(machine.home, link);
+    const report = await runDoctor({
+      ...machine.deps,
+      home: link,
+      base: { ...machine.deps.base, home: link },
+    });
+    assertWellFormed(report);
+    assert.equal(report.ok, true, JSON.stringify(report.checks.filter((result) => result.status === 'fail')));
+    assert.equal(everythingSaid(report).includes(link), false, 'the home directory is written with ~');
+    assert.equal(resultOf(report, 'config').detail, '~/.config/slack-agent-bridge/config.json');
+  });
+
+  it('never rejects, whatever it is given', async () => {
+    const strange: readonly unknown[] = [
+      {},
+      null,
+      undefined,
+      { home: 'relative/home' },
+      { home: 7, base: null, manifest: null },
+      { ...fixture().deps, home: '/' },
+      { ...fixture().deps, base: undefined },
+      { ...fixture().deps, sandbox: 'yes', agentVersion: null, isAlive: 7, service: {}, slack: {}, live: {} },
+    ];
+    for (const deps of strange) {
+      const report = await runDoctor(deps as DoctorDeps);
+      assertWellFormed(report);
+      assert.equal(report.ok, false);
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- node
+
+describe('the node check', () => {
+  it('passes from the oldest supported major version on and fails below it', async () => {
+    const rows: readonly (readonly [unknown, CheckStatus])[] = [
+      [`${MIN_NODE_MAJOR}.0.0`, 'ok'],
+      [`${MIN_NODE_MAJOR}.14.0`, 'ok'],
+      [`${MIN_NODE_MAJOR + 1}.2.3`, 'ok'],
+      ['100.0.0', 'ok'],
+      [`v${MIN_NODE_MAJOR}.1.0`, 'ok'],
+      [`${MIN_NODE_MAJOR}`, 'ok'],
+      [`${MIN_NODE_MAJOR - 1}.99.99`, 'fail'],
+      ['18.20.4', 'fail'],
+      ['2.26.0', 'fail'],
+      ['0.26.0', 'fail'],
+      ['', 'fail'],
+      ['latest', 'fail'],
+      ['.26', 'fail'],
+      [undefined, 'fail'],
+      [MIN_NODE_MAJOR, 'fail'],
+    ];
+    for (const [nodeVersion, status] of rows) {
+      const result = await check(fixture({ deps: { nodeVersion: nodeVersion as string } }), 'node');
+      assert.equal(result.status, status, String(nodeVersion));
+      if (status === 'fail') assert.match(result.hint ?? '', new RegExp(`Node ${MIN_NODE_MAJOR}`));
+    }
+  });
+
+  it('names the version it found', async () => {
+    assert.equal((await check(fixture(), 'node')).detail, 'Node 26.14.0');
+    assert.match(
+      (await check(fixture({ deps: { nodeVersion: '24.3.1' } }), 'node')).detail ?? '',
+      /24\.3\.1/,
+    );
+  });
+});
+
+// ----------------------------------------------------------------------------- config
+
+describe('the config check', () => {
+  it('passes a configuration the daemon would start with, and names the file with ~', async () => {
+    const result = await check(fixture(), 'config');
+    assert.deepEqual(result, {
+      id: 'config',
+      title: result.title,
+      status: 'ok',
+      detail: '~/.config/slack-agent-bridge/config.json',
+    });
+  });
+
+  it('fails when the file is missing, and points to init', async () => {
+    const result = await check(fixture({ config: null }), 'config');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /config\.json 파일이 없습니다/);
+    assert.match(result.hint ?? '', /init/);
+  });
+
+  it('fails for a file that is no JSON, and says where', async () => {
+    const result = await check(fixture({ config: '{\n  "machine": {,\n}' }), 'config');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /JSON이 아닙니다 \(2번째 줄 \d+번째 칸\)/);
+    assert.match(result.hint ?? '', /~\/\.config\/slack-agent-bridge\/config\.json/);
+  });
+
+  it('fails with every issue the reader names', async () => {
+    const config = validConfig({
+      machine: { name: 'two\nlines' },
+      agents: { claude: { model: MODEL, region: 'nowhere' } },
+      surprise: true,
+    });
+    const result = await check(fixture({ config }), 'config');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /문제가 3건/);
+    for (const key of ['machine.name', 'agents.claude.region', 'surprise']) {
+      assert.ok(result.detail?.includes(`${key}: `), `names ${key}`);
+    }
+  });
+
+  it('fails for a configuration that names what does not exist, a wrong shape and a place that is no file', async () => {
+    const unusable: readonly unknown[] = [
+      validConfig({ defaults: { agent: 'claude', project: 'missing' } }),
+      validConfig({ projects: { scratch: { path: '~' } } }),
+      validConfig({ projects: { scratch: { path: '~/.ssh/keys' } } }),
+      [],
+      'null',
+      '"config"',
+      '',
+    ];
+    for (const config of unusable) {
+      const result = await check(fixture({ config }), 'config');
+      assert.equal(result.status, 'fail', show(config));
+    }
+    const machine = fixture({ config: null });
+    mkdirSync(join(machine.configDir, 'config.json'));
+    const directory = await check(machine, 'config');
+    assert.equal(directory.status, 'fail');
+    assert.match(directory.detail ?? '', /EISDIR/);
+  });
+
+  it('fails for a file the account may not read', DENIED, async () => {
+    const machine = fixture();
+    chmodSync(join(machine.configDir, 'config.json'), 0o000);
+    const result = await check(machine, 'config');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /EACCES/);
+  });
+});
+
+// ----------------------------------------------------------------------------- secrets files
+
+/** The ways `loadSecrets` refuses a file, each with what a result says about it. */
+const UNREADABLE_SECRETS: readonly {
+  name: string;
+  /** Puts the file in that state. */
+  arrange(file: string): void;
+  says: RegExp;
+  hint: RegExp;
+}[] = [
+  {
+    name: 'a file that grants access to the group',
+    arrange: (file) => chmodSync(file, 0o640),
+    says: /\(권한 0640\)/,
+    hint: /chmod 600 ~\/\.config\/slack-agent-bridge\//,
+  },
+  {
+    name: 'a file that everybody can read',
+    arrange: (file) => chmodSync(file, 0o644),
+    says: /\(권한 0644\)/,
+    hint: /chmod 600 ~\/\.config\/slack-agent-bridge\//,
+  },
+  {
+    name: 'a file that others can write',
+    arrange: (file) => chmodSync(file, 0o602),
+    says: /\(권한 0602\)/,
+    hint: /chmod 600/,
+  },
+  {
+    name: 'a directory in the place of the file',
+    arrange: (file) => {
+      rmSync(file);
+      mkdirSync(file, { mode: 0o700 });
+    },
+    says: /일반 파일이 아닌/,
+    hint: /~\/\.config\/slack-agent-bridge\//,
+  },
+  {
+    name: 'a line without a name',
+    arrange: (file) => secretsFile(file, `A=1\n${BOT_TOKEN}\n`),
+    says: /2번째 줄: KEY=VALUE 형식이 아닙니다/,
+    hint: /KEY=VALUE/,
+  },
+  {
+    name: 'a name the reader does not take',
+    arrange: (file) => secretsFile(file, `MY-KEY=${BEDROCK_KEY}\n`),
+    says: /1번째 줄: KEY=VALUE 형식이 아닙니다/,
+    hint: /KEY=VALUE/,
+  },
+  {
+    name: 'a quote that is not closed',
+    arrange: (file) => secretsFile(file, `A=1\nB=2\nSLACK_BOT_TOKEN="${BOT_TOKEN}\n`),
+    says: /3번째 줄: 따옴표가 닫히지 않았습니다/,
+    hint: /KEY=VALUE/,
+  },
+  {
+    name: 'text after the closing quote',
+    arrange: (file) => secretsFile(file, `SLACK_APP_TOKEN="${APP_TOKEN}" # the token\n`),
+    says: /1번째 줄: 닫는 따옴표 뒤에 글자가 있습니다/,
+    hint: /KEY=VALUE/,
+  },
+  {
+    name: 'a bare value with a space',
+    arrange: (file) => secretsFile(file, `AWS_BEARER_TOKEN_BEDROCK=${BEDROCK_KEY} tail\n`),
+    says: /1번째 줄: 공백이 있는 값은 따옴표로 감싸야 합니다/,
+    hint: /KEY=VALUE/,
+  },
+  {
+    name: 'a name that is set twice',
+    arrange: (file) =>
+      secretsFile(file, `SLACK_BOT_TOKEN=${BOT_TOKEN}\n# again\nexport SLACK_BOT_TOKEN=${BOT_TOKEN}\n`),
+    says: /3번째 줄: 같은 이름이 두 번 나옵니다/,
+    hint: /KEY=VALUE/,
+  },
+  {
+    // A key pasted on a line of its own can end in "=" and read like a name: it is never repeated.
+    name: 'a key on a line of its own, twice',
+    arrange: (file) => secretsFile(file, `PLANTEDKEYMARKER=\nPLANTEDKEYMARKER=\n`),
+    says: /2번째 줄: 같은 이름이 두 번 나옵니다/,
+    hint: /KEY=VALUE/,
+  },
+];
+
+describe('the secrets.slack check', () => {
+  it('passes a file only the owner can access that holds both tokens in their shapes', async () => {
+    const files: readonly string[] = [
+      SLACK_ENV,
+      `# tokens of this machine\nexport SLACK_BOT_TOKEN="${BOT_TOKEN}"\n\nSLACK_APP_TOKEN='${APP_TOKEN}'\nEXTRA=1\n`,
+    ];
+    for (const slackEnv of files) {
+      const result = await check(fixture({ slackEnv }), 'secrets.slack');
+      assert.equal(result.status, 'ok', slackEnv.replaceAll(BOT_TOKEN, '…'));
+      assert.equal(result.detail, '~/.config/slack-agent-bridge/slack.env');
+    }
+    const readOnly = fixture();
+    chmodSync(join(readOnly.configDir, 'slack.env'), 0o400);
+    assert.equal((await check(readOnly, 'secrets.slack')).status, 'ok');
+  });
+
+  it('fails when a token is missing or does not have its shape, and names the variable, never the value', async () => {
+    const rows: readonly (readonly [content: string, says: readonly RegExp[]])[] = [
+      [`SLACK_APP_TOKEN=${APP_TOKEN}\n`, [/SLACK_BOT_TOKEN 값이 없습니다/]],
+      [`SLACK_BOT_TOKEN=${BOT_TOKEN}\n`, [/SLACK_APP_TOKEN 값이 없습니다/]],
+      [`SLACK_BOT_TOKEN=\nSLACK_APP_TOKEN=${APP_TOKEN}\n`, [/SLACK_BOT_TOKEN 값이 없습니다/]],
+      ['', [/SLACK_BOT_TOKEN 값이 없습니다/, /SLACK_APP_TOKEN 값이 없습니다/]],
+      [
+        `SLACK_BOT_TOKEN=${APP_TOKEN}\nSLACK_APP_TOKEN=${BOT_TOKEN}\n`,
+        [
+          /SLACK_BOT_TOKEN 값이 봇 토큰\(xoxb-\) 모양이 아닙니다/,
+          /SLACK_APP_TOKEN 값이 앱 토큰\(xapp-\) 모양이 아닙니다/,
+        ],
+      ],
+      [`SLACK_BOT_TOKEN=replace-me\nSLACK_APP_TOKEN=${APP_TOKEN}\n`, [/SLACK_BOT_TOKEN 값이 봇 토큰/]],
+      [`SLACK_BOT_TOKEN=${BOT_TOKEN}\nSLACK_APP_TOKEN=${BOT_TOKEN}\n`, [/SLACK_APP_TOKEN 값이 앱 토큰/]],
+      [`slack_bot_token=${BOT_TOKEN}\nslack_app_token=${APP_TOKEN}\n`, [/SLACK_BOT_TOKEN 값이 없습니다/]],
+    ];
+    for (const [slackEnv, says] of rows) {
+      const result = await check(fixture({ slackEnv }), 'secrets.slack');
+      assert.equal(result.status, 'fail');
+      for (const pattern of says) assert.match(result.detail ?? '', pattern);
+      assert.match(result.hint ?? '', /~\/\.config\/slack-agent-bridge\/slack\.env/);
+    }
+  });
+
+  it('fails when the file is missing', async () => {
+    const result = await check(fixture({ slackEnv: null }), 'secrets.slack');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /slack\.env 파일이 없습니다/);
+    assert.match(result.hint ?? '', /init/);
+  });
+
+  for (const refusal of UNREADABLE_SECRETS) {
+    it(`fails for ${refusal.name}`, async () => {
+      const machine = fixture();
+      refusal.arrange(join(machine.configDir, 'slack.env'));
+      const result = await check(machine, 'secrets.slack');
+      assert.equal(result.status, 'fail');
+      assert.match(result.detail ?? '', refusal.says);
+      assert.match(result.detail ?? '', /^slack\.env/);
+      assert.match(result.hint ?? '', refusal.hint);
+    });
+  }
+
+  it('fails for a file the account may not read', DENIED, async () => {
+    const machine = fixture();
+    chmodSync(join(machine.configDir, 'slack.env'), 0o000);
+    const result = await check(machine, 'secrets.slack');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /EACCES/);
+  });
+});
+
+describe('the secrets.agent check', () => {
+  it('passes a file from which an agent environment is built and that names a Bedrock credential', async () => {
+    const files: readonly string[] = [
+      AGENT_ENV,
+      `AWS_ACCESS_KEY_ID=planted-id\nAWS_SECRET_ACCESS_KEY=${BEDROCK_KEY}\n`,
+      `AWS_BEARER_TOKEN_BEDROCK=${BEDROCK_KEY}\nAWS_REGION=eu-west-9\nPATH=/somewhere/else\n`,
+    ];
+    for (const agentEnv of files) {
+      const result = await check(fixture({ agentEnv }), 'secrets.agent');
+      assert.equal(result.status, 'ok', agentEnv.replaceAll(BEDROCK_KEY, '…'));
+      assert.equal(result.detail, '~/.config/slack-agent-bridge/agent.env');
+    }
+  });
+
+  it('warns when the environment is built and names no Bedrock credential', async () => {
+    const files: readonly string[] = [
+      '',
+      '# nothing yet\n',
+      'AWS_BEARER_TOKEN_BEDROCK=\n',
+      'AWS_ACCESS_KEY_ID=planted-id\n',
+      `AWS_SECRET_ACCESS_KEY=${BEDROCK_KEY}\n`,
+      `AWS_ACCESS_KEY_ID=\nAWS_SECRET_ACCESS_KEY=${BEDROCK_KEY}\n`,
+      'AWS_REGION=us-east-1\nAWS_PROFILE=bridge\n',
+    ];
+    for (const agentEnv of files) {
+      const result = await check(fixture({ agentEnv }), 'secrets.agent');
+      assert.equal(result.status, 'warn', agentEnv.replaceAll(BEDROCK_KEY, '…'));
+      assert.match(result.detail ?? '', /Bedrock 자격증명이 없습니다/);
+      assert.match(result.hint ?? '', /AWS_BEARER_TOKEN_BEDROCK/);
+    }
+  });
+
+  it('fails when the file holds what must not reach an agent, and names the variable, never the value', async () => {
+    const rows: readonly (readonly [extra: string, names: readonly string[]])[] = [
+      [`SLACK_BOT_TOKEN=${BOT_TOKEN}`, ['SLACK_BOT_TOKEN']],
+      [`SLACK_SIGNING_SECRET=${BOT_TOKEN}`, ['SLACK_SIGNING_SECRET']],
+      [`GH_TOKEN=${BOT_TOKEN}`, ['GH_TOKEN']],
+      [`SSH_AUTH_SOCK=/tmp/agent.sock`, ['SSH_AUTH_SOCK']],
+      [`ANTHROPIC_API_KEY=${BEDROCK_KEY}x`, ['ANTHROPIC_API_KEY']],
+      [
+        `OPENAI_API_KEY=${BEDROCK_KEY}x\nANTHROPIC_AUTH_TOKEN=${BEDROCK_KEY}y`,
+        ['ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY'],
+      ],
+    ];
+    for (const [extra, names] of rows) {
+      const result = await check(fixture({ agentEnv: `${AGENT_ENV}${extra}\n` }), 'secrets.agent');
+      assert.equal(result.status, 'fail', names.join());
+      for (const name of names) assert.ok(result.detail?.includes(name), `names ${name}`);
+      assert.match(result.hint ?? '', /~\/\.config\/slack-agent-bridge\/agent\.env/);
+    }
+  });
+
+  it('fails when the file is missing', async () => {
+    const result = await check(fixture({ agentEnv: null }), 'secrets.agent');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /agent\.env 파일이 없습니다/);
+  });
+
+  for (const refusal of UNREADABLE_SECRETS) {
+    it(`fails for ${refusal.name}`, async () => {
+      const machine = fixture();
+      refusal.arrange(join(machine.configDir, 'agent.env'));
+      const result = await check(machine, 'secrets.agent');
+      assert.equal(result.status, 'fail');
+      assert.match(result.detail ?? '', refusal.says);
+      assert.match(result.detail ?? '', /^agent\.env/);
+    });
+  }
+
+  it('builds the environment with the base variables it was given and the region of the configuration', async () => {
+    // A base the builder cannot use shows that the daemon's own builder is asked.
+    const machine = fixture({ deps: { base: undefined as unknown as DoctorDeps['base'] } });
+    const result = await check(machine, 'secrets.agent');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /TypeError/);
+  });
+});
+
+// ----------------------------------------------------------------------------- state
+
+const EMPTY_STATE = {
+  schemaVersion: 1,
+  claims: [],
+  sessions: [],
+  approvals: [],
+  pendingPosts: [],
+  values: [],
+};
+
+const session = (id: string, phase: string): Record<string, unknown> => ({
+  id,
+  thread: { channel: 'D0000000007', threadTs: `1700000000.00010${id.length}` },
+  agent: 'claude',
+  cwd: '/work',
+  mode: 'ask',
+  phase,
+  title: 'a task',
+  waiting: [],
+  createdAt: 0,
+  activeAt: 0,
+  processGroups: [],
+  inputTokens: 0,
+  outputTokens: 0,
+  costUsd: 0,
+});
+
+const approval = (id: string, state: string): Record<string, unknown> => ({
+  id,
+  sessionId: 's1',
+  requestId: 'r1',
+  subjectHash: 'h',
+  summary: 'run',
+  offers: ['approve', 'deny'],
+  state,
+  createdAt: 0,
+});
+
+describe('the state check', () => {
+  const stateFile = (machine: Fixture, content: unknown, mode = 0o700): void => {
+    mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 });
+    chmodSync(machine.stateDir, mode);
+    if (content !== undefined) {
+      const text = typeof content === 'string' ? content : JSON.stringify(content);
+      writeFileSync(join(machine.stateDir, 'state.json'), text, { mode: 0o600 });
+    }
+  };
+
+  it('passes when the state directory is absent: the daemon makes it', async () => {
+    const result = await check(fixture(), 'state');
+    assert.equal(result.status, 'ok');
+  });
+
+  it('passes a directory only the owner can enter, with no state file or one the daemon starts from', async () => {
+    const empty = fixture();
+    stateFile(empty, undefined);
+    assert.equal((await check(empty, 'state')).status, 'ok');
+
+    const fresh = fixture();
+    stateFile(fresh, EMPTY_STATE);
+    assert.equal((await check(fresh, 'state')).status, 'ok');
+
+    const busy = fixture();
+    stateFile(busy, {
+      ...EMPTY_STATE,
+      sessions: [session('s1', 'running'), session('s22', 'dormant')],
+      approvals: [approval('a1', 'pending'), approval('a2', 'approved')],
+    });
+    const result = await check(busy, 'state');
+    assert.equal(result.status, 'ok');
+    assert.match(result.detail ?? '', /세션 2개/);
+    assert.match(result.detail ?? '', /승인 1건/);
+  });
+
+  it('passes a state directory that is a link to a directory only the owner can enter', async () => {
+    const machine = fixture();
+    mkdirSync(join(machine.home, 'elsewhere'), { mode: 0o700 });
+    mkdirSync(join(machine.home, '.local', 'state'), { recursive: true });
+    symlinkSync(join(machine.home, 'elsewhere'), machine.stateDir);
+    assert.equal((await check(machine, 'state')).status, 'ok');
+  });
+
+  it('fails for a directory that others can enter, list or write to', async () => {
+    for (const mode of [0o755, 0o750, 0o710, 0o701, 0o704, 0o720, 0o777]) {
+      const machine = fixture();
+      stateFile(machine, EMPTY_STATE, mode);
+      const result = await check(machine, 'state');
+      assert.equal(result.status, 'fail', mode.toString(8));
+      assert.ok(result.detail?.includes(mode.toString(8)), `names the mode ${mode.toString(8)}`);
+      assert.match(result.hint ?? '', /chmod 700 ~\/\.local\/state\/slack-agent-bridge/);
+    }
+  });
+
+  it('fails when something that is no directory stands in the place of the state directory', async () => {
+    const file = fixture();
+    mkdirSync(join(file.home, '.local', 'state'), { recursive: true });
+    writeFileSync(file.stateDir, 'not a directory', { mode: 0o600 });
+    const inPlace = await check(file, 'state');
+    assert.equal(inPlace.status, 'fail');
+    assert.match(inPlace.detail ?? '', /디렉터리가 아닌 것/);
+
+    const blocked = fixture();
+    writeFileSync(join(blocked.home, '.local'), 'a file where a directory belongs');
+    const result = await check(blocked, 'state');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /상태 디렉터리를 확인할 수 없습니다 \(ENOTDIR\)/);
+  });
+
+  it('fails for a state file the daemon could not start from, without a word of the file', async () => {
+    const rows: readonly (readonly [content: unknown, says: RegExp])[] = [
+      ['{ "schemaVersion": 1, PLANTED-STATE-TEXT', /JSON이 아닙니다/],
+      ['', /JSON이 아닙니다/],
+      [{ ...EMPTY_STATE, schemaVersion: 2 }, /더 새로운 버전/],
+      [{ schemaVersion: 1 }, /이 버전이 읽을 수 없습니다/],
+      [{ ...EMPTY_STATE, schemaVersion: 0 }, /이 버전이 읽을 수 없습니다/],
+      [[], /이 버전이 읽을 수 없습니다/],
+      [
+        { ...EMPTY_STATE, sessions: [session('s1', 'idle'), session('s1', 'idle')] },
+        /이 버전이 읽을 수 없습니다/,
+      ],
+      [{ ...EMPTY_STATE, sessions: [session('PLANTED-STATE-TEXT', 'flying')] }, /이 버전이 읽을 수 없습니다/],
+      [{ ...EMPTY_STATE, 'PLANTED-STATE-TEXT': 1 }, /이 버전이 읽을 수 없습니다/],
+    ];
+    for (const [content, says] of rows) {
+      const machine = fixture();
+      stateFile(machine, content);
+      const result = await check(machine, 'state');
+      assert.equal(result.status, 'fail', show(content));
+      assert.match(result.detail ?? '', says);
+      assert.equal(`${result.detail} ${result.hint}`.includes('PLANTED-STATE-TEXT'), false);
+    }
+    const directory = fixture();
+    stateFile(directory, undefined);
+    mkdirSync(join(directory.stateDir, 'state.json'));
+    const result = await check(directory, 'state');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /EISDIR/);
+  });
+
+  it('fails for a state file the account may not read', DENIED, async () => {
+    const machine = fixture();
+    stateFile(machine, EMPTY_STATE);
+    chmodSync(join(machine.stateDir, 'state.json'), 0o000);
+    const result = await check(machine, 'state');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /EACCES/);
+  });
+});
+
+// ----------------------------------------------------------------------------- projects
+
+describe('the projects check', () => {
+  const twoProjects = validConfig({
+    projects: { scratch: { path: '~/scratch' }, site: { path: '~/work/site' } },
+  });
+
+  it('passes when every project opens and its directory can be listed', async () => {
+    const machine = fixture({ config: twoProjects });
+    mkdirSync(join(machine.home, 'work', 'site'), { recursive: true });
+    const result = await check(machine, 'projects');
+    assert.equal(result.status, 'ok');
+    assert.equal(result.detail, '2개: scratch, site');
+  });
+
+  it('fails naming each alias that does not open with the reason, and no other', async () => {
+    const machine = fixture({ config: twoProjects });
+    const result = await check(machine, 'projects');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /^site: 프로젝트 디렉터리가 없거나 디렉터리가 아닙니다\.$/);
+    assert.match(result.hint ?? '', /projects/);
+
+    rmSync(join(machine.home, 'scratch'), { recursive: true });
+    const both = await check(machine, 'projects');
+    assert.match(both.detail ?? '', /scratch: 프로젝트 디렉터리가 없거나/);
+    assert.match(both.detail ?? '', /site: 프로젝트 디렉터리가 없거나/);
+  });
+
+  it('fails for a project the bridge would refuse as a working directory', async () => {
+    const rows: readonly (readonly [arrange: (home: string) => void, says: RegExp])[] = [
+      [(home) => writeFileSync(join(home, 'work'), 'a file'), /디렉터리가 없거나 디렉터리가 아닙니다/],
+      [(home) => symlinkSync(home, join(home, 'work')), /홈 디렉터리/],
+      [
+        (home) => {
+          mkdirSync(join(home, '.ssh'));
+          symlinkSync(join(home, '.ssh'), join(home, 'work'));
+        },
+        /보호된 경로/,
+      ],
+      [(home) => symlinkSync(join(home, '.config'), join(home, 'work')), /브리지의 설정·상태 디렉터리/],
+    ];
+    for (const [arrange, says] of rows) {
+      const machine = fixture({ config: validConfig({ projects: { scratch: { path: '~/work' } } }) });
+      arrange(machine.home);
+      const result = await check(machine, 'projects');
+      assert.equal(result.status, 'fail');
+      assert.match(result.detail ?? '', says);
+      assert.match(result.detail ?? '', /^scratch: /);
+    }
+  });
+
+  it('fails for a project whose directory cannot be listed', DENIED, async () => {
+    const machine = fixture();
+    chmodSync(join(machine.home, 'scratch'), 0o300);
+    const result = await check(machine, 'projects');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /^scratch: 디렉터리의 내용을 읽을 수 없습니다 \(EACCES\)\.$/);
+  });
+});
+
+// ----------------------------------------------------------------------------- agent binary
+
+describe('the agent.claude check', () => {
+  const binary = (pinned: unknown, reported: () => Promise<unknown>): Partial<DoctorDeps> => ({
+    agentVersion: () => ({ pinned, reported }) as ReturnType<DoctorDeps['agentVersion']>,
+  });
+
+  it('passes when the binary reports the pinned version, warns when it reports another', async () => {
+    const rows: readonly (readonly [pinned: unknown, reported: unknown, CheckStatus])[] = [
+      ['2.1.336', '2.1.336 (Claude Code)', 'ok'],
+      ['2.1.336', '2.1.336', 'ok'],
+      ['2.1.336', '2.1.336\n', 'ok'],
+      [' 2.1.336 ', 'claude 2.1.336.', 'ok'],
+      ['0.174.0', 'codex-cli 0.174.0', 'ok'],
+      ['2.1.336', '2.1.337 (Claude Code)', 'warn'],
+      ['2.1.33', '2.1.336 (Claude Code)', 'warn'],
+      ['2.1.336', '12.1.336 (Claude Code)', 'warn'],
+      ['2.1.336', '2.1.336.1', 'warn'],
+      ['2.1.336', '2.1.336-beta.1', 'warn'],
+      ['2.1.336', 'v2.1.336', 'warn'],
+      ['2.1.336', '', 'warn'],
+      ['', '2.1.336', 'warn'],
+      [undefined, '2.1.336', 'warn'],
+    ];
+    for (const [pinned, reported, status] of rows) {
+      const machine = fixture({ deps: binary(pinned, async () => reported) });
+      const result = await check(machine, 'agent.claude');
+      assert.equal(result.status, status, `${String(pinned)} / ${String(reported)}`);
+      if (status === 'warn') assert.match(result.hint ?? '', /npm ci/);
+    }
+  });
+
+  it('names both versions when they differ', async () => {
+    const machine = fixture({ deps: binary('2.1.336', async () => '2.1.400 (Claude Code)\n') });
+    const result = await check(machine, 'agent.claude');
+    assert.match(result.detail ?? '', /2\.1\.336/);
+    assert.match(result.detail ?? '', /2\.1\.400 \(Claude Code\)/);
+  });
+
+  it('fails when the binary is missing or does not run, and names the code of the error, never its text', async () => {
+    const missing = Object.assign(new Error(`spawn ${BOT_TOKEN} ENOENT`), { code: 'ENOENT' });
+    const rows: readonly (readonly [Partial<DoctorDeps>, RegExp])[] = [
+      [binary('2.1.336', () => Promise.reject(missing)), /ENOENT/],
+      [binary('2.1.336', () => Promise.reject(new RangeError(`exit ${BOT_TOKEN}`))), /RangeError/],
+      [
+        {
+          agentVersion: () => {
+            throw missing;
+          },
+        },
+        /ENOENT/,
+      ],
+      [binary('2.1.336', async () => 2), /TypeError/],
+      // A code that does not read like one is not passed on: the error is named instead.
+      [
+        binary('2.1.336', () =>
+          Promise.reject(Object.assign(new RangeError('no'), { code: `no code ${BOT_TOKEN}` })),
+        ),
+        /RangeError/,
+      ],
+    ];
+    for (const [deps, says] of rows) {
+      const result = await check(fixture({ deps }), 'agent.claude');
+      assert.equal(result.status, 'fail');
+      assert.match(result.detail ?? '', says);
+      assert.equal(JSON.stringify(result).includes(BOT_TOKEN), false);
+    }
+  });
+
+  it('asks the binary with the base variables of the machine and nothing of a secrets file', async () => {
+    const rows: readonly (readonly [Partial<DoctorDeps['base']>, Record<string, string>])[] = [
+      [{}, { LANG: 'en_US.UTF-8' }],
+      [{ lang: 'ko_KR.UTF-8' }, { LANG: 'ko_KR.UTF-8' }],
+      [{ user: 'tester' }, { LANG: 'en_US.UTF-8', USER: 'tester', LOGNAME: 'tester' }],
+    ];
+    for (const [extra, expected] of rows) {
+      const seen: unknown[] = [];
+      const machine = fixture();
+      machine.deps.base = { ...machine.deps.base, ...extra };
+      machine.deps.agentVersion = (agent, env) => {
+        seen.push([agent, { ...env }]);
+        return { pinned: '2.1.336', reported: async () => '2.1.336' };
+      };
+      assert.equal((await check(machine, 'agent.claude')).status, 'ok');
+      const { home } = machine;
+      assert.deepEqual(seen, [
+        ['claude', { PATH: '/usr/bin:/bin', HOME: home, TMPDIR: join(home, 'tmp'), ...expected }],
+      ]);
+    }
+  });
+
+  it('runs although the configuration cannot be read', async () => {
+    const machine = fixture({ config: null });
+    assert.equal((await check(machine, 'agent.claude')).status, 'ok');
+    assert.ok(machine.asked.includes('version claude'));
+  });
+});
+
+// ----------------------------------------------------------------------------- sandbox
+
+describe('the sandbox check', () => {
+  it('passes when the sandbox works with the PATH of the agents', async () => {
+    const machine = fixture();
+    machine.deps.base = { ...machine.deps.base, path: '/opt/tools/bin:/usr/bin' };
+    assert.equal((await check(machine, 'sandbox')).status, 'ok');
+    assert.ok(machine.asked.includes('sandbox /opt/tools/bin:/usr/bin'));
+  });
+
+  it('fails with the reason, and says what to do on that platform', async () => {
+    const reason = 'a user and PID namespace inside bubblewrap: bwrap exited with status 1';
+    const rows: readonly (readonly [NodeJS.Platform, RegExp])[] = [
+      ['darwin', /sandbox-exec/],
+      ['linux', /bubblewrap.*docs\/linux\.md/],
+      ['win32', /macOS와 Linux/],
+      ['constructor' as NodeJS.Platform, /macOS와 Linux/],
+    ];
+    for (const [platform, hint] of rows) {
+      const machine = fixture({ deps: { platform, sandbox: async () => ({ ok: false, reason }) } });
+      const result = await check(machine, 'sandbox');
+      assert.equal(result.status, 'fail');
+      assert.ok(result.detail?.endsWith(reason), result.detail);
+      assert.match(result.hint ?? '', hint);
+    }
+  });
+
+  it('fails for an answer that is no answer', async () => {
+    for (const answer of [undefined, null, {}, { ok: 'yes' }, 'ok']) {
+      const machine = fixture({ deps: { sandbox: async () => answer as never } });
+      assert.equal((await check(machine, 'sandbox')).status, 'fail', show(answer));
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- service and daemon
+
+const serviceOf = (status: ServiceStatus | Error): DoctorDeps['service'] => ({
+  status: async () => {
+    if (status instanceof Error) throw status;
+    return status;
+  },
+});
+
+describe('the service check', () => {
+  it('is skipped where the bridge knows no service manager', async () => {
+    const result = await check(fixture({ deps: { service: undefined } }), 'service');
+    assert.equal(result.status, 'skip');
+    assert.ok(result.detail);
+  });
+
+  it('passes when the service is loaded and running, warns when it is not installed, fails when it is loaded and not running', async () => {
+    const rows: readonly (readonly [ServiceStatus, CheckStatus, RegExp])[] = [
+      [{ loaded: true, running: true, pid: PID }, 'ok', /pid 4242/],
+      [{ loaded: true, running: true }, 'ok', /실행 중/],
+      [{ loaded: false }, 'warn', /등록되어 있지 않습니다/],
+      [
+        { loaded: true, running: false, lastExitCode: 1 },
+        'fail',
+        /실행 중이 아닙니다 \(마지막 종료 코드 1\)/,
+      ],
+      [{ loaded: true, running: false, lastExitCode: -9 }, 'fail', /마지막 종료 코드 -9/],
+      [{ loaded: true, running: false }, 'fail', /실행 중이 아닙니다\./],
+    ];
+    for (const [status, expected, says] of rows) {
+      const result = await check(fixture({ deps: { service: serviceOf(status) } }), 'service');
+      assert.equal(result.status, expected, show(status));
+      assert.match(result.detail ?? '', says);
+    }
+  });
+
+  it('points to the service commands and to the logs below the state directory', async () => {
+    const absent = await check(fixture({ deps: { service: serviceOf({ loaded: false }) } }), 'service');
+    assert.match(absent.hint ?? '', /service install/);
+    const stopped = await check(
+      fixture({ deps: { service: serviceOf({ loaded: true, running: false }) } }),
+      'service',
+    );
+    assert.match(stopped.hint ?? '', /~\/\.local\/state\/slack-agent-bridge\/logs/);
+  });
+
+  it('fails for a status that is no status', async () => {
+    for (const status of [
+      undefined,
+      null,
+      {},
+      { loaded: 'yes' },
+      { loaded: true },
+      { loaded: true, running: 1 },
+    ]) {
+      const machine = fixture({ deps: { service: { status: async () => status as never } } });
+      assert.equal((await check(machine, 'service')).status, 'fail', show(status));
+    }
+  });
+});
+
+describe('the health check', () => {
+  const RUNS: ServiceStatus = { loaded: true, running: true, pid: PID };
+  const STOPPED: ServiceStatus = { loaded: true, running: false, lastExitCode: 1 };
+  const NOT_LOADED: ServiceStatus = { loaded: false };
+
+  type Row = readonly [
+    state: Health['state'],
+    alive: boolean,
+    service: ServiceStatus | Error | undefined,
+    expected: CheckStatus,
+  ];
+
+  /**
+   * What the record of a daemon means. It fails only while the service says a daemon runs: with
+   * the service stopped, not installed or unknown, the same record is a warning.
+   */
+  const TABLE: readonly Row[] = [
+    ['connected', true, RUNS, 'ok'],
+    ['connected', true, NOT_LOADED, 'ok'],
+    ['connected', true, STOPPED, 'ok'],
+    ['connected', true, undefined, 'ok'],
+    ['connected', false, RUNS, 'fail'],
+    ['connected', false, STOPPED, 'warn'],
+    ['connected', false, NOT_LOADED, 'warn'],
+    ['connected', false, undefined, 'warn'],
+    ['connected', false, new Error('launchctl is gone'), 'warn'],
+    ['starting', true, RUNS, 'warn'],
+    ['starting', true, undefined, 'warn'],
+    ['starting', false, RUNS, 'fail'],
+    ['starting', false, NOT_LOADED, 'warn'],
+    ['disconnected', true, RUNS, 'warn'],
+    ['disconnected', false, RUNS, 'fail'],
+    ['disconnected', false, undefined, 'warn'],
+    ['stopping', true, RUNS, 'warn'],
+    ['stopping', false, RUNS, 'fail'],
+    ['stopping', false, NOT_LOADED, 'warn'],
+    ['failed', true, RUNS, 'fail'],
+    ['failed', false, RUNS, 'fail'],
+    ['failed', true, STOPPED, 'warn'],
+    ['failed', false, NOT_LOADED, 'warn'],
+    ['failed', true, undefined, 'warn'],
+    ['failed', false, new Error('launchctl is gone'), 'warn'],
+  ];
+
+  for (const [state, alive, service, expected] of TABLE) {
+    const said = service instanceof Error ? 'cannot be asked' : JSON.stringify(service ?? 'absent');
+    it(`is ${expected} for a daemon that says ${state} and is ${alive ? 'alive' : 'gone'} while the service ${said}`, async () => {
+      const machine = fixture({
+        daemon: health({ state }),
+        deps: { isAlive: () => alive, service: service === undefined ? undefined : serviceOf(service) },
+      });
+      const result = await check(machine, 'health');
+      assert.equal(result.status, expected);
+    });
+  }
+
+  it('warns when there is no health file, or none that holds a health record', async () => {
+    assert.equal((await check(fixture(), 'health')).status, 'warn');
+    for (const content of [
+      '',
+      '{',
+      '[]',
+      JSON.stringify({ ...health(), pid: 0 }),
+      JSON.stringify({ state: 'connected' }),
+    ]) {
+      const machine = fixture({ daemon: health() });
+      writeFileSync(healthFile(machine.stateDir), content);
+      assert.equal((await check(machine, 'health')).status, 'warn', content);
+    }
+  });
+
+  it('asks whether the process of the record exists, and names it and its version', async () => {
+    const machine = fixture({ daemon: health({ pid: 31337, version: '0.2.0+fedcba9' }) });
+    const result = await check(machine, 'health');
+    assert.equal(result.status, 'ok');
+    assert.ok(machine.asked.includes('alive 31337'));
+    assert.match(result.detail ?? '', /pid 31337/);
+    assert.match(result.detail ?? '', /0\.2\.0\+fedcba9/);
+  });
+
+  it('takes a process for alive only when it is plainly said to be', async () => {
+    for (const answer of [undefined, null, 1, 'yes']) {
+      const machine = fixture({ daemon: health(), deps: { isAlive: () => answer as never } });
+      assert.equal((await check(machine, 'health')).status, 'fail', String(answer));
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- slack
+
+/** Slack as a run is given it, with fixed answers. Without an answer for it, the app-level token is confirmed. */
+const slackOf = (bot: unknown, ...app: [] | [unknown]): DoctorDeps['slack'] => ({
+  askBotToken: async () => bot as never,
+  askAppToken: async () => (app.length === 0 ? { ok: true } : app[0]) as never,
+});
+
+describe('the slack.bot check', () => {
+  it('is skipped in a run that must not use the network', async () => {
+    const result = await check(fixture({ deps: { slack: undefined } }), 'slack.bot');
+    assert.equal(result.status, 'skip');
+  });
+
+  it('asks Slack with the bot token of slack.env', async () => {
+    const machine = fixture();
+    assert.equal((await check(machine, 'slack.bot')).status, 'ok');
+    assert.deepEqual(
+      machine.asked.filter((line) => line.startsWith('bot ')),
+      [`bot ${BOT_TOKEN}`],
+    );
+  });
+
+  it('fails when Slack cannot be reached or refuses the token, with its code when it is a plain word', async () => {
+    const rows: readonly (readonly [unknown, RegExp, RegExp])[] = [
+      [{ ok: false, problem: 'unreachable' }, /답을 받지 못했습니다/, /네트워크/],
+      [
+        { ok: false, problem: 'refused', code: 'invalid_auth' },
+        /거부했습니다 \(invalid_auth\)/,
+        /SLACK_BOT_TOKEN/,
+      ],
+      [{ ok: false, problem: 'refused', code: 'account_inactive' }, /\(account_inactive\)/, /slack\.env/],
+      [{ ok: false, problem: 'refused' }, /거부했습니다\.$/, /SLACK_BOT_TOKEN/],
+      [
+        { ok: false, problem: 'refused', code: `Not A Word ${BOT_TOKEN}` },
+        /거부했습니다\.$/,
+        /SLACK_BOT_TOKEN/,
+      ],
+      [{ ok: false, problem: 'refused', code: 42 }, /거부했습니다\.$/, /SLACK_BOT_TOKEN/],
+      // Too many requests say nothing about the token: the owner is not sent to look at it.
+      [
+        { ok: false, problem: 'refused', code: 'ratelimited' },
+        /요청이 너무 많다며 .*\(ratelimited\)\.$/,
+        /^잠시 뒤 다시 실행해 주세요\.$/,
+      ],
+    ];
+    for (const [answer, says, hint] of rows) {
+      const result = await check(fixture({ deps: { slack: slackOf(answer) } }), 'slack.bot');
+      assert.equal(result.status, 'fail', show(answer));
+      assert.match(result.detail ?? '', says);
+      assert.match(result.hint ?? '', hint);
+    }
+  });
+
+  it('fails for an answer that is no answer', async () => {
+    for (const answer of [
+      undefined,
+      null,
+      {},
+      { ok: false },
+      { ok: false, problem: 'tired' },
+      { ok: 'true' },
+      // Everything a confirmed token names, without the plain yes.
+      { ...botAnswer(), ok: 'true' },
+      { ...botAnswer(), ok: 1 },
+    ]) {
+      const result = await check(fixture({ deps: { slack: slackOf(answer) } }), 'slack.bot');
+      assert.equal(result.status, 'fail', show(answer));
+    }
+  });
+
+  it('fails when the token belongs to another workspace than the configured one, and names neither', async () => {
+    const machine = fixture({ deps: { slack: slackOf(botAnswer({ teamId: OTHER_TEAM })) } });
+    const result = await check(machine, 'slack.bot');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /워크스페이스/);
+    assert.match(result.hint ?? '', /slack\.teamId/);
+    for (const id of [TEAM, OTHER_TEAM]) assert.equal(JSON.stringify(result).includes(id), false);
+  });
+
+  it('compares the scopes of the token with the scopes of the manifest', async () => {
+    const [chat, files, history, reactions] = SCOPES as [string, string, string, string];
+    type Row = readonly [
+      required: unknown,
+      carried: readonly string[],
+      CheckStatus,
+      missing: readonly string[],
+    ];
+    const rows: readonly Row[] = [
+      [SCOPES, [...SCOPES], 'ok', []],
+      [SCOPES, [reactions, history, files, chat], 'ok', []],
+      [SCOPES, [...SCOPES, 'users:read', 'channels:history'], 'ok', []],
+      [SCOPES, [chat, history, reactions], 'fail', [files]],
+      [SCOPES, [chat], 'fail', [files, history, reactions]],
+      [SCOPES, [], 'fail', [...SCOPES]],
+      [SCOPES, ['Chat:Write', files, history, reactions], 'fail', [chat]],
+      [SCOPES, ['chat:write:bot', files, history, reactions], 'fail', [chat]],
+      [[chat, chat, files], [chat], 'fail', [files]],
+      [[chat], [chat], 'ok', []],
+      // A manifest that asks for nothing is satisfied by any token.
+      [[], [], 'ok', []],
+      ['chat:write', [], 'ok', []],
+    ];
+    for (const [required, carried, status, missing] of rows) {
+      const machine = fixture({
+        deps: {
+          manifest: { oauth_config: { scopes: { bot: required } } },
+          slack: slackOf(botAnswer({ scopes: [...carried] })),
+        },
+      });
+      const result = await check(machine, 'slack.bot');
+      assert.equal(result.status, status, `${JSON.stringify(required)} / ${carried.join()}`);
+      const named = /권한 \d+개가 없습니다 \(([^)]*)\)\.$/.exec(result.detail ?? '')?.[1]?.split(', ') ?? [];
+      assert.deepEqual(named, missing);
+      if (status === 'fail') assert.match(result.hint ?? '', /manifest\/slack-app\.json/);
+    }
+  });
+
+  it('takes a token whose scopes are no list for one that carries none', async () => {
+    // A text is no list of scopes, although it can be asked whether it includes one.
+    for (const scopes of [undefined, null, SCOPES.join(','), { 0: 'chat:write' }]) {
+      const answer = { ...botAnswer(), scopes };
+      const result = await check(fixture({ deps: { slack: slackOf(answer) } }), 'slack.bot');
+      assert.equal(result.status, 'fail', show(scopes));
+      assert.match(result.detail ?? '', /권한 4개가 없습니다/, show(scopes));
+    }
+  });
+
+  it('judges the clock by its thresholds: far ahead fails, off either way warns', async () => {
+    const rows: readonly (readonly [skew: number | undefined, CheckStatus, says: RegExp | undefined])[] = [
+      [0, 'ok', undefined],
+      [CLOCK_WARN_MS - 1, 'ok', undefined],
+      [-(CLOCK_WARN_MS - 1), 'ok', undefined],
+      // The number of seconds stands right behind "보다": how far, never with a sign.
+      [CLOCK_WARN_MS, 'warn', /Slack보다 5초 빠릅니다/],
+      [-CLOCK_WARN_MS, 'warn', /Slack보다 5초 느립니다/],
+      [CLOCK_FAIL_MS - 1, 'warn', /Slack보다 20초 빠릅니다/],
+      [CLOCK_FAIL_MS, 'fail', /Slack보다 20초 빨라/],
+      [CLOCK_FAIL_MS + 1, 'fail', /Slack보다 20초 빨라/],
+      [3_600_000, 'fail', /Slack보다 3600초 빨라/],
+      [-CLOCK_FAIL_MS, 'warn', /Slack보다 20초 느립니다/],
+      [-3_600_000, 'warn', /Slack보다 3600초 느립니다/],
+      // A skew the answer of Slack does not tell is not judged, and the result says so.
+      [undefined, 'ok', /시계는 비교하지 않았습니다/],
+      [Number.NaN, 'ok', /시계는 비교하지 않았습니다/],
+      [Number.POSITIVE_INFINITY, 'ok', /시계는 비교하지 않았습니다/],
+    ];
+    for (const [clockSkewMs, status, says] of rows) {
+      const answer = botAnswer();
+      if (answer.ok) {
+        if (clockSkewMs === undefined) delete answer.clockSkewMs;
+        else answer.clockSkewMs = clockSkewMs;
+      }
+      const result = await check(fixture({ deps: { slack: slackOf(answer) } }), 'slack.bot');
+      assert.equal(result.status, status, String(clockSkewMs));
+      if (says !== undefined) assert.match(result.detail ?? '', says);
+      if (status !== 'ok') assert.ok(result.hint);
+    }
+  });
+
+  it('says everything it found, with the status and the hint of the worst of it', async () => {
+    const answer = botAnswer({ teamId: OTHER_TEAM, scopes: ['chat:write'], clockSkewMs: -9000 });
+    const result = await check(fixture({ deps: { slack: slackOf(answer) } }), 'slack.bot');
+    assert.equal(result.status, 'fail');
+    assert.match(result.detail ?? '', /워크스페이스/);
+    assert.match(result.detail ?? '', /files:write, im:history, reactions:write/);
+    assert.match(result.detail ?? '', /Slack보다 9초 느립니다/);
+    assert.match(result.hint ?? '', /slack\.teamId/);
+    assert.match(result.hint ?? '', /manifest\/slack-app\.json/);
+    assert.doesNotMatch(result.hint ?? '', /시계/);
+  });
+
+  it('checks everything but the workspace when the configuration cannot be read, and says so', async () => {
+    const fine = await check(
+      fixture({ config: null, deps: { slack: slackOf(botAnswer({ teamId: OTHER_TEAM })) } }),
+      'slack.bot',
+    );
+    assert.equal(fine.status, 'ok');
+    assert.match(fine.detail ?? '', /워크스페이스는 설정을 읽지 못해 비교하지 않았습니다/);
+
+    const lacking = await check(
+      fixture({ config: null, deps: { slack: slackOf(botAnswer({ scopes: [] })) } }),
+      'slack.bot',
+    );
+    assert.equal(lacking.status, 'fail');
+    assert.match(lacking.detail ?? '', /권한 4개가 없습니다/);
+    assert.match(lacking.detail ?? '', /비교하지 않았습니다/);
+  });
+});
+
+describe('the slack.app check', () => {
+  it('is skipped in a run that must not use the network', async () => {
+    assert.equal((await check(fixture({ deps: { slack: undefined } }), 'slack.app')).status, 'skip');
+  });
+
+  it('asks Slack with the app-level token of slack.env', async () => {
+    const machine = fixture();
+    assert.equal((await check(machine, 'slack.app')).status, 'ok');
+    assert.deepEqual(
+      machine.asked.filter((line) => line.startsWith('app ')),
+      [`app ${APP_TOKEN}`],
+    );
+  });
+
+  it('fails when Slack cannot be reached or refuses the token', async () => {
+    const rows: readonly (readonly [unknown, RegExp, RegExp])[] = [
+      [{ ok: false, problem: 'unreachable' }, /답을 받지 못했습니다/, /네트워크/],
+      [
+        { ok: false, problem: 'refused', code: 'not_allowed_token_type' },
+        /\(not_allowed_token_type\)/,
+        /SLACK_APP_TOKEN/,
+      ],
+      [{ ok: false, problem: 'refused' }, /거부했습니다\.$/, /connections:write/],
+      [
+        { ok: false, problem: 'refused', code: 'ratelimited' },
+        /요청이 너무 많다며 .*\(ratelimited\)\.$/,
+        /^잠시 뒤 다시 실행해 주세요\.$/,
+      ],
+      [undefined, /TypeError/, /^$/],
+      [{ ok: false, problem: 'tired' }, /TypeError/, /^$/],
+      // Only a plain yes confirms the token.
+      [{ ok: 'true' }, /TypeError/, /^$/],
+      [{ ok: 1 }, /TypeError/, /^$/],
+    ];
+    for (const [answer, says, hint] of rows) {
+      const result = await check(fixture({ deps: { slack: slackOf(botAnswer(), answer) } }), 'slack.app');
+      assert.equal(result.status, 'fail', show(answer));
+      assert.match(result.detail ?? '', says);
+      assert.match(result.hint ?? '', hint);
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- live turn
+
+describe('the live.claude check', () => {
+  it('is skipped unless a person asked for the real turn', async () => {
+    const result = await check(fixture({ deps: { live: undefined } }), 'live.claude');
+    assert.equal(result.status, 'skip');
+    assert.match(result.detail ?? '', /--live/);
+  });
+
+  it('passes when the configured model answered, and says what it answered', async () => {
+    const machine = fixture();
+    const result = await check(machine, 'live.claude');
+    assert.equal(result.status, 'ok');
+    assert.ok(result.detail?.includes(MODEL));
+    assert.ok(result.detail?.endsWith(': OK'));
+    assert.deepEqual(
+      machine.asked.filter((line) => line.startsWith('live ')),
+      [`live claude ${MODEL}`],
+    );
+  });
+
+  it('fails when another model answered, nothing was answered or the answer is no answer', async () => {
+    const rows: readonly (readonly [unknown, RegExp])[] = [
+      [{ model: 'another-model', answer: 'OK' }, /다른 모델/],
+      [{ model: `${MODEL} `, answer: 'OK' }, /다른 모델/],
+      [{ model: MODEL, answer: '' }, /아무 답도/],
+      [{ model: MODEL, answer: ' \n\t ' }, /아무 답도/],
+      [{ model: MODEL }, /TypeError/],
+      [{ answer: 'OK' }, /TypeError/],
+      [undefined, /TypeError/],
+      ['OK', /TypeError/],
+    ];
+    for (const [turn, says] of rows) {
+      const result = await check(fixture({ deps: { live: async () => turn as never } }), 'live.claude');
+      assert.equal(result.status, 'fail', show(turn));
+      assert.match(result.detail ?? '', says);
+    }
+  });
+
+  it('fails with the message of the rejection, which is written for the owner', async () => {
+    const said = '모델 서비스가 자격증명이나 모델을 받아들이지 않아 턴이 실패했습니다.';
+    const result = await check(
+      fixture({ deps: { live: () => Promise.reject(new Error(said)) } }),
+      'live.claude',
+    );
+    assert.equal(result.status, 'fail');
+    assert.equal(result.detail, said);
+    assert.match(result.hint ?? '', /agent\.env/);
+  });
+
+  it('fails with the name of what was thrown when it carries no message', async () => {
+    const rows: readonly (readonly [unknown, RegExp])[] = [
+      [new RangeError(''), /RangeError/],
+      ['a text that was thrown', /string/],
+      [undefined, /undefined/],
+      [{ message: 'not an error' }, /object/],
+    ];
+    for (const [thrown, says] of rows) {
+      const result = await check(fixture({ deps: { live: () => Promise.reject(thrown) } }), 'live.claude');
+      assert.equal(result.status, 'fail');
+      assert.match(result.detail ?? '', says);
+      assert.equal(result.detail?.includes('a text that was thrown'), false);
+    }
+  });
+
+  it('puts an answer and a message on one line, without what a terminal would act on', async () => {
+    const answer = 'O\u001b[31mK\nsecond line\u0007\u202e and more';
+    const ok = await check(
+      fixture({ deps: { live: async () => ({ model: MODEL, answer }) } }),
+      'live.claude',
+    );
+    assert.ok(ok.detail?.endsWith(': O [31mK second line and more'), ok.detail);
+
+    const long = await check(
+      fixture({ deps: { live: async () => ({ model: MODEL, answer: 'x'.repeat(5000) }) } }),
+      'live.claude',
+    );
+    assert.ok((long.detail?.length ?? 0) < 400);
+
+    const failed = await check(
+      fixture({ deps: { live: () => Promise.reject(new Error('first\nsecond\u001b[2J')) } }),
+      'live.claude',
+    );
+    assert.equal(failed.detail, 'first second [2J');
+  });
+});
+
+// ----------------------------------------------------------------------------- dependencies between checks
+
+describe('the dependencies between the checks', () => {
+  it('skips what needs the configuration when it cannot be read, and runs the rest', async () => {
+    const machine = healthy({ config: '{ not json' });
+    const report = await runDoctor(machine.deps);
+    assertWellFormed(report);
+    assert.deepEqual(statuses(report), {
+      node: 'ok',
+      config: 'fail',
+      'secrets.slack': 'ok',
+      'secrets.agent': 'skip',
+      state: 'ok',
+      projects: 'skip',
+      'agent.claude': 'ok',
+      sandbox: 'ok',
+      service: 'ok',
+      health: 'ok',
+      'slack.bot': 'ok',
+      'slack.app': 'ok',
+      'live.claude': 'skip',
+    });
+    for (const id of ['secrets.agent', 'projects', 'live.claude']) {
+      assert.match(resultOf(report, id).detail ?? '', /설정 파일을 읽지 못해/);
+    }
+    assert.equal(
+      machine.asked.some((line) => line.startsWith('live')),
+      false,
+      'no real turn was made',
+    );
+  });
+
+  it('skips both Slack checks when slack.env cannot be used, and asks Slack nothing', async () => {
+    for (const slackEnv of [null, `SLACK_BOT_TOKEN=${BOT_TOKEN}\n`, 'SLACK_BOT_TOKEN']) {
+      const machine = healthy({ slackEnv });
+      const report = await runDoctor(machine.deps);
+      assertWellFormed(report);
+      const found = statuses(report);
+      assert.deepEqual(
+        [found['secrets.slack'], found['slack.bot'], found['slack.app']],
+        ['fail', 'skip', 'skip'],
+      );
+      assert.match(resultOf(report, 'slack.bot').detail ?? '', /slack\.env/);
+      assert.equal(
+        machine.asked.some((line) => line.startsWith('bot ') || line.startsWith('app ')),
+        false,
+      );
+      // Everything else is as it was.
+      assert.deepEqual(
+        Object.entries(found).filter(([id, status]) => status !== 'ok' && !id.includes('slack')),
+        [],
+      );
+    }
+  });
+
+  it('skips the real turn when the agent secrets, the sandbox or the binary are not there', async () => {
+    const rows: readonly (readonly [name: string, FixtureOptions, says: RegExp])[] = [
+      ['agent.env is missing', { agentEnv: null }, /agent\.env/],
+      [
+        'agent.env holds a Slack token',
+        { agentEnv: `${AGENT_ENV}SLACK_BOT_TOKEN=${BOT_TOKEN}\n` },
+        /agent\.env/,
+      ],
+      [
+        'the sandbox does not work',
+        { deps: { sandbox: async () => ({ ok: false, reason: 'no' }) } },
+        /샌드박스/,
+      ],
+      [
+        'the sandbox cannot be asked',
+        { deps: { sandbox: () => Promise.reject(new Error('no')) } },
+        /샌드박스/,
+      ],
+      [
+        'the binary does not run',
+        { deps: { agentVersion: () => ({ pinned: '1', reported: () => Promise.reject(new Error('no')) }) } },
+        /바이너리/,
+      ],
+    ];
+    for (const [name, options, says] of rows) {
+      const machine = healthy(options);
+      const result = await check(machine, 'live.claude');
+      assert.equal(result.status, 'skip', name);
+      assert.match(result.detail ?? '', says, name);
+      assert.equal(
+        machine.asked.some((line) => line.startsWith('live')),
+        false,
+        name,
+      );
+    }
+  });
+
+  it('makes the real turn although an earlier check only warned', async () => {
+    const machine = healthy({
+      agentEnv: '# credentials come from the machine\n',
+      deps: { agentVersion: () => ({ pinned: '2.1.336', reported: async () => '2.1.400' }) },
+    });
+    const report = await runDoctor(machine.deps);
+    const found = statuses(report);
+    assert.deepEqual(
+      [found['secrets.agent'], found['agent.claude'], found['live.claude']],
+      ['warn', 'warn', 'ok'],
+    );
+  });
+
+  it('says why a check is skipped: first for what the run was not given, then for what was not found', async () => {
+    const machine = fixture({ config: null, slackEnv: null, deps: { slack: undefined, live: undefined } });
+    const report = await runDoctor(machine.deps);
+    assert.match(resultOf(report, 'slack.bot').detail ?? '', /네트워크/);
+    assert.match(resultOf(report, 'live.claude').detail ?? '', /--live/);
+  });
+});
+
+// ----------------------------------------------------------------------------- failing dependencies
+
+describe('a dependency that throws or rejects', () => {
+  /** What is thrown: an error whose text holds what no result may hold. */
+  const thrown = (home: string): Error => new RangeError(`boom ${BOT_TOKEN} ${home}/private ${TEAM}`);
+
+  type Breaking = readonly [name: string, id: string, deps: (error: Error) => Partial<DoctorDeps>];
+  const BREAKING: readonly Breaking[] = [
+    ['sandbox rejects', 'sandbox', (error) => ({ sandbox: () => Promise.reject(error) })],
+    [
+      'sandbox throws',
+      'sandbox',
+      (error) => ({
+        sandbox: () => {
+          throw error;
+        },
+      }),
+    ],
+    [
+      'agentVersion throws',
+      'agent.claude',
+      (error) => ({
+        agentVersion: () => {
+          throw error;
+        },
+      }),
+    ],
+    [
+      'the reported version rejects',
+      'agent.claude',
+      (error) => ({ agentVersion: () => ({ pinned: '2.1.336', reported: () => Promise.reject(error) }) }),
+    ],
+    [
+      'isAlive throws',
+      'health',
+      (error) => ({
+        isAlive: () => {
+          throw error;
+        },
+      }),
+    ],
+    ['service.status rejects', 'service', (error) => ({ service: { status: () => Promise.reject(error) } })],
+    [
+      'service.status throws',
+      'service',
+      (error) => ({
+        service: {
+          status: () => {
+            throw error;
+          },
+        },
+      }),
+    ],
+    [
+      'slack.askBotToken rejects',
+      'slack.bot',
+      (error) => ({
+        slack: { askBotToken: () => Promise.reject(error), askAppToken: async () => ({ ok: true }) },
+      }),
+    ],
+    [
+      'slack.askBotToken throws',
+      'slack.bot',
+      (error) => ({
+        slack: {
+          askBotToken: () => {
+            throw error;
+          },
+          askAppToken: async () => ({ ok: true }),
+        },
+      }),
+    ],
+    [
+      'slack.askAppToken rejects',
+      'slack.app',
+      (error) => ({
+        slack: { askBotToken: async () => botAnswer(), askAppToken: () => Promise.reject(error) },
+      }),
+    ],
+    [
+      'slack.askAppToken throws',
+      'slack.app',
+      (error) => ({
+        slack: {
+          askBotToken: async () => botAnswer(),
+          askAppToken: () => {
+            throw error;
+          },
+        },
+      }),
+    ],
+    ['live rejects', 'live.claude', (error) => ({ live: () => Promise.reject(error) })],
+    [
+      'live throws',
+      'live.claude',
+      (error) => ({
+        live: () => {
+          throw error;
+        },
+      }),
+    ],
+  ];
+
+  for (const [name, id, deps] of BREAKING) {
+    it(`fails ${id} and stops no other check when ${name}`, async () => {
+      const machine = healthy();
+      Object.assign(machine.deps, deps(thrown(machine.home)));
+      const report = await runDoctor(machine.deps);
+      assertWellFormed(report);
+      assert.equal(resultOf(report, id).status, 'fail');
+      assert.equal(report.ok, false);
+      // Every check that does not depend on the broken one is as it was.
+      const dependents: Readonly<Record<string, readonly string[]>> = {
+        sandbox: ['live.claude'],
+        'agent.claude': ['live.claude'],
+      };
+      const others = Object.entries(statuses(report)).filter(
+        ([other]) => other !== id && !(dependents[id] ?? []).includes(other),
+      );
+      assert.deepEqual(
+        others.filter(([, status]) => status !== 'ok'),
+        [],
+      );
+      // The error is named, and its text is not passed on: only a real turn's message is shown.
+      const said = everythingSaid(report);
+      if (id === 'live.claude') {
+        assert.match(resultOf(report, id).detail ?? '', /^boom /);
+      } else {
+        assert.equal(said.includes('boom'), false);
+        assert.match(resultOf(report, id).detail ?? '', /RangeError/);
+      }
+      for (const hidden of [BOT_TOKEN, TEAM, machine.home]) assert.equal(said.includes(hidden), false);
+    });
+  }
+
+  it('fails every check whose dependency breaks, all in one run', async () => {
+    const machine = healthy();
+    const error = thrown(machine.home);
+    const throws = (): never => {
+      throw error;
+    };
+    Object.assign(machine.deps, {
+      sandbox: () => Promise.reject(error),
+      agentVersion: throws,
+      isAlive: throws,
+      service: { status: () => Promise.reject(error) },
+      slack: { askBotToken: throws, askAppToken: () => Promise.reject(error) },
+      live: throws,
+    } satisfies Partial<DoctorDeps>);
+    const report = await runDoctor(machine.deps);
+    assertWellFormed(report);
+    assert.deepEqual(statuses(report), {
+      node: 'ok',
+      config: 'ok',
+      'secrets.slack': 'ok',
+      'secrets.agent': 'ok',
+      state: 'ok',
+      projects: 'ok',
+      'agent.claude': 'fail',
+      sandbox: 'fail',
+      service: 'fail',
+      health: 'fail',
+      'slack.bot': 'fail',
+      'slack.app': 'fail',
+      'live.claude': 'skip',
+    });
+  });
+
+  it('fails the check and stops no other when what a dependency throws cannot even be read', async () => {
+    /** An error whose name, message and code throw when they are read. */
+    const unreadable = (): Error =>
+      new Proxy(new Error('hidden'), {
+        get() {
+          throw new RangeError('this error cannot be read');
+        },
+      });
+    for (const [name, id, deps] of BREAKING) {
+      const machine = healthy();
+      Object.assign(machine.deps, deps(unreadable()));
+      const report = await runDoctor(machine.deps);
+      assertWellFormed(report);
+      assert.equal(resultOf(report, id).status, 'fail', name);
+      assert.equal(resultOf(report, 'slack.app').status === 'skip', false, `${name}: the run went on`);
+      // A check that names the code of an error says what it found all the same.
+      if (id === 'agent.claude') {
+        assert.match(resultOf(report, id).detail ?? '', /바이너리가 실행되지 않습니다 \(Error\)/, name);
+      }
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- what a result may say
+
+describe('what a result says', () => {
+  /**
+   * What the machine holds and no result may: every value of its secrets files, the identifiers
+   * its configuration names, and its home directory, which is written with ~.
+   */
+  const hiddenIn = (machine: Fixture): readonly string[] => [
+    ...SECRETS,
+    TEAM,
+    OWNER,
+    LOG_CHANNEL,
+    machine.home,
+  ];
+
+  /** @param named What Slack named in this run, besides what the machine holds. */
+  function assertNothingHidden(
+    machine: Fixture,
+    report: DoctorReport,
+    state: string,
+    named: readonly string[] = [],
+  ): void {
+    assertWellFormed(report);
+    const said = everythingSaid(report);
+    for (const hidden of [...hiddenIn(machine), ...named]) {
+      assert.equal(said.includes(hidden), false, `${state}: a result holds ${hidden.slice(0, 6)}…`);
+    }
+  }
+
+  it('holds no token, no key and no identifier of the workspace or a person on a machine where all is in place', async () => {
+    const machine = healthy();
+    assertNothingHidden(machine, await runDoctor(machine.deps), 'healthy', [BOT_USER]);
+  });
+
+  for (const file of ['slack.env', 'agent.env']) {
+    for (const refusal of UNREADABLE_SECRETS) {
+      it(`holds none of them when ${file} is ${refusal.name}`, async () => {
+        const machine = healthy();
+        refusal.arrange(join(machine.configDir, file));
+        const report = await runDoctor(machine.deps);
+        assert.equal(
+          resultOf(report, file === 'slack.env' ? 'secrets.slack' : 'secrets.agent').status,
+          'fail',
+        );
+        assertNothingHidden(machine, report, refusal.name);
+        assert.equal(everythingSaid(report).includes('PLANTEDKEYMARKER'), false);
+      });
+    }
+  }
+
+  it('holds none of them when every dependency fails with them in its words', async () => {
+    const machine = healthy();
+    const words = `leaked ${hiddenIn(machine).join(' ')}`;
+    const failure = (): Error => Object.assign(new Error(words), { name: words, code: words });
+    Object.assign(machine.deps, {
+      sandbox: async () => ({ ok: false, reason: words }),
+      agentVersion: () => ({ pinned: words, reported: async () => words }),
+      isAlive: () => {
+        throw failure();
+      },
+      service: { status: () => Promise.reject(failure()) },
+      slack: { askBotToken: () => Promise.reject(failure()), askAppToken: () => Promise.reject(failure()) },
+      live: () => Promise.reject(failure()),
+    } satisfies Partial<DoctorDeps>);
+    const report = await runDoctor(machine.deps);
+    assertNothingHidden(machine, report, 'every dependency fails');
+    assert.equal(report.ok, false);
+    // What was thrown is named by a name that reads like one, and none of its words are passed on.
+    for (const id of ['service', 'health', 'slack.bot', 'slack.app']) {
+      const result = resultOf(report, id);
+      assert.equal(result.status, 'fail', id);
+      assert.equal(`${result.detail} ${result.hint}`.includes('leaked'), false, id);
+    }
+  });
+
+  it('holds none of them when every dependency answers with them where a result quotes an answer', async () => {
+    const machine = healthy();
+    const words = `quoted ${hiddenIn(machine).join(' ')}`;
+    Object.assign(machine.deps, {
+      nodeVersion: `18.0.0 ${words}`,
+      manifest: { oauth_config: { scopes: { bot: [words, BOT_TOKEN, 'chat:write'] } } },
+      sandbox: async () => ({ ok: false, reason: words }),
+      agentVersion: () => ({ pinned: '2.1.336', reported: async () => words }),
+      service: { status: async () => ({ loaded: true, running: false, lastExitCode: 1, pid: 7 }) },
+      slack: {
+        askBotToken: async () => ({ ok: false, problem: 'refused', code: words }) as never,
+        askAppToken: async () => ({ ok: false, problem: 'refused', code: BOT_TOKEN }) as never,
+      },
+      live: async () => ({ model: MODEL, answer: words }),
+    } satisfies Partial<DoctorDeps>);
+    assertNothingHidden(machine, await runDoctor(machine.deps), 'answers that quote');
+
+    // A bot token that lacks the scope named like a secret, and a real turn that answers with one.
+    const scoped = healthy({ agentEnv: `${AGENT_ENV}CLAUDE_CODE_MAX_RETRIES=3\n` });
+    Object.assign(scoped.deps, {
+      manifest: { oauth_config: { scopes: { bot: [BOT_TOKEN, `scope ${TEAM}`] } } },
+      live: async () => ({ model: MODEL, answer: `the key is ${BEDROCK_KEY}` }),
+    } satisfies Partial<DoctorDeps>);
+    const report = await runDoctor(scoped.deps);
+    assert.equal(resultOf(report, 'slack.bot').status, 'fail');
+    assert.equal(resultOf(report, 'live.claude').status, 'ok');
+    assertNothingHidden(scoped, report, 'scopes and answers that quote');
+    assert.match(resultOf(report, 'live.claude').detail ?? '', /the key is \[가림\]/);
+    // A value too short to be a secret is left alone: it would turn up inside ordinary words.
+    assert.equal(resultOf(report, 'agent.claude').detail, '버전 2.1.336');
+  });
+
+  it('holds none of them when the configuration is refused for a value', async () => {
+    const config = validConfig({
+      slack: { teamId: TEAM, ownerUserId: `${OWNER}!`, logChannelId: LOG_CHANNEL },
+      projects: { scratch: { path: '~/.config/slack-agent-bridge/inside' } },
+    });
+    const machine = healthy({ config });
+    const report = await runDoctor(machine.deps);
+    assert.equal(resultOf(report, 'config').status, 'fail');
+    assertNothingHidden(machine, report, 'refused configuration');
+
+    const protectedPath = healthy({
+      config: validConfig({ projects: { scratch: { path: '~/.ssh/keys' } } }),
+    });
+    const refused = await runDoctor(protectedPath.deps);
+    assertNothingHidden(protectedPath, refused, 'protected project path');
+    assert.match(resultOf(refused, 'config').detail ?? '', /the protected path ~\/\.ssh/);
+  });
+
+  it('holds none of them when the workspace of the token is another one', async () => {
+    const machine = healthy({
+      deps: { slack: slackOf(botAnswer({ teamId: OTHER_TEAM, appId: OTHER_APP })) },
+    });
+    const report = await runDoctor(machine.deps);
+    assert.equal(resultOf(report, 'slack.bot').status, 'fail');
+    assertNothingHidden(machine, report, 'another workspace', [OTHER_TEAM, BOT_USER, OTHER_APP]);
+  });
+
+  it('holds no identifier Slack named in the run, also where a later answer repeats it', async () => {
+    const named = [OTHER_TEAM, BOT_USER, OTHER_APP];
+    const machine = healthy({
+      config: null,
+      deps: {
+        slack: slackOf(botAnswer({ teamId: OTHER_TEAM, appId: OTHER_APP })),
+        sandbox: async () => ({ ok: false, reason: `refused for ${named.join(' ')}` }),
+      },
+    });
+    const report = await runDoctor(machine.deps);
+    assert.equal(resultOf(report, 'slack.bot').status, 'ok');
+    assert.ok(resultOf(report, 'sandbox').detail?.endsWith('refused for [가림] [가림] [가림]'));
+    assertNothingHidden(machine, report, 'identifiers Slack named', named);
+  });
+
+  it('leaves no part of a secret where a text it quotes is cut', async () => {
+    /** A text that, cut to `length` characters as it is, would end with the first 8 characters of the secret. */
+    const ending = (length: number, secret: string): string => `${'x'.repeat(length - 10)} ${secret}`;
+    const rows: readonly (readonly [id: string, deps: Partial<DoctorDeps>])[] = [
+      ['sandbox', { sandbox: async () => ({ ok: false, reason: ending(300, BOT_TOKEN) }) }],
+      [
+        'agent.claude',
+        { agentVersion: () => ({ pinned: '2.1.336', reported: async () => ending(60, BEDROCK_KEY) }) },
+      ],
+      ['slack.bot', { manifest: { oauth_config: { scopes: { bot: [ending(80, APP_TOKEN)] } } } }],
+      ['live.claude', { live: () => Promise.reject(new Error(ending(300, BEDROCK_KEY))) }],
+      ['live.claude', { live: async () => ({ model: MODEL, answer: ending(200, APP_TOKEN) }) }],
+    ];
+    for (const [id, deps] of rows) {
+      const machine = healthy({ deps });
+      const report = await runDoctor(machine.deps);
+      assert.ok(resultOf(report, id).detail?.includes('[가림]'), `${id}: ${resultOf(report, id).detail}`);
+      const said = everythingSaid(report);
+      for (const secret of SECRETS) {
+        assert.equal(said.includes(secret.slice(0, 8)), false, `${id}: a result holds the start of a secret`);
+      }
+    }
+  });
+
+  it('strikes a value out in whatever spelling one line gives it', async () => {
+    const spaced = 'planted  spaced\tkey   marker';
+    // A value that one line makes too short to be looked for: it is struck before that.
+    const tabbed = 'k1\t\t\t\tz9';
+    const machine = healthy({
+      agentEnv: `AWS_BEARER_TOKEN_BEDROCK="${spaced}"\nPLANTED_OTHER="${tabbed}"\n`,
+      deps: {
+        // The values as the file holds them, and one as a text that is already on one line holds it.
+        sandbox: async () => ({ ok: false, reason: `failed with ${spaced} in its words and ${tabbed}` }),
+        agentVersion: () => ({ pinned: '2.1.336', reported: async () => 'planted spaced key marker' }),
+      },
+    });
+    const report = await runDoctor(machine.deps);
+    assert.equal(resultOf(report, 'secrets.agent').status, 'ok');
+    assert.ok(
+      resultOf(report, 'sandbox').detail?.endsWith('failed with [가림] in its words and [가림]'),
+      resultOf(report, 'sandbox').detail,
+    );
+    assert.match(resultOf(report, 'agent.claude').detail ?? '', /"\[가림\]"/);
+    assert.equal(/planted\s+spaced\s+key\s+marker/.test(everythingSaid(report)), false);
+
+    // An identifier Slack names only after the text that repeats it was put on one line.
+    const named = 'U0000  0000\t43';
+    const late = healthy({
+      deps: {
+        sandbox: async () => ({ ok: false, reason: `refused for ${named}` }),
+        slack: slackOf(botAnswer({ botUserId: named })),
+      },
+    });
+    const lateReport = await runDoctor(late.deps);
+    assert.ok(resultOf(lateReport, 'sandbox').detail?.endsWith('refused for [가림]'));
+    assert.equal(/U0000\s+0000\s+43/.test(everythingSaid(lateReport)), false);
+  });
+
+  it('strikes a value whole that begins with another one', async () => {
+    const short = 'planted-id-marker';
+    const long = `${short}-and-its-secret-tail`;
+    const machine = healthy({
+      agentEnv: `AWS_ACCESS_KEY_ID=${short}\nAWS_SECRET_ACCESS_KEY=${long}\n`,
+      deps: { sandbox: async () => ({ ok: false, reason: `quoted ${long} and ${short}` }) },
+    });
+    const result = await check(machine, 'sandbox');
+    assert.ok(result.detail?.endsWith('quoted [가림] and [가림]'), result.detail);
+  });
+
+  it('writes a path below the home directory with ~, however the home directory is spelled', async () => {
+    const machine = healthy();
+    const reason = `${machine.home}/bin/tool failed, see "${machine.home}/logs/tool.log" (${machine.home}/x)`;
+    machine.deps.sandbox = async () => ({ ok: false, reason });
+    const direct = await check(machine, 'sandbox');
+    assert.ok(direct.detail?.endsWith('~/bin/tool failed, see "~/logs/tool.log" (~/x)'), direct.detail);
+
+    // The same directory, written with a doubled and a trailing slash.
+    const spelled = healthy();
+    const home = spelled.home;
+    spelled.deps.home = `${home.replace(/\/([^/]+)$/, '//$1')}/`;
+    const report = await runDoctor(spelled.deps);
+    assert.equal(report.ok, true, JSON.stringify(report.checks.filter((result) => result.status === 'fail')));
+    assert.equal(everythingSaid(report).includes(home), false);
+    assert.equal(resultOf(report, 'config').detail, '~/.config/slack-agent-bridge/config.json');
+
+    // What a dependency says about the home directory in the spelling it was given.
+    const given = spelled.deps.home.slice(0, -1);
+    spelled.deps.sandbox = async () => ({ ok: false, reason: `${given}/bin/tool failed, see ${given}` });
+    const quoting = await check(spelled, 'sandbox');
+    assert.ok(quoting.detail?.endsWith(': ~/bin/tool failed, see ~'), quoting.detail);
+  });
+
+  it('leaves a path alone that only begins like the home directory', async () => {
+    const machine = healthy();
+    const reason = `${machine.home}-other/tool and /private${machine.home}/tool`;
+    machine.deps.sandbox = async () => ({ ok: false, reason });
+    const result = await check(machine, 'sandbox');
+    assert.ok(result.detail?.endsWith(reason), result.detail);
+  });
+});
+
+// ----------------------------------------------------------------------------- nothing is written
+
+describe('a run', () => {
+  /** Every entry below a directory with its kind, size, mode and modification time. */
+  function snapshot(root: string): string[] {
+    const entries: string[] = [];
+    const walk = (directory: string): void => {
+      for (const name of readdirSync(directory).sort()) {
+        const path = join(directory, name);
+        const stat = lstatSync(path);
+        const kind = stat.isDirectory() ? 'directory' : stat.isSymbolicLink() ? 'link' : 'file';
+        const size = stat.isDirectory() ? '' : String(stat.size);
+        entries.push(`${path.slice(root.length)} ${kind} ${size} ${stat.mode.toString(8)} ${stat.mtimeMs}`);
+        if (stat.isDirectory()) walk(path);
+      }
+    };
+    walk(root);
+    return entries;
+  }
+
+  const broken = (): Error => new Error('broken');
+  const STATES: readonly (readonly [name: string, make: () => Fixture])[] = [
+    [
+      'a home directory in which nothing is set up',
+      () => fixture({ config: null, slackEnv: null, agentEnv: null }),
+    ],
+    ['a machine that is set up and has never run', () => fixture()],
+    ['a machine on which everything is in place', () => healthy()],
+    [
+      'a machine with state, a stopped daemon and no service',
+      () => {
+        const machine = healthy({
+          daemon: health({ state: 'stopping' }),
+          deps: { isAlive: () => false, service: undefined },
+        });
+        writeFileSync(join(machine.stateDir, 'state.json'), JSON.stringify(EMPTY_STATE), { mode: 0o600 });
+        return machine;
+      },
+    ],
+    [
+      'a machine whose files are all broken',
+      () => {
+        const machine = healthy({ config: '{', slackEnv: 'SLACK_BOT_TOKEN', agentEnv: 'A="' });
+        writeFileSync(join(machine.stateDir, 'state.json'), '{', { mode: 0o600 });
+        chmodSync(join(machine.configDir, 'slack.env'), 0o644);
+        rmSync(join(machine.home, 'scratch'), { recursive: true });
+        return machine;
+      },
+    ],
+    [
+      'a machine on which every dependency fails',
+      () =>
+        healthy({
+          deps: {
+            sandbox: () => Promise.reject(broken()),
+            agentVersion: () => {
+              throw broken();
+            },
+            isAlive: () => {
+              throw broken();
+            },
+            service: { status: () => Promise.reject(broken()) },
+            slack: {
+              askBotToken: () => Promise.reject(broken()),
+              askAppToken: () => Promise.reject(broken()),
+            },
+            live: () => Promise.reject(broken()),
+          },
+        }),
+    ],
+    [
+      'an offline run without a service',
+      () => healthy({ deps: { service: undefined, slack: undefined, live: undefined } }),
+    ],
+  ];
+
+  for (const [name, make] of STATES) {
+    it(`writes, creates and removes nothing in ${name}`, async () => {
+      const machine = make();
+      const before = snapshot(machine.home);
+      const report = await runDoctor(machine.deps);
+      formatReport(report);
+      assertWellFormed(report);
+      assert.deepEqual(snapshot(machine.home), before);
+    });
+  }
+});
+
+// ----------------------------------------------------------------------------- formatReport
+
+describe('formatReport', () => {
+  const result = (status: CheckStatus, fields: Partial<CheckResult> = {}): CheckResult => ({
+    id: `check.${status}`,
+    title: `${status} 검사`,
+    status,
+    ...fields,
+  });
+
+  it('prints one line per check with its mark, title and detail, the hint on a line of its own, and the counts last', () => {
+    const report: DoctorReport = {
+      ok: false,
+      checks: [
+        result('ok'),
+        result('ok', { detail: 'Node 26.14.0' }),
+        result('warn', {
+          detail: '서비스가 등록되어 있지 않습니다.',
+          hint: 'service install을 실행해 주세요.',
+        }),
+        result('warn', { detail: '힌트가 없는 경고' }),
+        result('warn', { hint: '설명이 없는 경고의 힌트' }),
+        result('fail', {
+          detail: 'config.json 파일이 없습니다.',
+          hint: 'init 명령으로 이 머신을 설정해 주세요.',
+        }),
+        result('fail', { detail: '힌트가 없는 실패' }),
+        result('fail'),
+        result('skip', { detail: '설정 파일을 읽지 못해 건너뜁니다.' }),
+        result('skip'),
+      ],
+    };
+    assert.equal(
+      formatReport(report),
+      [
+        '✔ ok 검사',
+        '✔ ok 검사: Node 26.14.0',
+        '⚠ warn 검사: 서비스가 등록되어 있지 않습니다.',
+        '  service install을 실행해 주세요.',
+        '⚠ warn 검사: 힌트가 없는 경고',
+        '⚠ warn 검사',
+        '  설명이 없는 경고의 힌트',
+        '✖ fail 검사: config.json 파일이 없습니다.',
+        '  init 명령으로 이 머신을 설정해 주세요.',
+        '✖ fail 검사: 힌트가 없는 실패',
+        '✖ fail 검사',
+        '– skip 검사: 설정 파일을 읽지 못해 건너뜁니다.',
+        '– skip 검사',
+        '실패 3건, 경고 3건',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('counts failures and warnings in its last line, whatever the report says of itself', () => {
+    const rows: readonly (readonly [readonly CheckStatus[], string])[] = [
+      [[], '실패 0건, 경고 0건'],
+      [['ok', 'skip'], '실패 0건, 경고 0건'],
+      [['warn'], '실패 0건, 경고 1건'],
+      [['fail'], '실패 1건, 경고 0건'],
+      [['fail', 'warn', 'ok', 'fail', 'skip', 'warn', 'warn'], '실패 2건, 경고 3건'],
+    ];
+    for (const [found, last] of rows) {
+      for (const ok of [true, false]) {
+        const text = formatReport({ ok, checks: found.map((status) => result(status)) });
+        assert.ok(text.endsWith(`${last}\n`), text);
+        assert.equal(
+          text.split('\n').length,
+          found.length + 2,
+          'one line per check, the counts, and the line break',
+        );
+      }
+    }
+  });
+
+  it('keeps every result on its own lines, also one that holds a line break', () => {
+    const text = formatReport({
+      ok: false,
+      checks: [result('fail', { title: 'two\nlines', detail: 'first\nsecond\u001b[2J', hint: 'do\r\nthis' })],
+    });
+    assert.equal(text, '✖ two lines: first second [2J\n  do this\n실패 1건, 경고 0건\n');
+  });
+
+  it('adds nothing a result does not say: every line is a result, a hint or the counts', async () => {
+    const machine = healthy({
+      config: null,
+      deps: { service: serviceOf({ loaded: false }), nodeVersion: '18.0.0' },
+    });
+    const report = await runDoctor(machine.deps);
+    const expected = report.checks.flatMap((found) => {
+      const mark = { ok: '✔', warn: '⚠', fail: '✖', skip: '–' }[found.status];
+      const head =
+        found.detail === undefined ? `${mark} ${found.title}` : `${mark} ${found.title}: ${found.detail}`;
+      return found.hint === undefined ? [head] : [head, `  ${found.hint}`];
+    });
+    const failures = report.checks.filter((found) => found.status === 'fail').length;
+    const warnings = report.checks.filter((found) => found.status === 'warn').length;
+    assert.ok(failures > 0 && warnings > 0);
+    assert.equal(
+      formatReport(report),
+      `${[...expected, `실패 ${failures}건, 경고 ${warnings}건`].join('\n')}\n`,
+    );
+  });
+});

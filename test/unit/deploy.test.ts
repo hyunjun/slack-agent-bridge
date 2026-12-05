@@ -1,0 +1,2978 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative } from 'node:path';
+import { afterEach, describe, it } from 'node:test';
+
+import {
+  type CommandResult,
+  createLaunchdService,
+  DEFAULT_SERVICE_LABEL,
+  plistPath,
+} from '../../src/adapters/service-launchd.ts';
+import { inspectStateFile, SCHEMA_VERSION } from '../../src/adapters/store-file.ts';
+import { bridgePaths } from '../../src/config.ts';
+import {
+  type DeployDeps,
+  type DeployResult,
+  deploy,
+  HEALTH_POLL_MS,
+  HEALTH_TIMEOUT_MS,
+  RELEASES_KEPT,
+  STATE_BACKUP,
+} from '../../src/deploy.ts';
+import { type Health, type HealthState, healthFile, writeHealth } from '../../src/health.ts';
+import { bridgeVersion, RELEASE_FILE, readRelease, writeRelease } from '../../src/release.ts';
+
+// ----------------------------------------------------------------------------- the machine
+
+/** A commit id of one repeated digit: commits, like versions, are told apart by their first seven. */
+const commit = (digit: string): string => digit.repeat(40);
+
+const NEW = commit('a');
+const OLD = commit('b');
+
+/** The version a release of the scripted commit gives itself. */
+const versionOf = (sha: string): string => `1.2.3+${sha.slice(0, 7)}`;
+
+const NODE = '/opt/node/bin/node';
+const T0 = Date.UTC(2026, 5, 1);
+
+/** No deploy here waits in real time. The limit ends a test that hangs, also on a busy machine. */
+const LIMIT = { timeout: 120_000 };
+
+/** How often the health file is read again before a wait is given up. */
+const NAPS = HEALTH_TIMEOUT_MS / HEALTH_POLL_MS;
+
+/** The files of the scripted commit, as the scripted `tar` unpacks them. `null` is a directory. */
+const FILES: Readonly<Record<string, string | null>> = {
+  'package.json': `${JSON.stringify({ name: 'slack-agent-bridge', version: '1.2.3' })}\n`,
+  'src/cli.ts': '// the command line\n',
+};
+
+/** A state file as the store writes it, with one session in each of the phases given. */
+const stateText = (phases: readonly string[] = []): string =>
+  `${JSON.stringify({
+    schemaVersion: SCHEMA_VERSION,
+    claims: [],
+    sessions: phases.map((phase, index) => ({
+      id: `s-${index}`,
+      thread: { channel: 'D0000000001', threadTs: `1700000000.00${index}100` },
+      agent: 'claude',
+      cwd: '/home/user/agent-scratch',
+      mode: 'ask',
+      phase,
+      title: `task ${index}`,
+      waiting: [],
+      createdAt: T0,
+      activeAt: T0,
+      processGroups: [],
+      inputTokens: 0,
+      outputTokens: 0,
+      costUsd: 0,
+    })),
+    approvals: [],
+    pendingPosts: [],
+    values: [],
+  })}\n`;
+
+/** The state the machine holds before a deploy: nothing is at work. */
+const STATE = stateText(['idle', 'dormant']);
+
+/** What a daemon of the new release makes of the state file once it runs. */
+const CHANGED = '{"schemaVersion":2,"written":"by the new release"}\n';
+
+type Call = { command: string; args: readonly string[]; cwd: string | undefined };
+type Program = 'head' | 'status' | 'gh' | 'archive' | 'tar' | 'npm' | 'doctor';
+type Answer = Partial<CommandResult>;
+type Dependency = 'service.loaded' | 'service.stop' | 'service.start' | 'isAlive' | 'now' | 'sleep' | 'say';
+
+/** One dependency that fails once. */
+type Fault = {
+  at: Dependency;
+  /** Which of its calls fails, counted from the beginning of step 6. */
+  nth: number;
+  /** `throws` at the call itself; `rejects` through the promise the call returns. */
+  how: 'throws' | 'rejects';
+  /** What was asked for happened all the same, before the failure. */
+  lands?: boolean;
+  /** Count the calls from the beginning of the deploy instead. */
+  fromStart?: boolean;
+};
+
+type Options = {
+  force?: boolean;
+  ciCheck?: boolean;
+  /** `absent`: the machine knows no service manager. */
+  service?: 'absent';
+  /** What a program answers in place of success. It has done its work first, as far as it does any. */
+  programs?: Partial<Record<Program, Answer | (() => Answer)>>;
+  /**
+   * A runner that breaks its contract: what it resolves with for a program, made from the answer
+   * the program gave, in place of that answer.
+   */
+  broken?: Partial<Record<Program, (answer: CommandResult) => unknown>>;
+  /** The files of the commit. */
+  files?: Readonly<Record<string, string | null>>;
+  /** Run the real `git` and `tar`, in a minimal environment. */
+  real?: boolean;
+  /** What the daemon of a version says of itself once it runs; nothing: it writes no health file. */
+  reports?: (version: string) => Partial<Health> | undefined;
+  /** Called while the service stops the daemon. */
+  onStop?: () => void;
+  /** Called when the service has started the daemon of a version. */
+  onStart?: (version: string | undefined) => void;
+  /** The clock, in place of one that every nap moves on. */
+  now?: () => number;
+  fault?: Fault;
+  /** The terminal is gone from this line on: it takes none of them. */
+  goneFrom?: number;
+};
+
+/** The line that begins each step from 6 on: it tells in which step a dependency was called. */
+const STEP_LINES: readonly (readonly [number, RegExp])[] = [
+  [6, /^서비스를 멈춥니다\.$/],
+  [7, /^새 릴리스로 전환합니다\.$/],
+  [8, /^서비스를 시작하고 /],
+  [9, /되돌립니다/],
+  [10, /^오래된 릴리스를 정리합니다\.$/],
+];
+
+const roots: string[] = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function execute(
+  command: string,
+  args: readonly string[],
+  cwd: string | undefined,
+  env: Record<string, string>,
+): Promise<CommandResult> {
+  return new Promise((resolveRun) => {
+    execFile(command, [...args], { cwd, env, encoding: 'utf8', timeout: 30_000 }, (error, stdout, stderr) => {
+      const code = error === null ? 0 : typeof error.code === 'number' ? error.code : 1;
+      resolveRun({ code, stdout, stderr });
+    });
+  });
+}
+
+/**
+ * One machine in a temporary directory: a home directory with the real file system, a working
+ * copy, scripted programs, a scripted service that runs a scripted daemon, and a clock that
+ * every nap moves on.
+ */
+function machine(options: Options = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-deploy-')));
+  roots.push(root);
+  const home = join(root, 'home');
+  const checkout = join(root, 'checkout');
+  mkdirSync(home);
+  mkdirSync(checkout);
+  const { installDir, stateDir } = bridgePaths(home);
+  const releases = join(installDir, 'releases');
+  const current = join(installDir, 'current');
+  const stateFile = join(stateDir, 'state.json');
+  const backup = join(stateDir, STATE_BACKUP);
+  const health = healthFile(stateDir);
+
+  const calls: Call[] = [];
+  const lines: string[] = [];
+  const naps: number[] = [];
+  const serviceLog: string[] = [];
+  /** Every call of a dependency from step 6 on, with the step it fell into. */
+  const trace: { at: Dependency; nth: number; step: number }[] = [];
+  /** Where the script was not followed: a program nobody scripted, a wait without end. */
+  const problems: string[] = [];
+  const counted = { all: new Map<Dependency, number>(), late: new Map<Dependency, number>() };
+  let clock = T0;
+  let loaded = false;
+  /** The version of the daemon the service runs, and its process id: a new one with every start. */
+  let daemon: string | undefined;
+  let pid = 4000;
+  let late = false;
+  let step = 6;
+
+  /** The environment of the real programs: nothing of this process's own. */
+  const environment = {
+    PATH: '/usr/bin:/bin',
+    HOME: home,
+    LANG: 'C',
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CEILING_DIRECTORIES: root,
+    GIT_TERMINAL_PROMPT: '0',
+  };
+
+  /** Counts a call and says whether the fault of this machine strikes it. */
+  const struck = (name: Dependency): boolean => {
+    const all = (counted.all.get(name) ?? 0) + 1;
+    counted.all.set(name, all);
+    let nth: number | undefined;
+    if (late) {
+      nth = (counted.late.get(name) ?? 0) + 1;
+      counted.late.set(name, nth);
+      trace.push({ at: name, nth, step });
+    }
+    const fault = options.fault;
+    return fault !== undefined && fault.at === name && fault.nth === (fault.fromStart === true ? all : nth);
+  };
+
+  /** The message of a failure holds a path, which no line may repeat. */
+  const failure = (name: Dependency): Error => new Error(`${name} failed below ${root}`);
+
+  /** A dependency that answers at once. */
+  const atOnce = <T>(name: Dependency, effect: () => T): T => {
+    if (!struck(name)) return effect();
+    if (options.fault?.lands === true) effect();
+    throw failure(name);
+  };
+
+  /** A dependency that answers with a promise: it can fail at the call or through the promise. */
+  const later = <T>(name: Dependency, effect: () => T): Promise<T> => {
+    if (!struck(name)) return Promise.resolve(effect());
+    if (options.fault?.lands === true) effect();
+    if (options.fault?.how === 'rejects') return Promise.reject(failure(name));
+    throw failure(name);
+  };
+
+  const versionOfCurrent = (): string | undefined => {
+    try {
+      return bridgeVersion(realpathSync(current));
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** What the running daemon says of itself; `otherwise` for a daemon that is asked to stop. */
+  const report = (otherwise: Partial<Health> = {}): void => {
+    if (!loaded || daemon === undefined) return;
+    const said = options.reports === undefined ? {} : options.reports(daemon);
+    if (said === undefined) return;
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    writeHealth(health, {
+      pid,
+      version: daemon,
+      startedAt: new Date(T0).toISOString(),
+      state: 'connected',
+      updatedAt: new Date(clock).toISOString(),
+      ...said,
+      ...otherwise,
+    });
+  };
+
+  const programOf = (command: string, args: readonly string[]): Program | undefined => {
+    if (command === 'git' && args[0] === 'rev-parse') return 'head';
+    if (command === 'git' && args[0] === 'status') return 'status';
+    if (command === 'git' && args[0] === 'archive') return 'archive';
+    if (command === 'gh' || command === 'tar' || command === 'npm') return command;
+    return command === NODE ? 'doctor' : undefined;
+  };
+
+  /** What each program leaves behind when it runs. */
+  const work = (program: Program, args: readonly string[], cwd: string | undefined): void => {
+    if (program === 'archive') {
+      const output = args.find((arg) => arg.startsWith('--output='))?.slice('--output='.length);
+      if (output === undefined) problems.push('git archive was given no --output');
+      else writeFileSync(output, 'the archive of the commit\n');
+    }
+    if (program === 'tar') {
+      const into = args[args.indexOf('-C') + 1];
+      if (!args.includes('-C') || into === undefined) {
+        problems.push('tar was given no -C');
+        return;
+      }
+      for (const [name, text] of Object.entries(options.files ?? FILES)) {
+        mkdirSync(dirname(join(into, name)), { recursive: true });
+        if (text === null) mkdirSync(join(into, name));
+        else writeFileSync(join(into, name), text);
+      }
+    }
+    if (program === 'npm') {
+      if (cwd === undefined) {
+        problems.push('npm was given no directory');
+        return;
+      }
+      mkdirSync(join(cwd, 'node_modules', 'dep'), { recursive: true });
+      writeFileSync(join(cwd, 'node_modules', 'dep', 'index.js'), 'export {};\n');
+    }
+  };
+
+  const answers: Record<Program, Answer> = {
+    head: { stdout: `${NEW}\n` },
+    status: {},
+    gh: { stdout: JSON.stringify([{ status: 'completed', conclusion: 'success' }]) },
+    archive: {},
+    tar: {},
+    npm: { stdout: 'added 1 package in 1s\n' },
+    doctor: { stdout: '✔ 설정 파일\n' },
+  };
+
+  const service: NonNullable<DeployDeps['service']> = {
+    loaded: () => {
+      serviceLog.push('loaded');
+      return later('service.loaded', () => loaded);
+    },
+    stop: () => {
+      serviceLog.push('stop');
+      return later('service.stop', () => {
+        options.onStop?.();
+        report({ state: 'stopping' });
+        loaded = false;
+        daemon = undefined;
+      });
+    },
+    start: () => {
+      serviceLog.push('start');
+      return later('service.start', () => {
+        if (loaded) return;
+        loaded = true;
+        pid += 1;
+        daemon = versionOfCurrent();
+        options.onStart?.(daemon);
+      });
+    },
+  };
+
+  const deps: DeployDeps = {
+    home,
+    checkout,
+    node: NODE,
+    force: options.force ?? false,
+    ciCheck: options.ciCheck ?? true,
+    ...(options.service === 'absent' ? {} : { service }),
+    run: async (command, args, runOptions) => {
+      calls.push({ command, args: [...args], cwd: runOptions?.cwd });
+      if (options.real === true && (command === 'git' || command === 'tar')) {
+        return execute(command, args, runOptions?.cwd, environment);
+      }
+      const program = programOf(command, args);
+      if (program === undefined) {
+        problems.push(`a program nobody scripted: ${command} ${args.join(' ')}`);
+        return { code: 127, stdout: '', stderr: '' };
+      }
+      const scripted = options.programs?.[program];
+      const answer = typeof scripted === 'function' ? scripted() : scripted;
+      work(program, args, runOptions?.cwd);
+      if (program === 'doctor') late = true;
+      const result: CommandResult = { code: 0, stdout: '', stderr: '', ...answers[program], ...answer };
+      const broken = options.broken?.[program];
+      return broken === undefined ? result : (broken(result) as CommandResult);
+    },
+    isAlive: (candidate) => atOnce('isAlive', () => loaded && daemon !== undefined && candidate === pid),
+    now: () => atOnce('now', () => (options.now === undefined ? clock : options.now())),
+    sleep: (ms) =>
+      later('sleep', () => {
+        naps.push(ms);
+        clock += ms;
+        report();
+      }).then(async () => {
+        // Other timers get their turn, so that a wait without end meets the time limit of its test.
+        await new Promise<void>((resolveTurn) => {
+          setImmediate(resolveTurn);
+        });
+        if (naps.length > NAPS * 4) {
+          problems.push('the deploy waits without end');
+          throw new Error('the deploy waits without end');
+        }
+      }),
+    say: (line) => {
+      if (late) step = STEP_LINES.find(([, begins]) => begins.test(line))?.[0] ?? step;
+      atOnce('say', () => {
+        if ((counted.all.get('say') ?? 0) >= (options.goneFrom ?? Number.POSITIVE_INFINITY))
+          throw failure('say');
+        lines.push(line);
+      });
+    },
+  };
+
+  return {
+    root,
+    home,
+    checkout,
+    installDir,
+    stateDir,
+    releases,
+    current,
+    stateFile,
+    backup,
+    health,
+    calls,
+    lines,
+    naps,
+    serviceLog,
+    trace,
+    deps,
+    environment,
+    isLoaded: (): boolean => loaded,
+    /** The version of the daemon the service runs. */
+    running: (): string | undefined => (loaded ? daemon : undefined),
+
+    /** A complete release, as an earlier deploy left it. */
+    addRelease(sha: string, createdAt = '2026-01-01T00:00:00.000Z'): string {
+      const dir = join(releases, sha);
+      mkdirSync(join(dir, 'src'), { recursive: true });
+      mkdirSync(join(dir, 'node_modules'));
+      writeFileSync(join(dir, 'package.json'), FILES['package.json'] ?? '');
+      writeFileSync(join(dir, 'src', 'cli.ts'), '// the command line of an earlier commit\n');
+      writeRelease(dir, { sha, createdAt });
+      return dir;
+    },
+    pointAt(sha: string): void {
+      mkdirSync(installDir, { recursive: true });
+      symlinkSync(`releases/${sha}`, current);
+    },
+    writeState(text: string): void {
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      writeFileSync(stateFile, text, { mode: 0o600 });
+    },
+    /** The service is loaded and runs the daemon of the release `current` leads to, if any. */
+    serve(): void {
+      loaded = true;
+      pid += 1;
+      daemon = versionOfCurrent();
+      report();
+    },
+
+    /**
+     * Deploys. What holds for every deploy is asserted here: the script was followed, and no
+     * line holds more than one line, a path of the machine or the message of an error.
+     */
+    async deploy(): Promise<DeployResult> {
+      const result = await deploy(deps);
+      assert.deepEqual(problems, []);
+      for (const line of lines) {
+        assert.equal(/[\n\r]/.test(line), false, `one line: ${line}`);
+        assert.equal(line.includes(root), false, `no path of the machine: ${line}`);
+      }
+      return result;
+    },
+  };
+}
+
+type Machine = ReturnType<typeof machine>;
+
+/** A machine on which the release of `OLD` runs as a service and has written a state file. */
+function installed(options: Options = {}): Machine {
+  const m = machine(options);
+  m.addRelease(OLD);
+  m.pointAt(OLD);
+  m.writeState(STATE);
+  m.serve();
+  return m;
+}
+
+/** Every entry below a directory: what it is, and for a file its mode and content. */
+function snapshot(root: string): Record<string, string> {
+  const entries: Record<string, string> = {};
+  const walk = (dir: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      const stat = lstatSync(path);
+      const key = relative(root, path);
+      if (stat.isSymbolicLink()) entries[key] = `link to ${readlinkSync(path)}`;
+      else if (stat.isDirectory()) {
+        entries[key] = 'directory';
+        walk(path);
+      } else {
+        const digest = createHash('sha256').update(readFileSync(path)).digest('hex');
+        entries[key] = `file ${(stat.mode & 0o777).toString(8)} ${digest}`;
+      }
+    }
+  };
+  walk(root);
+  return entries;
+}
+
+/** A snapshot without one release directory and what it holds. */
+function withoutRelease(m: Machine, entries: Record<string, string>, sha: string): Record<string, string> {
+  const release = relative(m.root, join(m.releases, sha));
+  return Object.fromEntries(
+    Object.entries(entries).filter(([key]) => key !== release && !key.startsWith(`${release}/`)),
+  );
+}
+
+/** Whether a directory holds a complete release of a commit. */
+function isComplete(m: Machine, sha: string): boolean {
+  const dir = join(m.releases, sha);
+  return readRelease(dir)?.sha === sha && existsSync(join(dir, 'node_modules'));
+}
+
+const linkOf = (m: Machine): string | undefined =>
+  lstatSync(m.current, { throwIfNoEntry: false }) === undefined ? undefined : readlinkSync(m.current);
+
+const textOf = (file: string): string | undefined =>
+  existsSync(file) ? readFileSync(file, 'utf8') : undefined;
+
+const refused = (reason: Extract<DeployResult, { outcome: 'refused' }>['reason']): DeployResult => ({
+  outcome: 'refused',
+  reason,
+});
+
+const deployed = (started: boolean, sha = NEW): DeployResult => ({
+  outcome: 'deployed',
+  sha,
+  version: versionOf(sha),
+  started,
+});
+
+/** A result in a few words, for the name of a test. */
+const called = (result: DeployResult): string =>
+  'reason' in result ? `${result.outcome} (${result.reason})` : result.outcome;
+
+/** A daemon of the new release that never comes up, beside one of the old release that does. */
+const onlyOldComesUp = (version: string): Partial<Health> | undefined =>
+  version === versionOf(NEW) ? undefined : {};
+
+// ----------------------------------------------------------------------------- the way that works
+
+describe('deploy', () => {
+  it('keeps the numbers and the name the contract gives', LIMIT, () => {
+    assert.equal(HEALTH_TIMEOUT_MS, 90_000);
+    assert.equal(HEALTH_POLL_MS, 1000);
+    assert.equal(RELEASES_KEPT, 3);
+    assert.equal(STATE_BACKUP, 'state.json.before-deploy');
+  });
+
+  it(
+    'runs the programs in order with fixed arguments and makes the commit the running release',
+    LIMIT,
+    async () => {
+      const m = installed();
+
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      const building = join(m.releases, `${NEW}.building`);
+      const release = join(m.releases, NEW);
+      assert.deepEqual(m.calls, [
+        { command: 'git', args: ['rev-parse', 'HEAD'], cwd: m.checkout },
+        { command: 'git', args: ['status', '--porcelain'], cwd: m.checkout },
+        {
+          command: 'gh',
+          args: ['run', 'list', '--commit', NEW, '--json', 'status,conclusion'],
+          cwd: m.checkout,
+        },
+        {
+          command: 'git',
+          args: ['archive', '--format=tar', `--output=${building}.tar`, NEW],
+          cwd: m.checkout,
+        },
+        { command: 'tar', args: ['-xf', `${building}.tar`, '-C', building], cwd: building },
+        { command: 'npm', args: ['ci', '--omit=dev'], cwd: building },
+        { command: NODE, args: [join(release, 'src', 'cli.ts'), 'doctor'], cwd: release },
+      ]);
+      assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start']);
+      assert.equal(m.running(), versionOf(NEW));
+
+      assert.deepEqual(readdirSync(m.installDir).sort(), ['current', 'releases']);
+      assert.deepEqual(readdirSync(m.releases).sort(), [NEW, OLD]);
+      assert.equal(lstatSync(m.current).isSymbolicLink(), true);
+      assert.equal(readlinkSync(m.current), `releases/${NEW}`, 'the link is relative');
+      assert.equal(realpathSync(m.current), release);
+      assert.deepEqual(readdirSync(release).sort(), [RELEASE_FILE, 'node_modules', 'package.json', 'src']);
+      assert.deepEqual(readRelease(release), { sha: NEW, createdAt: new Date(T0).toISOString() });
+      assert.equal(readFileSync(join(release, 'src', 'cli.ts'), 'utf8'), FILES['src/cli.ts']);
+
+      assert.equal(readFileSync(m.backup, 'utf8'), STATE);
+      assert.equal(statSync(m.backup).mode & 0o777, 0o600, 'only the owner reads the copy');
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+      assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json', STATE_BACKUP]);
+    },
+  );
+
+  it('says one line for every step it begins and one for the result', LIMIT, async () => {
+    const m = installed();
+    await m.deploy();
+    assert.deepEqual(m.lines, [
+      '배포할 커밋을 확인합니다.',
+      'GitHub에 커밋 aaaaaaa의 CI 결과를 묻습니다.',
+      '작업 중인 세션이 있는지 확인합니다.',
+      '릴리스를 만듭니다: aaaaaaa.',
+      '새 릴리스의 doctor를 실행합니다.',
+      '서비스를 멈춥니다.',
+      '새 릴리스로 전환합니다.',
+      `서비스를 시작하고 새 버전이 연결되기를 최대 ${HEALTH_TIMEOUT_MS / 1000}초 기다립니다.`,
+      '오래된 릴리스를 정리합니다.',
+      '배포했습니다: 1.2.3+aaaaaaa.',
+    ]);
+  });
+
+  it(
+    'copies the state and switches the link while nothing runs: after the stop, before the start',
+    LIMIT,
+    async () => {
+      const seen: { when: string; link: string | undefined; copy: string | undefined }[] = [];
+      const look = (when: string): void => {
+        seen.push({ when, link: linkOf(m), copy: textOf(m.backup) });
+      };
+      const lastWords = stateText(['idle']);
+      const m: Machine = installed({
+        onStop: () => {
+          look('stop');
+          // A daemon writes its state for the last time while it stops.
+          m.writeState(lastWords);
+        },
+        onStart: () => look('start'),
+      });
+
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      assert.deepEqual(seen, [
+        { when: 'stop', link: `releases/${OLD}`, copy: undefined },
+        { when: 'start', link: `releases/${NEW}`, copy: lastWords },
+      ]);
+    },
+  );
+
+  it('replaces the copy of the state an earlier deploy made', LIMIT, async () => {
+    const m = installed();
+    writeFileSync(m.backup, 'the state before an earlier deploy\n', { mode: 0o644 });
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.equal(readFileSync(m.backup, 'utf8'), STATE);
+    assert.equal(statSync(m.backup).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json', STATE_BACKUP]);
+  });
+
+  it('lets only the owner read the copy of the state, and the state it puts back', LIMIT, async () => {
+    const m: Machine = installed({
+      reports: onlyOldComesUp,
+      onStart: (version) => {
+        if (version === versionOf(NEW)) writeFileSync(m.stateFile, CHANGED, { mode: 0o644 });
+      },
+    });
+    chmodSync(m.stateFile, 0o644);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.equal(statSync(m.backup).mode & 0o777, 0o600);
+    assert.equal(statSync(m.stateFile).mode & 0o777, 0o600);
+    assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+  });
+
+  it('switches the link although an earlier deploy left one under the other name', LIMIT, async () => {
+    const m = installed();
+    symlinkSync(`releases/${commit('c')}`, join(m.installDir, 'current.next'));
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+    assert.deepEqual(readdirSync(m.installDir).sort(), ['current', 'releases']);
+  });
+
+  it('reads no secrets file: it deploys where the configuration directory cannot be entered', {
+    ...LIMIT,
+    skip: process.getuid?.() === 0 ? 'the owner of every file can read it' : false,
+  }, async () => {
+    const m = installed();
+    const { configDir } = bridgePaths(m.home);
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    for (const name of ['slack.env', 'agent.env']) {
+      writeFileSync(join(configDir, name), 'SECRET=value-of-a-secrets-file\n', { mode: 0o600 });
+    }
+    chmodSync(configDir, 0o000);
+
+    try {
+      assert.deepEqual(await m.deploy(), deployed(true));
+    } finally {
+      chmodSync(configDir, 0o700);
+    }
+    assert.equal(
+      m.lines.some((line) => line.includes('value-of-a-secrets-file')),
+      false,
+    );
+  });
+
+  it('reads the health file every HEALTH_POLL_MS until the new version is connected', LIMIT, async () => {
+    const m: Machine = installed({
+      // The new daemon needs three looks' time to connect.
+      reports: (version) => (version === versionOf(NEW) && m.naps.length < 3 ? { state: 'starting' } : {}),
+    });
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.deepEqual(m.naps, [HEALTH_POLL_MS, HEALTH_POLL_MS, HEALTH_POLL_MS]);
+  });
+
+  it('uses a release that is there with a RELEASE file naming the commit as it is', LIMIT, async () => {
+    const m = installed();
+    const release = m.addRelease(NEW, '2026-02-02T00:00:00.000Z');
+    writeFileSync(join(release, 'kept.txt'), 'from the build before\n');
+    const before = snapshot(release);
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.deepEqual(
+      m.calls.map((call) => [call.command, call.args[0]]),
+      [
+        ['git', 'rev-parse'],
+        ['git', 'status'],
+        ['gh', 'run'],
+        [NODE, join(release, 'src', 'cli.ts')],
+      ],
+      'nothing is archived, unpacked or installed',
+    );
+    assert.deepEqual(snapshot(release), before);
+    assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+    assert.ok(m.lines.includes('이미 있는 릴리스를 씁니다: aaaaaaa.'));
+  });
+
+  describe('builds the release anew unless a RELEASE file names the commit', () => {
+    const there: readonly (readonly [string, string | undefined, boolean])[] = [
+      ['a directory without a RELEASE file', undefined, true],
+      ['a RELEASE file that names another commit', JSON.stringify({ sha: OLD, createdAt: 'x' }), true],
+      ['a RELEASE file that is no JSON', '{', true],
+      [
+        'a RELEASE file that names a short commit id',
+        JSON.stringify({ sha: 'aaaaaaa', createdAt: 'x' }),
+        true,
+      ],
+      ['a RELEASE file without a time', JSON.stringify({ sha: NEW }), true],
+      ['a RELEASE file that names the commit', JSON.stringify({ sha: NEW, createdAt: 'x' }), false],
+    ];
+    for (const [name, content, built] of there) {
+      it(`${name}: ${built ? 'built' : 'used'}`, LIMIT, async () => {
+        const m = installed();
+        const release = join(m.releases, NEW);
+        mkdirSync(join(release, 'src'), { recursive: true });
+        writeFileSync(join(release, 'stale.txt'), 'what was there\n');
+        writeFileSync(join(release, 'src', 'cli.ts'), '// what was there\n');
+        writeFileSync(join(release, 'package.json'), FILES['package.json'] ?? '');
+        if (content !== undefined) writeFileSync(join(release, RELEASE_FILE), content);
+
+        assert.deepEqual(await m.deploy(), deployed(true));
+
+        assert.equal(
+          m.calls.some((call) => call.command === 'npm'),
+          built,
+        );
+        assert.equal(existsSync(join(release, 'stale.txt')), !built);
+        assert.equal(isComplete(m, NEW), built, 'what was built is complete');
+        assert.deepEqual(readdirSync(m.releases).sort(), [NEW, OLD], 'nothing is left beside the releases');
+      });
+    }
+  });
+
+  it('removes what an attempt that was cut off left before it builds', LIMIT, async () => {
+    const m = installed();
+    mkdirSync(join(m.releases, `${NEW}.building`, 'half'), { recursive: true });
+    writeFileSync(join(m.releases, `${NEW}.building`, 'half', 'junk.txt'), 'from the attempt before\n');
+    writeFileSync(join(m.releases, `${NEW}.building.tar`), 'half an archive');
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.deepEqual(readdirSync(join(m.releases, NEW)).sort(), [
+      RELEASE_FILE,
+      'node_modules',
+      'package.json',
+      'src',
+    ]);
+    assert.deepEqual(readdirSync(m.releases).sort(), [NEW, OLD]);
+  });
+
+  describe('shows nothing of what git, gh, tar and npm print', () => {
+    const noise = (name: string): Answer => ({
+      stdout: `${name} printed credential-on-stdout\n`,
+      stderr: `${name} printed credential-on-stderr\n`,
+    });
+    /** The programs of one deploy, each printing something, and how the deploy ends. */
+    const table: readonly (readonly [string, Options['programs'], DeployResult])[] = [
+      [
+        'when all of them succeed',
+        {
+          status: { stderr: 'git printed credential-on-stderr\n' },
+          gh: { stderr: 'gh printed credential-on-stderr\n' },
+          archive: noise('git'),
+          tar: noise('tar'),
+          npm: noise('npm'),
+          doctor: noise('doctor'),
+        },
+        deployed(true),
+      ],
+      ['when git rev-parse fails', { head: { code: 128, ...noise('git') } }, refused('not_a_checkout')],
+      ['when git status prints changes', { status: noise('git') }, refused('dirty')],
+      ['when gh fails', { gh: { code: 1, ...noise('gh') } }, refused('ci')],
+      ['when gh prints no JSON', { gh: noise('gh') }, refused('ci')],
+      [
+        'when git archive fails',
+        { archive: { code: 128, ...noise('git') } },
+        { outcome: 'failed', reason: 'release' },
+      ],
+      ['when tar fails', { tar: { code: 2, ...noise('tar') } }, { outcome: 'failed', reason: 'release' }],
+      ['when npm fails', { npm: { code: 1, ...noise('npm') } }, { outcome: 'failed', reason: 'release' }],
+    ];
+    for (const [name, programs, result] of table) {
+      it(name, LIMIT, async () => {
+        const m = installed({ ...(programs === undefined ? {} : { programs }) });
+
+        assert.deepEqual(await m.deploy(), result);
+
+        assert.equal(
+          m.lines.some((line) => line.includes('credential') || line.includes('printed')),
+          false,
+        );
+        for (const line of m.lines) assert.match(line, /[가-힣]/, 'every line is Korean');
+      });
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- steps 1 to 5
+
+describe('deploy: a refusal before the service is stopped', () => {
+  type Refusal = {
+    name: string;
+    options?: Options;
+    arrange?: (m: Machine) => void;
+    result: DeployResult;
+    /** The programs that were run before it ended. */
+    ran: readonly string[];
+    line: RegExp;
+    /** The release was complete by then and stays. */
+    built?: boolean;
+  };
+
+  const refusals: readonly Refusal[] = [
+    {
+      name: 'a directory that is no working copy',
+      options: { programs: { head: { code: 128, stdout: '', stderr: 'fatal: not a git repository\n' } } },
+      result: refused('not_a_checkout'),
+      ran: ['git rev-parse'],
+      line: /^배포하지 않습니다: 이 디렉터리는 git 작업 사본이 아닙니다\.$/,
+    },
+    {
+      name: 'a repository without a commit, which prints a word and fails',
+      options: { programs: { head: { code: 128, stdout: 'HEAD\n' } } },
+      result: refused('not_a_checkout'),
+      ran: ['git rev-parse'],
+      line: /작업 사본이 아닙니다/,
+    },
+    {
+      name: 'an answer of git that is no full commit id',
+      options: { programs: { head: { stdout: 'aaaaaaa\n' } } },
+      result: refused('not_a_checkout'),
+      ran: ['git rev-parse'],
+      line: /작업 사본이 아닙니다/,
+    },
+    {
+      name: 'a git that fails although it printed a commit id',
+      options: { programs: { head: { code: 1, stdout: `${NEW}\n` } } },
+      result: refused('not_a_checkout'),
+      ran: ['git rev-parse'],
+      line: /작업 사본이 아닙니다/,
+    },
+    {
+      name: 'an answer of git that would lead out of the releases',
+      options: { programs: { head: { stdout: '../../../../outside\n' } } },
+      result: refused('not_a_checkout'),
+      ran: ['git rev-parse'],
+      line: /작업 사본이 아닙니다/,
+    },
+    {
+      name: 'an answer of git that holds more than a commit id',
+      options: { programs: { head: { stdout: `${NEW}\n../../outside\n` } } },
+      result: refused('not_a_checkout'),
+      ran: ['git rev-parse'],
+      line: /작업 사본이 아닙니다/,
+    },
+    {
+      name: 'a git that cannot be run',
+      options: {
+        programs: {
+          head: () => {
+            throw new Error('spawn git ENOENT');
+          },
+        },
+      },
+      result: refused('not_a_checkout'),
+      ran: ['git rev-parse'],
+      line: /^배포하지 않습니다: 확인하는 중에 오류가 났습니다 \(Error\)\.$/,
+    },
+    {
+      name: 'a repository without a working tree',
+      options: {
+        programs: { status: { code: 128, stderr: 'fatal: this operation must be run in a work tree\n' } },
+      },
+      result: refused('not_a_checkout'),
+      ran: ['git rev-parse', 'git status'],
+      line: /작업 사본이 아닙니다/,
+    },
+    {
+      name: 'a change that is not committed',
+      options: { programs: { status: { stdout: ' M src/app.ts\n' } } },
+      result: refused('dirty'),
+      ran: ['git rev-parse', 'git status'],
+      line: /^배포하지 않습니다: 커밋하지 않은 변경이나 추적하지 않는 파일이 있습니다\.$/,
+    },
+    {
+      name: 'a file that is not tracked',
+      options: { programs: { status: { stdout: '?? notes.txt\n' } } },
+      result: refused('dirty'),
+      ran: ['git rev-parse', 'git status'],
+      line: /추적하지 않는 파일/,
+    },
+    {
+      name: 'a commit without a run on GitHub',
+      options: { programs: { gh: { stdout: '[]\n' } } },
+      result: refused('ci'),
+      ran: ['git rev-parse', 'git status', 'gh run'],
+      line: /^배포하지 않습니다: 이 커밋의 CI 실행이 없습니다\.$/,
+    },
+    {
+      name: 'a gh that cannot be run',
+      options: {
+        programs: {
+          gh: () => {
+            throw new Error('spawn gh ENOENT');
+          },
+        },
+      },
+      result: refused('ci'),
+      ran: ['git rev-parse', 'git status', 'gh run'],
+      line: /^배포하지 않습니다: 확인하는 중에 오류가 났습니다 \(Error\)\.$/,
+    },
+    {
+      name: 'a session that is at work',
+      arrange: (m) => m.writeState(stateText(['running', 'idle'])),
+      result: refused('busy'),
+      ran: ['git rev-parse', 'git status', 'gh run'],
+      line: /^배포하지 않습니다: 작업 중인 세션이 1개 있습니다\.$/,
+    },
+    {
+      name: 'a state file the daemon could not start from',
+      arrange: (m) => m.writeState('{"schemaVersion": 1, "claims": ['),
+      result: refused('state'),
+      ran: ['git rev-parse', 'git status', 'gh run'],
+      line: /^배포하지 않습니다: 데몬이 읽을 수 없는 상태 파일입니다\.$/,
+    },
+    {
+      name: 'a state file of a newer version of the bridge',
+      arrange: (m) => m.writeState(CHANGED),
+      result: refused('state'),
+      ran: ['git rev-parse', 'git status', 'gh run'],
+      line: /상태 파일/,
+    },
+    {
+      name: 'a new release whose doctor fails',
+      options: { programs: { doctor: { code: 1, stdout: '✖ 샌드박스\n' } } },
+      result: refused('doctor'),
+      ran: ['git rev-parse', 'git status', 'gh run', 'git archive', 'tar -xf', 'npm ci', `${NODE} doctor`],
+      line: /^배포하지 않습니다: 새 릴리스의 doctor가 통과하지 못했습니다 \(종료 코드 1\)\.$/,
+      built: true,
+    },
+    {
+      name: 'a new release whose doctor cannot be run',
+      options: {
+        programs: {
+          doctor: () => {
+            throw new Error('spawn node ENOENT');
+          },
+        },
+      },
+      result: refused('doctor'),
+      ran: ['git rev-parse', 'git status', 'gh run', 'git archive', 'tar -xf', 'npm ci', `${NODE} doctor`],
+      line: /^배포하지 않습니다: 확인하는 중에 오류가 났습니다 \(Error\)\.$/,
+      built: true,
+    },
+  ];
+
+  for (const refusal of refusals) {
+    it(`${refusal.name}: ${called(refusal.result)}, and the machine is as it was`, LIMIT, async () => {
+      const m = installed(refusal.options);
+      refusal.arrange?.(m);
+      const before = snapshot(m.root);
+
+      assert.deepEqual(await m.deploy(), refusal.result);
+
+      assert.deepEqual(
+        m.calls.map((call) => `${call.command} ${call.command === NODE ? call.args[1] : call.args[0]}`),
+        refusal.ran,
+      );
+      assert.match(m.lines.at(-1) ?? '', refusal.line);
+      assert.deepEqual(m.serviceLog, [], 'the service is not stopped, and not even asked');
+      assert.equal(m.running(), versionOf(OLD));
+      const after = snapshot(m.root);
+      if (refusal.built === true) {
+        assert.equal(isComplete(m, NEW), true, 'the release stays where it is, complete');
+        assert.deepEqual(withoutRelease(m, after, NEW), before);
+      } else {
+        assert.deepEqual(after, before);
+      }
+    });
+  }
+
+  it('passes on what the doctor of the new release printed, as it is', LIMIT, async () => {
+    const m = installed({
+      programs: {
+        doctor: {
+          code: 1,
+          stdout:
+            '✔ Node 버전\n  ✖ 샌드박스: sandbox-exec exited with status 71\n\n     doctor를 다시 실행하세요\n',
+          stderr: 'a line on the error output\n',
+        },
+      },
+    });
+
+    assert.deepEqual(await m.deploy(), refused('doctor'));
+
+    assert.deepEqual(m.lines.slice(-6), [
+      '✔ Node 버전',
+      '  ✖ 샌드박스: sandbox-exec exited with status 71',
+      '',
+      '     doctor를 다시 실행하세요',
+      'a line on the error output',
+      '배포하지 않습니다: 새 릴리스의 doctor가 통과하지 못했습니다 (종료 코드 1).',
+    ]);
+  });
+
+  it('shows nothing of what the doctor printed when it passed', LIMIT, async () => {
+    const m = installed({ programs: { doctor: { stdout: '⚠ 서비스: a warning of the doctor\n' } } });
+    assert.deepEqual(await m.deploy(), deployed(true));
+    assert.equal(
+      m.lines.some((line) => line.includes('doctor\n') || line.includes('a warning')),
+      false,
+    );
+  });
+
+  it('leaves a machine that has nothing installed without a trace', LIMIT, async () => {
+    for (const programs of [{ status: { stdout: '?? notes.txt\n' } }, { gh: { stdout: '[]' } }] as const) {
+      const m = machine({ programs });
+      const before = snapshot(m.root);
+      assert.equal((await m.deploy()).outcome, 'refused');
+      assert.deepEqual(snapshot(m.root), before);
+    }
+  });
+
+  describe('goes on only when the doctor of the new release exits with the number 0', () => {
+    /** What the doctor exits with, and how a line shows it; nothing: the deploy goes on. */
+    const table: readonly (readonly [string, unknown, string | undefined])[] = [
+      ['0', 0, undefined],
+      ['1', 1, '1'],
+      ['2', 2, '2'],
+      ['3', 3, '3'],
+      ['127', 127, '127'],
+      ['255', 255, '255'],
+      ['-1', -1, '-1'],
+      ['the text "0"', '0', '?'],
+      ['an empty text', '', '?'],
+      ['nothing', undefined, '?'],
+      ['null', null, '?'],
+      ['false', false, '?'],
+      ['true', true, '?'],
+      ['an empty list', [], '?'],
+      ['no number', Number.NaN, '?'],
+      ['half a number', 0.5, '?'],
+    ];
+    for (const [name, code, shown] of table) {
+      it(`${name}: ${shown === undefined ? 'deploys' : 'refused'}`, LIMIT, async () => {
+        const m = installed({ programs: { doctor: { code: code as number, stdout: '✖ 서비스\n' } } });
+
+        const result = await m.deploy();
+
+        if (shown === undefined) {
+          assert.deepEqual(result, deployed(true));
+          return;
+        }
+        assert.deepEqual(result, refused('doctor'));
+        assert.deepEqual(m.lines.slice(-2), [
+          '✖ 서비스',
+          `배포하지 않습니다: 새 릴리스의 doctor가 통과하지 못했습니다 (종료 코드 ${shown}).`,
+        ]);
+        assert.deepEqual(m.serviceLog, []);
+        assert.equal(m.running(), versionOf(OLD));
+        assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+      });
+    }
+  });
+});
+
+describe('deploy: a runner that answers something else than the result of a program', () => {
+  const HOSTILE = 'text-of-a-runner /etc/passwd';
+
+  /** Every program of a deploy, and what the deploy ends as when the answer for it cannot be used. */
+  const ends: readonly (readonly [Program, string, DeployResult])[] = [
+    ['head', 'git rev-parse', refused('not_a_checkout')],
+    ['status', 'git status', refused('not_a_checkout')],
+    ['gh', 'gh run list', refused('ci')],
+    ['archive', 'git archive', { outcome: 'failed', reason: 'release' }],
+    ['tar', 'tar', { outcome: 'failed', reason: 'release' }],
+    ['npm', 'npm ci', { outcome: 'failed', reason: 'release' }],
+    ['doctor', 'the doctor of the new release', refused('doctor')],
+  ];
+
+  /** What the runner resolves with, made from the answer of a program that succeeded. */
+  const answers: readonly (readonly [string, (answer: CommandResult) => unknown])[] = [
+    ['nothing', () => undefined],
+    ['null', () => null],
+    ['a text', () => HOSTILE],
+    ['a list', (answer) => [answer]],
+    ['no exit code', (answer) => ({ stdout: answer.stdout, stderr: answer.stderr })],
+    ['the text "0" as the exit code', (answer) => ({ ...answer, code: '0' })],
+    ['an empty text as the exit code', (answer) => ({ ...answer, code: '' })],
+    ['false as the exit code', (answer) => ({ ...answer, code: false })],
+    ['an empty list as the exit code', (answer) => ({ ...answer, code: [] })],
+    ['a text of its own as the exit code', (answer) => ({ ...answer, code: `1\n${HOSTILE}` })],
+  ];
+
+  for (const [program, spoken, end] of ends) {
+    it(`${spoken}: ${called(end)}, with the machine as it was and no word of the answer`, LIMIT, async () => {
+      for (const [name, broken] of answers) {
+        const m = installed({ broken: { [program]: broken } });
+        const before = snapshot(m.root);
+
+        assert.deepEqual(await m.deploy(), end, name);
+
+        assert.deepEqual(m.serviceLog, [], `${name}: the service is not asked`);
+        assert.equal(m.running(), versionOf(OLD), name);
+        const after = snapshot(m.root);
+        if (program === 'doctor') {
+          assert.equal(isComplete(m, NEW), true, `${name}: the release stays, complete`);
+          assert.deepEqual(withoutRelease(m, after, NEW), before, name);
+        } else {
+          assert.deepEqual(after, before, name);
+        }
+        for (const line of m.lines) {
+          assert.doesNotMatch(line, /text-of-a-runner|passwd|undefined|null|object|false/, name);
+        }
+        assert.match(m.lines.at(-1) ?? '', /^배포하지 (않습니다|못했습니다): /, name);
+      }
+    });
+  }
+});
+
+describe('deploy: a release that cannot be built', () => {
+  const cannotRun = (): Answer => {
+    throw new Error('spawn failed');
+  };
+
+  const failures: readonly { name: string; options: Options; line: RegExp }[] = [
+    {
+      name: 'git archive fails',
+      options: { programs: { archive: { code: 128, stderr: 'fatal: not a tree object\n' } } },
+      line: /^배포하지 못했습니다: 릴리스를 만들지 못했습니다 \(git archive 종료 코드 128\)\.$/,
+    },
+    {
+      name: 'tar fails after it has unpacked a part',
+      options: { programs: { tar: { code: 2, stderr: 'tar: write error\n' } } },
+      line: /\(tar 종료 코드 2\)\.$/,
+    },
+    {
+      name: 'npm ci fails after it has installed a part',
+      options: { programs: { npm: { code: 1, stderr: 'npm error network\n' } } },
+      line: /\(npm ci 종료 코드 1\)\.$/,
+    },
+    {
+      name: 'the RELEASE file cannot be written',
+      options: { files: { ...FILES, [`${RELEASE_FILE}.tmp`]: null } },
+      line: /\(EISDIR\)\.$/,
+    },
+    {
+      name: 'the clock gives no time for the RELEASE file',
+      options: { now: () => Number.NaN },
+      line: /\(RangeError\)\.$/,
+    },
+    {
+      name: 'git archive cannot be run',
+      options: { programs: { archive: cannotRun } },
+      line: /\(Error\)\.$/,
+    },
+    { name: 'tar cannot be run', options: { programs: { tar: cannotRun } }, line: /\(Error\)\.$/ },
+    { name: 'npm cannot be run', options: { programs: { npm: cannotRun } }, line: /\(Error\)\.$/ },
+  ];
+
+  for (const failure of failures) {
+    it(`${failure.name}: nothing half-built is left on a machine that runs a release`, LIMIT, async () => {
+      const m = installed(failure.options);
+      const before = snapshot(m.root);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'release' });
+
+      assert.deepEqual(snapshot(m.root), before);
+      assert.match(m.lines.at(-1) ?? '', failure.line);
+      assert.deepEqual(m.serviceLog, []);
+      assert.equal(
+        m.calls.some((call) => call.command === NODE),
+        false,
+        'no doctor is run',
+      );
+    });
+
+    it(`${failure.name}: nothing at all is left on a machine without a release`, LIMIT, async () => {
+      const m = machine(failure.options);
+      const before = snapshot(m.root);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'release' });
+
+      assert.deepEqual(snapshot(m.root), before);
+    });
+  }
+
+  it('keeps the directories that were there before the build that failed', LIMIT, async () => {
+    const m = machine({ programs: { npm: { code: 1 } } });
+    mkdirSync(m.installDir, { recursive: true });
+    const before = snapshot(m.root);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'release' });
+
+    assert.deepEqual(snapshot(m.root), before);
+    assert.equal(existsSync(m.installDir), true);
+  });
+
+  it(
+    'does not replace what the running bridge runs from, even when that is no complete release',
+    LIMIT,
+    async () => {
+      /** How the link to the directory is written: as a deploy writes it, and as a person might. */
+      const spellings: readonly ((m: Machine) => string)[] = [
+        () => `releases/${NEW}`,
+        (m) => join(m.releases, NEW),
+        () => `./releases/../releases/${NEW}/`,
+      ];
+      for (const spelling of spellings) {
+        const m = machine();
+        const release = m.addRelease(NEW);
+        rmSync(join(release, RELEASE_FILE));
+        symlinkSync(spelling(m), m.current);
+        m.writeState(STATE);
+        m.serve();
+        const before = snapshot(m.root);
+
+        assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'release' });
+
+        assert.deepEqual(snapshot(m.root), before);
+        assert.deepEqual(m.serviceLog, []);
+        assert.match(m.lines.at(-1) ?? '', /current가 가리키는 디렉터리가 온전한 릴리스가 아닙니다/);
+        assert.equal(
+          m.calls.some((call) => ['tar', 'npm'].includes(call.command) || call.args[0] === 'archive'),
+          false,
+          'no build is made that could not be moved into its place',
+        );
+      }
+    },
+  );
+
+  it('does not replace what `current` came to lead to while the release was built', LIMIT, async () => {
+    const m: Machine = installed({
+      programs: {
+        npm: () => {
+          // Meanwhile a directory appears under the final name and becomes what the bridge runs from.
+          mkdirSync(join(m.releases, NEW, 'src'), { recursive: true });
+          writeFileSync(join(m.releases, NEW, 'made-meanwhile.txt'), 'not of this deploy\n');
+          rmSync(m.current);
+          symlinkSync(`releases/${NEW}`, m.current);
+          return {};
+        },
+      },
+    });
+
+    assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'release' });
+
+    assert.equal(readFileSync(join(m.releases, NEW, 'made-meanwhile.txt'), 'utf8'), 'not of this deploy\n');
+    assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+    assert.deepEqual(readdirSync(m.releases).sort(), [NEW, OLD], 'what was built is removed');
+    assert.deepEqual(m.serviceLog, []);
+    assert.match(m.lines.at(-1) ?? '', /current가 가리키는 디렉터리가 온전한 릴리스가 아닙니다/);
+  });
+
+  it('makes room at the final name although a removal that was cut off left its own', LIMIT, async () => {
+    const m = installed();
+    for (const name of [NEW, `${NEW}.removing`]) {
+      mkdirSync(join(m.releases, name, 'half'), { recursive: true });
+      writeFileSync(join(m.releases, name, 'half', 'junk.txt'), 'from an attempt before\n');
+    }
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.deepEqual(readdirSync(m.releases).sort(), [NEW, OLD]);
+    assert.equal(isComplete(m, NEW), true);
+    assert.equal(existsSync(join(m.releases, NEW, 'half')), false);
+  });
+
+  it('builds again after a build that failed', LIMIT, async () => {
+    let tries = 0;
+    const m = installed({
+      programs: {
+        npm: () => {
+          tries += 1;
+          return tries === 1 ? { code: 1 } : {};
+        },
+      },
+    });
+    assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'release' });
+    assert.deepEqual(await m.deploy(), deployed(true));
+    assert.equal(isComplete(m, NEW), true);
+  });
+});
+
+// ----------------------------------------------------------------------------- CI and busy sessions
+
+describe('deploy: what GitHub says about the commit', () => {
+  const run = (status: string, conclusion: unknown = ''): Record<string, unknown> => ({ status, conclusion });
+  const passed = run('completed', 'success');
+  const json = (value: unknown): Answer => ({ stdout: `${JSON.stringify(value)}\n` });
+
+  /** The answer of `gh`, whether it lets the deploy go on, and the line that says what was found. */
+  const table: readonly (readonly [string, Answer, RegExp | undefined])[] = [
+    ['one run that succeeded', json([passed]), undefined],
+    ['several runs that all succeeded', json([passed, passed, passed]), undefined],
+    ['fields the deploy did not ask for', json([{ ...passed, name: 'ci', databaseId: 7 }]), undefined],
+    ['no run', json([]), /이 커밋의 CI 실행이 없습니다/],
+    ['a run in progress', json([run('in_progress')]), /CI 실행 1개 중 1개가 아직 끝나지 않았습니다/],
+    ['a run that waits', json([passed, run('queued')]), /CI 실행 2개 중 1개가 아직 끝나지 않았습니다/],
+    [
+      'a run that failed',
+      json([passed, run('completed', 'failure')]),
+      /CI 실행 2개 중 1개가 성공하지 못했습니다/,
+    ],
+    ['a run that was cancelled', json([run('completed', 'cancelled')]), /1개가 성공하지 못했습니다/],
+    ['a run that was skipped', json([run('completed', 'skipped')]), /1개가 성공하지 못했습니다/],
+    ['a run that timed out', json([run('completed', 'timed_out')]), /1개가 성공하지 못했습니다/],
+    ['a completed run without a conclusion', json([{ status: 'completed' }]), /1개가 성공하지 못했습니다/],
+    ['a completed run whose conclusion is no text', json([run('completed', null)]), /성공하지 못했습니다/],
+    ['a conclusion in other letters', json([run('completed', 'SUCCESS')]), /성공하지 못했습니다/],
+    [
+      'runs that succeeded, failed and still run',
+      json([passed, run('completed', 'failure'), run('in_progress'), run('queued')]),
+      /CI 실행 4개 중 1개가 성공하지 못했고 2개가 아직 끝나지 않았습니다/,
+    ],
+    [
+      'a gh that is not installed',
+      { code: 127, stderr: 'gh: command not found\n' },
+      /물을 수 없습니다 \(종료 코드 127\)/,
+    ],
+    [
+      'a gh that is not logged in',
+      { code: 4, stderr: 'gh auth login\n' },
+      /물을 수 없습니다 \(종료 코드 4\)/,
+    ],
+    [
+      'a gh that fails although it printed runs that succeeded',
+      { code: 1, stdout: JSON.stringify([passed]) },
+      /물을 수 없습니다 \(종료 코드 1\)/,
+    ],
+    ['output that is no JSON', { stdout: 'no runs found\n' }, /gh가 답한 CI 결과를 읽을 수 없습니다/],
+    ['no output', { stdout: '' }, /읽을 수 없습니다/],
+    ['JSON that is no list', json({ status: 'completed', conclusion: 'success' }), /읽을 수 없습니다/],
+    ['JSON null', json(null), /읽을 수 없습니다/],
+    ['a list of something else', json(['completed']), /읽을 수 없습니다/],
+    ['a list with an empty entry', json([passed, null]), /읽을 수 없습니다/],
+    ['a list of lists', json([[passed]]), /읽을 수 없습니다/],
+    ['a run without a status', json([{ conclusion: 'success' }]), /읽을 수 없습니다/],
+    ['a run whose status is no text', json([run(7 as unknown as string, 'success')]), /읽을 수 없습니다/],
+  ];
+
+  for (const [name, gh, line] of table) {
+    // `force` is about sessions at work: it changes nothing about what the checks must say.
+    for (const force of [false, true]) {
+      const title = `${name}${force ? ', with force' : ''}`;
+      it(`${title}: ${line === undefined ? 'deploys' : 'refused'}`, LIMIT, async () => {
+        const m = installed({ force, programs: { gh } });
+        const result = await m.deploy();
+        if (line === undefined) {
+          assert.deepEqual(result, deployed(true));
+          return;
+        }
+        assert.deepEqual(result, refused('ci'));
+        assert.match(m.lines.at(-1) ?? '', line);
+        assert.equal(m.lines.at(-1)?.startsWith('배포하지 않습니다: '), true);
+        assert.deepEqual(m.serviceLog, []);
+        assert.equal(
+          existsSync(join(m.releases, NEW)),
+          false,
+          'nothing is built for a commit that is refused',
+        );
+      });
+
+      it(`${title}: not asked without ciCheck`, LIMIT, async () => {
+        const m = installed({ force, ciCheck: false, programs: { gh } });
+        assert.deepEqual(await m.deploy(), deployed(true));
+        assert.equal(
+          m.calls.some((call) => call.command === 'gh'),
+          false,
+        );
+        assert.ok(m.lines.includes('CI 결과는 확인하지 않습니다.'));
+      });
+    }
+  }
+});
+
+describe('deploy: sessions at work', () => {
+  /** The phase of a session and whether it is at work. */
+  const phases: readonly (readonly [string, boolean])[] = [
+    ['queued', true],
+    ['starting', true],
+    ['running', true],
+    ['waiting_approval', true],
+    ['idle', false],
+    ['dormant', false],
+    ['failed', false],
+  ];
+
+  for (const [phase, atWork] of phases) {
+    it(`a session that is ${phase} ${atWork ? 'stops' : 'does not stop'} a deploy`, LIMIT, async () => {
+      const m = installed();
+      m.writeState(stateText([phase]));
+      assert.deepEqual(
+        inspectStateFile(m.stateFile).sessions,
+        { [phase]: 1 },
+        'the daemon reads the fixture',
+      );
+
+      assert.deepEqual(await m.deploy(), atWork ? refused('busy') : deployed(true));
+      assert.deepEqual(m.serviceLog, atWork ? [] : ['loaded', 'stop', 'start']);
+    });
+  }
+
+  it('says how many sessions are at work', LIMIT, async () => {
+    const m = installed();
+    m.writeState(
+      stateText(['running', 'idle', 'queued', 'waiting_approval', 'dormant', 'running', 'starting']),
+    );
+    assert.deepEqual(await m.deploy(), refused('busy'));
+    assert.equal(m.lines.at(-1), '배포하지 않습니다: 작업 중인 세션이 5개 있습니다.');
+  });
+
+  it('deploys without a state file: there is no session', LIMIT, async () => {
+    const m = installed();
+    rmSync(m.stateFile);
+    assert.deepEqual(await m.deploy(), deployed(true));
+  });
+
+  describe('force and ciCheck, against sessions at work and a commit that failed its checks', () => {
+    const failedRun: Answer = { stdout: JSON.stringify([{ status: 'completed', conclusion: 'failure' }]) };
+    /** force, ciCheck, sessions at work, checks failed: the result. */
+    const table: readonly (readonly [boolean, boolean, boolean, boolean, DeployResult])[] = [
+      [false, true, false, false, deployed(true)],
+      [false, true, true, false, refused('busy')],
+      [false, true, false, true, refused('ci')],
+      [false, true, true, true, refused('ci')],
+      [true, true, false, false, deployed(true)],
+      [true, true, true, false, deployed(true)],
+      [true, true, false, true, refused('ci')],
+      [true, true, true, true, refused('ci')],
+      [false, false, false, false, deployed(true)],
+      [false, false, true, false, refused('busy')],
+      [false, false, false, true, deployed(true)],
+      [false, false, true, true, refused('busy')],
+      [true, false, false, false, deployed(true)],
+      [true, false, true, false, deployed(true)],
+      [true, false, false, true, deployed(true)],
+      [true, false, true, true, deployed(true)],
+    ];
+    for (const [force, ciCheck, busy, failed, result] of table) {
+      const name = `force ${force}, ciCheck ${ciCheck}, ${busy ? 'two sessions at work' : 'idle'}, checks ${failed ? 'failed' : 'passed'}`;
+      it(`${name}: ${called(result)}`, LIMIT, async () => {
+        const m = installed({ force, ciCheck, programs: failed ? { gh: failedRun } : {} });
+        if (busy) m.writeState(stateText(['running', 'waiting_approval', 'idle']));
+
+        assert.deepEqual(await m.deploy(), result);
+
+        assert.equal(
+          m.lines.includes('작업 중인 세션 2개를 중단하고 배포합니다.'),
+          force && busy && result.outcome === 'deployed',
+          'a forced deploy says how many sessions it cuts off',
+        );
+        if (result.outcome !== 'deployed') assert.deepEqual(m.serviceLog, []);
+      });
+    }
+  });
+
+  describe('takes only the two values of force and ciCheck for what they say', () => {
+    const failedRun: Answer = { stdout: JSON.stringify([{ status: 'completed', conclusion: 'failure' }]) };
+
+    /** What a caller hands over as `force`, and whether sessions at work are cut off. */
+    const forces: readonly (readonly [string, unknown, boolean])[] = [
+      ['true', true, true],
+      ['false', false, false],
+      ['nothing', undefined, false],
+      ['null', null, false],
+      ['the number 1', 1, false],
+      ['the text "true"', 'true', false],
+      ['the text "false"', 'false', false],
+      ['an object', {}, false],
+    ];
+    for (const [name, force, cuts] of forces) {
+      it(`force ${name}: sessions at work are ${cuts ? 'cut off' : 'not cut off'}`, LIMIT, async () => {
+        const m = installed();
+        m.deps.force = force as boolean;
+        m.writeState(stateText(['running']));
+
+        assert.deepEqual(await m.deploy(), cuts ? deployed(true) : refused('busy'));
+        assert.deepEqual(m.serviceLog, cuts ? ['loaded', 'stop', 'start'] : []);
+      });
+    }
+
+    /** What a caller hands over as `ciCheck`, and whether GitHub is asked. */
+    const checks: readonly (readonly [string, unknown, boolean])[] = [
+      ['true', true, true],
+      ['false', false, false],
+      ['nothing', undefined, true],
+      ['null', null, true],
+      ['the number 0', 0, true],
+      ['an empty text', '', true],
+      ['the text "false"', 'false', true],
+    ];
+    for (const [name, ciCheck, asked] of checks) {
+      it(`ciCheck ${name}: GitHub is ${asked ? 'asked' : 'not asked'}`, LIMIT, async () => {
+        const m = installed({ programs: { gh: failedRun } });
+        m.deps.ciCheck = ciCheck as boolean;
+
+        assert.deepEqual(await m.deploy(), asked ? refused('ci') : deployed(true));
+        assert.equal(
+          m.calls.some((call) => call.command === 'gh'),
+          asked,
+        );
+        if (asked) assert.deepEqual(m.serviceLog, []);
+      });
+    }
+  });
+
+  it('refuses a state file the daemon could not start from also with force', LIMIT, async () => {
+    for (const content of ['', '[]', '{}', '{"schemaVersion": 99}', '{"schemaVersion": 1, "claims": [']) {
+      const m = installed({ force: true, ciCheck: false });
+      m.writeState(content);
+      const before = snapshot(m.root);
+
+      assert.deepEqual(await m.deploy(), refused('state'), content);
+
+      assert.deepEqual(snapshot(m.root), before);
+      assert.deepEqual(m.serviceLog, []);
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- a machine without a service
+
+describe('deploy: a machine without a service', () => {
+  const NO_SERVICE = [
+    '배포했습니다: 1.2.3+aaaaaaa.',
+    '서비스가 없어 데몬은 시작하지 않았습니다.',
+    'service install 명령으로 서비스를 설치해 주세요.',
+  ];
+
+  it('deploys for the first time: no link, no state file, no service manager', LIMIT, async () => {
+    const m = machine({ service: 'absent' });
+
+    assert.deepEqual(await m.deploy(), deployed(false));
+
+    assert.deepEqual(readdirSync(m.installDir).sort(), ['current', 'releases']);
+    assert.deepEqual(readdirSync(m.releases), [NEW]);
+    assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+    assert.equal(isComplete(m, NEW), true);
+    for (const dir of [m.installDir, m.releases, join(m.releases, NEW)]) {
+      assert.equal(statSync(dir).mode & 0o777, 0o700, 'only the owner enters what the deploy makes');
+    }
+    assert.equal(existsSync(m.stateDir), false, 'there is no state to copy, and no directory is made for it');
+    assert.deepEqual(m.naps, [], 'nothing is waited for');
+    assert.deepEqual(m.lines.slice(-3), NO_SERVICE);
+    assert.equal(
+      m.lines.some((line) => /멈춥니다|시작하고/.test(line)),
+      false,
+      'steps 6 and 8 are left out',
+    );
+  });
+
+  it('deploys for the first time where the service is not installed', LIMIT, async () => {
+    const m = machine();
+
+    assert.deepEqual(await m.deploy(), deployed(false));
+
+    assert.deepEqual(m.serviceLog, ['loaded'], 'the service is asked, and neither stopped nor started');
+    assert.equal(m.isLoaded(), false);
+    assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+    assert.deepEqual(m.naps, []);
+    assert.deepEqual(m.lines.slice(-3), NO_SERVICE);
+  });
+
+  it('switches from the release before and keeps the state, without starting anything', LIMIT, async () => {
+    const m = machine({ service: 'absent' });
+    m.addRelease(OLD);
+    m.pointAt(OLD);
+    m.writeState(STATE);
+
+    assert.deepEqual(await m.deploy(), deployed(false));
+
+    assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+    assert.equal(readFileSync(m.backup, 'utf8'), STATE);
+    assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+    assert.deepEqual(readdirSync(m.releases).sort(), [NEW, OLD]);
+  });
+
+  it('leaves no copy of an earlier deploy where there is no state to copy', LIMIT, async () => {
+    const m = machine({ service: 'absent' });
+    mkdirSync(m.stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(m.backup, 'the state before an earlier deploy\n');
+
+    assert.deepEqual(await m.deploy(), deployed(false));
+
+    assert.deepEqual(readdirSync(m.stateDir), [], 'a copy always holds the state before the last deploy');
+  });
+
+  it('goes back to the release before when the link cannot be switched', LIMIT, async () => {
+    const m = machine({ service: 'absent' });
+    m.addRelease(OLD);
+    m.pointAt(OLD);
+    m.writeState(STATE);
+    // A directory under the name the new link is made under: it cannot be made.
+    mkdirSync(join(m.installDir, 'current.next', 'in the way'), { recursive: true });
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+    assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+    assert.match(m.lines.at(-2) ?? '', /^오류가 나서 되돌립니다 \(E[A-Z_]+\)\.$/);
+    assert.equal(m.lines.at(-1), '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.');
+  });
+
+  it('starts no service on the way back that was not loaded at the beginning', LIMIT, async () => {
+    const m = machine();
+    m.addRelease(OLD);
+    m.pointAt(OLD);
+    m.writeState(STATE);
+    mkdirSync(join(m.installDir, 'current.next', 'in the way'), { recursive: true });
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+    assert.deepEqual(m.serviceLog, ['loaded'], 'the service is asked, and neither stopped nor started');
+    assert.equal(m.isLoaded(), false);
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+    assert.deepEqual(m.naps, [], 'nothing is waited for');
+  });
+
+  it('says by one look whether a release it did not start is up after it went back', LIMIT, async () => {
+    for (const state of ['connected', 'disconnected'] satisfies HealthState[]) {
+      const m = machine({ service: 'absent' });
+      m.addRelease(OLD);
+      m.pointAt(OLD);
+      m.writeState(STATE);
+      // A daemon of the release before, started by hand, says how it is doing.
+      writeHealth(m.health, {
+        pid: 4242,
+        version: versionOf(OLD),
+        startedAt: new Date(T0).toISOString(),
+        state,
+        updatedAt: new Date(T0).toISOString(),
+      });
+      m.deps.isAlive = (pid) => pid === 4242;
+      mkdirSync(join(m.installDir, 'current.next', 'in the way'), { recursive: true });
+
+      assert.deepEqual(await m.deploy(), {
+        outcome: 'rolled_back',
+        sha: NEW,
+        healthy: state === 'connected',
+      });
+
+      assert.deepEqual(m.naps, [], 'nothing is waited for');
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+    }
+  });
+
+  it(
+    'ends a first deploy that cannot make the link as failed, with no link and nothing started',
+    LIMIT,
+    async () => {
+      const m = machine({ service: 'absent' });
+      mkdirSync(join(m.installDir, 'current.next', 'in the way'), { recursive: true });
+
+      assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'unhealthy' });
+
+      assert.equal(lstatSync(m.current, { throwIfNoEntry: false }), undefined);
+      assert.equal(isComplete(m, NEW), true, 'the release stays');
+      assert.match(m.lines.at(-2) ?? '', /^오류가 나서 되돌립니다 \(E[A-Z_]+\)\.$/);
+      assert.equal(m.lines.at(-1), '배포하지 못했습니다: 되돌아갈 이전 릴리스가 없습니다.');
+    },
+  );
+
+  it('touches no service that could not say whether it is loaded', LIMIT, async () => {
+    for (const how of ['throws', 'rejects'] as const) {
+      const m = machine({ fault: { at: 'service.loaded', nth: 1, how } });
+      m.addRelease(OLD);
+      m.pointAt(OLD);
+      m.writeState(STATE);
+      const before = snapshot(m.root);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+      assert.deepEqual(m.serviceLog, ['loaded']);
+      assert.equal(m.isLoaded(), false);
+      assert.deepEqual(withoutRelease(m, snapshot(m.root), NEW), before, 'nothing but the release is new');
+      assert.deepEqual(m.lines.slice(-2), [
+        '오류가 나서 되돌립니다 (Error).',
+        '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+      ]);
+    }
+  });
+
+  it('leaves a `current` that is no link alone, and the service with it', LIMIT, async () => {
+    for (const make of [
+      (m: Machine) => mkdirSync(join(m.current, 'src'), { recursive: true }),
+      (m: Machine) => writeFileSync(m.current, 'not a link\n'),
+    ]) {
+      const m = machine();
+      m.addRelease(OLD);
+      make(m);
+      m.writeState(STATE);
+      m.serve();
+      const before = snapshot(m.root);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'unhealthy' });
+
+      assert.deepEqual(withoutRelease(m, snapshot(m.root), NEW), before);
+      assert.deepEqual(m.serviceLog, [], 'the service is not touched');
+      assert.equal(m.isLoaded(), true);
+      assert.deepEqual(m.lines.slice(-2), [
+        'current가 링크가 아니어서 바꾸지 않고 되돌립니다.',
+        '배포하지 못했습니다: 아무것도 바꾸지 않았습니다.',
+      ]);
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- a release that does not come up
+
+describe('deploy: a new release that does not come up', () => {
+  /** What the daemon of the new release says of itself in place of "connected, and here I am". */
+  const unwell: readonly (readonly [string, Partial<Health> | undefined])[] = [
+    ['writes no health file', undefined],
+    ['reports the version of another release', { version: versionOf(commit('c')) }],
+    ['reports the version of a working copy', { version: '1.2.3+dev' }],
+    ...(['starting', 'disconnected', 'stopping', 'failed'] satisfies HealthState[]).map(
+      (state) => [`stays ${state}`, { state }] as const,
+    ),
+    ['reports a process that is gone', { pid: 99 }],
+  ];
+
+  for (const [name, said] of unwell) {
+    for (const oldComesUp of [true, false]) {
+      const title = `a daemon that ${name}: back to the release before, which ${oldComesUp ? 'comes up' : 'does not come up either'}`;
+      it(title, LIMIT, async () => {
+        const stops: unknown[] = [];
+        const restarts: unknown[] = [];
+        const m: Machine = installed({
+          reports: (version) => (version === versionOf(NEW) ? said : oldComesUp ? {} : undefined),
+          onStop: () => {
+            if (m.running() === versionOf(NEW)) stops.push({ link: linkOf(m), state: textOf(m.stateFile) });
+          },
+          onStart: (version) => {
+            if (version === versionOf(NEW)) m.writeState(CHANGED);
+            else restarts.push({ version, link: linkOf(m), state: textOf(m.stateFile) });
+          },
+        });
+
+        assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: oldComesUp });
+
+        assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start', 'stop', 'start']);
+        assert.equal(m.isLoaded(), true);
+        assert.equal(m.running(), versionOf(OLD));
+        assert.deepEqual(
+          stops,
+          [{ link: `releases/${NEW}`, state: CHANGED }],
+          'the new release is stopped before anything is put back',
+        );
+        assert.deepEqual(
+          restarts,
+          [{ version: versionOf(OLD), link: `releases/${OLD}`, state: STATE }],
+          'the old release is started on its own link and its own state',
+        );
+
+        assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+        assert.deepEqual(readdirSync(m.installDir).sort(), ['current', 'releases']);
+        assert.ok(readFileSync(m.stateFile).equals(Buffer.from(STATE)), 'the state is back byte for byte');
+        assert.equal(statSync(m.stateFile).mode & 0o777, 0o600);
+        assert.equal(readFileSync(m.backup, 'utf8'), STATE);
+        assert.deepEqual(
+          readdirSync(m.stateDir)
+            .filter((entry) => entry !== 'health.json')
+            .sort(),
+          ['state.json', STATE_BACKUP],
+        );
+        assert.deepEqual(readdirSync(m.releases).sort(), [NEW, OLD], 'the new release stays, complete');
+        assert.equal(isComplete(m, NEW), true);
+
+        assert.equal(m.naps.length, oldComesUp ? NAPS + 1 : NAPS * 2);
+        assert.equal(
+          m.naps.every((ms) => ms === HEALTH_POLL_MS),
+          true,
+        );
+        assert.deepEqual(m.lines.slice(-2), [
+          `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+          oldComesUp
+            ? '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.'
+            : '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+        ]);
+      });
+    }
+  }
+
+  it('waits HEALTH_TIMEOUT_MS for the new version and no longer', LIMIT, async () => {
+    let gaveUpAt: number | undefined;
+    const m: Machine = installed({
+      reports: onlyOldComesUp,
+      onStop: () => {
+        if (m.serviceLog.length > 2) gaveUpAt = m.deps.now();
+      },
+    });
+    await m.deploy();
+    assert.equal(gaveUpAt, T0 + HEALTH_TIMEOUT_MS);
+  });
+
+  it('takes a new version that comes up with the last look', LIMIT, async () => {
+    const m: Machine = installed({
+      reports: (version) =>
+        version !== versionOf(NEW) || m.naps.length === NAPS ? {} : { state: 'starting' },
+    });
+    assert.deepEqual(await m.deploy(), deployed(true));
+    assert.equal(m.naps.length, NAPS);
+  });
+
+  it('ends the wait where the clock does not move', LIMIT, async () => {
+    const m = installed({ reports: () => undefined, now: () => T0 });
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+    assert.equal(m.naps.length, NAPS * 2);
+    assert.equal(m.isLoaded(), true);
+  });
+
+  it(
+    'gives up when HEALTH_TIMEOUT_MS have passed by the clock, however few looks that took',
+    LIMIT,
+    async () => {
+      // Every nap takes a third of the time a daemon gets: the machine was busy, or asleep.
+      const m: Machine = installed({
+        reports: () => undefined,
+        now: () => T0 + m.naps.length * (HEALTH_TIMEOUT_MS / 3),
+      });
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+      assert.equal(m.naps.length, 3 + 3, 'three looks for the new release, three for the old');
+    },
+  );
+
+  it('goes back when the state cannot be copied, and uses no copy of an earlier deploy', {
+    ...LIMIT,
+    skip: process.getuid?.() === 0 ? 'the owner of every file can read it' : false,
+  }, async () => {
+    const earlier = 'the state before an earlier deploy\n';
+    const m: Machine = installed({
+      // The state file turns unreadable while the daemon stops.
+      onStop: () => chmodSync(m.stateFile, 0o000),
+    });
+    writeFileSync(m.backup, earlier, { mode: 0o600 });
+
+    let result: DeployResult;
+    try {
+      result = await m.deploy();
+    } finally {
+      chmodSync(m.stateFile, 0o600);
+    }
+
+    assert.deepEqual(result, { outcome: 'rolled_back', sha: NEW, healthy: true });
+    assert.equal(readFileSync(m.stateFile, 'utf8'), STATE, 'the state is what the old daemon left');
+    assert.equal(readFileSync(m.backup, 'utf8'), earlier, 'the earlier copy is neither replaced nor used');
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+    assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start']);
+    assert.equal(m.running(), versionOf(OLD));
+    assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json', STATE_BACKUP]);
+    assert.equal(m.lines.at(-2), '오류가 나서 되돌립니다 (EACCES).');
+  });
+
+  it('leaves no half copy behind when the copy of the state cannot be put in its place', LIMIT, async () => {
+    const m = installed();
+    // A directory under the name of the copy: the copy is made beside it and cannot replace it.
+    mkdirSync(join(m.backup, 'in the way'), { recursive: true });
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json', STATE_BACKUP]);
+    assert.deepEqual(readdirSync(m.backup), ['in the way']);
+    assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+    assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start'], 'the new release is not started');
+  });
+
+  it(
+    'goes back when the state file is a link that leads nowhere: it is there and cannot be kept',
+    LIMIT,
+    async () => {
+      const m = installed();
+      rmSync(m.stateFile);
+      symlinkSync('gone.json', m.stateFile);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+      assert.equal(readlinkSync(m.stateFile), 'gone.json', 'the link is neither replaced nor removed');
+      assert.equal(existsSync(m.backup), false);
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+      assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start'], 'the new release is not started');
+      assert.equal(m.running(), versionOf(OLD));
+      assert.equal(m.lines.at(-2), '오류가 나서 되돌립니다 (ENOENT).');
+    },
+  );
+
+  it('goes back at once when the service would not start', LIMIT, async () => {
+    for (const how of ['throws', 'rejects'] as const) {
+      const m = installed({ fault: { at: 'service.start', nth: 1, how } });
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+      assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start', 'stop', 'start']);
+      assert.equal(m.running(), versionOf(OLD));
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+      assert.deepEqual(m.naps, [HEALTH_POLL_MS], 'only the old release is waited for');
+      assert.equal(m.lines.at(-2), '서비스가 시작되지 않아 되돌립니다 (Error).');
+    }
+  });
+
+  it('asks the service to start a second time on the way back, and no more often', LIMIT, async () => {
+    const m = installed({ reports: onlyOldComesUp });
+    const service = m.deps.service;
+    assert.ok(service !== undefined);
+    // The service starts the new release and then refuses every further start.
+    let starts = 0;
+    m.deps.service = {
+      ...service,
+      start: async () => {
+        starts += 1;
+        if (starts > 1) throw new Error('launchd did not load the service');
+        await service.start();
+      },
+    };
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+    assert.equal(starts - 1, 2, 'two tries on the way back');
+    assert.equal(m.isLoaded(), false);
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`, 'the link and the state are back all the same');
+    assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+    assert.equal(m.naps.length, NAPS + 1, 'a release that was not started is not waited for');
+    assert.deepEqual(m.lines.slice(-3), [
+      '서비스를 시작하지 못했습니다 (Error).',
+      '서비스를 시작하지 못했습니다 (Error).',
+      '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+    ]);
+  });
+
+  it('removes on the way back a state file the new release made where there was none', LIMIT, async () => {
+    const m: Machine = installed({
+      reports: onlyOldComesUp,
+      onStart: (version) => {
+        if (version === versionOf(NEW)) m.writeState(CHANGED);
+      },
+    });
+    rmSync(m.stateFile);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.equal(existsSync(m.stateFile), false);
+    assert.equal(existsSync(m.backup), false);
+  });
+
+  it(
+    'leaves the state file alone on the way back when the new release was never started',
+    LIMIT,
+    async () => {
+      const written = stateText(['idle']);
+      for (const before of [STATE, undefined]) {
+        const m = installed();
+        if (before === undefined) rmSync(m.stateFile);
+        // The service is stopped and the link is switched; the line of step 8 is not taken. By
+        // then something else than the new release has written the state file.
+        const say = m.deps.say;
+        m.deps.say = (line) => {
+          if (!line.startsWith('서비스를 시작하고')) return say(line);
+          m.writeState(written);
+          throw new Error('the terminal is gone');
+        };
+
+        assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+        assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start'], 'the new release was never started');
+        assert.equal(m.running(), versionOf(OLD));
+        assert.equal(readFileSync(m.stateFile, 'utf8'), written, 'what is not of the new release stays');
+        assert.equal(textOf(m.backup), before);
+      }
+    },
+  );
+
+  it('goes back to a link exactly as it was written', LIMIT, async () => {
+    const m = machine({ reports: onlyOldComesUp });
+    const old = m.addRelease(OLD);
+    symlinkSync(old, m.current);
+    m.writeState(STATE);
+    m.serve();
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.equal(readlinkSync(m.current), old, 'an absolute link stays absolute');
+  });
+
+  it(
+    'goes back to the commit itself when the commit that already runs is deployed again',
+    LIMIT,
+    async () => {
+      for (const comesUpAgain of [true, false]) {
+        let starts = 0;
+        const m: Machine = machine({
+          // The daemon does not come up after the deploy has started it, and may after the next start.
+          reports: () => (starts === 0 || (starts === 2 && comesUpAgain) ? {} : undefined),
+          onStart: () => {
+            starts += 1;
+            if (starts === 1) m.writeState(CHANGED);
+          },
+        });
+        const release = m.addRelease(NEW);
+        m.pointAt(NEW);
+        m.writeState(STATE);
+        m.serve();
+        const before = snapshot(release);
+
+        assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: comesUpAgain });
+
+        assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start', 'stop', 'start']);
+        assert.equal(m.running(), versionOf(NEW));
+        assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+        assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+        assert.deepEqual(snapshot(release), before, 'the release is used as it is');
+      }
+    },
+  );
+
+  it('says what could not be put back, and still starts the service', LIMIT, async () => {
+    const m: Machine = installed({
+      reports: onlyOldComesUp,
+      onStart: () => {
+        // The copy of the state is lost, and a link cannot be made a second time.
+        rmSync(m.backup, { force: true });
+        mkdirSync(join(m.installDir, 'current.next', 'in the way'), { recursive: true });
+      },
+    });
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+    assert.equal(m.isLoaded(), true);
+    assert.equal(m.running(), versionOf(NEW), 'the service runs what the link still leads to');
+    assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start', 'stop', 'start']);
+    assert.deepEqual(m.lines.slice(-4), [
+      `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+      '상태 파일을 되돌리지 못했습니다 (ENOENT).',
+      'current 링크를 되돌리지 못했습니다 (ERR_FS_EISDIR).',
+      '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+    ]);
+  });
+
+  it('says where the copy of the state is when it could not be put back', LIMIT, async () => {
+    const m: Machine = installed({
+      reports: onlyOldComesUp,
+      onStart: (version) => {
+        if (version !== versionOf(NEW)) return;
+        m.writeState(CHANGED);
+        // A directory under the name the state is put back under: it cannot be written.
+        mkdirSync(`${m.stateFile}.restoring`);
+      },
+    });
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.equal(readFileSync(m.stateFile, 'utf8'), CHANGED, 'the state is what the new release left');
+    assert.equal(readFileSync(m.backup, 'utf8'), STATE, 'the copy is kept');
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`, 'the link is put back all the same');
+    // Which error the system gives for a directory in the place of a file differs between systems.
+    // It is the error of the copy that is named, not one of clearing up after it.
+    assert.match(m.lines.at(-3) ?? '', /^상태 파일을 되돌리지 못했습니다 \(E[A-Z]+\)\.$/);
+    assert.deepEqual(m.lines.slice(-2), [
+      `상태 파일의 사본은 ${STATE_BACKUP}에 남아 있습니다.`,
+      '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+    ]);
+    assert.equal(m.lines.at(-4), `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`);
+  });
+
+  describe('when no release ran before', () => {
+    /** A service that runs something else than a release: there is no `current` to go back to. */
+    const fresh = (options: Options = {}): Machine => {
+      const m: Machine = machine({
+        reports: () => undefined,
+        onStart: () => m.writeState(CHANGED),
+        ...options,
+      });
+      m.serve();
+      return m;
+    };
+
+    it('stops the service, removes the link and puts the state file back', LIMIT, async () => {
+      const m = fresh();
+      m.writeState(STATE);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'unhealthy' });
+
+      assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start', 'stop']);
+      assert.equal(m.isLoaded(), false, 'the service is stopped');
+      assert.equal(lstatSync(m.current, { throwIfNoEntry: false }), undefined, 'the link is removed');
+      assert.deepEqual(readdirSync(m.installDir), ['releases']);
+      assert.ok(readFileSync(m.stateFile).equals(Buffer.from(STATE)), 'the state is back byte for byte');
+      assert.equal(readFileSync(m.backup, 'utf8'), STATE);
+      assert.equal(isComplete(m, NEW), true, 'the release stays');
+      assert.equal(m.naps.length, NAPS);
+      assert.deepEqual(m.lines.slice(-2), [
+        `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+        '배포하지 못했습니다: 이전 릴리스가 없어 서비스를 멈춘 채로 둡니다.',
+      ]);
+    });
+
+    it('removes the state file the new release made where there was none', LIMIT, async () => {
+      const m = fresh();
+
+      assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'unhealthy' });
+
+      assert.equal(existsSync(m.stateFile), false);
+      assert.equal(existsSync(m.backup), false);
+      assert.equal(m.isLoaded(), false);
+      assert.equal(lstatSync(m.current, { throwIfNoEntry: false }), undefined);
+    });
+
+    it('counts a link that leads nowhere as no release', LIMIT, async () => {
+      const m = fresh();
+      m.pointAt(OLD);
+      m.writeState(STATE);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'unhealthy' });
+
+      assert.equal(m.isLoaded(), false);
+      assert.equal(lstatSync(m.current, { throwIfNoEntry: false }), undefined);
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+    });
+
+    it('counts a link that leads to a file as no release', LIMIT, async () => {
+      const m = fresh();
+      mkdirSync(m.installDir, { recursive: true });
+      writeFileSync(join(m.installDir, 'a-file'), 'not a directory\n');
+      symlinkSync('a-file', m.current);
+      m.writeState(STATE);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'unhealthy' });
+
+      assert.equal(m.isLoaded(), false);
+      assert.equal(lstatSync(m.current, { throwIfNoEntry: false }), undefined);
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+    });
+
+    it('leaves a link that leads nowhere as it was when it could not switch it', LIMIT, async () => {
+      const m = fresh();
+      m.pointAt(OLD);
+      m.writeState(STATE);
+      mkdirSync(join(m.installDir, 'current.next', 'in the way'), { recursive: true });
+
+      assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'unhealthy' });
+
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`, 'only the link of this deploy is removed');
+      assert.deepEqual(m.serviceLog, ['loaded', 'stop']);
+      assert.equal(m.lines.at(-1), '배포하지 못했습니다: 이전 릴리스가 없어 서비스를 멈춘 채로 둡니다.');
+    });
+
+    it('deploys when the new release comes up', LIMIT, async () => {
+      const m = fresh({ reports: () => ({}) });
+      assert.deepEqual(await m.deploy(), deployed(true));
+      assert.equal(m.running(), versionOf(NEW));
+    });
+  });
+});
+
+// ----------------------------------------------------------------------------- failing dependencies
+
+describe('deploy: a dependency that fails from step 6 on', () => {
+  type Scenario = {
+    name: string;
+    /** The machine before the deploy, with the fault to inject. */
+    make: (fault?: Fault) => Machine;
+    /** What a run in which nothing fails ends in. */
+    baseline: DeployResult;
+    /** The steps the baseline goes through. */
+    steps: readonly number[];
+    /** What a run with a fault in a step may end in. */
+    allowed: (step: number) => readonly string[];
+  };
+
+  const changingState =
+    (get: () => Machine) =>
+    (version: string | undefined): void => {
+      if (version === versionOf(NEW)) get().writeState(CHANGED);
+    };
+
+  const scenarios: readonly Scenario[] = [
+    {
+      name: 'the new release comes up',
+      make: (fault) => {
+        const m: Machine = installed({
+          ...(fault === undefined ? {} : { fault }),
+          onStart: changingState(() => m),
+        });
+        return m;
+      },
+      baseline: deployed(true),
+      steps: [6, 7, 8, 10],
+      allowed: (step) => (step === 10 ? ['deployed'] : ['rolled_back']),
+    },
+    {
+      name: 'the new release never comes up',
+      make: (fault) => {
+        const m: Machine = installed({
+          ...(fault === undefined ? {} : { fault }),
+          reports: onlyOldComesUp,
+          onStart: changingState(() => m),
+        });
+        return m;
+      },
+      baseline: { outcome: 'rolled_back', sha: NEW, healthy: true },
+      steps: [6, 7, 8, 9],
+      allowed: () => ['rolled_back'],
+    },
+    {
+      name: 'no release ran before and the new one never comes up',
+      make: (fault) => {
+        const m: Machine = machine({
+          ...(fault === undefined ? {} : { fault }),
+          reports: () => undefined,
+          onStart: changingState(() => m),
+        });
+        m.writeState(STATE);
+        m.serve();
+        return m;
+      },
+      baseline: { outcome: 'failed', reason: 'unhealthy' },
+      steps: [6, 7, 8, 9],
+      allowed: () => ['failed'],
+    },
+    {
+      name: 'a machine without a service',
+      make: (fault) => {
+        const m = machine({ ...(fault === undefined ? {} : { fault }), service: 'absent' });
+        m.addRelease(OLD);
+        m.pointAt(OLD);
+        m.writeState(STATE);
+        return m;
+      },
+      baseline: deployed(false),
+      steps: [7, 10],
+      allowed: (step) => (step === 10 ? ['deployed'] : ['rolled_back']),
+    },
+  ];
+
+  const ASYNC: readonly Dependency[] = ['service.loaded', 'service.stop', 'service.start', 'sleep'];
+  const ACTS: readonly Dependency[] = ['service.stop', 'service.start'];
+
+  /** For every step and every dependency called in it: the first and the last call, in every way it can fail. */
+  const faultsOf = (trace: Machine['trace']): { fault: Fault; step: number }[] => {
+    const spots = new Map<string, { at: Dependency; step: number; calls: Set<number> }>();
+    for (const call of trace) {
+      const key = `${call.step} ${call.at}`;
+      const spot = spots.get(key) ?? { at: call.at, step: call.step, calls: new Set<number>() };
+      spot.calls.add(call.nth);
+      spots.set(key, spot);
+    }
+    const faults: { fault: Fault; step: number }[] = [];
+    for (const { at, step, calls } of spots.values()) {
+      const all = [...calls];
+      for (const nth of new Set([Math.min(...all), Math.max(...all)])) {
+        for (const how of ASYNC.includes(at) ? (['throws', 'rejects'] as const) : (['throws'] as const)) {
+          for (const lands of ACTS.includes(at) ? [false, true] : [false]) {
+            faults.push({ fault: { at, nth, how, lands }, step });
+          }
+        }
+      }
+    }
+    return faults;
+  };
+
+  for (const scenario of scenarios) {
+    it(`${scenario.name}: deploy resolves and the machine is whole, whatever fails`, LIMIT, async (t) => {
+      const clean = scenario.make();
+      assert.deepEqual(await clean.deploy(), scenario.baseline);
+      const faults = faultsOf(clean.trace);
+      assert.deepEqual(
+        [...new Set(faults.map(({ step }) => step))].sort((a, b) => a - b),
+        scenario.steps,
+        'the faults cover every step of the scenario',
+      );
+
+      for (const { fault, step } of faults) {
+        const way = `${fault.how}${fault.lands === true ? ' after it took effect' : ''}`;
+        await t.test(`step ${step}: ${fault.at} ${way} at its call ${fault.nth}`, async () => {
+          const m = scenario.make(fault);
+          const before = { link: linkOf(m), state: textOf(m.stateFile), loaded: m.isLoaded() };
+          const result = await m.deploy();
+
+          assert.ok(scenario.allowed(step).includes(result.outcome), `ended as ${JSON.stringify(result)}`);
+          const link = linkOf(m);
+          if (result.outcome === 'deployed') {
+            assert.equal(link, `releases/${NEW}`);
+          } else {
+            assert.equal(link, before.link, 'the link is as it was');
+            assert.equal(textOf(m.stateFile), before.state, 'the state is as it was');
+          }
+          assert.equal(existsSync(join(m.installDir, 'current.next')), false);
+          assert.equal(isComplete(m, NEW), true);
+
+          const runnable = link !== undefined && existsSync(m.current);
+          if (before.loaded && runnable) assert.equal(m.isLoaded(), true, 'the service ends started');
+          if (result.outcome === 'rolled_back' && result.healthy) {
+            assert.equal(m.running(), versionOf(OLD), 'healthy means the old release runs');
+          }
+          if (result.outcome === 'failed')
+            assert.deepEqual(result, { outcome: 'failed', reason: 'unhealthy' });
+          rmSync(m.root, { recursive: true, force: true });
+        });
+      }
+    });
+  }
+
+  it(
+    'resolves whichever line the terminal does not take, and touches nothing before step 6',
+    LIMIT,
+    async () => {
+      const clean = installed();
+      assert.deepEqual(await clean.deploy(), deployed(true));
+      const firstLate = clean.lines.indexOf('서비스를 멈춥니다.') + 1;
+      assert.ok(firstLate > 1);
+
+      for (let nth = 1; nth <= clean.lines.length; nth += 1) {
+        const m = installed({ fault: { at: 'say', nth, how: 'throws', fromStart: true } });
+        const result = await m.deploy();
+
+        if (nth < firstLate) {
+          assert.notEqual(result.outcome, 'deployed', `line ${nth}`);
+          assert.notEqual(result.outcome, 'rolled_back', `line ${nth}`);
+          assert.deepEqual(m.serviceLog, [], `line ${nth}: the service is not touched`);
+          assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+        }
+        if (result.outcome !== 'deployed') {
+          assert.equal(readlinkSync(m.current), `releases/${OLD}`, `line ${nth}`);
+          assert.equal(readFileSync(m.stateFile, 'utf8'), STATE, `line ${nth}`);
+          assert.equal(m.running(), versionOf(OLD), `line ${nth}: the old release runs`);
+        }
+        assert.equal(m.isLoaded(), true, `line ${nth}: the service is started`);
+        rmSync(m.root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'ends each step before the stop as its own failure when the terminal refuses the line that begins it',
+    LIMIT,
+    async () => {
+      const expected: readonly DeployResult[] = [
+        refused('not_a_checkout'),
+        refused('ci'),
+        refused('state'),
+        { outcome: 'failed', reason: 'release' },
+        refused('doctor'),
+      ];
+      for (const [index, result] of expected.entries()) {
+        const m = installed({ fault: { at: 'say', nth: index + 1, how: 'throws', fromStart: true } });
+        assert.deepEqual(await m.deploy(), result);
+        assert.equal(
+          m.lines.at(-1),
+          result.outcome === 'failed'
+            ? '배포하지 못했습니다: 오류가 났습니다 (Error).'
+            : '배포하지 않습니다: 확인하는 중에 오류가 났습니다 (Error).',
+          'the line names the result: not done, or not attempted',
+        );
+      }
+    },
+  );
+
+  it(
+    'keeps the result of a refusal when the terminal does not take the line that says it',
+    LIMIT,
+    async () => {
+      const m = installed({
+        programs: { status: { stdout: ' M src/app.ts\n' } },
+        fault: { at: 'say', nth: 2, how: 'throws', fromStart: true },
+      });
+      assert.deepEqual(await m.deploy(), refused('dirty'));
+    },
+  );
+
+  it('ends whole when the terminal is gone for good, from whichever line on', LIMIT, async () => {
+    const clean = installed();
+    assert.deepEqual(await clean.deploy(), deployed(true));
+    const stopLine = clean.lines.indexOf('서비스를 멈춥니다.') + 1;
+    const tidyLine = clean.lines.indexOf('오래된 릴리스를 정리합니다.') + 1;
+
+    for (let goneFrom = 1; goneFrom <= clean.lines.length; goneFrom += 1) {
+      const m: Machine = installed({
+        goneFrom,
+        onStart: (version) => {
+          if (version === versionOf(NEW)) m.writeState(CHANGED);
+        },
+      });
+      const result = await m.deploy();
+
+      assert.equal(m.lines.length, goneFrom - 1, 'the terminal took no later line');
+      if (goneFrom < stopLine) {
+        assert.deepEqual(m.serviceLog, [], `gone from line ${goneFrom}: the service is not touched`);
+        assert.ok(result.outcome === 'refused' || result.outcome === 'failed', called(result));
+      } else if (goneFrom < tidyLine) {
+        // A step from 6 to 8 could not say its line: the deploy went back, without a word.
+        assert.deepEqual(result, { outcome: 'rolled_back', sha: NEW, healthy: true }, `line ${goneFrom}`);
+      } else {
+        assert.deepEqual(result, deployed(true), `gone from line ${goneFrom}: the deploy was done`);
+      }
+      if (result.outcome !== 'deployed') {
+        assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+        assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+        assert.equal(m.running(), versionOf(OLD));
+      }
+      assert.equal(m.isLoaded(), true);
+      rmSync(m.root, { recursive: true, force: true });
+    }
+  });
+
+  describe('what the service says about being loaded', () => {
+    /** The answer of `service.loaded`, and what the deploy asks of the service after it. */
+    const table: readonly (readonly [string, unknown, readonly string[], DeployResult])[] = [
+      ['true', true, ['stop', 'start'], deployed(true)],
+      ['false', false, [], deployed(false)],
+      ['nothing', undefined, [], { outcome: 'rolled_back', sha: NEW, healthy: true }],
+      ['null', null, [], { outcome: 'rolled_back', sha: NEW, healthy: true }],
+      ['the text "yes"', 'yes', [], { outcome: 'rolled_back', sha: NEW, healthy: true }],
+      ['the text "false"', 'false', [], { outcome: 'rolled_back', sha: NEW, healthy: true }],
+      ['the number 1', 1, [], { outcome: 'rolled_back', sha: NEW, healthy: true }],
+      ['the number 0', 0, [], { outcome: 'rolled_back', sha: NEW, healthy: true }],
+      ['an object', { loaded: true }, [], { outcome: 'rolled_back', sha: NEW, healthy: true }],
+    ];
+    for (const [name, answer, asked, result] of table) {
+      it(
+        `${name}: ${called(result)}${asked.length > 0 ? ', stopped and started' : ', the service untouched'}`,
+        LIMIT,
+        async () => {
+          const m = installed();
+          const service = m.deps.service;
+          assert.ok(service !== undefined);
+          m.deps.service = { ...service, loaded: async () => answer as boolean };
+          const before = snapshot(m.root);
+
+          assert.deepEqual(await m.deploy(), result);
+
+          assert.deepEqual(m.serviceLog, asked);
+          assert.equal(m.isLoaded(), true);
+          if (result.outcome !== 'rolled_back') return;
+          // No answer is no leave to switch: a daemon that runs would keep the old release for good.
+          assert.equal(m.running(), versionOf(OLD));
+          assert.deepEqual(
+            withoutRelease(m, snapshot(m.root), NEW),
+            before,
+            'nothing but the release is new',
+          );
+          assert.deepEqual(m.lines.slice(-2), [
+            '오류가 나서 되돌립니다 (TypeError).',
+            '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+          ]);
+        },
+      );
+    }
+  });
+
+  describe('what counts as a process that exists', () => {
+    /** The answer of `isAlive` for the process the health file names, and whether the daemon counts as up. */
+    const table: readonly (readonly [string, unknown, boolean])[] = [
+      ['true', true, true],
+      ['false', false, false],
+      ['nothing', undefined, false],
+      ['null', null, false],
+      ['the number 1', 1, false],
+      ['the text "yes"', 'yes', false],
+      ['an object', {}, false],
+      ['a promise of true', Promise.resolve(true), false],
+    ];
+    for (const [name, answer, up] of table) {
+      it(`${name}: the daemon is ${up ? 'up' : 'not up'}`, LIMIT, async () => {
+        const m = installed();
+        m.deps.isAlive = () => answer as boolean;
+
+        assert.deepEqual(
+          await m.deploy(),
+          up ? deployed(true) : { outcome: 'rolled_back', sha: NEW, healthy: false },
+        );
+
+        assert.equal(readlinkSync(m.current), `releases/${up ? NEW : OLD}`);
+        assert.equal(m.isLoaded(), true);
+      });
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- tidying
+
+describe('deploy: tidying after a deploy', () => {
+  const day = (n: number): string => `2026-01-${String(n).padStart(2, '0')}T00:00:00.000Z`;
+  /** Older releases whose names do not sort the way their ages do. */
+  const [R1, R2, R3, R4] = [commit('9'), commit('1'), commit('7'), commit('3')] as const;
+
+  /** The releases on the machine by age, the first the oldest; the one `current` leads to; what is left. */
+  const table: readonly {
+    name: string;
+    present: readonly string[];
+    current: string;
+    left: readonly string[];
+  }[] = [
+    { name: '2 releases: none is removed', present: [OLD], current: OLD, left: [OLD, NEW] },
+    { name: '3 releases: none is removed', present: [R1, OLD], current: OLD, left: [R1, OLD, NEW] },
+    { name: '4 releases: the oldest goes', present: [R1, R2, OLD], current: OLD, left: [R2, OLD, NEW] },
+    {
+      name: '6 releases: the three oldest go',
+      present: [R1, R2, R3, R4, OLD],
+      current: OLD,
+      left: [R4, OLD, NEW],
+    },
+    {
+      name: '6 releases of which the one before is the oldest: it stays, and the three oldest others go',
+      present: [OLD, R1, R2, R3, R4],
+      current: OLD,
+      left: [OLD, R4, NEW],
+    },
+    {
+      name: '5 releases of which the new one is the oldest and was built before: it stays',
+      present: [NEW, R1, R2, R3, OLD],
+      current: OLD,
+      left: [NEW, R3, OLD],
+    },
+    {
+      name: '4 releases and a deploy of the commit that already runs: the oldest other goes',
+      present: [R1, R2, R3, NEW],
+      current: NEW,
+      left: [R2, R3, NEW],
+    },
+  ];
+
+  for (const row of table) {
+    it(row.name, LIMIT, async () => {
+      assert.equal(RELEASES_KEPT, 3);
+      const m = machine();
+      for (const [index, sha] of row.present.entries()) m.addRelease(sha, day(index + 1));
+      m.pointAt(row.current);
+      m.writeState(STATE);
+      m.serve();
+
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      assert.deepEqual(readdirSync(m.releases).sort(), [...row.left].sort());
+      for (const sha of row.left) assert.equal(isComplete(m, sha), true, 'what is left is whole');
+      assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+      assert.equal(m.lines.at(-2), '오래된 릴리스를 정리합니다.');
+    });
+  }
+
+  it('removes a release whose time cannot be read before any other', LIMIT, async () => {
+    const m = machine();
+    m.addRelease(R1, day(1));
+    m.addRelease(R2, 'no time at all');
+    m.addRelease(OLD, day(3));
+    m.pointAt(OLD);
+    m.serve();
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.deepEqual(readdirSync(m.releases).sort(), [R1, OLD, NEW].sort());
+  });
+
+  it(
+    'removes what builds and removals that did not finish left, and nothing it does not know',
+    LIMIT,
+    async () => {
+      const m = installed();
+      const leftOvers = [`${commit('c')}.building`, `${commit('d')}.removing`, commit('e'), commit('f')];
+      for (const name of leftOvers) {
+        mkdirSync(join(m.releases, name, 'node_modules'), { recursive: true });
+        writeFileSync(join(m.releases, name, 'package.json'), '{}');
+      }
+      writeFileSync(
+        join(m.releases, commit('f'), RELEASE_FILE),
+        JSON.stringify({ sha: OLD, createdAt: day(1) }),
+      );
+      writeFileSync(join(m.releases, `${commit('c')}.building.tar`), 'half an archive');
+      mkdirSync(join(m.releases, 'kept by hand'));
+      writeFileSync(join(m.releases, 'notes.txt'), 'not a release\n');
+      writeFileSync(join(m.releases, `${commit('c')}.building.txt`), 'not a left-over either\n');
+
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      assert.deepEqual(readdirSync(m.releases).sort(), [
+        NEW,
+        OLD,
+        `${commit('c')}.building.txt`,
+        'kept by hand',
+        'notes.txt',
+      ]);
+    },
+  );
+
+  it('never removes the release before, even when it is no complete release', LIMIT, async () => {
+    const m = machine();
+    for (const [index, sha] of [R1, R2, R3].entries()) m.addRelease(sha, day(index + 1));
+    const old = m.addRelease(OLD, day(4));
+    rmSync(join(old, RELEASE_FILE));
+    m.pointAt(OLD);
+    m.serve();
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.deepEqual(readdirSync(m.releases).sort(), [R2, R3, OLD, NEW].sort());
+    assert.equal(existsSync(join(old, 'src', 'cli.ts')), true);
+  });
+
+  it('never removes the release before, however the link to it was written', LIMIT, async () => {
+    const m = machine();
+    const old = m.addRelease(OLD, day(1));
+    for (const [index, sha] of [R1, R2, R3].entries()) m.addRelease(sha, day(index + 2));
+    // An absolute link, as a person might have made it by hand.
+    symlinkSync(old, m.current);
+    m.serve();
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.deepEqual(readdirSync(m.releases).sort(), [OLD, R3, NEW].sort());
+    assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+  });
+
+  it('removes nothing when the deploy went back', LIMIT, async () => {
+    const m = machine({ reports: onlyOldComesUp });
+    for (const [index, sha] of [R1, R2, R3, R4, OLD].entries()) m.addRelease(sha, day(index + 1));
+    mkdirSync(join(m.releases, `${commit('c')}.building`));
+    m.pointAt(OLD);
+    m.serve();
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.deepEqual(
+      readdirSync(m.releases).sort(),
+      [R1, R2, R3, R4, OLD, NEW, `${commit('c')}.building`].sort(),
+    );
+  });
+
+  it('says so when a release cannot be removed, removes the others and stays deployed', {
+    ...LIMIT,
+    skip: process.getuid?.() === 0 ? 'the owner of every file can remove it' : false,
+  }, async () => {
+    const m = machine();
+    for (const [index, sha] of [R1, R2, R3, OLD].entries()) m.addRelease(sha, day(index + 1));
+    m.pointAt(OLD);
+    m.serve();
+    const locked = join(m.releases, R1, 'locked');
+    mkdirSync(locked);
+    writeFileSync(join(locked, 'file.txt'), 'cannot be removed\n');
+    chmodSync(locked, 0o500);
+
+    try {
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      assert.deepEqual(m.lines.slice(-3), [
+        '오래된 릴리스를 정리합니다.',
+        '지우지 못한 릴리스 디렉터리가 1개 있습니다.',
+        '배포했습니다: 1.2.3+aaaaaaa.',
+      ]);
+      assert.deepEqual(
+        readdirSync(m.releases).sort(),
+        [`${R1}.removing`, R3, OLD, NEW].sort(),
+        'half a release is never left under the name of its commit',
+      );
+    } finally {
+      for (const name of [R1, `${R1}.removing`]) {
+        if (existsSync(join(m.releases, name, 'locked'))) chmodSync(join(m.releases, name, 'locked'), 0o700);
+      }
+    }
+  });
+
+  it('stays deployed when the releases cannot be listed', {
+    ...LIMIT,
+    skip: process.getuid?.() === 0 ? 'the owner of every file can list it' : false,
+  }, async () => {
+    const m: Machine = installed({
+      // The new daemon is up; the releases turn unreadable before they are tidied.
+      onStart: (version) => {
+        if (version === versionOf(NEW)) chmodSync(m.releases, 0o300);
+      },
+    });
+
+    try {
+      assert.deepEqual(await m.deploy(), deployed(true));
+      assert.deepEqual(m.lines.slice(-2), [
+        '오래된 릴리스를 정리하지 못했습니다 (EACCES).',
+        '배포했습니다: 1.2.3+aaaaaaa.',
+      ]);
+    } finally {
+      chmodSync(m.releases, 0o700);
+    }
+    assert.deepEqual(readdirSync(m.releases).sort(), [NEW, OLD]);
+  });
+});
+
+// ----------------------------------------------------------------------------- the launchd service
+
+describe('deploy: with the launchd service of the bridge', () => {
+  /**
+   * Puts the launchd adapter between the deploy and the scripted service, as the command line
+   * does: `launchctl` is scripted, and loads and unloads the scripted service. The property
+   * list is the temporary home's own.
+   * @param defined Whether an earlier `service install` left the definition of the service.
+   * @returns What was asked of `launchctl`, apart from its status.
+   */
+  const throughLaunchd = (m: Machine, defined: boolean): string[] => {
+    const scripted = m.deps.service;
+    assert.ok(scripted !== undefined);
+    const asked: string[] = [];
+    const launchd = createLaunchdService({
+      uid: 501,
+      home: m.home,
+      sleep: async () => {},
+      run: async (_command, args) => {
+        if (args[0] === 'print') {
+          const loaded = await scripted.loaded();
+          return { code: loaded ? 0 : 113, stdout: loaded ? '\tstate = running\n' : '', stderr: '' };
+        }
+        asked.push(args[0] ?? '');
+        if (args[0] === 'bootout') await scripted.stop();
+        if (args[0] === 'bootstrap') await scripted.start();
+        return { code: 0, stdout: '', stderr: '' };
+      },
+    });
+    if (defined) {
+      const plist = plistPath(m.home, DEFAULT_SERVICE_LABEL);
+      mkdirSync(dirname(plist), { recursive: true });
+      writeFileSync(plist, '<plist version="1.0"><dict/></plist>\n');
+    }
+    m.deps.service = {
+      loaded: async () => (await launchd.status(DEFAULT_SERVICE_LABEL)).loaded,
+      stop: () => launchd.stop(DEFAULT_SERVICE_LABEL),
+      start: () => launchd.start(DEFAULT_SERVICE_LABEL),
+    };
+    return asked;
+  };
+
+  it('unloads the service, switches, and loads it again from its definition', LIMIT, async () => {
+    const m = installed();
+    const asked = throughLaunchd(m, true);
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.deepEqual(asked, ['bootout', 'bootstrap']);
+    assert.equal(m.running(), versionOf(NEW));
+  });
+
+  it('goes back through the same service when the new release does not come up', LIMIT, async () => {
+    const m = installed({ reports: onlyOldComesUp });
+    const asked = throughLaunchd(m, true);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.deepEqual(asked, ['bootout', 'bootstrap', 'bootout', 'bootstrap']);
+    assert.equal(m.running(), versionOf(OLD));
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+  });
+
+  it('asks nothing of a service that is not loaded, installed or not', LIMIT, async () => {
+    for (const defined of [false, true]) {
+      const m = machine();
+      const asked = throughLaunchd(m, defined);
+
+      assert.deepEqual(await m.deploy(), deployed(false));
+
+      assert.deepEqual(asked, []);
+      assert.equal(m.isLoaded(), false);
+      assert.equal(m.lines.at(-1), 'service install 명령으로 서비스를 설치해 주세요.');
+    }
+  });
+
+  it('goes back when the service that was stopped has lost its definition', LIMIT, async () => {
+    const m = installed();
+    const asked = throughLaunchd(m, false);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+    assert.deepEqual(asked, ['bootout'], 'there is nothing to load the service from');
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+    assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+    assert.deepEqual(m.lines.slice(-4), [
+      '서비스가 시작되지 않아 되돌립니다 (Error).',
+      '서비스를 시작하지 못했습니다 (Error).',
+      '서비스를 시작하지 못했습니다 (Error).',
+      '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+    ]);
+  });
+});
+
+// ----------------------------------------------------------------------------- the real git and tar
+
+describe('deploy: with the real git and tar', () => {
+  const DEEP = `${'d'.repeat(60)}/${'e'.repeat(60)}/${'f'.repeat(60)}/deep.txt`;
+  /** The files of the commit: an executable, a path longer than a tar header holds, an ignore rule. */
+  const COMMITTED: Readonly<Record<string, string>> = {
+    '.gitignore': 'local.txt\n',
+    'package.json': `${JSON.stringify({ name: 'slack-agent-bridge', version: '0.9.0' })}\n`,
+    'src/cli.ts': '// the command line\n',
+    'docs/guide with spaces.md': '# Guide\n',
+    'bin/tool.sh': '#!/bin/sh\nexit 0\n',
+    [DEEP]: 'deep\n',
+  };
+
+  /** Runs the real git in the working copy and gives what it printed; it must succeed. */
+  type Git = (...args: string[]) => Promise<string>;
+
+  /** A machine without a service whose working copy is a real repository with one commit. */
+  const repository = async (): Promise<{ m: Machine; sha: string; git: Git }> => {
+    const m = machine({ service: 'absent', real: true });
+    const git: Git = async (...args) => {
+      const result = await execute('git', args, m.checkout, m.environment);
+      assert.equal(result.code, 0, `git ${args.join(' ')}: ${result.stderr}`);
+      return result.stdout;
+    };
+    for (const [name, text] of Object.entries(COMMITTED)) {
+      mkdirSync(dirname(join(m.checkout, name)), { recursive: true });
+      writeFileSync(join(m.checkout, name), text);
+    }
+    chmodSync(join(m.checkout, 'bin', 'tool.sh'), 0o755);
+    symlinkSync('docs/guide with spaces.md', join(m.checkout, 'guide'));
+    await git('-c', 'init.defaultBranch=main', 'init', '-q', '.');
+    await git('add', '-A');
+    await git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'first');
+    return { m, sha: (await git('rev-parse', 'HEAD')).trim(), git };
+  };
+
+  /** Every file and link below a directory, by its path from there. */
+  const filesBelow = (root: string, skip: readonly string[] = []): string[] => {
+    const found: string[] = [];
+    const walk = (dir: string): void => {
+      for (const name of readdirSync(dir)) {
+        const path = join(dir, name);
+        if (dir === root && skip.includes(name)) continue;
+        if (lstatSync(path).isDirectory()) walk(path);
+        else found.push(relative(root, path));
+      }
+    };
+    walk(root);
+    return found.sort();
+  };
+
+  it('puts exactly the files of the commit into the release', LIMIT, async () => {
+    const { m, sha, git } = await repository();
+    // Ignored, so the working copy is clean; and no part of the commit.
+    writeFileSync(join(m.checkout, 'local.txt'), 'only in the working copy\n');
+
+    assert.deepEqual(await m.deploy(), {
+      outcome: 'deployed',
+      sha,
+      version: `0.9.0+${sha.slice(0, 7)}`,
+      started: false,
+    });
+
+    const release = join(m.releases, sha);
+    const committed = [...Object.keys(COMMITTED), 'guide'].sort();
+    assert.deepEqual((await git('ls-tree', '-r', '--name-only', sha)).trim().split('\n').sort(), committed);
+    assert.deepEqual(filesBelow(release, ['node_modules', RELEASE_FILE]), committed);
+    for (const [name, text] of Object.entries(COMMITTED)) {
+      assert.equal(readFileSync(join(release, name), 'utf8'), text, name);
+    }
+    assert.equal(readlinkSync(join(release, 'guide')), 'docs/guide with spaces.md');
+    // Only the owner's bits are looked at: what tar gives the others depends on the umask of this process.
+    assert.equal(statSync(join(release, 'bin', 'tool.sh')).mode & 0o100, 0o100, 'an executable stays one');
+    assert.equal(statSync(join(release, 'src', 'cli.ts')).mode & 0o100, 0);
+    assert.deepEqual(readRelease(release)?.sha, sha);
+    assert.deepEqual(readdirSync(m.releases), [sha], 'the archive and the build directory are gone');
+    assert.equal(readlinkSync(m.current), `releases/${sha}`);
+    assert.deepEqual(
+      filesBelow(m.checkout, ['.git']),
+      [...committed, 'local.txt'].sort(),
+      'the working copy is as it was',
+    );
+  });
+
+  it('takes the commit the real git names as HEAD', LIMIT, async () => {
+    const { m, sha, git } = await repository();
+    await git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.com',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'second',
+    );
+    const head = (await git('rev-parse', 'HEAD')).trim();
+    assert.notEqual(head, sha);
+
+    assert.deepEqual(await m.deploy(), {
+      outcome: 'deployed',
+      sha: head,
+      version: `0.9.0+${head.slice(0, 7)}`,
+      started: false,
+    });
+    assert.deepEqual(readdirSync(m.releases), [head]);
+  });
+
+  it('refuses what the real git says is no clean working copy', LIMIT, async () => {
+    const plain = machine({ service: 'absent', real: true });
+    assert.deepEqual(await plain.deploy(), refused('not_a_checkout'), 'a directory that is no repository');
+    assert.equal(existsSync(plain.installDir), false);
+
+    const empty = machine({ service: 'absent', real: true });
+    await execute(
+      'git',
+      ['-c', 'init.defaultBranch=main', 'init', '-q', '.'],
+      empty.checkout,
+      empty.environment,
+    );
+    assert.deepEqual(await empty.deploy(), refused('not_a_checkout'), 'a repository without a commit');
+
+    const untracked = await repository();
+    writeFileSync(join(untracked.m.checkout, 'notes.txt'), 'not tracked\n');
+    assert.deepEqual(await untracked.m.deploy(), refused('dirty'), 'a file that is not tracked');
+    assert.equal(existsSync(untracked.m.installDir), false);
+
+    const changed = await repository();
+    writeFileSync(join(changed.m.checkout, 'src', 'cli.ts'), '// changed\n');
+    assert.deepEqual(await changed.m.deploy(), refused('dirty'), 'a change that is not committed');
+
+    const staged = await repository();
+    writeFileSync(join(staged.m.checkout, 'src', 'cli.ts'), '// changed\n');
+    await staged.git('add', '-A');
+    assert.deepEqual(await staged.m.deploy(), refused('dirty'), 'a change that is staged');
+  });
+
+  it('fails as a release that cannot be built when the real tar is given no archive', LIMIT, async () => {
+    const { m } = await repository();
+    const real = m.deps.run;
+    m.deps.run = async (command, args, options) => {
+      const result = await real(command, args, options);
+      // The archive is damaged between the two programs.
+      const output = args.find((arg) => arg.startsWith('--output='))?.slice('--output='.length);
+      if (output !== undefined) writeFileSync(output, 'no archive');
+      return result;
+    };
+    const before = snapshot(m.home);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'release' });
+
+    assert.deepEqual(snapshot(m.home), before);
+    assert.match(m.lines.at(-1) ?? '', /\(tar 종료 코드 \d+\)\.$/);
+  });
+});

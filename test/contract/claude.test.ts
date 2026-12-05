@@ -35,6 +35,7 @@ import {
   describePermission,
   type ProcessRow,
   toolLabel,
+  wholeProcessTable,
 } from '../../src/adapters/claude.ts';
 import { buildChildEnv } from '../../src/adapters/env.ts';
 import type { AgentEvent, ErrorClass, PermissionDecision, PermissionRequest } from '../../src/core/types.ts';
@@ -1728,6 +1729,33 @@ describe('Claude driver: process groups', () => {
   const claude: ProcessRow = { pid: 1_000_000_001, ppid: process.pid, pgid: 1_000_000_001 };
   const command: ProcessRow = { pid: 1_000_000_002, ppid: claude.pid, pgid: 1_000_000_002 };
   const FIXTURE = { timeout: 5_000 } as const;
+
+  it('takes an answer of ps for a table only when it shows the process that asked', () => {
+    const answer = [
+      '    1     0     1 Ss',
+      ' 4242     1  4242 S',
+      ' 4300  4242  4300 R+',
+      ' 4301  4300  4300 Z',
+    ].join('\n');
+    assert.deepEqual(wholeProcessTable(answer, 4242), [
+      { pid: 1, ppid: 0, pgid: 1 },
+      { pid: 4242, ppid: 1, pgid: 4242 },
+      { pid: 4300, ppid: 4242, pgid: 4300 },
+    ]);
+    // Cut off before the row of the bridge, empty, no table at all, or the bridge only as a
+    // process that has exited: none of these is a reading of what runs.
+    for (const other of [
+      '    1     0     1 Ss',
+      '',
+      'usage: ps [-AaCcEefhjlMmrSTvwXx] [-O fmt | -o fmt]',
+      ' 4242     1  4242 Z',
+      ' 14242     1  14242 S',
+    ]) {
+      assert.throws(() => wholeProcessTable(other, 4242), /does not show the process that asked/, other);
+    }
+    // The real table of this machine shows this process.
+    assert.ok(wholeProcessTable(`${process.pid} 1 ${process.pid} S`).length === 1);
+  });
 
   it('reads the table again when a step ends while a reading is still under way', FIXTURE, async () => {
     const table = scriptedTable();

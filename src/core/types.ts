@@ -88,6 +88,13 @@ export type OwnerMessage = {
   /** Unique within its session: the chat timestamp of the message, or a generated id. */
   id: string;
   text: string;
+  /**
+   * Only on the message a session began with: the choices that message made besides its text
+   * (agent, project, mode), written in one fixed form by the bridge. It lets the bridge tell an
+   * edit that changes what was asked for from one that changes nothing. Never shown, never sent
+   * to an agent.
+   */
+  directives?: string;
 };
 
 // ----------------------------------------------------------------------------- outbound
@@ -348,6 +355,13 @@ export type SessionRecord = {
   controlTs?: string;
   /** Message that shows the turn in progress; absent between turns. */
   activityTs?: string;
+  /**
+   * True from the moment a turn of this session begins until the owner has been told how it
+   * ended: with the answer, with the notice of an error, of a stop, or of the agent's death.
+   * Absent otherwise. A record that a run leaves behind with it set had a turn cut that nobody
+   * was told about, whatever its phase says: the next run says so.
+   */
+  turnOpen?: boolean;
   createdAt: number;
   activeAt: number;
   /**
@@ -371,7 +385,7 @@ export type ApprovalState =
   | 'approved'
   /** The policy allows it since the owner switched the session to automatic mode. */
   | 'allowed'
-  /** The owner denied it, or the policy refused it when the owner approved. */
+  /** The owner denied it, or the policy refused it: when the owner approved, or when it was judged again after a switch to automatic mode. */
   | 'denied'
   /** The owner answered in the thread instead; the answer was passed on as the reason for a denial. */
   | 'superseded'
@@ -403,4 +417,10 @@ export type ApprovalRecord = {
   state: ApprovalState;
   createdAt: number;
   resolvedAt?: number;
+  /**
+   * The rule of the policy that decided, when the policy decided and not the owner: a denial at
+   * a click or after a switch to automatic mode, an allow after such a switch. One short word. A
+   * request the policy refuses at once never becomes an approval and has no record.
+   */
+  rule?: string;
 };

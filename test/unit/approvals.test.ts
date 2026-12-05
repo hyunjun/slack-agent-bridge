@@ -11,6 +11,7 @@ import {
   newApproval,
   offeredChoices,
   REASON_KEPT,
+  RULE_NAME,
   resolved,
   SUMMARY_KEPT,
 } from '../../src/core/approvals.ts';
@@ -1537,6 +1538,39 @@ describe('resolved', () => {
       assert.ok(!('resolvedAt' in before));
     });
   }
+
+  it('keeps the rule of the policy when the policy decided, and only a rule that is one short word', () => {
+    const before = frozen(record());
+    assert.deepEqual(resolved(before, 'denied', NOW, 'protected-path'), {
+      ...before,
+      state: 'denied',
+      resolvedAt: NOW,
+      rule: 'protected-path',
+    });
+    assert.ok(RULE_NAME.test('escalation-unavailable'));
+    for (const rule of [
+      undefined,
+      '',
+      'Protected-Path',
+      'two words',
+      'line\nbreak',
+      '<@U0000000001>',
+      'a'.repeat(65),
+      7,
+      null,
+      ['edit'],
+      unreadable(),
+    ]) {
+      const after = resolved(record(), 'denied', NOW, untyped(rule));
+      assert.deepEqual(after, { ...record(), state: 'denied', resolvedAt: NOW }, describeValue(rule));
+      assert.ok(!('rule' in after), describeValue(rule));
+    }
+  });
+
+  it('gives a record that was decided before no rule afterwards', () => {
+    const before = frozen(decidedRecord('approved'));
+    assert.equal(resolved(before, 'denied', NOW, 'protected-path'), before);
+  });
 
   it('returns an approval that was decided before as it is: an approval is decided once', () => {
     for (const was of DECIDED) {

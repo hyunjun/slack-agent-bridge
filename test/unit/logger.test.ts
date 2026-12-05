@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -89,6 +97,77 @@ describe('createFileLogger', () => {
     ]);
   });
 
+  it('replaces a secret that begins with another one as a whole, in whatever order they were handed in', () => {
+    const short = 'shared-start';
+    const long = `${short}-and-the-rest-of-it`;
+    for (const secrets of [
+      [short, long],
+      [long, short],
+    ]) {
+      const file = join(dir(), 'bridge.log');
+      open({ file, secrets }).info(`both ${long} and ${short} end`, { key: long });
+      assert.deepEqual(lines(file), [
+        {
+          t: '2026-01-02T03:04:05.678Z',
+          level: 'info',
+          msg: 'both [redacted] and [redacted] end',
+          fields: { key: '[redacted]' },
+        },
+      ]);
+    }
+  });
+
+  it('takes a secret letter by letter, also when it reads like a pattern', () => {
+    const file = join(dir(), 'bridge.log');
+    const pattern = 'a.*z+(b|c)[d-f]{2}$^?';
+    const logger = open({ file, secrets: [pattern, '$&-and-$1'] });
+    logger.info(`the secret ${pattern} and what it would match: axxzzbdd`);
+    logger.info('a mark that stands for the match in a replacement: $&-and-$1');
+    assert.deepEqual(
+      lines(file).map((line) => (line as { msg: string }).msg),
+      [
+        'the secret [redacted] and what it would match: axxzzbdd',
+        'a mark that stands for the match in a replacement: [redacted]',
+      ],
+    );
+  });
+
+  it('ignores a secret that is no text', () => {
+    const file = join(dir(), 'bridge.log');
+    const secrets = [undefined, null, 1234567, { length: 12 }, 'a-real-secret'] as unknown as string[];
+    const logger = open({ file, secrets });
+    logger.info('the number 1234567 stays and a-real-secret goes', { n: 1234567 });
+    assert.deepEqual(lines(file), [
+      {
+        t: '2026-01-02T03:04:05.678Z',
+        level: 'info',
+        msg: 'the number 1234567 stays and [redacted] goes',
+        fields: { n: 1234567 },
+      },
+    ]);
+  });
+
+  it('writes a number whose digits hold a secret as text, so that the line stays one JSON object', () => {
+    const file = join(dir(), 'bridge.log');
+    const logger = open({ file, secrets: ['600000'] });
+    logger.info('waited', { ms: 600000, at: 1600000123, list: [600000, 7], other: 599999, big: 600000n });
+    assert.equal(readFileSync(file, 'utf8').includes('600000'), false);
+    assert.deepEqual(lines(file), [
+      {
+        t: '2026-01-02T03:04:05.678Z',
+        level: 'info',
+        msg: 'waited',
+        fields: {
+          ms: '[redacted]',
+          at: '1[redacted]123',
+          list: ['[redacted]', 7],
+          other: 599999,
+          big: '[redacted]',
+        },
+      },
+    ]);
+  });
+
   it('cuts a line that is too long, says so, and does not leave half a secret behind', () => {
     const file = join(dir(), 'bridge.log');
     const secret = 'S'.repeat(40);
@@ -102,6 +181,49 @@ describe('createFileLogger', () => {
     assert.ok(entry.cut > LOG_LINE_LIMIT);
     assert.equal(readFileSync(file, 'utf8').includes('SSSS'), false);
     assert.ok(readFileSync(file, 'utf8').length <= LOG_LINE_LIMIT + 1);
+  });
+
+  it('cuts a line by what it holds once the secrets are struck out, and strikes them out of what is left', () => {
+    const file = join(dir(), 'bridge.log');
+    // A secret that JSON spells differently: a cut through its middle must not leave a part behind.
+    const quoted = `quote"${'Q'.repeat(30)}\\slash`;
+    const short = 'abc123';
+    const logger = open({ file, secrets: [quoted, short] });
+    logger.info(`${'m'.repeat(480)}${quoted}${'z'.repeat(LOG_LINE_LIMIT)}`);
+    // Every secret here becomes four characters longer: the line fits before and not afterwards.
+    logger.info(`${short} `.repeat(1000));
+    const [first, second] = lines(file) as { msg: string; cut?: number }[];
+    assert.ok(first !== undefined && second !== undefined);
+    assert.equal(first.msg, `${'m'.repeat(480)}[redacted]zzzzzzzzzz`);
+    assert.equal(second.msg, '[redacted] '.repeat(50).slice(0, 500));
+    assert.equal(second.cut, '{"t":"2026-01-02T03:04:05.678Z","level":"info","msg":""}'.length + 11_000);
+    const text = readFileSync(file, 'utf8');
+    assert.equal(text.includes('QQQQ'), false);
+    assert.equal(text.includes('quote'), false);
+    assert.equal(text.includes(short), false);
+    for (const line of text.split('\n')) assert.ok(line.length <= LOG_LINE_LIMIT);
+  });
+
+  it('strikes out of a cut line what only reads as a secret once JSON has spelled it', () => {
+    const file = join(dir(), 'bridge.log');
+    // The secret holds a backslash and the letter n; the message holds a line break in their place.
+    const secret = 'first\\nsecond-half';
+    open({ file, secrets: [secret] }).info(`first\nsecond-half ${'z'.repeat(LOG_LINE_LIMIT)}`);
+    const text = readFileSync(file, 'utf8');
+    assert.equal(text.includes(secret), false);
+    assert.equal(
+      (lines(file)[0] as { msg: string }).msg,
+      `[redacted] ${'z'.repeat(500 - 'first second-half '.length)}`,
+    );
+  });
+
+  it('says how long a cut line was without writing a secret as that number', () => {
+    const file = join(dir(), 'bridge.log');
+    const overhead = '{"t":"2026-01-02T03:04:05.678Z","level":"info","msg":""}'.length;
+    open({ file, secrets: ['100000'] }).info('x'.repeat(100_000 - overhead));
+    assert.deepEqual(lines(file), [
+      { t: '2026-01-02T03:04:05.678Z', level: 'info', msg: 'x'.repeat(500), cut: '[redacted]' },
+    ]);
   });
 
   it('writes what cannot be serialised by its kind instead of failing', () => {
@@ -132,6 +254,26 @@ describe('createFileLogger', () => {
     assert.equal(logger.dropped(), 0);
   });
 
+  it('writes no more than a hundred entries of a list or an object, and nothing below six levels', () => {
+    const file = join(dir(), 'bridge.log');
+    const deep = { a: { b: { c: { d: { e: { f: { g: 'too deep' } } } } } } };
+    const many = Object.fromEntries(Array.from({ length: 150 }, (_, index) => [`k${index}`, index]));
+    open({ file }).info('large', { list: Array.from({ length: 150 }, (_, index) => index), many, deep });
+    const [entry] = lines(file) as {
+      fields: { list: number[]; many: Record<string, number>; deep: unknown };
+    }[];
+    assert.ok(entry !== undefined);
+    assert.deepEqual(
+      entry.fields.list,
+      Array.from({ length: 100 }, (_, index) => index),
+    );
+    assert.deepEqual(
+      Object.keys(entry.fields.many),
+      Array.from({ length: 100 }, (_, index) => `k${index}`),
+    );
+    assert.deepEqual(entry.fields.deep, { a: { b: { c: { d: { e: '[nested too deep]' } } } } });
+  });
+
   it('rotates before a line that would take the file beyond its size, and keeps the given number of copies', () => {
     const file = join(dir(), 'bridge.log');
     const logger = open({ file, maxBytes: 1024, keep: 2 });
@@ -156,6 +298,30 @@ describe('createFileLogger', () => {
     for (let index = 0; index < 5; index += 1) logger.info(`${index} ${'x'.repeat(600)}`);
     assert.equal((lines(file)[0] as { msg: string }).msg.slice(0, 1), '4');
     assert.equal(existsSync(`${file}.1`), false);
+  });
+
+  it('does not rotate an empty file, and never rotates at less than a kilobyte', () => {
+    const root = dir();
+    const large = join(root, 'large.log');
+    open({ file: large, maxBytes: 1024, keep: 2 }).info('x'.repeat(3000));
+    assert.equal(lines(large).length, 1);
+    assert.equal(existsSync(`${large}.1`), false);
+
+    const small = join(root, 'small.log');
+    const logger = open({ file: small, maxBytes: 1, keep: 2 });
+    for (let index = 0; index < 5; index += 1) logger.info(`line ${index}`);
+    assert.equal(lines(small).length, 5);
+    assert.equal(existsSync(`${small}.1`), false);
+  });
+
+  it('counts what a file that is already there holds towards its size', () => {
+    const file = join(dir(), 'bridge.log');
+    const first = open({ file, maxBytes: 1024, keep: 1 });
+    first.info(`old ${'x'.repeat(800)}`);
+    first.close();
+    open({ file, maxBytes: 1024, keep: 1 }).info(`new ${'y'.repeat(300)}`);
+    assert.equal((lines(file)[0] as { msg: string }).msg.slice(0, 3), 'new');
+    assert.equal((lines(`${file}.1`)[0] as { msg: string }).msg.slice(0, 3), 'old');
   });
 
   it('goes on appending to a file that is already there', () => {
@@ -191,19 +357,82 @@ describe('createFileLogger', () => {
     assert.equal(logger.dropped(), 0);
   });
 
-  it('never throws and counts what it could not write', () => {
-    const root = dir();
-    const file = join(root, 'gone', 'bridge.log');
+  it('drops and counts every line after it was closed, and can be closed twice', () => {
+    const file = join(dir(), 'bridge.log');
     const logger = open({ file });
     logger.info('written');
-    rmSync(join(root, 'gone'), { recursive: true, force: true });
-    // The open descriptor still works on most systems; closing makes every later line a drop.
+    logger.close();
     logger.close();
     logger.warn('after close');
     logger.error('after close');
     assert.equal(logger.dropped(), 2);
+    assert.equal(lines(file).length, 1);
+  });
 
-    const blocked = open({ file: join(file, 'under-a-file-that-is-no-directory', 'bridge.log') });
-    assert.doesNotThrow(() => blocked.info('cannot be written'));
+  it('never throws when the file cannot be opened, counts what it lost, and writes again once it can', () => {
+    const root = dir();
+    // The place of the directory is taken by a file, so neither it nor the log can be made.
+    writeFileSync(join(root, 'logs'), 'not a directory');
+    const file = join(root, 'logs', 'bridge.log');
+    const seen: string[] = [];
+    const logger = open({ file, mirror: (line) => seen.push(line) });
+    assert.doesNotThrow(() => logger.info('lost one'));
+    assert.doesNotThrow(() => logger.error('lost two', { error: new Error('x') }));
+    assert.equal(logger.dropped(), 2);
+    assert.deepEqual(seen, [], 'a line that was not written is not mirrored either');
+
+    rmSync(join(root, 'logs'));
+    logger.info('written');
+    assert.equal(logger.dropped(), 2);
+    assert.deepEqual(
+      lines(file).map((line) => (line as { msg: string }).msg),
+      ['written'],
+    );
+    assert.equal(seen.length, 1);
+  });
+
+  it('never throws on what cannot be made a line, and counts it', () => {
+    const file = join(dir(), 'bridge.log');
+    const hostile = {
+      get boom(): never {
+        throw new Error('a field that cannot be read');
+      },
+    };
+    const unprintable = { toString: () => ({}) } as unknown as string;
+    const logger = open({ file, now: () => Number.NaN });
+    assert.doesNotThrow(() => logger.info('no time'));
+    const timed = open({ file });
+    assert.doesNotThrow(() => timed.info('hostile fields', hostile));
+    assert.doesNotThrow(() => timed.info(unprintable));
+    timed.info('fine');
+    assert.equal(logger.dropped(), 1);
+    assert.equal(timed.dropped(), 2);
+    assert.deepEqual(
+      lines(file).map((line) => (line as { msg: string }).msg),
+      ['fine'],
+    );
+  });
+
+  it('makes the file anew when it was deleted while the log was open, alone or with its directory', () => {
+    const root = dir();
+    const file = join(root, 'logs', 'bridge.log');
+    const logger = open({ file });
+    logger.info('one');
+    rmSync(file);
+    logger.info('two');
+    assert.deepEqual(
+      lines(file).map((line) => (line as { msg: string }).msg),
+      ['two'],
+    );
+    rmSync(join(root, 'logs'), { recursive: true, force: true });
+    logger.info('three');
+    logger.info('four');
+    assert.deepEqual(
+      lines(file).map((line) => (line as { msg: string }).msg),
+      ['three', 'four'],
+    );
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(join(root, 'logs')).mode & 0o777, 0o700);
+    assert.equal(logger.dropped(), 0);
   });
 });

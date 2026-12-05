@@ -14,6 +14,7 @@ import {
   type ApprovalContext,
   type ApprovalOutcome,
   activityCard,
+  agentFailures,
   answerAsFile,
   answerCutNote,
   approvalCard,
@@ -31,6 +32,7 @@ import {
   inertLine,
   mentionPrefix,
   notices,
+  type OpenRefusal,
   openFailedCard,
   type ProjectsView,
   plainTextCard,
@@ -122,6 +124,7 @@ const EVERY_NOTICE: { readonly [Name in keyof typeof notices]: () => Card } = {
   unknownProject: () => notices.unknownProject('bookmark', ['scratch']),
   unknownCommand: () => notices.unknownCommand('deploy'),
   queued: () => notices.queued(1),
+  started: () => notices.started('mbp', '0.1.0+abc1234'),
   restarted: () => notices.restarted(),
   offlineGap: () => notices.offlineGap(5),
   approvalReminder: () => notices.approvalReminder('npm test', 600_000),
@@ -2233,6 +2236,15 @@ describe('plainTextCard', () => {
     assert.equal(cardProblem(card), undefined);
   });
 
+  it('shows a text that was neutralised as it is written, entities in the place of its tokens', () => {
+    const piece = neutralizeMarkdown('알림: <!here> <@U0000000002>\n\n`<!channel>` 은 코드입니다.');
+    assert.equal(piece, '알림: &lt;!here&gt; &lt;@U0000000002&gt;\n\n`<!channel>` 은 코드입니다.');
+    const card = plainTextCard(piece);
+    assert.equal(card.code, piece, 'nothing is decoded: the entities stand in the card as they are written');
+    assert.equal(card.fallback, '알림: &amp;lt;!here&amp;gt; &amp;lt;@U0000000002&amp;gt;');
+    assertCard(card, 'a neutralised piece as plain text');
+  });
+
   it('cuts a text that is one character longer, and says so above the text and at its end', () => {
     const total = CARD_LIMITS.codeLength + 1;
     const card = plainTextCard('x'.repeat(total));
@@ -2389,6 +2401,7 @@ describe('a button', () => {
       'open failed': openFailedCard('boom', id, 0),
       restart: restartCard(id, { cut: true, undelivered: 0 }),
       'cannot continue': notices.cannotContinue(id),
+      'daily cap with messages kept': notices.dailyCapReached(2, 1, { sessionId: id, undelivered: 1 }),
     };
   }
 
@@ -2822,7 +2835,7 @@ describe('notices', () => {
     assert.deepEqual(card.lines, [
       '이 머신의 오늘 토큰 한도를 모두 써서 작업을 시작하지 않았습니다.',
       '오늘 사용량 20,000,123 토큰 · 한도 20,000,000 토큰',
-      '한도는 UTC 자정에 다시 채워집니다. 그 뒤에 메시지를 다시 보내 주세요.',
+      '한도는 UTC 자정에 다시 채워집니다. 그 뒤에 다시 시도해 주세요.',
     ]);
     assert.equal(card.buttons, undefined, 'no button can lift the cap');
     assertCard(card, 'daily cap');
@@ -2831,6 +2844,77 @@ describe('notices', () => {
       '오늘 사용량 0 토큰 · 한도 0 토큰',
       'broken numbers are written as zero',
     );
+  });
+
+  it('daily cap reached with messages kept: says how many wait and offers to continue, not to send again', () => {
+    const card = notices.dailyCapReached(20_000_123, 20_000_000, { sessionId: 's-1', undelivered: 2 });
+    assert.deepEqual(card.lines, [
+      '이 머신의 오늘 토큰 한도를 모두 써서 작업을 시작하지 않았습니다.',
+      '오늘 사용량 20,000,123 토큰 · 한도 20,000,000 토큰',
+      '받아 둔 메시지 2개를 아직 처리하지 못했습니다. 이어서 진행하면 그 메시지부터 에이전트에 전달합니다.',
+      '한도는 UTC 자정에 다시 채워집니다. 그 뒤에 계속 버튼을 누르거나 이 스레드에 답글을 달아 주세요.',
+    ]);
+    assert.deepEqual(card.buttons, [
+      { actionId: ACTIONS.resume, value: 's-1', label: '계속', style: 'primary' },
+    ]);
+    assert.ok(!card.lines.join('\n').includes('다시 보내'), 'nobody is told to send a kept message again');
+    assertCard(card, 'daily cap with messages kept');
+  });
+
+  it('daily cap reached: counts as nothing kept whatever is no count of at least one', () => {
+    const plain = notices.dailyCapReached(1, 2);
+    for (const undelivered of [0, -1, 0.4, Number.NaN, Number.POSITIVE_INFINITY, undefined, null, '2', [2]]) {
+      const kept = { sessionId: 's-1', undelivered: undelivered as number };
+      assert.deepEqual(notices.dailyCapReached(1, 2, kept), plain, String(undelivered));
+    }
+    for (const kept of [undefined, null, 7, 'kept', []]) {
+      assert.deepEqual(notices.dailyCapReached(1, 2, kept as undefined), plain, String(kept));
+    }
+  });
+
+  for (const [undelivered, sentence] of HELD_COUNTS) {
+    it(`daily cap reached: with ${written(undelivered)} messages kept ${sentence === undefined ? 'asks to try again later' : 'says how many wait and offers to continue'}`, () => {
+      const card = notices.dailyCapReached(1, 2, { sessionId: SESSION, undelivered: undelivered as number });
+      if (sentence === undefined) {
+        assert.deepEqual(card, notices.dailyCapReached(1, 2));
+        assert.match(card.lines.at(-1) ?? '', /그 뒤에 다시 시도해 주세요\.$/);
+        assert.equal(card.buttons, undefined);
+        return;
+      }
+      assert.deepEqual(card.lines, [
+        '이 머신의 오늘 토큰 한도를 모두 써서 작업을 시작하지 않았습니다.',
+        '오늘 사용량 1 토큰 · 한도 2 토큰',
+        `${sentence} ${GO_FIRST}`,
+        '한도는 UTC 자정에 다시 채워집니다. 그 뒤에 계속 버튼을 누르거나 이 스레드에 답글을 달아 주세요.',
+      ]);
+      assert.equal(card.fallback, card.lines[0]);
+      assert.deepEqual(card.buttons, [
+        { actionId: ACTIONS.resume, value: SESSION, label: '계속', style: 'primary' },
+      ]);
+      assertCard(card, `daily cap with ${written(undelivered)} kept`);
+    });
+  }
+
+  it('daily cap reached with messages kept: has no button for a session id that none can carry, and still says how to go on', () => {
+    const kept = notices.dailyCapReached(1, 2, { sessionId: SESSION, undelivered: 3 });
+    const ids = ['', 'x'.repeat(CARD_LIMITS.buttonValueLength + 1), undefined, null, 7, {}, [SESSION]];
+    for (const sessionId of ids) {
+      const card = notices.dailyCapReached(1, 2, { sessionId: sessionId as string, undelivered: 3 });
+      assert.equal(card.buttons, undefined, written(sessionId));
+      assert.deepEqual(card.lines, kept.lines, written(sessionId));
+      assert.match(card.lines.at(-1) ?? '', /이 스레드에 답글을 달아 주세요\.$/);
+      assertCard(card, `daily cap for the session ${written(sessionId)}`);
+    }
+    const longest = 'x'.repeat(CARD_LIMITS.buttonValueLength);
+    const carried = notices.dailyCapReached(1, 2, { sessionId: longest, undelivered: 3 });
+    assert.equal(button(carried, ACTIONS.resume).value, longest);
+  });
+
+  it('daily cap reached with messages kept: shows nothing of the session id but on the button', () => {
+    const card = notices.dailyCapReached(1, 2, { sessionId: HOSTILE, undelivered: 3 });
+    assert.equal(button(card, ACTIONS.resume).value, HOSTILE);
+    assert.ok(!JSON.stringify([card.fallback, card.lines]).includes('channel'), 'the id is in no line');
+    assertCard(card, 'daily cap for a hostile session id');
   });
 
   it('project unavailable: names the project and gives the reason the check found', () => {
@@ -2921,6 +3005,27 @@ describe('notices', () => {
       '아직 필요하면 새 메시지로 다시 보내 주세요.',
     ]);
     assertCard(card, 'retracted');
+  });
+
+  it('retracted: says how many other waiting messages were dropped with the message their task began with', () => {
+    const card = notices.retracted(2);
+    assert.deepEqual(card.lines, [
+      '대기 중이던 메시지가 수정되거나 삭제되어 처리하지 않습니다.',
+      '그 작업에 이어 받아 둔 메시지 2개도 함께 취소했습니다.',
+      '아직 필요하면 새 메시지로 다시 보내 주세요.',
+    ]);
+    assertCard(card, 'retracted with others');
+    for (const none of [0, -1, 0.4, Number.NaN, undefined, null, '2', [2]]) {
+      assert.deepEqual(notices.retracted(none as number), notices.retracted(), String(none));
+    }
+  });
+
+  it('started: names the machine and the version of the bridge that came up', () => {
+    const card = notices.started('mbp', '0.1.0+abc1234');
+    assert.deepEqual(card.lines, ['🟢 머신 `mbp`의 브리지가 시작되었습니다 · 버전 `0.1.0+abc1234`']);
+    assertCard(card, 'started');
+    assert.deepEqual(notices.started('mbp', '  ').lines, ['🟢 머신 `mbp`의 브리지가 시작되었습니다']);
+    assertCard(notices.started('<!channel>', '`x`\n<@U0000000001>'), 'started with hostile names');
   });
 
   it('send again: says that a message did not reach the agent and asks to send it again', () => {
@@ -3131,27 +3236,38 @@ describe('notices', () => {
     assert.notEqual(stoppedCard('shutdown', SESSION).fallback, notices.restarted().fallback);
   });
 
+  /** The one notice with a fourth line and a button to continue: the daily cap with messages that wait. */
+  const CAP_WITH_MESSAGES_KEPT = notices.dailyCapReached(20_000_123, 20_000_000, {
+    sessionId: SESSION,
+    undelivered: 2,
+  });
+
   it('keeps every notice short, with its first line as the fallback', () => {
-    for (const [name, build] of Object.entries(EVERY_NOTICE)) {
-      const card = build();
-      assert.ok(card.lines.length >= 1 && card.lines.length <= 3, `${name}: ${card.lines.length} lines`);
+    const examples: readonly (readonly [name: string, card: Card, most: number])[] = [
+      ...Object.entries(EVERY_NOTICE).map(([name, build]) => [name, build(), 3] as const),
+      ['dailyCapReached with messages kept', CAP_WITH_MESSAGES_KEPT, 4],
+    ];
+    for (const [name, card, most] of examples) {
+      assert.ok(card.lines.length >= 1 && card.lines.length <= most, `${name}: ${card.lines.length} lines`);
       assert.equal(card.lines[0], card.fallback, name);
       assert.match(card.fallback, HANGUL, name);
       assert.equal(card.code, undefined, name);
       assert.equal(card.header, undefined, name);
       assertCard(card, name);
     }
+    assert.equal(CAP_WITH_MESSAGES_KEPT.lines.length, 4, 'the fourth line is the one about the messages');
   });
 
   it('has an example of every notice there is', () => {
     assert.deepEqual(Object.keys(EVERY_NOTICE).sort(), Object.keys(notices).sort());
   });
 
-  it('puts a button on no notice but the one that offers to start afresh', () => {
+  it('puts a button on no notice but the one that offers to start afresh and, with messages kept at the daily cap, the one that offers to continue', () => {
     for (const [name, build] of Object.entries(EVERY_NOTICE)) {
       const expected = name === 'cannotContinue' ? [ACTIONS.startFresh] : [];
       assert.deepEqual(actionIds(build()), expected, name);
     }
+    assert.deepEqual(actionIds(CAP_WITH_MESSAGES_KEPT), [ACTIONS.resume]);
   });
 });
 
@@ -3746,6 +3862,143 @@ describe('statusText', () => {
   });
 });
 
+describe('agentFailures', () => {
+  /** The line of every reason the runner has for not opening an agent. A reason without a line does not compile. */
+  const REFUSED: Readonly<Record<OpenRefusal, string>> = {
+    timeout: '에이전트가 제한 시간 안에 시작되지 않았습니다.',
+    leftovers: '이 작업이 이전에 남긴 프로세스가 아직 실행 중이고, 종료하지 못했습니다.',
+    pending: '이 작업의 에이전트를 시작하려던 이전 시도가 아직 끝나지 않았습니다.',
+    running: '이 작업의 에이전트가 이미 실행 중입니다.',
+    noSlot: '이 작업에 배정된 실행 자리가 없습니다.',
+    noDriver: '이 머신에는 이 작업의 에이전트를 실행할 드라이버가 없습니다.',
+    shutdown: '브리지가 종료되는 중입니다.',
+    unknown: '시작하지 못한 원인을 알 수 없습니다.',
+  };
+  const REFUSALS = Object.keys(REFUSED) as OpenRefusal[];
+
+  /** What a model or an error can have for a name, and the name the line shows: one line of at most 120 characters. */
+  const NAMES: readonly (readonly [what: string, name: unknown, shown: string])[] = [
+    ['an ordinary name', 'model-a', 'model-a'],
+    ['a name with white space around it and a tab in it', '  padded\tname \n', 'padded name'],
+    ['a name of two lines', 'first line\r\nsecond line', 'first line second line'],
+    [
+      'a name with invisible characters in it',
+      `re${RIGHT_TO_LEFT_OVERRIDE}versed${POP_DIRECTIONAL}${ZERO_WIDTH_SPACE}${BELL}`,
+      'reversed',
+    ],
+    ['a name with chat markup in it', '<!channel> <@U0000000001> & `x`', '<!channel> <@U0000000001> & `x`'],
+    ['a name of 120 characters', 'm'.repeat(120), 'm'.repeat(120)],
+    ['a name of 121 characters', 'm'.repeat(121), `${'m'.repeat(119)}…`],
+    ['a name whose cut falls inside a surrogate pair', `${'m'.repeat(118)}🙂🙂`, `${'m'.repeat(118)}…`],
+    ['half a surrogate pair', String.fromCharCode(0xd83d), String.fromCodePoint(0xfffd)],
+    ['an empty name', '', '알 수 없음'],
+    ['a blank name', ' \n\t', '알 수 없음'],
+    ['a name of invisible characters only', ZERO_WIDTH_SPACE, '알 수 없음'],
+    ['no name', undefined, '알 수 없음'],
+    ['null for a name', null, '알 수 없음'],
+    ['a number for a name', 7, '알 수 없음'],
+    ['an object for a name', { name: 'TypeError' }, '알 수 없음'],
+    ['a list for a name', ['TypeError'], '알 수 없음'],
+  ];
+
+  it('has one Korean line of its own for every reason the runner refuses to open an agent for', () => {
+    const lines = REFUSALS.map((reason) => agentFailures.open(reason));
+    assert.equal(new Set(lines).size, REFUSALS.length);
+    for (const line of lines) {
+      assert.match(line, /^[^\n]{10,80}\.$/u);
+      assert.match(line, /[가-힣]/u);
+    }
+    assert.equal(agentFailures.open('timeout'), '에이전트가 제한 시간 안에 시작되지 않았습니다.');
+    assert.equal(agentFailures.open('shutdown'), '브리지가 종료되는 중입니다.');
+  });
+
+  for (const [reason, line] of Object.entries(REFUSED)) {
+    it(`says why the runner did not open the agent: ${reason}`, () => {
+      assert.equal(agentFailures.open(reason as OpenRefusal), line);
+    });
+  }
+
+  it('reads a reason it does not know as the unknown one, without throwing', () => {
+    for (const reason of ['constructor', 'toString', '', 'TIMEOUT', undefined, null, 7, {}]) {
+      assert.equal(agentFailures.open(reason as OpenRefusal), agentFailures.open('unknown'), String(reason));
+    }
+  });
+
+  it('reads a name that every object inherits, a reason spelled another way and what is no text as the unknown reason', () => {
+    const reasons = ['__proto__', 'hasOwnProperty', 'valueOf', ' timeout', 'no_slot', true, 10n, ['timeout']];
+    for (const reason of [...reasons, Symbol('timeout'), () => 'timeout']) {
+      assert.equal(agentFailures.open(reason as OpenRefusal), REFUSED.unknown, String(reason));
+    }
+  });
+
+  it('never repeats the sentence of the card that shows the reason', () => {
+    for (const reason of REFUSALS) {
+      const card = openFailedCard(agentFailures.open(reason), SESSION, 0);
+      assert.notEqual(card.code, card.fallback, reason);
+      assert.ok(!card.lines.some((line) => line.includes(card.code ?? '')), reason);
+    }
+  });
+
+  it('names the two models on one line each, cut, and says so when one has no name', () => {
+    assert.equal(
+      agentFailures.wrongModel('model-b', 'model-a'),
+      '에이전트가 보고한 모델(model-b)이 설정한 모델(model-a)과 달라 브리지가 에이전트를 닫았습니다.',
+    );
+    const odd = agentFailures.wrongModel(`a\nb${'x'.repeat(500)}`, undefined as unknown as string);
+    assert.ok(!odd.includes('\n'));
+    assert.ok(odd.length < 260, String(odd.length));
+    assert.ok(odd.includes('설정한 모델(알 수 없음)'));
+  });
+
+  it('names the kind of error that broke the stream of events', () => {
+    assert.equal(
+      agentFailures.brokenStream('TypeError'),
+      '에이전트의 이벤트를 읽는 중 오류가 발생했습니다 (TypeError).',
+    );
+    assert.equal(
+      agentFailures.brokenStream(7 as unknown as string),
+      '에이전트의 이벤트를 읽는 중 오류가 발생했습니다 (알 수 없음).',
+    );
+  });
+
+  for (const [what, name, shown] of NAMES) {
+    it(`the name of a model or of an error: ${what}`, () => {
+      const given = name as string;
+      assert.equal(
+        agentFailures.wrongModel(given, 'model-a'),
+        `에이전트가 보고한 모델(${shown})이 설정한 모델(model-a)과 달라 브리지가 에이전트를 닫았습니다.`,
+      );
+      assert.equal(
+        agentFailures.wrongModel('model-b', given),
+        `에이전트가 보고한 모델(model-b)이 설정한 모델(${shown})과 달라 브리지가 에이전트를 닫았습니다.`,
+      );
+      assert.equal(
+        agentFailures.brokenStream(given),
+        `에이전트의 이벤트를 읽는 중 오류가 발생했습니다 (${shown}).`,
+      );
+    });
+  }
+
+  it('gives text that the failure cards show whole and inert', () => {
+    const longest = 'm'.repeat(500);
+    for (const message of [
+      ...REFUSALS.map((reason) => agentFailures.open(reason)),
+      agentFailures.wrongModel('<!channel>', '<@U0000000001>'),
+      agentFailures.brokenStream('`code`'),
+      agentFailures.wrongModel(longest, longest),
+      agentFailures.brokenStream(longest),
+      agentFailures.wrongModel(HOSTILE, HOSTILE),
+    ]) {
+      const failed = openFailedCard(message, 's-1', 0);
+      const died = diedCard(message, 's-1', { lost: false, undelivered: 0 });
+      assert.equal(failed.code, message, 'the card shows the text as it is, to its end');
+      assert.equal(died.code, message);
+      assertCard(failed, message);
+      assertCard(died, message);
+    }
+  });
+});
+
 describe('projectsText', () => {
   const view: ProjectsView = {
     machine: 'mbp',
@@ -3770,6 +4023,87 @@ describe('projectsText', () => {
       '',
       `${HOW_TO_CHOOSE} ${DEFAULT_FOR_DM}`,
     ]);
+  });
+
+  it('lists a project that cannot be used with the reason in place of its directory', () => {
+    const text = projectsText({
+      ...view,
+      projects: [
+        { alias: 'scratch', cwd: `${HOME}/agent-scratch` },
+        { alias: 'gone', cwd: '', problem: '프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.' },
+        { alias: 'odd', cwd: `${HOME}/odd`, problem: 'line one\nline `two` <!channel>' },
+        { alias: 'fine', cwd: '/srv/fine', problem: '   ' },
+      ],
+    });
+    assert.deepEqual(text.split('\n').slice(2, 6), [
+      '- `scratch` (기본): `~/agent-scratch`',
+      '- `gone`: ⚠️ 사용할 수 없음: `프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.`',
+      '- `odd`: ⚠️ 사용할 수 없음: `line one line ˋtwoˋ <!channel>`',
+      '- `fine`: ⚠️ 사용할 수 없음',
+    ]);
+    assert.equal(neutralizeMarkdown(text), text);
+  });
+
+  it('lists a project whose problem has no words as unusable without a reason, and only an absent problem as none', () => {
+    const usable = projectsText({ ...view, projects: [{ alias: 'site', cwd: '/srv/site' }] });
+    assert.ok(usable.includes('\n- `site`: `/srv/site`\n'), usable);
+    const absent = [{ alias: 'site', cwd: '/srv/site', problem: undefined as unknown as string }];
+    assert.equal(projectsText({ ...view, projects: absent }), usable);
+
+    const wordless = ['', ' \n\t', ZERO_WIDTH_SPACE, null, 0, 7, true, {}, ['broken'], { length: 6 }];
+    for (const problem of wordless) {
+      const projects = [{ alias: 'site', cwd: '/srv/site', problem: problem as string }];
+      const text = projectsText({ ...view, projects });
+      assert.ok(text.includes('\n- `site`: ⚠️ 사용할 수 없음\n'), `${written(problem)}: ${text}`);
+      assert.ok(!text.includes('/srv/site'), written(problem));
+      assert.equal(neutralizeMarkdown(text), text, written(problem));
+    }
+  });
+
+  it('marks a default project that cannot be used as the default all the same, and counts it', () => {
+    const text = projectsText({
+      ...view,
+      projects: [{ alias: 'scratch', cwd: '', problem: '프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.' }],
+    });
+    assert.deepEqual(text.split('\n').slice(0, 3), [
+      '**머신 `mbp` 프로젝트** · 1개 · 기본 `scratch`',
+      '',
+      '- `scratch` (기본): ⚠️ 사용할 수 없음: `프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.`',
+    ]);
+  });
+
+  it('shows a reason of 160 characters whole and cuts a longer one visibly', () => {
+    const reason = '가'.repeat(160);
+    const lines = projectsText({
+      ...view,
+      projects: [
+        { alias: 'whole', cwd: '/srv/whole', problem: reason },
+        { alias: 'cut', cwd: '/srv/cut', problem: `${reason}나` },
+      ],
+    }).split('\n');
+    assert.equal(lines[2], `- \`whole\`: ⚠️ 사용할 수 없음: \`${reason}\``);
+    assert.equal(lines[3], `- \`cut\`: ⚠️ 사용할 수 없음: \`${'가'.repeat(159)}…\``);
+  });
+
+  it('shows a hostile reason as inert code on one line, and nothing of the directory it stands in for', () => {
+    const text = projectsText({
+      ...view,
+      projects: [{ alias: 'odd', cwd: '/srv/never-shown', problem: `${HOSTILE}\n${'x'.repeat(500)}` }],
+    });
+    const line = text.split('\n')[2] ?? '';
+    assert.ok(
+      line.startsWith(
+        '- `odd`: ⚠️ 사용할 수 없음: `x <!channel> <!here> <@U0000000001> <https://evil.example|click>',
+      ),
+      line,
+    );
+    assert.ok(line.endsWith('…`'), 'a reason that is cut says so');
+    assert.ok(line.length < 200, String(line.length));
+    assert.match(line.slice(line.indexOf('없음: ') + 4), /^`[^`]+`$/, 'the reason is one code span');
+    assert.ok(!text.includes('never-shown'));
+    assert.equal(text.split('\n').length, 5, 'a reason with line breaks stays one line');
+    assert.doesNotMatch(text, INVISIBLE_EXCEPT_BREAKS);
+    assert.equal(neutralizeMarkdown(text), text);
   });
 
   it('says when no project is configured', () => {
@@ -3863,6 +4197,20 @@ describe('projectsText', () => {
     assert.equal(outgoingProblem({ kind: 'markdown', text }), undefined);
     assert.ok(text.includes('… 외 4,960개 프로젝트'), 'the projects that are not listed are counted');
     assert.ok(text.endsWith(`\n\n${HOW_TO_CHOOSE} ${DEFAULT_FOR_DM}`));
+  });
+
+  it('fits into one message however many projects cannot be used and however long their reasons are', () => {
+    const projects = Array.from({ length: 5000 }, (_, index) => ({
+      alias: `${index}${'가'.repeat(5000)}`,
+      cwd: `/${'나'.repeat(5000)}`,
+      problem: '<&`>'.repeat(5000),
+    }));
+    const text = projectsText({ machine: 'mbp', defaultAlias: 'scratch', projects });
+    assert.equal(outgoingProblem({ kind: 'markdown', text }), undefined);
+    assert.equal(text.split('\n').filter((line) => line.includes(': ⚠️ 사용할 수 없음: `')).length, 40);
+    assert.ok(text.includes('… 외 4,960개 프로젝트'), 'the projects that are not listed are counted');
+    assert.ok(!text.includes('나'), 'a project that cannot be used shows no directory');
+    assert.equal(neutralizeMarkdown(text), text);
   });
 });
 
@@ -4162,6 +4510,7 @@ const WORDS: readonly string[] = [
   ...['approve', 'deny', 'approve_auto'],
   ...['command', 'edit', 'read', 'other'],
   ...['owner', 'shutdown', 'timeout', 'approval_expired', 'thread_gone'],
+  ...['leftovers', 'noSlot', 'noDriver'],
   ...['protected-path', 'escalation-unavailable', 'path-unresolvable', 'escalation', 'command-auto'],
   ...['', ' ', 'surprise', 'ASK', 'constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf'],
 ];
@@ -4423,6 +4772,7 @@ const STRANGE_NOTICES: { readonly [Name in keyof typeof notices]: (s: Strange) =
   unknownProject: (s) => notices.unknownProject(s.text, listOf(s, s.text)),
   unknownCommand: (s) => notices.unknownCommand(s.text, s.entries === 0 ? undefined : listOf(s, s.word)),
   queued: (s) => notices.queued(s.number),
+  started: (s) => notices.started(s.text, s.text),
   restarted: () => notices.restarted(),
   offlineGap: (s) => notices.offlineGap(s.number),
   approvalReminder: (s) => notices.approvalReminder(s.text, s.number),
@@ -4437,13 +4787,15 @@ const STRANGE_NOTICES: { readonly [Name in keyof typeof notices]: (s: Strange) =
   busy: () => notices.busy(),
   cannotContinue: (s) => notices.cannotContinue(s.id, s.number),
   undelivered: (s) => notices.undelivered(s.number),
-  dailyCapReached: (s) => notices.dailyCapReached(s.number, s.number),
+  // The number is also the number of messages kept: a notice with them where it counts at least one.
+  dailyCapReached: (s) =>
+    notices.dailyCapReached(s.number, s.number, { sessionId: s.id, undelivered: s.number }),
   projectUnavailable: (s) => notices.projectUnavailable(s.text, s.text),
   agentUnavailable: (s) => notices.agentUnavailable(s.text, listOf(s, s.text as AgentKind)),
   attachmentsIgnored: () => notices.attachmentsIgnored(),
   approvalUnshowable: (s) => notices.approvalUnshowable(s.text),
   noAnswer: () => notices.noAnswer(),
-  retracted: () => notices.retracted(),
+  retracted: (s) => notices.retracted(s.number),
   sendAgain: () => notices.sendAgain(),
   // The rule is a word of the policy for one half of the inputs and any text for the other.
   policyDenied: (s) => notices.policyDenied(s.flag ? s.word : s.text, s.text),
@@ -4494,10 +4846,28 @@ const STRANGE_MARKDOWN: Readonly<Record<string, readonly ((s: Strange) => string
         defaultAlias: s.text,
         projects: listOf(s, { alias: s.text, cwd: s.text }),
       }),
+    // Every project comes with a problem: its reason stands in place of the directory, unless the text is blank.
+    (s) =>
+      projectsText({
+        machine: s.text,
+        defaultAlias: s.word,
+        projects: listOf(s, { alias: s.word, cwd: s.text, problem: s.text }),
+      }),
   ],
   versionText: [(s) => versionText({ machine: s.text, version: s.text })],
   answerCutNote: [(s) => answerCutNote(s.number)],
   answerAsFile: [() => answerAsFile()],
+};
+
+/**
+ * Every text the runner says in the place of a driver's reason, each with every input drawn from a
+ * `Strange`. A text without an entry does not compile.
+ */
+const STRANGE_FAILURES: { readonly [Name in keyof typeof agentFailures]: (s: Strange) => string } = {
+  open: (s) => agentFailures.open(s.word as OpenRefusal),
+  // Two names that differ: the model the agent reports is any text, the one it was opened with any id.
+  wrongModel: (s) => agentFailures.wrongModel(s.text, s.id),
+  brokenStream: (s) => agentFailures.brokenStream(s.text),
 };
 
 /** Exported functions that take a card; `assertCard` applies both to every card it is handed. */
@@ -4520,12 +4890,41 @@ function assertBounded(card: Card, label: string): void {
   assert.ok(size <= CARD_LIMITS.codeLength + 1000, `${label}: a card of ${size} characters`);
 }
 
-/** What must hold for a notice besides: it is short, and it is text of the bridge with a name or two in it. */
-function assertNotice(card: Card, label: string): void {
+/** The notice that has a fourth line, where it tells of messages that wait. Every other notice has three at most. */
+const FOUR_LINES: keyof typeof notices = 'dailyCapReached';
+
+/**
+ * What must hold for a notice besides: it is short, and it is text of the bridge with a name or two in it.
+ * @param name The notice, as `notices` names it.
+ */
+function assertNotice(card: Card, name: string, label: string): void {
   assertBounded(card, label);
-  assert.ok(card.lines.length <= 3, `${label}: ${card.lines.length} lines`);
+  const most = name === FOUR_LINES ? 4 : 3;
+  assert.ok(card.lines.length <= most, `${label}: ${card.lines.length} lines`);
   assert.equal(card.code, undefined, label);
   assert.equal(card.header, undefined, label);
+}
+
+/** The longest text of `agentFailures`: its own words around two names of 120 characters. */
+const FAILURE_TEXT_LIMIT = 300;
+
+/**
+ * What must hold for a text the runner gives as the reason of a failure, whatever it was built
+ * from: one line of Korean that is short, with nothing invisible in it, which the two failure
+ * cards show as it is, to its end.
+ */
+function assertFailure(text: string, label: string): void {
+  assert.equal(typeof text, 'string', label);
+  assert.match(text, HANGUL, `${label}: no Korean text`);
+  assert.doesNotMatch(text, INVISIBLE, `${label}: a line break or an invisible character`);
+  assert.ok(text.isWellFormed(), `${label}: half a surrogate pair`);
+  assert.equal(text, text.trim(), `${label}: white space around the text`);
+  assert.ok(text.length <= FAILURE_TEXT_LIMIT, `${label}: a text of ${text.length} characters`);
+  const cards = [openFailedCard(text, SESSION, 0), diedCard(text, SESSION, { lost: false, undelivered: 0 })];
+  for (const card of cards) {
+    assert.equal(card.code, text, `${label}: the card does not show the text as it is`);
+    assertBounded(card, label);
+  }
 }
 
 /** What must hold for a Markdown text whatever it was built from: it fits, and nothing in it acts. */
@@ -4549,7 +4948,7 @@ function assertMarkdown(markdown: string, label: string): void {
   }
 }
 
-/** Every builder of the three tables, with what is asserted of what it builds. */
+/** Every builder of the four tables, with what is asserted of what it builds. */
 function everyBuilder(): (readonly [name: string, check: (input: Strange, label: string) => void])[] {
   const builders: (readonly [string, (input: Strange, label: string) => void])[] = [];
   for (const [name, variants] of Object.entries(STRANGE_CARDS)) {
@@ -4558,12 +4957,15 @@ function everyBuilder(): (readonly [name: string, check: (input: Strange, label:
     }
   }
   for (const [name, build] of Object.entries(STRANGE_NOTICES)) {
-    builders.push([`notices.${name}`, (input, label) => assertNotice(build(input), label)]);
+    builders.push([`notices.${name}`, (input, label) => assertNotice(build(input), name, label)]);
   }
   for (const [name, variants] of Object.entries(STRANGE_MARKDOWN)) {
     for (const [index, build] of variants.entries()) {
       builders.push([`${name} ${index + 1}`, (input, label) => assertMarkdown(build(input), label)]);
     }
+  }
+  for (const [name, build] of Object.entries(STRANGE_FAILURES)) {
+    builders.push([`agentFailures.${name}`, (input, label) => assertFailure(build(input), label)]);
   }
   return builders;
 }
@@ -4661,8 +5063,15 @@ describe('every builder, whatever it is handed', () => {
     const tables = Object.entries(render)
       .filter(([, value]) => typeof value === 'object')
       .map(([name]) => name);
-    assert.deepEqual(tables.sort(), ['ACTIONS', 'notices'], 'no other table of builders is exported');
+    // `agentFailures` builds no message: its texts are the `message` of the failure cards, and
+    // are tried here as what those cards show.
+    assert.deepEqual(
+      tables.sort(),
+      ['ACTIONS', 'agentFailures', 'notices'],
+      'no other table of builders is exported',
+    );
     assert.deepEqual(Object.keys(STRANGE_NOTICES).sort(), Object.keys(notices).sort());
+    assert.deepEqual(Object.keys(STRANGE_FAILURES).sort(), Object.keys(agentFailures).sort());
   });
 
   for (const [name, builders] of Object.entries(STRANGE_CARDS)) {
@@ -4676,7 +5085,13 @@ describe('every builder, whatever it is handed', () => {
 
   for (const [name, build] of Object.entries(STRANGE_NOTICES)) {
     it(`notices.${name} builds a card that fits into one chat message`, () => {
-      for (const [label, input] of inputs) assertNotice(build(input), `${name} with ${label}`);
+      for (const [label, input] of inputs) assertNotice(build(input), name, `${name} with ${label}`);
+    });
+  }
+
+  for (const [name, build] of Object.entries(STRANGE_FAILURES)) {
+    it(`agentFailures.${name} writes one short line that the failure cards show as it is`, () => {
+      for (const [label, input] of inputs) assertFailure(build(input), `${name} with ${label}`);
     });
   }
 
@@ -4725,6 +5140,7 @@ describe('every builder, whatever it is handed', () => {
       assert.deepEqual(approvalCard(given, given), approvalCard(none, none), label);
       assert.deepEqual(diedCard('boom', SESSION, given), diedCard('boom', SESSION, none), label);
       assert.deepEqual(restartCard(SESSION, given), restartCard(SESSION, none), label);
+      assert.deepEqual(notices.dailyCapReached(1, 2, given), notices.dailyCapReached(1, 2, none), label);
       assert.equal(helpText(given), helpText(none), label);
       assert.equal(statusText(given), statusText(none), label);
       assert.equal(projectsText(given), projectsText(none), label);
@@ -4752,6 +5168,11 @@ describe('every builder, whatever it is handed', () => {
     assert.equal(attachment, undefined);
     assert.match(card.lines[0] ?? '', /^⚠️/, 'a request without a flag counts as one that leaves the sandbox');
     assert.deepEqual(actionIds(diedCard('boom', SESSION, none)), [ACTIONS.resume]);
+    assert.deepEqual(
+      notices.dailyCapReached(1, 2, none),
+      notices.dailyCapReached(1, 2),
+      'no messages are kept, and no session is named to continue',
+    );
   });
 
   it('builds what fits from generated inputs, with every builder (seeded)', () => {
@@ -4823,6 +5244,7 @@ describe('every builder, whatever it is handed', () => {
 
   it('writes Markdown that the neutraliser leaves as it is, whatever titles and names it is built from (seeded)', () => {
     const titles: string[] = [];
+    const reasons: string[] = [];
     for (let seed = 1; seed <= 1500; seed += 1) {
       const next = random(seed * 104_729);
       const made = (): string => {
@@ -4858,7 +5280,12 @@ describe('every builder, whatever it is handed', () => {
         projectsText({
           machine: name(),
           defaultAlias: name(),
-          projects: Array.from({ length: draw(next, [0, 1, 3]) }, () => ({ alias: name(), cwd: name() })),
+          // Every other project cannot be used, for a reason as strange as a title.
+          projects: Array.from({ length: draw(next, [0, 1, 3]) }, (_, index) => {
+            if (index % 2 === 0) return { alias: name(), cwd: name() };
+            reasons.push(made());
+            return { alias: name(), cwd: name(), problem: reasons.at(-1) ?? '' };
+          }),
         }),
         `projects of ${label}`,
       );
@@ -4871,6 +5298,9 @@ describe('every builder, whatever it is handed', () => {
       'titles with a colon behind a bracket',
     );
     assert.ok(titles.filter((title) => title.includes('`')).length > 100, 'titles with a backtick');
+    // And the reasons that would end their code span early, or act outside it, are among them.
+    assert.ok(reasons.filter((reason) => reason.includes('`')).length > 30, 'reasons with a backtick');
+    assert.ok(reasons.filter((reason) => /<[@!]/.test(reason)).length > 30, 'reasons with a chat token');
   });
 
   it('shows the whole detail of an approval, in the card or in the file, whatever the detail is', () => {
@@ -4924,7 +5354,7 @@ describe('the notes on an answer', () => {
   });
 
   it('says that an answer is attached as a file in the thread, and not where in it', () => {
-    assert.equal(answerAsFile(), '📎 답변이 길어 전체 내용을 이 스레드에 파일로 첨부했습니다.');
+    assert.equal(answerAsFile(), '📎 답변이 길어 전체 내용을 이 스레드에 파일로 첨부합니다.');
     assert.doesNotMatch(answerAsFile(), /위|아래/);
   });
 

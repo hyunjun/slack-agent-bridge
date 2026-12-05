@@ -335,13 +335,17 @@ export function checkClick(
 
 // ----------------------------------------------------------------------------- a decision
 
+/** What a rule of the policy is called: one short word of small letters, digits and dashes. */
+export const RULE_NAME = /^[a-z][a-z0-9-]{0,63}$/;
+
 /**
  * The record after a decision. A record that is not `pending` is returned unchanged: an approval
  * is decided once.
  *
  * Guarantees:
- * - A pending record gives a new record that differs in `state` and `resolvedAt` only; the record
- *   that was passed in is not changed.
+ * - A pending record gives a new record that differs in `state`, `resolvedAt` and, when the
+ *   policy decided, `rule`; the record that was passed in is not changed.
+ * - `rule` is recorded only when it is one short word (`RULE_NAME`); anything else is left out.
  * - The new record is never `pending`: a `state` that is none of the six ways an approval ends is
  *   recorded as `cancelled`, since nobody decided.
  * - Never throws. What is not a record, and a record that cannot be copied, is returned as it is.
@@ -350,10 +354,17 @@ export function resolved(
   record: ApprovalRecord,
   state: Exclude<ApprovalState, 'pending'>,
   now: number,
+  rule?: string,
 ): ApprovalRecord {
   if (field(record, 'state') !== 'pending') return record;
   try {
-    return { ...record, state: isDecided(state) ? state : 'cancelled', resolvedAt: now };
+    const decided: ApprovalRecord = {
+      ...record,
+      state: isDecided(state) ? state : 'cancelled',
+      resolvedAt: now,
+    };
+    if (typeof rule === 'string' && RULE_NAME.test(rule)) decided.rule = rule;
+    return decided;
   } catch {
     return record;
   }

@@ -24,8 +24,8 @@ const LIVE_TOKEN = /<(?:[@!#]|[A-Za-z][A-Za-z0-9+.-]*:)/;
 const LONGEST_PIECE = MARKDOWN_LIMIT - MENTION_ROOM;
 
 /** The line `planAnswer` puts at the top of the message that goes with a file. */
-const ATTACHED_NOTE = '답변이 길어 전체 내용을 `answer.md` 파일로 첨부했습니다.';
-const EXCERPT_CUT_NOTE = '… (이어지는 내용은 첨부 파일에 있습니다)';
+const ATTACHED_NOTE = '답변이 길어 전체 내용을 `answer.md` 파일로 첨부합니다.';
+const EXCERPT_CUT_NOTE = '… (이어지는 내용은 첨부하는 파일에 있습니다)';
 
 /** Build values the types forbid, the way a careless caller could. */
 function untyped<T>(value: unknown): T {
@@ -333,7 +333,7 @@ describe('safeAnswer: an answer that goes out as a file', () => {
 
     assert.deepEqual(safeAnswer(answer, { limit: 120 }), {
       kind: 'file',
-      summary: [ATTACHED_NOTE, `run \`${'a'.repeat(50)}`, EXCERPT_CUT_NOTE].join('\n\n'),
+      summary: [ATTACHED_NOTE, `run \`${'a'.repeat(49)}`, EXCERPT_CUT_NOTE].join('\n\n'),
       file: fileOf(answer),
     });
     // Four characters more move the cut in front of the second token: 113 characters that become 119.

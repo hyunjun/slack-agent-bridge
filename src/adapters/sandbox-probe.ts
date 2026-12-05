@@ -68,7 +68,11 @@ function runCommand(
 ): (command: string, args: readonly string[], path: string) => Promise<void> {
   return (command, args, path) =>
     new Promise((resolveRun, reject) => {
-      execFile(command, [...args], { env: { PATH: path, LANG: 'C' }, timeout: timeoutMs }, (error) => {
+      // A command that is over its time is ended with the signal it cannot ignore. Asked to end,
+      // one that does not listen would run on for as long as it likes, and count as working
+      // when it ends well afterwards.
+      const options = { env: { PATH: path, LANG: 'C' }, timeout: timeoutMs, killSignal: 'SIGKILL' } as const;
+      execFile(command, [...args], options, (error) => {
         if (error === null) resolveRun();
         else reject(error);
       });
@@ -90,8 +94,9 @@ function why(error: unknown): string {
  * Whether the sandbox can work here.
  *
  * Guarantees: never rejects; `ok` only when every command the platform's sandbox needs ran and
- * succeeded; on a platform the bridge knows no sandbox for, the answer is no; the reason names
- * what failed and how, in one line, without any output of the command.
+ * succeeded, each within its time (a command that takes longer is killed and has failed); on a
+ * platform the bridge knows no sandbox for, the answer is no; the reason names what failed and
+ * how, in one line, without any output of the command.
  */
 export async function probeSandbox(options: SandboxProbeOptions): Promise<SandboxCheck> {
   const platform = options.platform ?? process.platform;

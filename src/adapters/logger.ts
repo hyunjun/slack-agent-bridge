@@ -49,9 +49,18 @@ export type FileLogger = Logger & {
   dropped(): number;
 };
 
-/** A value as it can stand in a JSON line: errors by name and message, what cannot be serialised by its type. */
-function plain(value: unknown, seen: Set<unknown>, depth: number): unknown {
+/**
+ * A value as it can stand in a JSON line: errors by name and message, what cannot be serialised by its type.
+ * @param numeral What a number is written as: itself, or text when its digits hold a secret.
+ */
+function plain(
+  value: unknown,
+  seen: Set<unknown>,
+  depth: number,
+  numeral: (value: number) => number | string,
+): unknown {
   if (value instanceof Error) return `${value.name}: ${value.message}`;
+  if (typeof value === 'number') return numeral(value);
   if (typeof value === 'bigint') return String(value);
   if (typeof value === 'function' || typeof value === 'symbol') return `[${typeof value}]`;
   if (typeof value !== 'object' || value === null) return value;
@@ -59,9 +68,13 @@ function plain(value: unknown, seen: Set<unknown>, depth: number): unknown {
   if (depth >= 6) return '[nested too deep]';
   seen.add(value);
   try {
-    if (Array.isArray(value)) return value.slice(0, 100).map((item) => plain(item, seen, depth + 1));
+    if (Array.isArray(value)) {
+      return value.slice(0, 100).map((item) => plain(item, seen, depth + 1, numeral));
+    }
     const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value).slice(0, 100)) out[key] = plain(item, seen, depth + 1);
+    for (const [key, item] of Object.entries(value).slice(0, 100)) {
+      out[key] = plain(item, seen, depth + 1, numeral);
+    }
     return out;
   } finally {
     seen.delete(value);
@@ -89,9 +102,13 @@ function formsOf(secrets: readonly string[]): string[] {
  * - A line is one JSON object on one line: `t` (ISO time), `level`, `msg` and, when given,
  *   `fields`. It is at most `LOG_LINE_LIMIT` characters long; a longer one is replaced by a line
  *   that carries the start of the message and says that it was cut.
- * - No line holds a value from `secrets`, neither as it is nor in the form JSON gives it.
+ * - No line holds a value from `secrets`, neither as it is nor in the form JSON gives it. A
+ *   number whose digits hold one is written as text with the secret struck out, so the line
+ *   stays one JSON object.
  * - The file and its rotated copies are created with mode 0600. The file is rotated before a
  *   line that would take it beyond `maxBytes`; at most `keep` rotated files exist.
+ * - A file that was deleted while the log was open, alone or with its directory, is made anew
+ *   for the next line: no line is written where nobody can read it.
  */
 export function createFileLogger(options: FileLoggerOptions): FileLogger {
   const maxBytes = Math.max(1024, options.maxBytes ?? DEFAULT_LOG_BYTES);
@@ -139,14 +156,24 @@ export function createFileLogger(options: FileLoggerOptions): FileLogger {
 
   const redact = (line: string): string => forms.reduce((out, form) => out.replaceAll(form, REDACTED), line);
 
+  /**
+   * A number as a line can hold it. Outside a string the mark that replaces a secret is no JSON,
+   * so a number whose digits hold a secret becomes text here, before the line is put together.
+   */
+  const numeral = (value: number): number | string => {
+    const digits = String(value);
+    const struck = redact(digits);
+    return struck === digits ? value : struck;
+  };
+
   const lineOf = (level: string, message: string, fields: Record<string, unknown> | undefined): string => {
     const entry: Record<string, unknown> = { t: new Date(now()).toISOString(), level, msg: String(message) };
-    if (fields !== undefined) entry.fields = plain(fields, new Set(), 0);
+    if (fields !== undefined) entry.fields = plain(fields, new Set(), 0, numeral);
     const line = redact(JSON.stringify(entry));
     if (line.length <= LOG_LINE_LIMIT) return line;
     // Redacted before it is cut: a cut through the middle of a secret would leave half of it.
-    const cut = { t: entry.t, level, msg: redact(String(message)).slice(0, 500), cut: line.length };
-    return redact(JSON.stringify(cut));
+    const msg = redact(String(message)).slice(0, 500);
+    return redact(JSON.stringify({ t: entry.t, level, msg, cut: numeral(line.length) }));
   };
 
   const write = (level: string, message: string, fields: Record<string, unknown> | undefined): void => {
@@ -158,6 +185,11 @@ export function createFileLogger(options: FileLoggerOptions): FileLogger {
       const line = lineOf(level, message, fields);
       const bytes = Buffer.from(`${line}\n`, 'utf8');
       if (fd === undefined) open();
+      else if (fstatSync(fd).nlink === 0) {
+        // The file was deleted, alone or with its directory: what is written to it now is gone.
+        shut();
+        open();
+      }
       if (size > 0 && size + bytes.length > maxBytes) rotate();
       if (fd === undefined) throw new Error('the log file is not open');
       writeSync(fd, bytes);

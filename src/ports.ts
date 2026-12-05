@@ -300,7 +300,9 @@ export interface ProcessPort {
    * Kill what a crashed run left behind. In each of `groups`, every process is killed when at
    * least one process of the group started before `startedBefore`; a group whose processes all
    * started later is a newer, unrelated group that was given the same number, and is left alone.
-   * The group of the bridge itself is never killed. Never rejects.
+   * That holds as exactly as the system tells when a process started, which is to about two
+   * seconds. The group of the bridge itself is never killed. Never rejects, and settles within a
+   * bounded time also when the system does not answer.
    * @param startedBefore Epoch milliseconds.
    * @returns The groups it killed that still have processes afterwards. When the processes of
    *   the system cannot be read, nothing is killed and every group is returned.

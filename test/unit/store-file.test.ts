@@ -10,6 +10,7 @@ import fs, {
   rmdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
@@ -21,6 +22,7 @@ import type { Migration } from '../../src/adapters/store-file.ts';
 import {
   createStore,
   DEFAULT_DEDUPE_TTL_MS,
+  inspectStateFile,
   migrateSnapshot,
   SCHEMA_VERSION,
   StateFileError,
@@ -2487,6 +2489,336 @@ describe('store file', () => {
 });
 
 // ----------------------------------------------------------------------------- migrations
+
+describe('optional fields of records', () => {
+  it('keeps the directives of a waiting message and the rule of a decided approval across a restart', () => {
+    const file = join(dir, 'state.json');
+    const store = createStore({ file, clock: fakeClock() });
+    const waiting: OwnerMessage[] = [
+      { id: 'm-1', text: 'fix it', directives: 'agent=claude;project=scratch;mode=auto' },
+      { id: 'm-2', text: 'and this' },
+    ];
+    store.putSession(session({ waiting }));
+    store.putApproval(approval({ state: 'denied', resolvedAt: T0, rule: 'protected-path' }));
+
+    const restarted = createStore({ file, clock: fakeClock() });
+    assert.deepEqual(restarted.getSession('s-1')?.waiting, waiting);
+    assert.equal(restarted.listApprovals()[0]?.rule, 'protected-path');
+  });
+
+  it('keeps the mark of a turn the owner has not been told the end of across a restart', () => {
+    const file = join(dir, 'state.json');
+    const store = createStore({ file, clock: fakeClock() });
+    store.putSession(session({ phase: 'idle', turnOpen: true }));
+    store.putSession(
+      session({ id: 's-2', thread: { channel: 'D0000000001', threadTs: '1700000000.000200' } }),
+    );
+
+    const restarted = createStore({ file, clock: fakeClock() });
+    assert.equal(restarted.getSession('s-1')?.turnOpen, true);
+    assert.ok(!('turnOpen' in (restarted.getSession('s-2') ?? {})));
+    assert.throws(() => store.putSession(session({ turnOpen: 'yes' as unknown as boolean })), TypeError);
+  });
+
+  it('refuses directives and a rule that are no text', () => {
+    const store = createStore({ clock: fakeClock() });
+    assert.throws(
+      () =>
+        store.putSession(
+          session({ waiting: [{ id: 'm-1', text: 'x', directives: 7 as unknown as string }] }),
+        ),
+      TypeError,
+    );
+    assert.throws(() => store.putApproval(approval({ rule: 7 as unknown as string })), TypeError);
+  });
+});
+
+describe('inspectStateFile', () => {
+  const stateFile = () => join(dir, 'state.json');
+
+  it('says that there is no file, and creates none', () => {
+    assert.deepEqual(inspectStateFile(stateFile()), {
+      exists: false,
+      sessions: {},
+      pendingApprovals: 0,
+      pendingPosts: 0,
+    });
+    assert.deepEqual(readdirSync(dir), []);
+  });
+
+  it('counts the sessions by phase, the approvals that wait and the messages still to send', () => {
+    const store = createStore({ file: stateFile(), clock: fakeClock() });
+    store.putSession(session({ id: 's-1', phase: 'running' }));
+    store.putSession(
+      session({
+        id: 's-2',
+        phase: 'running',
+        thread: { channel: 'D0000000001', threadTs: '1700000000.000200' },
+      }),
+    );
+    store.putSession(
+      session({
+        id: 's-3',
+        phase: 'dormant',
+        thread: { channel: 'D0000000001', threadTs: '1700000000.000300' },
+      }),
+    );
+    store.putApproval(approval({ id: 'a-1', state: 'pending' }));
+    store.putApproval(approval({ id: 'a-2', state: 'approved', resolvedAt: T0 }));
+    store.putPendingPost(markdownPost('p-1'));
+
+    assert.deepEqual(inspectStateFile(stateFile()), {
+      exists: true,
+      sessions: { running: 2, dormant: 1 },
+      pendingApprovals: 1,
+      pendingPosts: 1,
+    });
+  });
+
+  it('changes nothing: the file keeps its content and its time, and nothing appears beside it', () => {
+    fill(createStore({ file: stateFile(), clock: fakeClock() }));
+    const before = { text: readFileSync(stateFile(), 'utf8'), mtimeMs: statSync(stateFile()).mtimeMs };
+
+    inspectStateFile(stateFile());
+
+    assert.equal(readFileSync(stateFile(), 'utf8'), before.text);
+    assert.equal(statSync(stateFile()).mtimeMs, before.mtimeMs);
+    assert.deepEqual(readdirSync(dir), ['state.json']);
+  });
+
+  it('refuses the files the store refuses to start from, with the same words', () => {
+    for (const content of ['', '[]', '{}', '{"schemaVersion": 99}', '{"schemaVersion": 1, "claims": [']) {
+      writeFileSync(stateFile(), content);
+      let fromStore: unknown;
+      try {
+        createStore({ file: stateFile(), clock: fakeClock() });
+      } catch (error) {
+        fromStore = error;
+      }
+      assert.ok(fromStore instanceof StateFileError, content);
+      assert.throws(
+        () => inspectStateFile(stateFile()),
+        (error: unknown) => error instanceof StateFileError && error.message === fromStore.message,
+        content,
+      );
+      assert.equal(readFileSync(stateFile(), 'utf8'), content);
+    }
+  });
+
+  /** What the store says when it is opened on the state file: that it started, or why it did not. */
+  const storeSays = (): string => {
+    try {
+      createStore({ file: stateFile(), clock: fakeClock() });
+      return 'started';
+    } catch (error) {
+      assert.ok(error instanceof StateFileError);
+      return error.message;
+    }
+  };
+
+  /** What `inspectStateFile` says of the same file. */
+  const inspectSays = (): string => {
+    try {
+      inspectStateFile(stateFile());
+      return 'started';
+    } catch (error) {
+      assert.ok(error instanceof StateFileError, 'a StateFileError');
+      assert.equal(error.file, stateFile());
+      return error.message;
+    }
+  };
+
+  it('refuses every file with a record the store refuses to load, with the same words', () => {
+    const withFixture = (change: Record<string, unknown>) =>
+      JSON.stringify({ ...VERSION_1_FIXTURE, ...change });
+    const contents: readonly string[] = [
+      ...MALFORMED.map(({ collection, record }) => withFixture({ [collection]: [record] })),
+      withFixture({ schemaVersion: 2 }),
+      withFixture({ schemaVersion: 0 }),
+      withFixture({ schemaVersion: '1' }),
+      withFixture({ sessions: undefined }),
+      withFixture({ extra: [] }),
+      withFixture({ sessions: [{ ...session(), createdAt: 'yesterday' }] }),
+      withFixture({ sessions: [{ ...session(), processGroups: [1] }] }),
+      withFixture({ sessions: [{ ...session(), phase: 'asleep' }] }),
+      withFixture({ approvals: [{ ...approval(), surprise: 1 }] }),
+      withFixture({ approvals: [{ ...approval(), state: 'canceled' }] }),
+      withFixture({ sessions: [session(), session()] }),
+      withFixture({ approvals: [approval(), approval({ state: 'approved' })] }),
+      withFixture({ pendingPosts: [markdownPost('p-1'), filePost('p-1')] }),
+      withFixture({
+        claims: [
+          { key: 'k', at: T0 },
+          { key: 'k', at: T0 + 1 },
+        ],
+      }),
+      withFixture({ values: [{ key: 'k', value: 1 }] }),
+      'null',
+      '7',
+      '"state"',
+    ];
+    for (const content of contents) {
+      writeFileSync(stateFile(), content);
+      const refusal = storeSays();
+      assert.notEqual(refusal, 'started', content);
+      assert.equal(inspectSays(), refusal, content);
+      assert.equal(readFileSync(stateFile(), 'utf8'), content, 'the file is left as it was');
+      assert.deepEqual(readdirSync(dir), ['state.json']);
+    }
+  });
+
+  it('refuses what stands in the place of the file and cannot be read as one, as the store does', {
+    skip: process.getuid?.() === 0 ? 'the superuser can read anything' : false,
+  }, () => {
+    mkdirSync(stateFile());
+    assert.match(storeSays(), /cannot be read/);
+    assert.equal(inspectSays(), storeSays(), 'a directory');
+    rmdirSync(stateFile());
+
+    writeFileSync(stateFile(), JSON.stringify(VERSION_1_FIXTURE));
+    chmodSync(stateFile(), 0o000);
+    assert.match(storeSays(), /cannot be read/);
+    assert.equal(inspectSays(), storeSays(), 'a file nobody may read');
+    chmodSync(stateFile(), 0o600);
+    assert.equal(inspectSays(), 'started');
+  });
+
+  it('takes every file the store starts from, and counts what the store then holds', () => {
+    const starts: readonly (readonly [string, string])[] = [
+      ['the fixture of version 1', JSON.stringify(VERSION_1_FIXTURE)],
+      [
+        'the fixture with a line end and spaces around it',
+        `\n  ${JSON.stringify(VERSION_1_FIXTURE, null, 2)}\n\n`,
+      ],
+      [
+        'a snapshot that holds nothing',
+        JSON.stringify({
+          schemaVersion: SCHEMA_VERSION,
+          claims: [],
+          sessions: [],
+          approvals: [],
+          pendingPosts: [],
+          values: [],
+        }),
+      ],
+    ];
+    for (const [name, content] of starts) {
+      writeFileSync(stateFile(), content);
+      assert.equal(storeSays(), 'started', name);
+      const store = createStore({ file: stateFile(), clock: fakeClock() });
+      const phases: Record<string, number> = {};
+      for (const record of store.listSessions()) phases[record.phase] = (phases[record.phase] ?? 0) + 1;
+      assert.deepEqual(
+        inspectStateFile(stateFile()),
+        {
+          exists: true,
+          sessions: phases,
+          pendingApprovals: store.listApprovals().filter((record) => record.state === 'pending').length,
+          pendingPosts: store.listPendingPosts().length,
+        },
+        name,
+      );
+      assert.equal(readFileSync(stateFile(), 'utf8'), content, 'the file is left as it was');
+    }
+    assert.deepEqual(inspectStateFile(stateFile()), {
+      exists: true,
+      sessions: {},
+      pendingApprovals: 0,
+      pendingPosts: 0,
+    });
+  });
+
+  it('counts a session of every phase under its phase, and of the approvals only the ones that wait', () => {
+    const store = createStore({ file: stateFile(), clock: fakeClock() });
+    const phases = [
+      'queued',
+      'starting',
+      'running',
+      'waiting_approval',
+      'idle',
+      'dormant',
+      'failed',
+    ] as const;
+    for (const [index, phase] of phases.entries()) {
+      store.putSession(
+        session({
+          id: `s-${index}`,
+          phase,
+          thread: { channel: 'D0000000001', threadTs: `1700000000.00${index}100` },
+        }),
+      );
+    }
+    store.putSession(
+      session({
+        id: 's-9',
+        phase: 'queued',
+        thread: { channel: 'D0000000001', threadTs: '1700000009.000100' },
+      }),
+    );
+    for (const [index, state] of APPROVAL_STATES.entries()) {
+      store.putApproval(
+        approval(state === 'pending' ? { id: `a-${index}` } : { id: `a-${index}`, state, resolvedAt: T0 }),
+      );
+    }
+    store.putPendingPost(markdownPost('p-1'));
+    store.putPendingPost(filePost('p-2'));
+    store.putPendingPost(cardPost('p-3'));
+    store.removePendingPost('p-2');
+
+    assert.deepEqual(inspectStateFile(stateFile()), {
+      exists: true,
+      sessions: {
+        queued: 2,
+        starting: 1,
+        running: 1,
+        waiting_approval: 1,
+        idle: 1,
+        dormant: 1,
+        failed: 1,
+      },
+      pendingApprovals: 1,
+      pendingPosts: 2,
+    });
+  });
+
+  it('reads where it may not write, and makes neither the file nor its directory', {
+    skip: process.getuid?.() === 0 ? 'the superuser can write anywhere' : false,
+  }, () => {
+    fill(createStore({ file: stateFile(), clock: fakeClock() }));
+    // What a writer that was cut off left beside the file: no business of a reader.
+    writeFileSync(`${stateFile()}.tmp`, '{"schemaVersion":1,"cla');
+    const before = readFileSync(stateFile(), 'utf8');
+    chmodSync(stateFile(), 0o400);
+    chmodSync(dir, 0o500);
+    try {
+      assert.equal(inspectStateFile(stateFile()).exists, true);
+      assert.equal(inspectStateFile(join(dir, 'missing', 'state.json')).exists, false);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    assert.equal(readFileSync(stateFile(), 'utf8'), before);
+    assert.equal(statSync(stateFile()).mode & 0o777, 0o400, 'the mode of the file is as it was');
+    assert.deepEqual(readdirSync(dir).sort(), ['state.json', 'state.json.tmp']);
+    assert.equal(readFileSync(`${stateFile()}.tmp`, 'utf8'), '{"schemaVersion":1,"cla');
+  });
+
+  it('reads the file the name leads to at that moment: a link is followed, a link to nothing is no file', () => {
+    fill(createStore({ file: join(dir, 'real.json'), clock: fakeClock() }));
+    symlinkSync(join(dir, 'real.json'), stateFile());
+    assert.equal(inspectStateFile(stateFile()).pendingPosts, VERSION_1_FIXTURE.pendingPosts.length);
+    assert.equal(storeSays(), 'started');
+
+    rmSync(join(dir, 'real.json'));
+    assert.deepEqual(inspectStateFile(stateFile()), {
+      exists: false,
+      sessions: {},
+      pendingApprovals: 0,
+      pendingPosts: 0,
+    });
+    assert.equal(storeSays(), 'started', 'the store starts empty from a link to nothing as well');
+    assert.deepEqual(readdirSync(dir), ['state.json'], 'nothing was made where the link leads');
+  });
+});
 
 describe('migrateSnapshot', () => {
   const fixture = deepFreeze(structuredClone(VERSION_1_FIXTURE));

@@ -1316,14 +1316,39 @@ function parseProcessTable(output: string): ProcessRow[] {
   return rows;
 }
 
+/**
+ * The rows of an answer of `ps`, when the answer is a whole table.
+ *
+ * A table that does not show the very process that asked for it was cut off, or is no table at
+ * all (an empty answer, the usage text of another `ps`); `ps` can end with status 0 all the
+ * same. Believing it would make the tracker forget groups that still run, and nothing would
+ * remove their commands later.
+ *
+ * @throws for an answer without a row of `ownPid`.
+ */
+export function wholeProcessTable(output: string, ownPid: number = process.pid): ProcessRow[] {
+  const rows = parseProcessTable(output);
+  if (!rows.some((row) => row.pid === ownPid)) {
+    throw new Error('the process table does not show the process that asked for it');
+  }
+  return rows;
+}
+
 function readProcessTable(): Promise<ProcessRow[]> {
   return new Promise((resolveTable, reject) => {
     const args = ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'pgid=', '-o', 'stat='];
     // The environment is fixed: nothing of the bridge's own environment reaches `ps`.
     const options = { env: PS_ENV, timeout: PS_TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024 };
     execFile('ps', args, options, (error, stdout) => {
-      if (error === null) resolveTable(parseProcessTable(stdout));
-      else reject(error);
+      if (error !== null) {
+        reject(error);
+        return;
+      }
+      try {
+        resolveTable(wholeProcessTable(stdout));
+      } catch (problem) {
+        reject(problem);
+      }
     });
   });
 }

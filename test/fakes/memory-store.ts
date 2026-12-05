@@ -125,9 +125,10 @@ const sessionSchema = z.strictObject({
   phase: z.enum(['queued', 'starting', 'running', 'waiting_approval', 'idle', 'dormant', 'failed']),
   agentSessionId: z.string().optional(),
   title: z.string(),
-  waiting: z.array(z.strictObject({ id: z.string(), text: z.string() })),
+  waiting: z.array(z.strictObject({ id: z.string(), text: z.string(), directives: z.string().optional() })),
   controlTs: z.string().optional(),
   activityTs: z.string().optional(),
+  turnOpen: z.boolean().optional(),
   createdAt: z.number(),
   activeAt: z.number(),
   // A group below 2 is never stored: signalling group 0 or 1 would hit the bridge or everything.
@@ -149,6 +150,7 @@ const approvalSchema = z.strictObject({
   state: z.enum(['pending', 'approved', 'allowed', 'denied', 'superseded', 'expired', 'cancelled']),
   createdAt: z.number(),
   resolvedAt: z.number().optional(),
+  rule: z.string().optional(),
 });
 
 const pendingPostSchema = z.strictObject({

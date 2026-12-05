@@ -928,7 +928,7 @@ describe('planAnswer', () => {
     const plan = planAnswer(KOREAN_PROSE, { limit: 2000 });
     assert.ok(plan.kind === 'file');
     const [note, ...excerpt] = plan.summary.split('\n\n');
-    assert.match(note ?? '', /답변이 길어 전체 내용을 `answer\.md` 파일로 첨부했습니다\./);
+    assert.match(note ?? '', /답변이 길어 전체 내용을 `answer\.md` 파일로 첨부합니다\./);
     assert.equal(excerpt.join('\n\n'), KOREAN_PROSE.split('\n\n')[0]);
   });
 
@@ -945,7 +945,7 @@ describe('planAnswer', () => {
     assert.ok(plan.kind === 'file');
     assert.ok(plan.summary.length <= 1100, String(plan.summary.length));
     assert.ok(plan.summary.includes(SINGLE_LINE.slice(0, 900)));
-    assert.match(plan.summary, /… \(이어지는 내용은 첨부 파일에 있습니다\)$/);
+    assert.match(plan.summary, /… \(이어지는 내용은 첨부하는 파일에 있습니다\)$/);
   });
 
   it('keeps code fences balanced in the summary of a giant code block', () => {
@@ -955,7 +955,7 @@ describe('planAnswer', () => {
     assert.ok(excerpt.startsWith('```ts\n'), excerpt.slice(0, 20));
     assert.ok(isBalanced(excerpt), excerpt);
     assert.ok(plan.summary.length <= 1100);
-    assert.match(plan.summary, /첨부 파일에 있습니다\)$/);
+    assert.match(plan.summary, /첨부하는 파일에 있습니다\)$/);
   });
 
   it('honours maxChunks and limit', () => {

@@ -44,6 +44,46 @@ function untyped<T>(value: unknown): T {
   return value as T;
 }
 
+/**
+ * A copy of `holder` whose field `name` cannot be read: reading it throws `thrown`. The copy is
+ * made without reading a field, so a holder that already has such a field can get another.
+ */
+function withUnreadable<T extends object>(
+  holder: T,
+  name: string,
+  thrown: unknown = new Error('this field cannot be read'),
+): T {
+  const copy: T = Object.create(Object.getPrototypeOf(holder), Object.getOwnPropertyDescriptors(holder));
+  return Object.defineProperty(copy, name, {
+    enumerable: true,
+    configurable: true,
+    get(): never {
+      throw thrown;
+    },
+  });
+}
+
+/** Something no field can be read from: every read throws. */
+function unreadable<T>(): T {
+  return untyped(
+    new Proxy(
+      {},
+      {
+        get: () => {
+          throw new Error('this field cannot be read');
+        },
+      },
+    ),
+  );
+}
+
+/** A proxy that was revoked: whatever is done to it throws. */
+function revoked<T>(): T {
+  const { proxy, revoke } = Proxy.revocable({}, {});
+  revoke();
+  return untyped(proxy);
+}
+
 const ALLOW: Authorization = { ok: true };
 const deny = (reason: DenyReason): Authorization => ({ ok: false, reason });
 
@@ -68,6 +108,17 @@ const cases: Case[] = [
     // A message carries no app id, so there is nothing to compare with the owner's.
     name: 'a message that claims another app id',
     inbound: untyped({ ...message(), appId: 'A0000000099' }),
+    expect: ALLOW,
+  },
+  {
+    // Only the fields the checks of a message need are read.
+    name: 'a message whose app id cannot be read',
+    inbound: withUnreadable(message(), 'appId'),
+    expect: ALLOW,
+  },
+  {
+    name: 'a click whose bot id and subtype cannot be read',
+    inbound: withUnreadable(withUnreadable(action(), 'botId'), 'subtype'),
     expect: ALLOW,
   },
 
@@ -153,6 +204,30 @@ const cases: Case[] = [
     name: 'a missing app id is reported before a message from a bot',
     inbound: message({ botId: 'B0000000006' }),
     owner: untyped({ teamId: TEAM, ownerUserId: OWNER }),
+    expect: deny('unconfigured'),
+  },
+  {
+    name: 'an owner identity whose user cannot be read',
+    inbound: message(),
+    owner: withUnreadable(owner, 'ownerUserId'),
+    expect: deny('unconfigured'),
+  },
+  {
+    name: 'an owner identity none of whose fields can be read',
+    inbound: action(),
+    owner: unreadable(),
+    expect: deny('unconfigured'),
+  },
+  {
+    name: 'an owner identity that is a revoked proxy',
+    inbound: message(),
+    owner: revoked(),
+    expect: deny('unconfigured'),
+  },
+  {
+    name: 'an incomplete owner identity is reported before an event that cannot be read',
+    inbound: unreadable(),
+    owner: { ...owner, appId: '' },
     expect: deny('unconfigured'),
   },
 
@@ -287,6 +362,52 @@ const cases: Case[] = [
     inbound: action({ appId: `${APP}1` }),
     expect: deny('wrong_app'),
   },
+
+  // ------------------------------------------------------------------ unreadable
+  {
+    name: 'a message of the owner whose user cannot be read',
+    inbound: withUnreadable(message(), 'userId'),
+    expect: deny('unreadable'),
+  },
+  {
+    name: 'a click of the owner whose app id cannot be read',
+    inbound: withUnreadable(action(), 'appId'),
+    expect: deny('unreadable'),
+  },
+  { name: 'an event none of whose fields can be read', inbound: unreadable(), expect: deny('unreadable') },
+  { name: 'an event that is a revoked proxy', inbound: revoked(), expect: deny('unreadable') },
+
+  // ------------------------------------------------------------------ a field that cannot be read, behind a check that fails
+  {
+    name: 'a bot message whose user cannot be read',
+    inbound: withUnreadable(message({ botId: 'B0000000006' }), 'userId'),
+    expect: deny('bot'),
+  },
+  {
+    name: 'an edit whose user cannot be read',
+    inbound: withUnreadable(message({ subtype: 'message_changed' }), 'userId'),
+    expect: deny('subtype'),
+  },
+  {
+    name: 'an event of an unknown kind whose user cannot be read',
+    inbound: withUnreadable(untyped<Inbound>({ ...message(), kind: 'reaction' }), 'userId'),
+    expect: deny('subtype'),
+  },
+  {
+    name: 'a message without a user whose team cannot be read',
+    inbound: withUnreadable(message({ userId: undefined }), 'teamId'),
+    expect: deny('no_user'),
+  },
+  {
+    name: 'a click from another workspace whose app id cannot be read',
+    inbound: withUnreadable(action({ teamId: 'T0000000009' }), 'appId'),
+    expect: deny('wrong_team'),
+  },
+  {
+    name: 'a click from someone else whose app id cannot be read',
+    inbound: withUnreadable(action({ userId: STRANGER }), 'appId'),
+    expect: deny('not_owner'),
+  },
 ];
 
 describe('authorize', () => {
@@ -306,6 +427,7 @@ describe('authorize', () => {
       wrong_team: true,
       not_owner: true,
       wrong_app: true,
+      unreadable: true,
     };
     assert.deepEqual([...covered].sort(), Object.keys(all).sort());
   });
@@ -363,4 +485,157 @@ describe('authorize', () => {
     assert.deepEqual(authorize(inbound, identity), ALLOW);
     assert.deepEqual(authorize(Object.freeze(action()), identity), ALLOW);
   });
+});
+
+// ----------------------------------------------------------------------------- every field it reads
+
+describe('authorize: every field it reads, when it cannot be read, holds the wrong type or is missing', () => {
+  /** One field `authorize` reads of an event of one kind. */
+  type Read = {
+    event: 'message' | 'action';
+    field: string;
+    /** A text that is at home in the field, to build values of other types around. */
+    text: string;
+    /** Why the event is refused when the field holds a value of a type it must not have. */
+    mistyped: DenyReason;
+    /** Why the event is refused when the field is missing; undefined when it is allowed without it. */
+    missing: DenyReason | undefined;
+  };
+
+  /** In the order of the checks, which is the order `authorize` reads them in. */
+  const READS: readonly Read[] = [
+    { event: 'message', field: 'kind', text: 'message', mistyped: 'subtype', missing: 'subtype' },
+    // A message a person typed names no bot and no subtype.
+    { event: 'message', field: 'botId', text: 'B0000000006', mistyped: 'bot', missing: undefined },
+    { event: 'message', field: 'subtype', text: 'file_share', mistyped: 'subtype', missing: undefined },
+    { event: 'message', field: 'userId', text: OWNER, mistyped: 'no_user', missing: 'no_user' },
+    { event: 'message', field: 'teamId', text: TEAM, mistyped: 'wrong_team', missing: 'wrong_team' },
+    { event: 'action', field: 'kind', text: 'action', mistyped: 'subtype', missing: 'subtype' },
+    { event: 'action', field: 'userId', text: OWNER, mistyped: 'no_user', missing: 'no_user' },
+    { event: 'action', field: 'teamId', text: TEAM, mistyped: 'wrong_team', missing: 'wrong_team' },
+    { event: 'action', field: 'appId', text: APP, mistyped: 'wrong_app', missing: 'wrong_app' },
+  ];
+
+  const OWNER_FIELDS = ['teamId', 'ownerUserId', 'appId'] as const;
+
+  const sound = (event: Read['event']): Inbound => (event === 'message' ? message() : action());
+  const named = (event: Read['event']): string => (event === 'message' ? 'a message' : 'a click');
+
+  /** What a read that fails can throw: not only errors, and not only things that can be looked at. */
+  function thrownThings(): { name: string; thrown: unknown }[] {
+    return [
+      { name: 'an error', thrown: new Error('this field cannot be read') },
+      { name: 'a type error', thrown: new TypeError('this field cannot be read') },
+      { name: 'a text', thrown: 'this field cannot be read' },
+      { name: 'a number', thrown: 7 },
+      { name: 'nothing', thrown: undefined },
+      { name: 'null', thrown: null },
+      { name: 'a revoked proxy', thrown: revoked() },
+    ];
+  }
+
+  /**
+   * Values of types none of these fields may have, built around the text that is at home in the
+   * field: a comparison that converts its sides would take some of them for that text.
+   */
+  function mistypedValues(text: string): unknown[] {
+    return [7, 0, true, false, 10n, Symbol(text), {}, [], [text], () => text, new String(text)];
+  }
+
+  /** Every read of a field of `holder` while `run` has it, in the order the reads are made. */
+  function readsOf<T extends object>(holder: T, run: (spied: T) => void): string[] {
+    const reads: string[] = [];
+    const spied = new Proxy(holder, {
+      get(target, key, receiver): unknown {
+        reads.push(String(key));
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    run(spied);
+    return reads;
+  }
+
+  it('has a row for every field it reads of an event it allows, in the order it first reads them', () => {
+    for (const event of ['message', 'action'] as const) {
+      const reads = readsOf(sound(event), (spied) => {
+        assert.deepEqual(authorize(spied, owner), ALLOW, event);
+      });
+      const tabled = READS.filter((row) => row.event === event).map((row) => row.field);
+      assert.deepEqual([...new Set(reads)], tabled, event);
+    }
+  });
+
+  it('reads the three fields of the owner identity, each of them once', () => {
+    for (const inbound of [message(), action()]) {
+      const reads = readsOf(owner, (spied) => {
+        assert.deepEqual(authorize(inbound, spied), ALLOW, inbound.kind);
+      });
+      assert.deepEqual(reads, OWNER_FIELDS, inbound.kind);
+    }
+  });
+
+  for (const { event, field } of READS) {
+    it(`refuses (unreadable): ${named(event)} whose ${field} cannot be read, whatever the read throws`, () => {
+      for (const { name, thrown } of thrownThings()) {
+        const inbound = withUnreadable(sound(event), field, thrown);
+        assert.deepEqual(authorize(inbound, owner), deny('unreadable'), `the read throws ${name}`);
+      }
+    });
+  }
+
+  for (const { event, field, text, mistyped } of READS) {
+    it(`refuses (${mistyped}): ${named(event)} whose ${field} holds a value of the wrong type`, () => {
+      for (const value of mistypedValues(text)) {
+        const inbound: Inbound = untyped({ ...sound(event), [field]: value });
+        assert.deepEqual(authorize(inbound, owner), deny(mistyped), `${field} of type ${typeof value}`);
+      }
+    });
+  }
+
+  for (const { event, field, missing } of READS) {
+    const verdict = missing === undefined ? ALLOW : deny(missing);
+    it(`${missing === undefined ? 'allows' : `refuses (${missing})`}: ${named(event)} without ${field}`, () => {
+      const { [field]: _, ...rest }: Record<string, unknown> = { ...sound(event) };
+      assert.deepEqual(authorize(untyped(rest), owner), verdict, 'the field is not there');
+      for (const value of [undefined, null]) {
+        const inbound: Inbound = untyped({ ...sound(event), [field]: value });
+        assert.deepEqual(authorize(inbound, owner), verdict, `${field} is ${String(value)}`);
+      }
+    });
+  }
+
+  for (const field of OWNER_FIELDS) {
+    /** The field of an event that is compared with this field of the owner identity. */
+    const mirrored = field === 'ownerUserId' ? 'userId' : field;
+
+    it(`refuses (unconfigured): an owner identity whose ${field} cannot be read, whatever the read throws`, () => {
+      for (const { name, thrown } of thrownThings()) {
+        const identity = withUnreadable(owner, field, thrown);
+        // The last event cannot be read at the field that is compared with this one, either.
+        for (const inbound of [message(), action(), withUnreadable(action(), mirrored, thrown)]) {
+          assert.deepEqual(authorize(inbound, identity), deny('unconfigured'), `the read throws ${name}`);
+        }
+      }
+    });
+
+    it(`refuses (unconfigured): an owner identity whose ${field} holds a value of the wrong type`, () => {
+      for (const value of mistypedValues(owner[field])) {
+        const identity: OwnerIdentity = untyped({ ...owner, [field]: value });
+        // The event carries the very same value, so a comparison alone would call it a match.
+        const inbounds: Inbound[] = [
+          message(),
+          action(),
+          untyped({ ...message(), [mirrored]: value }),
+          untyped({ ...action(), [mirrored]: value }),
+        ];
+        for (const inbound of inbounds) {
+          assert.deepEqual(
+            authorize(inbound, identity),
+            deny('unconfigured'),
+            `${field} of type ${typeof value}`,
+          );
+        }
+      }
+    });
+  }
 });

@@ -43,8 +43,8 @@ export const ANSWER_FILE_NAME = 'answer.md';
 /** Longest excerpt of the answer quoted in the message that accompanies the file. */
 const SUMMARY_EXCERPT_LIMIT = 1000;
 
-const ATTACHED_NOTE = `답변이 길어 전체 내용을 \`${ANSWER_FILE_NAME}\` 파일로 첨부했습니다.`;
-const EXCERPT_CUT_NOTE = '… (이어지는 내용은 첨부 파일에 있습니다)';
+const ATTACHED_NOTE = `답변이 길어 전체 내용을 \`${ANSWER_FILE_NAME}\` 파일로 첨부합니다.`;
+const EXCERPT_CUT_NOTE = '… (이어지는 내용은 첨부하는 파일에 있습니다)';
 
 /** How far around a forced cut to look for the edge of a character made of several code points. */
 const CLUSTER_WINDOW = 64;

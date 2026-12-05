@@ -108,7 +108,11 @@ const outgoingSchema = z.discriminatedUnion('kind', [markdownSchema, cardMessage
 const sendableSchema = z.discriminatedUnion('kind', [markdownSchema, cardMessageSchema, fileSchema]);
 
 /** A message of the owner that was accepted and waits for an agent. */
-const ownerMessageSchema = z.strictObject({ id: z.string(), text: z.string() });
+const ownerMessageSchema = z.strictObject({
+  id: z.string(),
+  text: z.string(),
+  directives: z.string().optional(),
+});
 
 /**
  * A process group the bridge may later signal. Signalling group 0 hits the daemon's own group and
@@ -136,6 +140,7 @@ const sessionSchema = z.strictObject({
   waiting: z.array(ownerMessageSchema),
   controlTs: z.string().optional(),
   activityTs: z.string().optional(),
+  turnOpen: z.boolean().optional(),
   createdAt: z.number(),
   activeAt: z.number(),
   processGroups: z.array(processGroupSchema),
@@ -156,6 +161,7 @@ const approvalSchema = z.strictObject({
   state: z.enum(['pending', 'approved', 'allowed', 'denied', 'superseded', 'expired', 'cancelled']),
   createdAt: z.number(),
   resolvedAt: z.number().optional(),
+  rule: z.string().optional(),
 });
 
 const pendingPostSchema = z.strictObject({
@@ -353,10 +359,8 @@ function parseJson(file: string, text: string): unknown {
   }
 }
 
-/** Read the snapshot. A missing file is empty state; anything unreadable or unknown throws. */
-function loadState(file: string): State {
-  const text = readIfPresent(file);
-  if (text === undefined) return emptyState();
+/** The state a snapshot file's text holds; anything unreadable or unknown throws. */
+function stateFromText(file: string, text: string): State {
   const raw = parseJson(file, text);
   try {
     const parsed = snapshotSchema.safeParse(migrateSnapshot(raw));
@@ -367,6 +371,47 @@ function loadState(file: string): State {
   } catch (error) {
     throw new StateFileError(file, messageOf(error), { cause: error });
   }
+}
+
+/** Read the snapshot. A missing file is empty state; anything unreadable or unknown throws. */
+function loadState(file: string): State {
+  const text = readIfPresent(file);
+  return text === undefined ? emptyState() : stateFromText(file, text);
+}
+
+/** What a snapshot file holds, as much as a process that is not the daemon needs to know. */
+export type StateSummary = {
+  /** False when there is no file: the daemon would start with empty state. */
+  exists: boolean;
+  /** How many sessions the file holds in each phase. A phase without a session is left out. */
+  sessions: Partial<Record<SessionRecord['phase'], number>>;
+  /** Approvals that still wait for the owner. */
+  pendingApprovals: number;
+  /** Messages that are still to be sent. */
+  pendingPosts: number;
+};
+
+/**
+ * Read a snapshot file the way the daemon will at its next start, and say what it holds.
+ *
+ * Guarantees: nothing is written, created or locked, so it is safe while a daemon uses the file
+ * (a snapshot is replaced by a rename, never changed in place). It accepts exactly the files
+ * `createStore` starts from.
+ *
+ * @throws StateFileError when the daemon could not start from the file, with the same message.
+ */
+export function inspectStateFile(file: string): StateSummary {
+  const text = readIfPresent(file);
+  const state = text === undefined ? emptyState() : stateFromText(file, text);
+  const sessions: StateSummary['sessions'] = {};
+  for (const record of state.sessions.values()) {
+    sessions[record.phase] = (sessions[record.phase] ?? 0) + 1;
+  }
+  let pendingApprovals = 0;
+  for (const record of state.approvals.values()) {
+    if (record.state === 'pending') pendingApprovals += 1;
+  }
+  return { exists: text !== undefined, sessions, pendingApprovals, pendingPosts: state.pendingPosts.size };
 }
 
 function removeQuietly(path: string): void {

@@ -1,0 +1,79 @@
+/**
+ * What version of the bridge a directory holds.
+ *
+ * A deploy copies one commit of the repository into a release directory and writes a `RELEASE`
+ * file into it. The version of the bridge is the version of its package followed by the commit:
+ * `0.1.0+1a2b3c4`. A directory without that file is a working copy and calls itself `0.1.0+dev`.
+ */
+
+import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+/** Name of the file a deploy writes into the root of a release. */
+export const RELEASE_FILE = 'RELEASE';
+
+export type Release = {
+  /** The commit the release was made from: forty hexadecimal digits in small letters. */
+  sha: string;
+  /** When the release was made, as an ISO time. */
+  createdAt: string;
+};
+
+const SHA = /^[0-9a-f]{40}$/;
+
+/** Whether a text is a full commit id as `Release.sha` holds it. */
+export function isCommitId(text: unknown): text is string {
+  return typeof text === 'string' && SHA.test(text);
+}
+
+/**
+ * Read the `RELEASE` file of a directory.
+ * @returns The release, or `undefined` when there is no such file or it does not name a commit
+ *   and a time. The time is any text that is not empty: whether it reads as a time is for
+ *   whoever orders releases by it. What else the file holds is left out. Never throws.
+ */
+export function readRelease(root: string): Release | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(join(root, RELEASE_FILE), 'utf8'));
+  } catch {
+    return undefined;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
+  const { sha, createdAt } = parsed as Record<string, unknown>;
+  if (!isCommitId(sha) || typeof createdAt !== 'string' || createdAt === '') return undefined;
+  return { sha, createdAt };
+}
+
+/**
+ * Write the `RELEASE` file of a directory, as a whole: a file that was there is replaced and
+ * never written into. Only the commit and the time are written.
+ * @throws TypeError when `release.sha` is no full commit id; and when the file cannot be written.
+ */
+export function writeRelease(root: string, release: Release): void {
+  if (!isCommitId(release.sha)) throw new TypeError('a release names a full commit id');
+  const file = join(root, RELEASE_FILE);
+  const temporary = `${file}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify({ sha: release.sha, createdAt: release.createdAt })}\n`);
+  renameSync(temporary, file);
+}
+
+/** The version the package in a directory gives itself, or `0.0.0` when that cannot be read. */
+function packageVersion(root: string): string {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+    const version = (parsed as { version?: unknown } | null)?.version;
+    return typeof version === 'string' && /^[0-9A-Za-z.+-]{1,40}$/.test(version) ? version : '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
+
+/**
+ * The version of the bridge in `root`: the package version, a plus sign, and the first seven
+ * digits of the release's commit, or `dev` for a directory that is no release. Never throws.
+ */
+export function bridgeVersion(root: string): string {
+  const release = readRelease(root);
+  return `${packageVersion(root)}+${release === undefined ? 'dev' : release.sha.slice(0, 7)}`;
+}
