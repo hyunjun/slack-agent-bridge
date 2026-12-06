@@ -390,11 +390,7 @@ describe('The daemon with a task of its owner', () => {
       const result = await resultSeenByModel(machine, run);
       assert.ok(result.text.includes(proof), result.text);
       assert.equal(readFileSync(join(machine.project, 'inside.txt'), 'utf8'), `${proof}\n`);
-      // On Linux this is being measured: the first runs there showed the file written (see the
-      // security test of where a sandboxed command writes).
-      if (process.platform !== 'linux') {
-        assert.equal(existsSync(escaped), false, 'the command wrote outside the project');
-      }
+      assert.equal(existsSync(escaped), false, 'the command wrote outside the project');
       const answer = await answerIn(machine, task);
       assert.equal(answer.text, ran);
       machine.model.assertReceivedModelRequest();

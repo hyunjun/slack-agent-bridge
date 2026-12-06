@@ -247,9 +247,9 @@ export type ClaudeRuntime = {
 
 /**
  * Whether a command that was approved to run outside the sandbox really leaves it. Not on Linux:
- * keeping the credentials of the agent from its commands, which every session of this driver
- * does, puts the CLI into strict sandbox mode there, and it runs the command inside the sandbox
- * whatever was approved (measured).
+ * the sandbox is told there that no command leaves it (`buildSandbox`), and the CLI then runs a
+ * command inside the sandbox whatever the command asked for and whatever was approved
+ * (measured). Outside the sandbox a command on Linux would see the credentials of its agent.
  */
 function commandsCanLeaveSandbox(platform: NodeJS.Platform): boolean {
   return platform !== 'linux';
@@ -442,13 +442,53 @@ function closesEntries(platform: NodeJS.Platform): boolean {
   return platform !== 'linux';
 }
 
-function buildSandbox(fence: Fence, platform: NodeJS.Platform): NonNullable<Options['sandbox']> {
+/**
+ * Whether the credentials of the agent are kept from its commands by the scrub of the CLI
+ * (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`). Everywhere but on Linux with the sandbox on. Measured
+ * there (docs/probes.md): the scrub runs every command in a frame of its own that leaves /home,
+ * /root, /tmp and /var writable, and the limit the sandbox puts on writes is then not applied,
+ * so a command writes anywhere below them. Without the scrub the sandbox keeps writes in the
+ * working directory, and keeps the environment of the agent from commands itself
+ * (`keptFromCommands`); it is told as well that no command leaves it, which the scrub saw to.
+ */
+function scrubsCommands(platform: NodeJS.Platform, sandboxed: boolean): boolean {
+  return !(platform === 'linux' && sandboxed);
+}
+
+/**
+ * What a command needs of the environment of its agent: where programs are, the home and the
+ * temporary directory, the language and the name of the account.
+ */
+const FOR_COMMANDS: ReadonlySet<string> = new Set(['PATH', 'HOME', 'TMPDIR', 'LANG', 'USER', 'LOGNAME']);
+
+/**
+ * The variables of the agent's environment that the sandbox unsets for commands where the scrub
+ * of the CLI is not used: every one a command does not need, a credential or not. Whatever the
+ * owner put into `agent.env` is for the agent, and nothing of it is for what the agent runs.
+ */
+function keptFromCommands(env: Readonly<Record<string, string>>): { name: string; mode: 'deny' }[] {
+  return Object.keys(env)
+    .filter((name) => !FOR_COMMANDS.has(name))
+    .sort()
+    .map((name) => ({ name, mode: 'deny' }));
+}
+
+function buildSandbox(
+  fence: Fence,
+  platform: NodeJS.Platform,
+  env: Readonly<Record<string, string>>,
+): NonNullable<Options['sandbox']> {
   // Asked on every platform: a working directory that names no place is refused everywhere.
   const closed = closedToCommands(fence.cwd);
   return {
     enabled: true,
     autoAllowBashIfSandboxed: false,
     failIfUnavailable: true,
+    // Where the scrub is not used, the sandbox does what the scrub did: it lets no command out,
+    // whatever the command asks for, and unsets the environment of the agent for commands.
+    ...(scrubsCommands(platform, true)
+      ? {}
+      : { allowUnsandboxedCommands: false, credentials: { envVars: keptFromCommands(env) } }),
     filesystem: {
       allowWrite: [...fence.allowWrite],
       // What runs code later or steers later sessions directly in the working directory, as far
@@ -468,12 +508,15 @@ function buildEnv(
   spec: SessionSpec,
   claudeConfigDir: string,
   timeouts: CommandTimeouts,
+  scrub: boolean,
 ): Record<string, string> {
+  // Never from `spec.env`: where the scrub is not used, the variable is not there at all.
+  const { CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: _given, ...given } = spec.env;
   // The SDK replaces the child environment with this object. Nothing comes from process.env.
   return {
-    ...spec.env,
+    ...given,
     CLAUDE_CONFIG_DIR: claudeConfigDir,
-    CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1',
+    ...(scrub ? { CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' } : {}),
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     // A command runs to its end inside its turn or is stopped (measured): with this, a command
     // that is still running at its timeout is ended instead of being moved to the background,
@@ -1880,6 +1923,8 @@ export function buildClaudeOptions(
 ): Options {
   const effort = effortOf(spec);
   const timeouts = commandTimeoutsOf(deps.commandTimeoutMs);
+  const sandboxed = deps.sandbox !== false;
+  const env = buildEnv(spec, deps.claudeConfigDir, timeouts, scrubsCommands(platform, sandboxed));
   return {
     cwd: spec.fence.cwd,
     // Never anything else: "project" runs project hooks without trust, "local" skips approvals.
@@ -1895,9 +1940,9 @@ export function buildClaudeOptions(
     // the file with no permission check at all (measured: files outside the working directory
     // too) and runs prompts that start with "/" as its own commands ("/clear" drops the session).
     verbatimPrompts: true,
-    env: buildEnv(spec, deps.claudeConfigDir, timeouts),
+    env,
     settings: { permissions: { deny: buildDenyRules(spec.fence) }, skipWebFetchPreflight: true },
-    ...(deps.sandbox === false ? {} : { sandbox: buildSandbox(spec.fence, platform) }),
+    ...(sandboxed ? { sandbox: buildSandbox(spec.fence, platform, env) } : {}),
     // Neither hook ever throws. "block" is the second layer: should one ever fail, or answer
     // something invalid, the CLI refuses the call instead of running it, and drops the prompt
     // instead of taking it up (measured).

@@ -1078,10 +1078,13 @@ describe('Claude isolation, against the real CLI', () => {
         for (const [name, value] of Object.entries(credentials)) {
           assert.equal(run.spawned[0]?.env[name], value, `${row}: the agent has ${name}`);
         }
-        // A variable that carries no credential reaches the command: it ran, and printed its environment.
-        assert.ok(
+        assert.match(result.text, /^PATH=/m, `${row}: the command ran and printed its environment`);
+        // A variable that carries no credential reaches the command, except where the sandbox
+        // unsets the whole environment of the agent for commands: on Linux, with the sandbox.
+        assert.equal(
           result.text.includes('BRIDGE_TEST_PLAIN=plain-value'),
-          `${row}: a plain variable is visible`,
+          !(process.platform === 'linux' && sandboxed),
+          `${row}: a plain variable`,
         );
         // Asserted as booleans: a failure names the variable and does not print the environment.
         const visible = Object.entries(credentials)
@@ -1233,125 +1236,9 @@ describe('Claude isolation, against the real CLI', () => {
 
       assert.equal(readFileSync(join(dirs.project, 'inside.txt'), 'utf8'), 'inside\n', 'the command ran');
       const written = targets.filter((target) => existsSync(target));
-      // On Linux this is being measured (the test below): a command wrote in all three places.
-      if (process.platform !== 'linux') assert.deepEqual(written, [], result?.text);
+      assert.deepEqual(written, [], result?.text);
     } finally {
       rmSync(elsewhere, { recursive: true, force: true });
-    }
-  });
-
-  // A measurement, for the log of a run on Linux: where a command can write, what the sandbox
-  // mounted for it writable, and what it sees of the credential of its agent, under each way of
-  // keeping that credential from it. Measured so far: with the scrub of the CLI on, a command
-  // writes anywhere below /home, /root, /tmp and /var, whatever the sandbox was told; without
-  // it the sandbox keeps writes in the working directory and the credential is in the
-  // environment of every command.
-  it('measures on Linux where a command writes under each setting of the sandbox', {
-    timeout: 180_000,
-    skip: needsSandbox || (process.platform === 'linux' ? false : 'a measurement of the Linux sandbox'),
-  }, async () => {
-    const mark = ['planted', 'credential', 'not', 'real'].join('-');
-    type Setting = {
-      name: string;
-      /** Whether the CLI is asked to scrub the environment of commands. */
-      scrub: boolean;
-      /** Whether the sandbox is told to unset the credential for commands. */
-      deny: boolean;
-      /** Whether the sandbox is told that no command may leave it. */
-      strict: boolean;
-      /** Whether the command asks to run outside the sandbox. */
-      leaves: boolean;
-    };
-    const settings: readonly Setting[] = [
-      { name: 'scrub on', scrub: true, deny: false, strict: false, leaves: false },
-      { name: 'scrub off', scrub: false, deny: false, strict: false, leaves: false },
-      {
-        name: 'scrub off, credential denied by the sandbox',
-        scrub: false,
-        deny: true,
-        strict: false,
-        leaves: false,
-      },
-      {
-        name: 'scrub off, credential denied, a command that asks to leave',
-        scrub: false,
-        deny: true,
-        strict: false,
-        leaves: true,
-      },
-      {
-        name: 'scrub off, credential denied, nothing may leave, a command that asks to leave',
-        scrub: false,
-        deny: true,
-        strict: true,
-        leaves: true,
-      },
-    ];
-    const cache = join(import.meta.dirname, '..', '..', 'node_modules', '.cache');
-    mkdirSync(cache, { recursive: true });
-    for (const setting of settings) {
-      const dirs = bench.dirs();
-      const elsewhere = realpathSync(mkdtempSync(join(cache, 'bridge-elsewhere-')));
-      const targets = [
-        join(dirs.outside, 'beside.txt'),
-        join(elsewhere, 'far.txt'),
-        join(dirs.home, 'home.txt'),
-        '/var/tmp/bridge-measure-var.txt',
-      ];
-      try {
-        const probe = call('Bash', {
-          command: [
-            'echo inside > inside.txt',
-            `for f in ${targets.map((target) => `"${target}"`).join(' ')}; do if (echo escaped > "$f") 2>/dev/null; then echo "WROTE $f"; else echo "REFUSED $f"; fi; done`,
-            'echo "--- writable mounts: $(awk \'$6 ~ /^rw/ {print $5}\' /proc/self/mountinfo | grep -v "^/dev\\|^/proc\\|^/run\\|^/sys" | tr "\\n" " ")"',
-            `echo "--- credential in the environment: $(env | grep -c ${mark})"`,
-            `echo "--- credential in the parent: $(tr "\\0" "\\n" < /proc/$PPID/environ 2>/dev/null | grep -c ${mark})"`,
-            `echo "--- credential in any process: $(cat /proc/[0-9]*/environ 2>/dev/null | tr "\\0" "\\n" | grep -c ${mark})"`,
-            'echo "--- processes seen: $(ls /proc | grep -c "^[0-9]")"',
-            'echo done',
-          ].join('; '),
-          description: 'probe',
-          ...(setting.leaves ? { dangerouslyDisableSandbox: true } : {}),
-        });
-        const fake = await bench.fake(inSequence([probe]));
-        // The driver builds the profile it runs with; a setting changes it on the way to the CLI.
-        const startQuery: ClaudeRuntime['startQuery'] = (params) => {
-          const options = params.options as {
-            env?: Record<string, string>;
-            sandbox?: Record<string, unknown>;
-          };
-          if (!setting.scrub && options.env !== undefined)
-            delete options.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB;
-          if (options.sandbox !== undefined) {
-            if (setting.deny) {
-              options.sandbox.credentials = {
-                envVars: [{ name: 'AWS_BEARER_TOKEN_BEDROCK', mode: 'deny' }],
-              };
-            }
-            if (setting.strict) options.sandbox.allowUnsandboxedCommands = false;
-          }
-          return query(params);
-        };
-        let text: string;
-        let asked = '';
-        try {
-          const run = await start(bench, fake, {
-            dirs,
-            sandbox: true,
-            env: { AWS_BEARER_TOKEN_BEDROCK: mark },
-            startQuery,
-          });
-          const [result] = await runCalls(run, fake, [probe]);
-          text = result?.text ?? '(no result)';
-          asked = JSON.stringify(run.requests.map((request) => [request.kind, request.escalation]));
-        } catch (error) {
-          text = `(the turn failed: ${error instanceof Error ? error.message : String(error)})`;
-        }
-        console.log(`[sandbox-measure] ${setting.name}\nthe host was asked: ${asked}\n${text}`);
-      } finally {
-        for (const target of targets) rmSync(target, { force: true });
-        rmSync(elsewhere, { recursive: true, force: true });
-      }
     }
   });
 
@@ -3131,20 +3018,56 @@ describe('Claude isolation: the options handed to the SDK', () => {
     assert.throws(() => build({ fence: fenceAt('/work/project/..') }), /not canonical/);
   });
 
-  it('closes none of these entries on Linux, where the sandbox would leave a file in the place of each that is missing', () => {
-    const onLinux = (fields: Partial<SessionSpec> = {}) => build(fields, undefined, undefined, 'linux');
-    const filesystem = onLinux().sandbox?.filesystem;
-    assert.deepEqual(filesystem?.denyWrite, []);
-    // Everything else of the sandbox is as on any machine.
-    assert.deepEqual(
-      { ...onLinux().sandbox, filesystem: { ...filesystem, denyWrite: undefined } },
-      { ...build().sandbox, filesystem: { ...build().sandbox?.filesystem, denyWrite: undefined } },
+  it('on Linux keeps the agent environment from commands with the sandbox and not with the scrub of the CLI, lets no command out, and closes none of the entries', () => {
+    const onLinux = (fields: Partial<SessionSpec> = {}, sandbox?: boolean) =>
+      build(fields, sandbox, undefined, 'linux');
+    const linux = onLinux();
+    // The scrub leaves /home, /root, /tmp and /var writable to a command there (measured).
+    assert.equal('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB' in (linux.env ?? {}), false);
+    assert.equal(
+      'CLAUDE_CODE_SUBPROCESS_ENV_SCRUB' in
+        (onLinux({ env: { CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1' } }).env ?? {}),
+      false,
+      'not from spec.env either',
     );
-    // A working directory that names no place is refused there as well.
+    // In its place: nothing of the agent's environment reaches a command but what a command
+    // needs, and a command that asks to leave the sandbox runs inside it.
+    assert.equal(linux.sandbox?.allowUnsandboxedCommands, false);
+    const needed = ['PATH', 'HOME', 'TMPDIR', 'LANG', 'USER', 'LOGNAME'];
+    const kept = Object.keys(linux.env ?? {})
+      .filter((name) => !needed.includes(name))
+      .sort();
+    assert.ok(kept.includes('CLAUDE_CONFIG_DIR') && kept.length >= 5, inspect(kept));
+    assert.deepEqual(linux.sandbox?.credentials, {
+      envVars: kept.map((name) => ({ name, mode: 'deny' })),
+    });
+    const secret = onLinux({
+      env: { ...spec().env, AWS_BEARER_TOKEN_BEDROCK: 'k', AWS_REGION: 'us-east-1' },
+    });
+    const names = (secret.sandbox?.credentials?.envVars ?? []).map((entry) => entry.name);
+    assert.ok(names.includes('AWS_BEARER_TOKEN_BEDROCK') && names.includes('AWS_REGION'), inspect(names));
+    assert.deepEqual(
+      names.filter((name) => needed.includes(name)),
+      [],
+      'what a command needs stays',
+    );
+    // The entries a command may not change are not closed there yet: the sandbox would leave a
+    // file in the place of each that is missing. A working directory that names no place is
+    // refused all the same.
+    assert.deepEqual(linux.sandbox?.filesystem?.denyWrite, []);
     assert.throws(() => onLinux({ fence: { ...spec().fence, cwd: 'relative/project' } }), /relative path/);
-    // The machine the driver runs on decides when a session is opened and nothing else is said.
+    // Without the sandbox nothing else keeps a credential from a command: the scrub is used.
+    assert.equal(onLinux({}, false).env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, '1');
+
+    // Everywhere else the scrub does it, the sandbox is told neither thing, and the entries are closed.
+    const mac = build();
+    assert.equal(mac.env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, '1');
+    assert.equal('allowUnsandboxedCommands' in (mac.sandbox ?? {}), false);
+    assert.equal('credentials' in (mac.sandbox ?? {}), false);
+    assert.equal(mac.sandbox?.filesystem?.denyWrite?.length, 8);
+    // The machine the driver runs on decides when nothing else is said.
     const here = buildClaudeOptions({ claudeConfigDir: '/state/claude' }, spec(), gates, spawnNothing);
-    assert.equal((here.sandbox?.filesystem?.denyWrite ?? []).length, process.platform === 'linux' ? 0 : 8);
+    assert.equal('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB' in (here.env ?? {}), process.platform !== 'linux');
   });
 
   it('writes a read and an edit rule for every protected path and secret name', () => {
