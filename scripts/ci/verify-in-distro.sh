@@ -3,17 +3,19 @@
 #
 # Called by .github/workflows/linux-distros.yml, as root, with the repository mounted read-only at
 # /source and a Node.js installation at /opt/node. It installs what docs/linux.md names for the
-# distribution, makes a user, copies the repository into that user's home and runs there: the
-# bridge is meant to run as an ordinary user, and many tests are about what such a user may not do.
+# distribution (bubblewrap and socat for the agent's sandbox, libatomic for the Node.js build of
+# nodejs.org) and what a container image leaves out of a server's base system, makes a user,
+# copies the repository into that user's home and runs there: the bridge is meant to run as an
+# ordinary user, and many tests are about what such a user may not do.
 set -eu
 
 echo "::group::Packages"
 if command -v dnf > /dev/null 2>&1; then
-  dnf install -y bubblewrap socat git tar gzip xz findutils procps-ng shadow-utils util-linux
+  dnf install -y bubblewrap socat libatomic git tar gzip xz findutils procps-ng shadow-utils util-linux
 elif command -v apt-get > /dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
-  apt-get install -y --no-install-recommends bubblewrap socat git ca-certificates procps xz-utils
+  apt-get install -y --no-install-recommends bubblewrap socat libatomic1 git ca-certificates procps xz-utils
 else
   echo "this script knows no package manager of this distribution" >&2
   exit 1
@@ -34,13 +36,16 @@ as_user() {
     "$@"
 }
 
+# A Node.js that does not start here starts nothing below: say so in a line of its own.
+as_user node --version > /dev/null
+
 echo "::group::The machine"
+echo "node: $(as_user node --version)"
 sed -n 's/^PRETTY_NAME=//p' /etc/os-release
 echo "kernel: $(uname -r)"
 echo "C library: $(ldd --version 2>&1 | head -n 1)"
 echo "bubblewrap: $(bwrap --version)"
 echo "socat: $(socat -V 2>&1 | sed -n 2p)"
-echo "node: $(as_user node --version)"
 echo "user namespaces allowed: $(cat /proc/sys/user/max_user_namespaces 2> /dev/null || echo unknown)"
 echo "SELinux enforcing: $(cat /sys/fs/selinux/enforce 2> /dev/null || echo "not there")"
 echo "::endgroup::"
