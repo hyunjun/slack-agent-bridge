@@ -6,7 +6,7 @@
  * | `run`                                          | runs the daemon until it is told to stop (`runDaemon`)           |
  * | `doctor [--offline] [--live] [--fit]`          | checks this machine (`runDoctor`) and prints the report          |
  * | `init [--force]`                               | sets this machine up: tokens, owner, configuration (`runInit`)   |
- * | `project add <directory> [alias] | list | remove <alias>` | registers the working directories of this machine in the configuration (`project.ts`) |
+ * | `project add <directory> [alias] | list | remove <alias> | rename <alias> <new alias>` | registers the working directories of this machine in the configuration (`project.ts`) |
  * | `service install [--dev] | uninstall | restart | stop | start | status` | manages the service of the bridge on this machine |
  * | `deploy [--force] [--no-ci-check]`             | makes the commit of this working copy the running release (`deploy`) |
  * | `version`                                      | prints the version (`bridgeVersion`)                             |
@@ -80,16 +80,17 @@
  * what lies under the name of the lock does not let it tell, it says that and where the lock
  * lies, asks nothing and exits with 1 as well.
  *
- * `project`: the three forms of `project.ts` for the home directory of the account. `add
+ * `project`: the four forms of `project.ts` for the home directory of the account. `add
  * <directory> [alias]` is `addProject`, which is handed the directory and the alias as they
  * were typed, and the directory the command was started in for a directory that is written
- * relative (`Wiring.cwd`); `list` is `listProjects`; `remove <alias>` is `removeProject`. The
- * command prints the lines the form says, to the standard output when the form did what it was
- * asked and to the error output when it refused, and exits with 0 or with 1. `project` alone,
- * with a word that is no form of it, or with another number of arguments than the form takes
- * is a command line that was not understood: the usage, and 2. It asks nothing of the service
- * and nothing of a daemon: a daemon that runs reads the configuration when it starts, and a
- * line of `add` and of `remove` says so.
+ * relative (`Wiring.cwd`); `list` is `listProjects`; `remove <alias>` is `removeProject`;
+ * `rename <alias> <new alias>` is `renameProject`, which is handed the two aliases as they were
+ * typed. The command prints the lines the form says, to the standard output when the form did
+ * what it was asked and to the error output when it refused, and exits with 0 or with 1.
+ * `project` alone, with a word that is no form of it, or with another number of arguments than
+ * the form takes is a command line that was not understood: the usage, and 2. It asks nothing
+ * of the service and nothing of a daemon: a daemon that runs reads the configuration when it
+ * starts, and a line of `add`, of `remove` and of `rename` says so.
  *
  * `service`: on macOS the launchd agent of `service-launchd.ts`, under `DEFAULT_SERVICE_LABEL`.
  * On another platform the command says that the service is not supported there yet and exits
@@ -274,6 +275,7 @@ const USAGE = [
   '  project add <디렉터리> [별칭]        디렉터리를 프로젝트로 등록합니다. 별칭을 적지 않으면 디렉터리 이름을 씁니다.',
   '  project list                         등록된 프로젝트를 보여 줍니다.',
   '  project remove <별칭>                프로젝트 등록을 지웁니다. 디렉터리는 그대로 둡니다.',
+  '  project rename <별칭> <새 별칭>      프로젝트의 별칭을 바꿉니다. 디렉터리와 설정은 그대로 둡니다.',
   '  service install [--dev]              브리지를 서비스로 설치합니다.',
   '  service uninstall                    서비스를 제거합니다.',
   '  service restart                      서비스를 다시 시작합니다.',
@@ -314,7 +316,7 @@ const ACCEPTS: {
   run: [],
   doctor: ['--offline', '--live', '--fit'],
   init: ['--force'],
-  project: { add: [], list: [], remove: [] },
+  project: { add: [], list: [], remove: [], rename: [] },
   service: { install: ['--dev'], uninstall: [], restart: [], stop: [], start: [], status: [] },
   deploy: ['--force', '--no-ci-check'],
   version: [],
@@ -327,6 +329,7 @@ const ACCEPTS: {
 const ARGUMENTS: Readonly<Record<string, readonly [fewest: number, most: number]>> = {
   'project add': [1, 2],
   'project remove': [1, 1],
+  'project rename': [2, 2],
 };
 
 function isCommand(word: string): word is keyof Commands {
@@ -838,7 +841,9 @@ export type Modules = {
     >
   >;
   terminal(): Promise<Pick<typeof import('./adapters/terminal.ts'), 'createTerminalPrompter'>>;
-  project(): Promise<Pick<typeof import('./project.ts'), 'addProject' | 'listProjects' | 'removeProject'>>;
+  project(): Promise<
+    Pick<typeof import('./project.ts'), 'addProject' | 'listProjects' | 'removeProject' | 'renameProject'>
+  >;
   deploy(): Promise<Pick<typeof import('./deploy.ts'), 'deploy'>>;
 };
 
@@ -1165,6 +1170,7 @@ async function projectCommand({ io, args }: CommandContext, wiring: Wiring): Pro
   let result: ProjectResult;
   if (form === 'add') result = project.addProject({ home, cwd: () => wiring.cwd() }, first, second);
   else if (form === 'remove') result = project.removeProject({ home }, first);
+  else if (form === 'rename') result = project.renameProject({ home }, first, second ?? '');
   else result = project.listProjects({ home });
   const did = result.outcome === 'done';
   for (const line of result.lines) {

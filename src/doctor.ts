@@ -704,7 +704,8 @@ function checkProjects(machine: Machine): Outcome {
   if (problems.length > 0) {
     return fail(
       problems.join(' '),
-      'config.json의 projects에 적은 경로를 고치거나 그 디렉터리를 만들어 주세요.',
+      'project list로 이유를 확인하고, 등록을 지우려면 project remove <별칭>을, ' +
+        '디렉터리가 실제로 있는 곳을 등록하려면 project add <디렉터리>를 실행해 주세요.',
     );
   }
   return ok(`${projects.aliases.length}개: ${projects.aliases.join(', ')}`);

@@ -1,9 +1,9 @@
 {
   "machine": { "name": "mbp" },
   "slack": { "teamId": "T0000000001", "ownerUserId": "U0000000001" },
-  "defaults": { "agent": "claude", "project": "scratch" },
+  "defaults": { "agent": "claude", "project": "agent-scratch" },
   "projects": {
-    "scratch": { "path": "~/agent-scratch" },
+    "agent-scratch": { "path": "~/agent-scratch" },
     "website": {
       "path": "~/projects/website",
       "network": { "allowedDomains": ["registry.npmjs.org"] },

@@ -12,7 +12,13 @@
  *
  * 1. **Already set up? Can it be written?** When `config.json` exists and `force` is not set,
  *    `init` says so, changes nothing and ends as `already_configured`. With `force` the old file
- *    is kept beside the new one as `config.json.bak` when the new one is written.
+ *    is kept beside the new one as `config.json.bak` when the new one is written. The new
+ *    configuration holds the one project of the conversation (step 7), whatever the old one
+ *    held. When the old one can be read as the daemon reads it (`readConfigFile`) and holds a
+ *    project under an alias the new one does not hold, a line after the one about the backup
+ *    says that the other projects of the old configuration are not in the new one, and that
+ *    `project add` registers them again. There is no such line where the old configuration
+ *    holds no such project, or cannot be read.
  *    A run that goes on makes sure now, before the first question, of what step 8 needs in order
  *    to write: the configuration directory exists or is made, and is closed to everybody but the
  *    owner; a file can be created in it, and is removed again; and where `slack.env`, `agent.env`
@@ -77,8 +83,10 @@
  *    own: the name by which the owner names the project in a message. Its default is the alias
  *    the directory gets when nobody names one (`aliasFromPath`): the last name of the path as it
  *    was answered, so `~/agent-scratch` offers `agent-scratch`. Where the directory has no such
- *    alias, or has one that is the key of the conversation or is shaped like a token, the
- *    question has no default, and an empty answer is asked for again. An answer the
+ *    alias, or has one that is made of the key of the conversation (the key itself, or what a
+ *    directory named like the key gets: the key in lower case, with other signs as dashes, cut
+ *    to the length of an alias) or is shaped like a token, the question has no default, and an
+ *    empty answer is asked for again. An answer the
  *    configuration would refuse as an alias is asked for again, and a line says the rule of an
  *    alias, or, when the answer holds a character the person does not see as a part of it, says
  *    that instead, as for the machine name (step 5). The project of `config.json` carries that
@@ -169,6 +177,7 @@ import {
   loadSecrets,
   parseConfig,
   RESERVED_ALIASES,
+  readConfigFile,
   readRegularFile,
 } from './config.ts';
 import type { PathIo } from './core/paths.ts';
@@ -371,6 +380,7 @@ const SAY = {
   runAgain: 'init을 다시 실행하세요.',
   written: (names: readonly string[]): string => `설정 파일을 썼습니다: ${names.join(', ')}`,
   backedUp: '이전 설정은 config.json.bak으로 남겼습니다.',
+  otherProjects: '이전 설정에 있던 다른 프로젝트는 새 설정에 없으니 project add 명령으로 다시 등록하세요.',
   nextDoctor: '다음 단계: doctor 명령으로 이 머신을 점검하세요.',
   nextDeploy: '그다음: deploy 명령으로 릴리스를 만드세요.',
   nextService: '마지막으로: service install 명령으로 서비스를 등록하고 시작하세요.',
@@ -1241,11 +1251,14 @@ async function projectDirectory(
  * The alias that is offered for the project in a directory: the one the directory gets when
  * nobody names one (`aliasFromPath`), which the configuration takes; undefined where it has
  * none. What is offered is shown, so a name that is a key of the conversation or is shaped like
- * a token is not offered: the question would not take it either.
+ * a token is not offered: the question would not take it either. Neither is the alias that a
+ * directory named like a key would get, which is made of that key: the key in lower case, with
+ * its other signs as dashes, or cut to the length of an alias.
  */
 function suggestedAlias(talk: Talk, path: string): string | undefined {
   const alias = aliasFromPath(path);
-  return alias === undefined || isSecret(talk, alias) ? undefined : alias;
+  if (alias === undefined || isSecret(talk, alias)) return undefined;
+  return [...talk.keys].some((key) => aliasFromPath(key) === alias) ? undefined : alias;
 }
 
 /**
@@ -1359,6 +1372,18 @@ function fileName(path: string): string {
 }
 
 /**
+ * Whether the configuration in `file` holds a project under another alias than `alias`. A file
+ * that cannot be read as the daemon reads a configuration holds none that could be told.
+ */
+function holdsAnotherProject(file: string, home: string, alias: string): boolean {
+  try {
+    return Object.keys(readConfigFile(file, { home }).projects).some((other) => other !== alias);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Steps 8 and 9. The configuration is checked as text, parsed back the way the daemon reads the
  * file. Then every file is written whole under a temporary name, and only when all of them are
  * complete are they renamed into place: the secrets files first, `config.json` last.
@@ -1448,7 +1473,11 @@ function write(talk: Talk, answers: Answers): InitResult {
 
   const written = staged.map(({ file }) => file);
   say(talk, SAY.written(written.map(fileName)));
-  if (backedUp) say(talk, SAY.backedUp);
+  if (backedUp) {
+    say(talk, SAY.backedUp);
+    // The new configuration holds the one project of the conversation, whatever the old one held.
+    if (holdsAnotherProject(files.backup, talk.home, answers.values.alias)) say(talk, SAY.otherProjects);
+  }
   say(talk, SAY.nextDoctor);
   say(talk, SAY.nextDeploy);
   say(talk, SAY.nextService);

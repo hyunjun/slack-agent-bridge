@@ -277,6 +277,7 @@ describe('usage', { timeout: 30_000 }, () => {
       'project add <디렉터리> [별칭]',
       'project list',
       'project remove <별칭>',
+      'project rename <별칭> <새 별칭>',
       'service install [--dev]',
       'service uninstall',
       'service restart',
@@ -309,7 +310,7 @@ describe('usage', { timeout: 30_000 }, () => {
       .slice(1, 3)
       .map((block) => linesOf(block).slice(1));
     assert.ok(commands !== undefined && options !== undefined);
-    assert.equal(commands.length, 15);
+    assert.equal(commands.length, 16);
     assert.equal(options.length, 7);
     /** How many columns a text takes on a terminal, where a Korean syllable takes two. */
     const width = (text: string): number => text.length + (text.match(/[가-힣]/g)?.length ?? 0);
@@ -322,7 +323,7 @@ describe('usage', { timeout: 30_000 }, () => {
     }
     // A form of `project` names what it takes in Korean, and still stands in the column of the others.
     const project = commands.filter((line) => line.startsWith('  project '));
-    assert.equal(project.length, 3);
+    assert.equal(project.length, 4);
     assert.equal(
       project.some((line) => HANGUL.test(line.slice(0, line.search(/ {2}(?=[가-힣A-Z])/)))),
       true,
@@ -352,6 +353,9 @@ describe('main', { timeout: 30_000 }, () => {
       ['project', 'list'],
       ['project', 'remove', 'site'],
       ['project', 'remove', 'Not An Alias'],
+      ['project', 'rename', 'site', 'web'],
+      ['project', 'rename', 'Not An Alias', 'Nor This'],
+      ['project', 'rename', 'site', 'site'],
       ['service', 'install'],
       ['service', 'install', '--dev'],
       ['service', 'uninstall'],
@@ -444,6 +448,15 @@ describe('main', { timeout: 30_000 }, () => {
       ['project remove with two aliases', ['project', 'remove', 'site', 'other']],
       ['project remove with an empty alias', ['project', 'remove', '']],
       ['project remove with an option', ['project', 'remove', '--all']],
+      ['project rename without an alias', ['project', 'rename']],
+      ['project rename without a new alias', ['project', 'rename', 'site']],
+      ['project rename with three aliases', ['project', 'rename', 'site', 'web', 'more']],
+      ['project rename with an empty alias', ['project', 'rename', '', 'web']],
+      ['project rename with an empty new alias', ['project', 'rename', 'site', '']],
+      ['project rename with an option for the new alias', ['project', 'rename', 'site', '--force']],
+      ['project rename with an option behind the aliases', ['project', 'rename', 'site', 'web', '--force']],
+      ['project rename with a new alias that begins like an option', ['project', 'rename', 'site', '-web']],
+      ['project rename in capitals', ['project', 'Rename', 'site', 'web']],
       ['project with two forms', ['project', 'list', 'remove']],
       ['service without a subcommand', ['service']],
       ['service with an unknown subcommand', ['service', 'reload']],
@@ -2640,6 +2653,7 @@ describe('project', { timeout: 30_000 }, () => {
     added: { deps: ProjectDeps; directory: string; alias: string | undefined }[];
     listed: Pick<ProjectDeps, 'home'>[];
     removed: { deps: Pick<ProjectDeps, 'home'>; alias: string }[];
+    renamed: { deps: Pick<ProjectDeps, 'home'>; alias: string; to: string }[];
     /** How often the command loaded the module of the forms. */
     loaded: number;
   };
@@ -2656,7 +2670,7 @@ describe('project', { timeout: 30_000 }, () => {
     fields: Partial<CliIo> = {},
     cwd?: () => string,
   ) => {
-    const seen: Seen = { added: [], listed: [], removed: [], loaded: 0 };
+    const seen: Seen = { added: [], listed: [], removed: [], renamed: [], loaded: 0 };
     const end = (): ProjectResult => {
       if (result instanceof Error) throw result;
       return result;
@@ -2681,6 +2695,10 @@ describe('project', { timeout: 30_000 }, () => {
                 seen.removed.push({ deps, alias });
                 return end();
               },
+              renameProject(deps, alias, to) {
+                seen.renamed.push({ deps, alias, to });
+                return end();
+              },
             };
           },
         },
@@ -2697,7 +2715,7 @@ describe('project', { timeout: 30_000 }, () => {
       named.seen.added.map(({ deps, directory, alias }) => [deps.home, directory, alias]),
       [['/home/user', 'work/My Site', 'Not An Alias']],
     );
-    assert.deepEqual([named.seen.listed, named.seen.removed], [[], []]);
+    assert.deepEqual([named.seen.listed, named.seen.removed, named.seen.renamed], [[], [], []]);
 
     const unnamed = await projectWith(['add', '~/work/site']);
     assert.deepEqual(
@@ -2726,19 +2744,38 @@ describe('project', { timeout: 30_000 }, () => {
     const { code, seen } = await projectWith(['list']);
     assert.equal(code, EXIT.ok);
     assert.deepEqual(seen.listed, [{ home: '/home/user' }]);
-    assert.deepEqual([seen.added, seen.removed], [[], []]);
+    assert.deepEqual([seen.added, seen.removed, seen.renamed], [[], [], []]);
   });
 
   it('remove: hands the form the home of the account and the alias as it was typed', async () => {
     const { code, seen } = await projectWith(['remove', 'Not An Alias']);
     assert.equal(code, EXIT.ok);
     assert.deepEqual(seen.removed, [{ deps: { home: '/home/user' }, alias: 'Not An Alias' }]);
-    assert.deepEqual([seen.added, seen.listed], [[], []]);
+    assert.deepEqual([seen.added, seen.listed, seen.renamed], [[], [], []]);
+  });
+
+  it('rename: hands the form the home of the account and the two aliases as they were typed, the old one first', async () => {
+    const { code, seen } = await projectWith(['rename', 'Not An Alias', 'Nor This']);
+    assert.equal(code, EXIT.ok);
+    assert.deepEqual(seen.renamed, [{ deps: { home: '/home/user' }, alias: 'Not An Alias', to: 'Nor This' }]);
+    assert.deepEqual([seen.added, seen.listed, seen.removed], [[], [], []]);
+
+    // The same alias twice is the form's to refuse: the command line hands both on.
+    const twice = await projectWith(['rename', 'site', 'site']);
+    assert.deepEqual(
+      twice.seen.renamed.map(({ alias, to }) => [alias, to]),
+      [['site', 'site']],
+    );
   });
 
   describe('prints the lines the form says and exits by how the form ended', () => {
     const lines = ['첫째 줄입니다.', '둘째 줄입니다.'];
-    const forms: readonly (readonly string[])[] = [['add', 'work/site'], ['list'], ['remove', 'site']];
+    const forms: readonly (readonly string[])[] = [
+      ['add', 'work/site'],
+      ['list'],
+      ['remove', 'site'],
+      ['rename', 'site', 'web'],
+    ];
     for (const form of forms) {
       it(`${form[0]}: to the standard output and with 0 when the form did what it was asked`, async () => {
         const { code, out, err } = await projectWith(form, { outcome: 'done', lines });
@@ -2775,6 +2812,9 @@ describe('project', { timeout: 30_000 }, () => {
     const RESTART =
       '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.';
     const BACKED_UP = '이전 설정은 config.json.bak으로 남겼습니다.';
+    const THREADS =
+      '이전 별칭으로 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. ' +
+      '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.';
 
     /** A home directory that is set up: a configuration with one project, and the directory of it. */
     const homeWithProject = (): { home: string; file: string } => {
@@ -2864,6 +2904,53 @@ describe('project', { timeout: 30_000 }, () => {
       assert.deepEqual(readdirOf(join(home, 'bookmarks')), []);
     });
 
+    it('renames a project, also the default one, and says what it did and what becomes of its threads', async () => {
+      const { home, file } = homeWithProject();
+      mkdirSync(join(home, 'bookmarks'));
+      await realProject(['add', 'bookmarks'], home, home);
+
+      const renamed = await realProject(['rename', 'agent-scratch', 'practice'], home, home);
+      const other = await realProject(['rename', 'bookmarks', 'bm'], home, home);
+      const listed = await realProject(['list'], home, home);
+
+      assert.deepEqual(
+        [renamed.code, renamed.out, renamed.err],
+        [
+          EXIT.ok,
+          [
+            '프로젝트의 별칭을 바꿨습니다. 이전 별칭: agent-scratch, 새 별칭: practice, 디렉터리: ~/agent-scratch',
+            BACKED_UP,
+            RESTART,
+            THREADS,
+          ],
+          [],
+        ],
+      );
+      assert.deepEqual(
+        [other.code, other.out, other.err],
+        [
+          EXIT.ok,
+          [
+            '프로젝트의 별칭을 바꿨습니다. 이전 별칭: bookmarks, 새 별칭: bm, 디렉터리: ~/bookmarks',
+            BACKED_UP,
+            RESTART,
+            THREADS,
+          ],
+          [],
+        ],
+      );
+      assert.deepEqual(
+        [listed.code, listed.out, listed.err],
+        [EXIT.ok, ['practice: ~/agent-scratch (기본)', 'bm: ~/bookmarks'], []],
+      );
+      assert.deepEqual(projectsIn(file), {
+        practice: { path: '~/agent-scratch' },
+        bm: { path: '~/bookmarks' },
+      });
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).defaults.project, 'practice');
+      assert.deepEqual(readdirOf(join(home, 'bookmarks')), []);
+    });
+
     it('says why it refuses in one Korean line on the error output, exits with 1 and leaves the configuration as it was', async () => {
       const { home, file } = homeWithProject();
       mkdirSync(join(home, '북마크'));
@@ -2873,6 +2960,11 @@ describe('project', { timeout: 30_000 }, () => {
         [
           ['add', 'agent-scratch'],
           '이미 등록된 디렉터리입니다 (별칭: agent-scratch). 그 별칭을 그대로 쓰면 됩니다.',
+        ],
+        [
+          ['add', 'agent-scratch', 'practice'],
+          '이미 등록된 디렉터리입니다 (별칭: agent-scratch). 그 별칭을 그대로 쓰면 됩니다. ' +
+            '별칭을 바꾸려면 project rename agent-scratch <새 별칭>을 실행해 주세요.',
         ],
         [
           ['add', '북마크'],
@@ -2885,7 +2977,20 @@ describe('project', { timeout: 30_000 }, () => {
         [['remove', 'nothing'], '등록되지 않은 별칭입니다. 등록된 별칭: agent-scratch'],
         [
           ['remove', 'agent-scratch'],
-          '기본 프로젝트는 지울 수 없습니다. 먼저 config.json의 defaults.project가 다른 프로젝트를 가리키게 고쳐 주세요.',
+          '기본 프로젝트는 지울 수 없습니다. ' +
+            '지우려면 먼저 config.json의 defaults.project가 다른 프로젝트를 가리키게 고쳐 주세요. ' +
+            '별칭을 바꾸려면 project rename agent-scratch <새 별칭>을 실행해 주세요.',
+        ],
+        [['rename', 'nothing', 'practice'], '등록되지 않은 별칭입니다. 등록된 별칭: agent-scratch'],
+        [
+          ['rename', 'agent-scratch', 'agent-scratch'],
+          '새 별칭이 지금 별칭과 같아 바꿀 것이 없습니다. 다른 별칭을 적어 주세요.',
+        ],
+        [
+          ['rename', 'agent-scratch', 'Not An Alias'],
+          '별칭은 영문 소문자나 숫자로 시작하고 영문 소문자, 숫자, -, _만 쓸 수 있습니다. ' +
+            '숫자만으로 된 이름과 다음 낱말은 쓸 수 없습니다: ' +
+            'claude, codex, ask, auto, http, https, ftp, file, mailto, ws, wss, ssh, git, localhost',
         ],
       ];
       for (const [args, line] of refusals) {
@@ -2899,7 +3004,7 @@ describe('project', { timeout: 30_000 }, () => {
 
     it('names init in a home directory that is not set up, and exits with 1', async () => {
       const home = scratch();
-      for (const args of [['add', home], ['list'], ['remove', 'site']]) {
+      for (const args of [['add', home], ['list'], ['remove', 'site'], ['rename', 'site', 'web']]) {
         const { code, out, err } = await realProject(args, home, home);
         assert.deepEqual(
           [code, out, err],
@@ -2919,15 +3024,17 @@ describe('project', { timeout: 30_000 }, () => {
         ['add', 'bookmarks'],
         ['add', 'bookmarks'],
         ['add', 'nowhere', 'Not An Alias'],
+        ['rename', 'bookmarks', 'Not An Alias'],
+        ['rename', 'bookmarks', 'bm'],
         ['list'],
         ['remove', 'agent-scratch'],
-        ['remove', 'bookmarks'],
-        ['remove', 'bookmarks'],
+        ['remove', 'bm'],
+        ['remove', 'bm'],
       ]) {
         const { out, err } = await realProject(args, home, home);
         lines.push(...out, ...err);
       }
-      assert.equal(lines.length > 12, true, 'the forms said what they did');
+      assert.equal(lines.length > 17, true, 'the forms said what they did');
       for (const line of lines) {
         for (const id of [TEAM, OWNER, LOG_CHANNEL]) assert.equal(line.includes(id), false, line);
       }
@@ -3807,6 +3914,7 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
           addProject: () => ({ outcome: 'done', lines: ['등록했습니다.'] }),
           listProjects: () => ({ outcome: 'done', lines: [] }),
           removeProject: () => ({ outcome: 'refused', lines: ['등록되지 않은 별칭입니다.'] }),
+          renameProject: () => ({ outcome: 'done', lines: ['별칭을 바꿨습니다.'] }),
         }),
         deploy: async () => ({ deploy: async () => ({ outcome: 'refused', reason: 'dirty' }) as const }),
       },
@@ -3818,6 +3926,7 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
       ['project', 'add', 'work/site', 'site'],
       ['project', 'list'],
       ['project', 'remove', 'site'],
+      ['project', 'rename', 'site', 'web'],
       ['service', 'install', '--dev'],
       ['service', 'uninstall'],
       ['service', 'restart'],
@@ -4969,6 +5078,8 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
       ['project', 'show'],
       ['project', 'add'],
       ['project', 'remove', 'one', 'two'],
+      ['project', 'rename', 'one'],
+      ['project', 'rename', 'one', 'two', 'three'],
     ]) {
       assert.deepEqual(
         await program(args, { HOME: home }),
@@ -5026,6 +5137,47 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
     assert.equal(readFileSync(join(configDir, 'config.json.bak'), 'utf8'), before);
     // Nothing but the configuration was touched: no state, no release, no service.
     assert.deepEqual(readdirOf(home).sort(), ['.config', 'agent-scratch', 'work']);
+  });
+
+  it('project rename: gives the project of the first alias the second one, says what becomes of its threads, and exits with 0; twice the same alias exits with 1', async () => {
+    const home = scratch();
+    const { configDir } = bridgePaths(home);
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    mkdirSync(join(home, 'agent-scratch'));
+    const before = JSON.stringify({
+      machine: { name: 'test' },
+      slack: { teamId: 'T0000000001', ownerUserId: 'U0000000001' },
+      defaults: { agent: 'claude', project: 'scratch' },
+      projects: { scratch: { path: '~/agent-scratch' } },
+      agents: { claude: { model: 'a-model', region: 'us-east-1' } },
+    });
+    writeFileSync(join(configDir, 'config.json'), before, { mode: 0o644 });
+
+    assert.deepEqual(await program(['project', 'rename', 'scratch', 'agent-scratch'], { HOME: home }), {
+      code: 0,
+      stdout: [
+        '프로젝트의 별칭을 바꿨습니다. 이전 별칭: scratch, 새 별칭: agent-scratch, 디렉터리: ~/agent-scratch',
+        '이전 설정은 config.json.bak으로 남겼습니다.',
+        '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.',
+        '이전 별칭으로 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. 새 작업은 스레드 밖의 새 메시지로 시작해 주세요.',
+        '',
+      ].join('\n'),
+      stderr: '',
+    });
+    assert.deepEqual(await program(['project', 'list'], { HOME: home }), {
+      code: 0,
+      stdout: 'agent-scratch: ~/agent-scratch (기본)\n',
+      stderr: '',
+    });
+    assert.equal(readFileSync(join(configDir, 'config.json.bak'), 'utf8'), before);
+    assert.deepEqual(await program(['project', 'rename', 'agent-scratch', 'agent-scratch'], { HOME: home }), {
+      code: 1,
+      stdout: '',
+      stderr: '새 별칭이 지금 별칭과 같아 바꿀 것이 없습니다. 다른 별칭을 적어 주세요.\n',
+    });
+    // Nothing but the configuration was touched: no state, no release, no service.
+    assert.deepEqual(readdirOf(configDir).sort(), ['config.json', 'config.json.bak']);
+    assert.deepEqual(readdirOf(home).sort(), ['.config', 'agent-scratch']);
   });
 
   it('run without HOME: says so and exits with 1', async () => {

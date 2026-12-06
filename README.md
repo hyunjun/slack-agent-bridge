@@ -39,7 +39,8 @@ npm ci
      (본인만 읽을 수 있는 권한).
    - 이미 설정된 머신을 다시 설정하려면 `init --force`를 씁니다(데몬이 돌고 있으면 먼저 `service stop`). 이전
      `config.json`은 `config.json.bak`으로 남습니다. 새 설정에는 이번에 답한 프로젝트 하나만 들어가므로, 더
-     등록해 두었던 프로젝트는 `project add`로 다시 등록합니다.
+     등록해 두었던 프로젝트는 `project add`로 다시 등록합니다(`init`도 그렇게 알려 줍니다). 첫 `project` 명령이
+     그 백업을 바꾸므로, 이전 프로젝트들의 설정이 필요하면 `config.json.bak`을 먼저 다른 이름으로 복사해 둡니다.
 
 3. **점검.** 이 머신에서 브리지가 동작할 수 있는지 항목별로 확인합니다.
 
@@ -138,19 +139,26 @@ npm ci
 node src/cli.ts project add ~/programming/myrepo        # 별칭은 디렉터리 이름: myrepo
 node src/cli.ts project add ~/programming/북마크 notes   # 별칭을 직접 정할 때
 node src/cli.ts project list
-node src/cli.ts project remove notes                    # 등록만 지웁니다. 디렉터리는 그대로 둡니다
+node src/cli.ts project rename notes memo               # 별칭만 바꿉니다. 디렉터리와 설정은 그대로 둡니다
+node src/cli.ts project remove memo                     # 등록만 지웁니다. 디렉터리는 그대로 둡니다
 node src/cli.ts service restart                         # 실행 중인 데몬이 설정을 다시 읽게 합니다
 ```
 
-- 별칭을 적지 않으면 디렉터리의 마지막 이름을 소문자로 바꾸고, 별칭에 쓸 수 없는 문자는 `-`로 바꿔 씁니다
-  (`My Repo`는 `my-repo`). 숫자만으로 된 이름, `auto` 같은 예약어, 영문·숫자가 없는 이름은 기본 별칭이 없으니
-  직접 적습니다. `project add .`은 지금 있는 디렉터리를 등록합니다.
+- 별칭을 적지 않으면 디렉터리의 마지막 이름을 소문자로 바꾸고, 별칭에 쓸 수 없는 문자는 `-` 하나로 바꿔 씁니다
+  (`My Repo`는 `my-repo`, `a - b`는 `a-b`). 글자에 붙은 악센트는 떼고(`Café`는 `cafe`), 40자가 넘으면 거기서
+  자릅니다. 숫자만으로 된 이름, `auto` 같은 예약어, 영문·숫자가 없는 이름은 기본 별칭이 없으니 직접 적습니다.
+  `project add .`은 지금 있는 디렉터리를 등록합니다.
 - 디렉터리는 이미 있어야 하고, 심볼릭 링크를 거치지 않는 실제 경로여야 합니다. 홈 디렉터리나 보호 경로처럼
   브리지가 작업 디렉터리로 받지 않는 곳은 이유와 함께 거절합니다. 거절하면 아무것도 바꾸지 않습니다.
-- 명령은 `~/.config/slack-agent-bridge/config.json`만 고칩니다. 고치기 전의 파일은 `config.json.bak`으로 남습니다.
-  기본 프로젝트(`defaults.project`)는 `project remove`로 지울 수 없습니다.
-- 별칭을 바꾸는 명령은 없습니다. `config.json`에서 `projects`의 키를 바꾸고(`defaults.project`가 그 프로젝트면 그것도)
-  `service restart`를 합니다. 이전 별칭으로 시작한 스레드는 이어갈 수 없습니다.
+- 명령은 `~/.config/slack-agent-bridge/config.json`만 고칩니다. 고치기 직전의 파일은 `config.json.bak`으로 남고,
+  다음 명령이 그 백업을 다시 바꿉니다.
+- `project rename`은 별칭만 바꿉니다. 프로젝트의 자리와 설정은 그대로이고, 기본 프로젝트였다면 `defaults.project`도
+  따라 바뀝니다. 재시작한 뒤에는 이전 별칭으로 시작한 스레드를 이어갈 수 없으니 새 메시지로 시작합니다.
+- 기본 프로젝트(`defaults.project`)는 `project remove`로 지울 수 없습니다. 별칭은 `project rename`으로 바꿀 수 있고,
+  지우려면 `config.json`의 `defaults.project`가 먼저 다른 프로젝트를 가리켜야 합니다.
+- `project add`는 경로만 등록합니다. 한 프로젝트를 `project remove`로 지우고 다시 `project add` 하면 그 프로젝트에
+  적어 둔 `network`, `allowWrite`, `secretNames`, `instructions`는 남지 않습니다. 디렉터리를 옮긴 경우에는
+  `config.json`에서 그 프로젝트의 `path`만 고치는 편이 안전합니다.
 - 등록은 터미널에서만 합니다. Slack에서는 프로젝트를 등록하거나 지울 수 없습니다.
 
 Slack에서 별칭 없이 DM을 보내면 프로젝트를 고르는 카드가 올라옵니다(프로젝트가 둘 이상일 때, `defaults.project`가
@@ -187,7 +195,7 @@ Slack에서 별칭 없이 DM을 보내면 프로젝트를 고르는 카드가 �
 
 ```sh
 node src/cli.ts service status    # stop, start, restart, uninstall
-node src/cli.ts project list      # add <디렉터리> [별칭], remove <별칭>
+node src/cli.ts project list      # add <디렉터리> [별칭], rename <별칭> <새 별칭>, remove <별칭>
 node src/cli.ts doctor
 node src/cli.ts version
 node src/cli.ts help

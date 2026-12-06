@@ -566,8 +566,11 @@ describe('parseConfig: accepted input', () => {
     const example = JSON.parse(readFileSync(new URL('../../config.example.json', import.meta.url), 'utf8'));
     const config = parseConfig(example, env);
 
-    assert.equal(config.defaults.project, 'scratch');
-    assert.deepEqual(Object.keys(config.projects), ['scratch', 'website']);
+    assert.equal(config.defaults.project, 'agent-scratch');
+    assert.deepEqual(Object.keys(config.projects), ['agent-scratch', 'website']);
+    // The practice project is named as `init` names it: by the alias of its directory.
+    assert.equal(example.projects['agent-scratch'].path, '~/agent-scratch');
+    assert.equal(aliasFromPath(example.projects['agent-scratch'].path), 'agent-scratch');
     assert.equal(config.projects.website?.path, '/Users/you/projects/website');
     assert.deepEqual(config.projects.website?.allowWrite, ['/Users/you/.npm']);
     // The example shows what this version uses: the one agent it starts, and no log channel.
@@ -593,7 +596,7 @@ describe('parseConfig: accepted input', () => {
     assert.ok('mentionAfterSec' in example.notify, 'the example shows notify.mentionAfterSec');
     assert.deepEqual(config.projects.website?.secretNames, ['.env', '.env.*', 'credentials.json']);
     assert.equal(
-      config.projects.scratch?.secretNames,
+      config.projects['agent-scratch']?.secretNames,
       undefined,
       'the example shows a project on the default',
     );
@@ -1353,9 +1356,15 @@ describe('aliasFromPath', () => {
     ['v1.2.3', 'v1-2-3', 'every dot becomes one'],
     ['foo_bar', 'foo_bar', 'an underscore stays'],
     ['foo-bar', 'foo-bar', 'a "-" stays'],
-    ['foo--bar', 'foo--bar', 'also two of them: they are characters an alias can hold'],
+    ['foo--bar', 'foo-bar', 'two of them are one'],
+    ['foo----bar', 'foo-bar', 'and so is a longer run of them'],
     ['a  &  b', 'a-b', 'a run of characters an alias cannot hold becomes one "-"'],
-    ['a - b', 'a---b', 'a "-" between two such runs stays between the two that are put'],
+    ['a - b', 'a-b', 'a "-" between two such runs is one run with them'],
+    ['a.-.b', 'a-b', 'and so is one between two dots'],
+    ['one--two - three', 'one-two-three', 'every run in a name becomes one "-"'],
+    ['foo__bar', 'foo__bar', 'a run of underscores is left as written'],
+    ['a_-_b', 'a_-_b', 'also beside a "-"'],
+    ['a_--_b', 'a_-_b', 'where only the run of "-" becomes one'],
     ['.dotfiles', 'dotfiles', 'what an alias cannot begin with is cut from the start'],
     ['_private', 'private', 'an underscore at the start'],
     ['-dashed', 'dashed', 'a "-" at the start'],
@@ -1371,9 +1380,26 @@ describe('aliasFromPath', () => {
     ['constructor', 'constructor', 'a name every object has'],
     [`Caf${chr(0xe9)}`, 'cafe', 'a letter with an accent, written as one character'],
     [`Cafe${chr(0x301)}`, 'cafe', 'the same name written as a letter and an accent'],
-    [`r${chr(0xe9)}sum${chr(0xe9)}`, 're-sume', 'an accent inside becomes a "-", its letter stays'],
+    [`r${chr(0xe9)}sum${chr(0xe9)}`, 'resume', 'an accent inside is dropped, and its letter stays'],
+    [`re${chr(0x301)}sume${chr(0x301)}`, 'resume', 'also where the accents are written apart'],
+    [`${chr(0xc5)}ngstr${chr(0xf6)}m`, 'angstrom', 'a ring and two dots are such marks too'],
+    [`Cr${chr(0xe8)}me Br${chr(0xfb)}l${chr(0xe9)}e`, 'creme-brulee', 'marks go, a space becomes "-"'],
+    [`a${chr(0x301)}${chr(0x308)}b`, 'ab', 'two marks on one letter both go'],
+    [`${chr(0x301)}notes`, 'notes', 'a mark in front of the name goes as well'],
+    [`1${chr(0xfe0f)}${chr(0x20e3)}st`, '1st', 'the frame of a keycap and its selector are marks too'],
+    [`a${chr(0x903)}b`, 'ab', 'and so is a mark that takes room of its own'],
+    [`S${chr(0xf8)}ren`, 's-ren', 'a letter that is no letter with a mark becomes "-"'],
     ['북마크-bookmarks', 'bookmarks', 'letters of another script in front'],
     ['notes 메모', 'notes', 'letters of another script behind'],
+    ['a'.repeat(40), 'a'.repeat(40), 'forty characters stay'],
+    ['a'.repeat(41), 'a'.repeat(40), 'a longer alias is cut at forty'],
+    [`${'a'.repeat(30)} ${'b'.repeat(30)}`, `${'a'.repeat(30)}-${'b'.repeat(9)}`, 'wherever the cut falls'],
+    [`${'a'.repeat(39)}-b`, 'a'.repeat(39), 'a "-" the cut leaves at the end is dropped'],
+    [`${'a'.repeat(39)} - b`, 'a'.repeat(39), 'also one that stands for a run'],
+    [`${'a'.repeat(39)}_b`, `${'a'.repeat(39)}_`, 'an underscore the cut leaves at the end stays'],
+    [`.${'a'.repeat(41)}`, 'a'.repeat(40), 'what is cut from the start does not count'],
+    [`e${chr(0x301)}`.repeat(41), 'e'.repeat(40), 'and neither do the marks'],
+    [`${'1'.repeat(39)}x${'2'.repeat(9)}`, `${'1'.repeat(39)}x`, 'digits with a letter among the forty'],
   ];
 
   /** A directory that has no alias unless somebody names one. */
@@ -1393,6 +1419,13 @@ describe('aliasFromPath', () => {
     ['---', 'a name of dashes'],
     ['...', 'a name of dots'],
     ['_-_', 'a name without a letter or a digit'],
+    [`${chr(0x301)}${chr(0x308)}`, 'a name of marks'],
+    [`a${chr(0x301)}uto`, 'a reserved word under an accent'],
+    [`g${chr(0x308)}it`, 'a word ordinary text puts before a colon, under two dots'],
+    [`20${chr(0x301)}24`, 'digits with nothing but a mark between them'],
+    ['1'.repeat(41), 'more than forty digits'],
+    [`${'1'.repeat(40)}x`, 'a name of which the cut leaves digits only'],
+    [`${'1'.repeat(39)}-x`, 'a name of which the cut leaves digits and a "-"'],
     ['', 'no path at all'],
     ['/', 'the root, which has no last name'],
     ['~', 'the home directory by its sign'],
@@ -1425,6 +1458,26 @@ describe('aliasFromPath', () => {
     }
   });
 
+  /**
+   * Names made of what a directory can be called: letters of both cases and of other scripts,
+   * digits, the signs an alias holds and those it does not, marks, separators and dots. They are
+   * the same at every run: most of them short, and every sixth as long as sixty such pieces,
+   * which is longer than an alias the function makes.
+   */
+  function generatedNames(): string[] {
+    const pieces = [
+      ...'abcxyzABCXYZ0123456789',
+      ...['-', '_', '.', ' ', '/', '~', '+', '(', ')', '&', "'", ','],
+      ...[chr(0xe9), chr(0x301), '한', '日', chr(0x200b), chr(0x1f600)],
+      ...['auto', 'git', 'claude', 'http', '..'],
+    ];
+    const random = seeded(20261206);
+    return Array.from({ length: 6000 }, (_, round) => {
+      const length = 1 + Math.floor(random() * (round % 6 === 5 ? 60 : 12));
+      return Array.from({ length }, () => pieces[Math.floor(random() * pieces.length)]).join('');
+    });
+  }
+
   it('returns only an alias that aliasProblem passes and parseConfig takes, in the table and for any name', () => {
     const taken = (alias: string | undefined, path: string): void => {
       if (alias === undefined) return;
@@ -1434,27 +1487,51 @@ describe('aliasFromPath', () => {
     for (const [path] of named) taken(aliasFromPath(path), path);
     for (const [path] of unnamed) taken(aliasFromPath(path), path);
 
-    // Names made of what a directory can be called: letters of both cases and of other scripts,
-    // digits, the signs an alias holds and those it does not, separators and dots.
-    const pieces = [
-      ...'abcxyzABCXYZ0123456789',
-      ...['-', '_', '.', ' ', '/', '~', '+', '(', ')', '&', "'", ','],
-      ...[chr(0xe9), chr(0x301), '한', '日', chr(0x200b), chr(0x1f600)],
-      ...['auto', 'git', 'claude', 'http', '..'],
-    ];
-    const random = seeded(20261206);
     let withAlias = 0;
-    for (let round = 0; round < 5000; round += 1) {
-      const length = 1 + Math.floor(random() * 12);
-      const path = Array.from({ length }, () => pieces[Math.floor(random() * pieces.length)]).join('');
+    let longest = 0;
+    for (const path of generatedNames()) {
       const alias = aliasFromPath(path);
       taken(alias, path);
       if (alias === undefined) continue;
       withAlias += 1;
+      longest = Math.max(longest, alias.length);
       // It begins as an alias begins, and no "-" is left at its end.
       assert.match(alias, /^[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?$/, JSON.stringify(path));
+      // No two "-" follow each other, and it is no longer than forty characters.
+      assert.equal(alias.includes('--'), false, JSON.stringify(path));
+      assert.ok(alias.length <= 40, JSON.stringify(path));
     }
     assert.ok(withAlias > 1000, 'the generated names are not all without an alias');
+    assert.equal(longest, 40, 'some of the generated names are longer than an alias the function makes');
+  });
+
+  it('makes no alias of a name that has none by the plain rule: lower case, and one "-" for every run of what an alias cannot hold', () => {
+    /** The alias of the last name of a path by that rule alone, where the configuration takes it. */
+    const plain = (path: string): string | undefined => {
+      const name =
+        path
+          .split('/')
+          .filter((segment) => segment !== '' && segment !== '.')
+          .at(-1) ?? '';
+      const alias = name
+        .normalize('NFD')
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^[^a-z0-9]+/, '')
+        .replace(/-+$/, '');
+      return aliasProblem(alias) === undefined ? alias : undefined;
+    };
+    assert.equal(plain('~/work/My Repo/'), 'my-repo', 'the rule of this test is one that makes aliases');
+
+    // Marks that go, runs of "-" that become one and the cut reshape an alias or take it away.
+    const paths = [...named.map(([path]) => path), ...unnamed.map(([path]) => path), ...generatedNames()];
+    let without = 0;
+    for (const path of paths) {
+      if (plain(path) !== undefined) continue;
+      without += 1;
+      assert.equal(aliasFromPath(path), undefined, JSON.stringify(path));
+    }
+    assert.ok(without > 500, 'many of the names have no alias by the plain rule');
   });
 });
 

@@ -715,6 +715,148 @@ describe('runInit: step 1, already set up', () => {
       assert.equal(/config\.json\.bak/.test(fresh.shown.join('\n')), false);
     },
   );
+
+  describe('with force says after the line about the backup that the other projects of the old configuration are not in the new one, where the old one can be read and holds one', () => {
+    const BACKED_UP = '이전 설정은 config.json.bak으로 남겼습니다.';
+    const OTHER_PROJECTS =
+      '이전 설정에 있던 다른 프로젝트는 새 설정에 없으니 project add 명령으로 다시 등록하세요.';
+    const NEXT_STEPS: readonly string[] = [
+      '다음 단계: doctor 명령으로 이 머신을 점검하세요.',
+      '그다음: deploy 명령으로 릴리스를 만드세요.',
+      '마지막으로: service install 명령으로 서비스를 등록하고 시작하세요.',
+      '릴리스 없이 작업 사본의 코드로 시험해 보려면 service install --dev를 실행하세요.',
+    ];
+
+    /**
+     * A configuration as `init` and the project command leave it, with these projects: the first
+     * of them is its default project.
+     */
+    const withProjects = (projects: Record<string, { path: string }>, more: object = {}): string =>
+      `${JSON.stringify(
+        {
+          ...JSON.parse(configText({})),
+          defaults: { agent: 'claude', project: Object.keys(projects)[0] },
+          projects,
+          ...more,
+        },
+        null,
+        2,
+      )}\n`;
+    const scratch = { path: '~/agent-scratch' };
+    const website = { path: '~/projects/website' };
+
+    /** The new configuration holds the project `agent-scratch` in `~/agent-scratch`, and no other. */
+    const rows: readonly { what: string; old: string; says: boolean }[] = [
+      {
+        what: 'the old configuration holds a project more than the one of the conversation',
+        old: withProjects({ 'agent-scratch': scratch, website }),
+        says: true,
+      },
+      {
+        what: 'the old configuration holds a project more, which is its default project',
+        old: withProjects({ website, 'agent-scratch': scratch }),
+        says: true,
+      },
+      {
+        what: 'the old configuration holds several projects, none under the alias of the conversation',
+        old: withProjects({ website, notes: { path: '~/notes' } }),
+        says: true,
+      },
+      {
+        // A project is known by its alias: the directory of the conversation had another one.
+        what: 'the old configuration holds the directory of the conversation under another alias',
+        old: withProjects({ scratch }),
+        says: true,
+      },
+      {
+        what: 'the old configuration holds the project of the conversation and no other',
+        old: configText({}),
+        says: false,
+      },
+      {
+        what: 'the old configuration holds one project, under the alias of the conversation and in another directory',
+        old: withProjects({ 'agent-scratch': { path: '~/elsewhere' } }),
+        says: false,
+      },
+      { what: 'the old configuration is no JSON', old: 'the old configuration', says: false },
+      {
+        what: 'the old configuration is half of one that holds a project more',
+        old: withProjects({ 'agent-scratch': scratch, website }).slice(0, -40),
+        says: false,
+      },
+      {
+        what: 'the old configuration is JSON with a project more, and no configuration',
+        old: `${JSON.stringify({ projects: { 'agent-scratch': scratch, website } })}\n`,
+        says: false,
+      },
+      {
+        what: 'the old configuration holds a project more and a key the bridge does not know',
+        old: withProjects({ 'agent-scratch': scratch, website }, { colour: 'blue' }),
+        says: false,
+      },
+      {
+        what: 'the old configuration holds a project more under an alias the configuration refuses',
+        old: withProjects({ 'agent-scratch': scratch, 'Web Site': website }),
+        says: false,
+      },
+    ];
+    for (const { what, old, says } of rows) {
+      it(`${says ? 'says so' : 'says nothing of it'} where ${what}`, LIMIT, async () => {
+        const m = machine({ answers: FRESH, force: true });
+        place(m.files.config, old);
+
+        const result = await runInit(m.deps);
+
+        assert.equal(result.outcome, 'configured');
+        // The line stands between the one about the backup and the next steps, or nowhere.
+        assert.deepEqual(m.shown.slice(m.shown.indexOf(BACKED_UP)), [
+          BACKED_UP,
+          ...(says ? [OTHER_PROJECTS] : []),
+          ...NEXT_STEPS,
+        ]);
+        assert.equal(m.shown.filter((line) => line === OTHER_PROJECTS).length, says ? 1 : 0);
+        // The new configuration holds the one project of the conversation, and the old one is kept.
+        assert.equal(readFileSync(m.files.config, 'utf8'), configText({}));
+        assert.equal(readFileSync(m.files.backup, 'utf8'), old);
+      });
+    }
+
+    it(
+      'says nothing of it where no configuration was replaced: on a fresh machine, with force or without',
+      LIMIT,
+      async () => {
+        for (const force of [false, true]) {
+          const m = machine({ answers: FRESH, force });
+
+          const result = await runInit(m.deps);
+
+          assert.equal(result.outcome, 'configured', `force=${force}`);
+          assert.equal(m.shown.includes(OTHER_PROJECTS), false, `force=${force}`);
+          assert.deepEqual(m.shown.slice(-4), NEXT_STEPS, `force=${force}`);
+        }
+      },
+    );
+
+    it(
+      'names a way that works: a project of the old configuration is registered again with the project command',
+      LIMIT,
+      async () => {
+        const m = machine({ answers: FRESH, force: true });
+        place(m.files.config, withProjects({ 'agent-scratch': scratch, website }));
+        mkdirSync(join(m.home, 'projects', 'website'), { recursive: true });
+        assert.equal((await runInit(m.deps)).outcome, 'configured');
+        assert.equal(m.shown.includes(OTHER_PROJECTS), true);
+
+        const added = addProject({ home: m.home, cwd: () => m.home }, '~/projects/website');
+
+        assert.equal(added.outcome, 'done');
+        assert.deepEqual(Object.keys(readConfigFile(m.files.config, { home: m.home }).projects), [
+          'agent-scratch',
+          'website',
+        ]);
+      },
+    );
+  });
 });
 
 describe('runInit: step 1, can it be written', () => {
@@ -2990,18 +3132,36 @@ describe('runInit: step 7, the alias of the project', () => {
     }
   });
 
-  it('offers no alias that is the key of the conversation: what is offered is shown', LIMIT, async () => {
-    // A key that is written as an alias is, and a directory of that very name.
-    const key = 'zxqvjkwb-hgfpdmqq';
-    const m = machine({ answers: [BOT, APP, '', key, '', MODEL, `~/work/${key}`, 'named'] });
+  it(
+    'offers no alias that is made of the key of the conversation, not even a part of it: what is offered is shown',
+    LIMIT,
+    async () => {
+      // A directory that carries the name of the key. The alias such a name would get is the key
+      // as it is, the key in lower case, its first forty characters, or the key with its other
+      // signs as dashes: each would show the key, or a part of it, at the question.
+      const keys: readonly string[] = [
+        'zxqvjkwb-hgfpdmqq',
+        'zxqvjkwb-hgfpdmqq-jkwbzxqv-dmqqhgfp-wbzxqvjk-qqhgfpdm',
+        'ZxqvJkwb-HgfpDmqq',
+        'ZXQV.jkwb+hgfp=dmqq',
+      ];
+      for (const key of keys) {
+        const m = machine({ answers: [BOT, APP, '', key, '', MODEL, `~/work/${key}`, 'named'] });
 
-    const result = await runInit(m.deps);
+        const result = await runInit(m.deps);
 
-    assert.equal(result.outcome, 'configured');
-    assert.deepEqual(m.asked.at(-1), { question: QUESTION, secret: false, fallback: undefined });
-    assert.equal(m.shown.join('\n').includes(key), false);
-    assert.deepEqual(projectsOf(m), { aliases: ['named'], defaultAlias: 'named', paths: [`~/work/${key}`] });
-  });
+        assert.equal(result.outcome, 'configured', key);
+        assert.deepEqual(m.asked.at(-1), { question: QUESTION, secret: false, fallback: undefined }, key);
+        const shown = m.shown.join('\n').toLowerCase();
+        assert.equal(shown.includes(key.toLowerCase().slice(0, 8)), false, key);
+        assert.deepEqual(
+          projectsOf(m),
+          { aliases: ['named'], defaultAlias: 'named', paths: [`~/work/${key}`] },
+          key,
+        );
+      }
+    },
+  );
 
   it(
     'asks again for an answer the configuration would refuse as an alias, and says the rule of an alias',

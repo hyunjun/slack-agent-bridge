@@ -21,11 +21,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
-import { createProjects } from '../../src/adapters/launch.ts';
+import { createLaunch, createProjects, LaunchError } from '../../src/adapters/launch.ts';
 import { createPathIo } from '../../src/adapters/path-io.ts';
 import { ConfigError, parseConfig, readConfigFile } from '../../src/config.ts';
+import type { SessionRecord } from '../../src/core/types.ts';
 import type { ProjectDeps, ProjectResult } from '../../src/project.ts';
-import { AT_WORK_MS, addProject, listProjects, removeProject } from '../../src/project.ts';
+import { AT_WORK_MS, addProject, listProjects, removeProject, renameProject } from '../../src/project.ts';
 
 /** Hard limit of one test: a form that waits for a file fails its test instead of hanging. */
 const LIMIT = { timeout: 60_000 };
@@ -64,6 +65,9 @@ const PATH_RULE =
   '홈 디렉터리와 그 위의 디렉터리, 보호된 경로와 그것을 포함하는 디렉터리는 등록할 수 없습니다.';
 const registered = (alias: string): string =>
   `이미 등록된 디렉터리입니다 (별칭: ${alias}). 그 별칭을 그대로 쓰면 됩니다.`;
+const registeredUnderAnother = (alias: string): string =>
+  `이미 등록된 디렉터리입니다 (별칭: ${alias}). 그 별칭을 그대로 쓰면 됩니다. ` +
+  `별칭을 바꾸려면 project rename ${alias} <새 별칭>을 실행해 주세요.`;
 const registeredUnusable = (alias: string): string =>
   `이미 등록된 디렉터리입니다 (별칭: ${alias}). 그 프로젝트는 지금 쓸 수 없습니다. ` +
   `project list로 이유를 확인하고, 등록을 바꾸려면 project remove ${alias}로 지운 뒤 다시 등록해 주세요.`;
@@ -80,8 +84,11 @@ const taken = (alias: string, directory: string): string =>
 
 const notRegistered = (aliases: readonly string[]): string =>
   `등록되지 않은 별칭입니다. 등록된 별칭: ${aliases.join(', ')}`;
-const IS_DEFAULT =
-  '기본 프로젝트는 지울 수 없습니다. 먼저 config.json의 defaults.project가 다른 프로젝트를 가리키게 고쳐 주세요.';
+const isDefault = (alias: string): string =>
+  '기본 프로젝트는 지울 수 없습니다. ' +
+  '지우려면 먼저 config.json의 defaults.project가 다른 프로젝트를 가리키게 고쳐 주세요. ' +
+  `별칭을 바꾸려면 project rename ${alias} <새 별칭>을 실행해 주세요.`;
+const SAME_ALIAS = '새 별칭이 지금 별칭과 같아 바꿀 것이 없습니다. 다른 별칭을 적어 주세요.';
 
 const NOT_WRITTEN = /^설정 파일을 쓰지 못했습니다 \([A-Z][A-Z0-9_]*\)\. 설정은 바뀌지 않았습니다\.$/;
 const BUSY =
@@ -92,9 +99,14 @@ const added = (alias: string, directory: string): string =>
 const removed = (alias: string, directory: string): string =>
   `프로젝트 등록을 지웠습니다. 별칭: ${alias}, 디렉터리: ${directory}`;
 const UNTOUCHED = '디렉터리와 그 안의 파일은 그대로 두었습니다.';
+const renamed = (from: string, to: string, directory: string): string =>
+  `프로젝트의 별칭을 바꿨습니다. 이전 별칭: ${from}, 새 별칭: ${to}, 디렉터리: ${directory}`;
 const BACKED_UP = '이전 설정은 config.json.bak으로 남겼습니다.';
 const RESTART =
   '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.';
+const THREADS =
+  '이전 별칭으로 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. ' +
+  '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.';
 
 // ----------------------------------------------------------------------------- the machine of a test
 
@@ -136,6 +148,19 @@ function withProject(text: string, alias: string, path: string): string {
 function withoutProject(text: string, alias: string): string {
   const json = JSON.parse(text);
   delete json.projects[alias];
+  return textOf(json);
+}
+
+/**
+ * A configuration that was read from `text`, with the project of `alias` under the alias `to`:
+ * where it stood among the projects, and named by `defaults.project` where that named it.
+ */
+function withAlias(text: string, alias: string, to: string): string {
+  const json = JSON.parse(text);
+  json.projects = Object.fromEntries(
+    Object.entries(json.projects).map(([key, project]) => [key === alias ? to : key, project]),
+  );
+  if (json.defaults.project === alias) json.defaults.project = to;
   return textOf(json);
 }
 
@@ -274,27 +299,27 @@ function opened(m: Machine, alias: string): string {
  * directory, started in that directory: it prints what the form returned.
  */
 const FORM_SCRIPT = [
-  `import { addProject, listProjects, removeProject } from ${JSON.stringify(new URL('../../src/project.ts', import.meta.url).href)};`,
+  `import { addProject, listProjects, removeProject, renameProject } from ${JSON.stringify(new URL('../../src/project.ts', import.meta.url).href)};`,
   'const [form, home, ...args] = process.argv.slice(1);',
   'const deps = { home, cwd: () => home };',
   'const forms = {',
   '  add: () => addProject(deps, args[0], args[1]),',
   '  list: () => listProjects(deps),',
   '  remove: () => removeProject(deps, args[0]),',
+  '  rename: () => renameProject(deps, args[0], args[1]),',
   '};',
   'process.stdout.write(JSON.stringify(forms[form]()));',
 ].join('\n');
+
+/** The forms of the command, by the word that names each. */
+type Form = 'add' | 'list' | 'remove' | 'rename';
 
 /**
  * One form of the command for the account of `home`, started in that directory, in a process of
  * its own with a time limit. A form that waits for a file ends with that process, and the test
  * fails instead of holding the suite for ever.
  */
-function elsewhere(
-  form: 'add' | 'list' | 'remove',
-  home: string,
-  args: readonly string[] = [],
-): ProjectResult {
+function elsewhere(form: Form, home: string, args: readonly string[] = []): ProjectResult {
   const output = execFileSync(
     process.execPath,
     ['--input-type=module', '--eval', FORM_SCRIPT, form, home, ...args],
@@ -312,7 +337,7 @@ function elsewhere(
  * One form in a process of its own, like `elsewhere`, without waiting for it: the processes of
  * several calls run at the same time.
  */
-function meanwhile(form: 'add' | 'remove', home: string, args: readonly string[]): Promise<ProjectResult> {
+function meanwhile(form: Form, home: string, args: readonly string[]): Promise<ProjectResult> {
   return new Promise((resolve, reject) => {
     execFile(
       process.execPath,
@@ -335,11 +360,19 @@ function chflags(flag: 'uchg' | 'nouchg', path: string): void {
   execFileSync('chflags', [flag, path], { env: { PATH: '/usr/bin:/bin' } });
 }
 
-/** The three forms, each with arguments it would take on the machine of a test. */
-const FORMS: readonly (readonly [name: string, run: (deps: ProjectDeps) => ProjectResult])[] = [
-  ['add', (deps) => addProject(deps, '~/projects', 'more')],
-  ['list', (deps) => listProjects(deps)],
-  ['remove', (deps) => removeProject(deps, 'website')],
+/**
+ * The four forms, each with arguments it would take on the machine of a test: as it is run
+ * here, and as the same arguments are typed for a process of its own.
+ */
+const FORMS: readonly (readonly [
+  name: Form,
+  run: (deps: ProjectDeps) => ProjectResult,
+  args: readonly string[],
+])[] = [
+  ['add', (deps) => addProject(deps, '~/projects', 'more'), ['~/projects', 'more']],
+  ['list', (deps) => listProjects(deps), []],
+  ['remove', (deps) => removeProject(deps, 'website'), ['website']],
+  ['rename', (deps) => renameProject(deps, 'website', 'site'), ['website', 'site']],
 ];
 
 // ----------------------------------------------------------------------------- add
@@ -732,14 +765,16 @@ describe('addProject: a directory or an alias that is refused', () => {
     },
   ];
 
+  // The line names `project rename` where the command would have given the directory another
+  // alias than the one it has: the alias that was typed, or without one the alias of its name.
   const registeredAlready: readonly Row[] = [
     {
-      what: 'by the path the configuration has',
+      what: 'by the path the configuration has, whose last name is another alias than the one it has',
       directory: () => '~/agent-scratch',
-      says: registered('scratch'),
+      says: registeredUnderAnother('scratch'),
     },
     {
-      what: 'by its absolute path',
+      what: 'by its absolute path, whose last name is the alias it has',
       directory: (home) => join(home, 'projects', 'website'),
       says: registered('website'),
     },
@@ -752,7 +787,19 @@ describe('addProject: a directory or an alias that is refused', () => {
       what: 'with another alias',
       directory: () => '~/agent-scratch',
       alias: 'practice',
-      says: registered('scratch'),
+      says: registeredUnderAnother('scratch'),
+    },
+    {
+      what: 'with another alias, which the configuration would refuse',
+      directory: () => '~/agent-scratch',
+      alias: `Not ${MARKER}`,
+      says: registeredUnderAnother('scratch'),
+    },
+    {
+      what: 'with another alias, which is taken',
+      directory: () => '~/agent-scratch',
+      alias: 'website',
+      says: registeredUnderAnother('scratch'),
     },
     {
       what: 'with the alias it has',
@@ -761,10 +808,16 @@ describe('addProject: a directory or an alias that is refused', () => {
       says: registered('scratch'),
     },
     {
+      what: 'by a path whose last name makes no alias',
+      arrange: (home) => symlinkSync(join(home, 'projects', 'website'), join(home, '2024')),
+      directory: () => '2024',
+      says: registered('website'),
+    },
+    {
       what: 'through a symbolic link: it is judged by the place it really is',
       arrange: (home) => symlinkSync(join(home, 'projects', 'website'), join(home, 'site')),
       directory: () => 'site',
-      says: registered('website'),
+      says: registeredUnderAnother('website'),
     },
     {
       what: 'through a symbolic link above it',
@@ -775,7 +828,7 @@ describe('addProject: a directory or an alias that is refused', () => {
     {
       what: 'in another case, where the volume takes the two names for one',
       directory: () => '~/Agent-Scratch',
-      says: registered('scratch'),
+      says: registeredUnderAnother('scratch'),
       skip: (home) =>
         createPathIo({ home }).caseInsensitive ? undefined : 'this volume tells the two names apart',
     },
@@ -919,7 +972,7 @@ describe('addProject: a directory or an alias that is refused', () => {
       if (createPathIo({ home: m.home }).caseInsensitive) {
         assert.deepEqual(addProject(m.deps, '~/notes', 'quiet'), {
           outcome: 'refused',
-          lines: [registered('shouted')],
+          lines: [registeredUnderAnother('shouted')],
         });
       }
       assert.deepEqual(snapshot(m.home), before);
@@ -938,10 +991,10 @@ describe('addProject: a directory or an alias that is refused', () => {
     };
     const rows: readonly Row[] = [
       {
-        what: 'a project that opens: its alias is the one to use',
+        what: 'a project that opens: its alias is the one to use, or to change',
         arrange: () => {},
         directory: '~/projects/website',
-        says: registered('website'),
+        says: registeredUnderAnother('website'),
       },
       {
         what: 'a project whose directory is gone',
@@ -1004,6 +1057,23 @@ describe('addProject: a directory or an alias that is refused', () => {
         assert.deepEqual(addProject(m.deps, '~/moved/website').lines[0], added('website', '~/moved/website'));
 
         assert.equal(opened(m, 'website'), join(m.home, 'moved', 'website'));
+      },
+    );
+
+    it(
+      'names a way that works for a directory that is to stand under another alias: its project is renamed',
+      LIMIT,
+      () => {
+        const m = machine();
+        assert.deepEqual(addProject(m.deps, '~/agent-scratch', 'practice').lines, [
+          registeredUnderAnother('scratch'),
+        ]);
+
+        assert.equal(renameProject(m.deps, 'scratch', 'practice').outcome, 'done');
+
+        // Asked for under the alias it has now, the directory stands as the person wanted it.
+        assert.deepEqual(addProject(m.deps, '~/agent-scratch', 'practice').lines, [registered('practice')]);
+        assert.equal(opened(m, 'practice'), join(m.home, 'agent-scratch'));
       },
     );
   });
@@ -1227,7 +1297,7 @@ describe('removeProject', () => {
       ['another name every object has', 'toString', notRegistered(['scratch', 'website'])],
       ['the prototype', '__proto__', notRegistered(['scratch', 'website'])],
       ['a path in the place of an alias', '~/projects/website', notRegistered(['scratch', 'website'])],
-      ['the project defaults.project names', 'scratch', IS_DEFAULT],
+      ['the project defaults.project names', 'scratch', isDefault('scratch')],
     ];
     for (const [what, alias, says] of rows) {
       it(what, LIMIT, () => {
@@ -1246,10 +1316,332 @@ describe('removeProject', () => {
     json.defaults.project = 'website';
     const m = machine(textOf(json));
 
-    assert.deepEqual(removeProject(m.deps, 'website'), { outcome: 'refused', lines: [IS_DEFAULT] });
+    assert.deepEqual(removeProject(m.deps, 'website'), { outcome: 'refused', lines: [isDefault('website')] });
     assert.equal(removeProject(m.deps, 'scratch').outcome, 'done');
     assert.deepEqual(listProjects(m.deps).lines, ['website: ~/projects/website (기본)']);
   });
+
+  it(
+    'names a way that works for a default project that is only to get another alias: it is renamed, and is the default project still',
+    LIMIT,
+    () => {
+      const m = machine();
+      assert.deepEqual(removeProject(m.deps, 'scratch').lines, [isDefault('scratch')]);
+
+      assert.equal(renameProject(m.deps, 'scratch', 'practice').outcome, 'done');
+
+      assert.deepEqual(listProjects(m.deps).lines, [
+        'practice: ~/agent-scratch (기본)',
+        'website: ~/projects/website',
+      ]);
+      assert.equal(opened(m, 'practice'), join(m.home, 'agent-scratch'));
+    },
+  );
+});
+
+// ----------------------------------------------------------------------------- rename
+
+describe('renameProject', () => {
+  it(
+    'gives the project its new alias where it stood, with every setting it has, and keeps the file as it was beside it',
+    LIMIT,
+    () => {
+      const m = machine();
+      writeFileSync(join(m.home, 'projects', 'website', 'index.html'), '<p>mine</p>\n');
+      const settings = readConfigFile(m.file, { home: m.home }).projects.website;
+      const before = snapshot(m.home);
+
+      const result = renameProject(m.deps, 'website', 'site');
+
+      assert.deepEqual(result, {
+        outcome: 'done',
+        lines: [renamed('website', 'site', '~/projects/website'), BACKED_UP, RESTART, THREADS],
+      });
+      assert.equal(readFileSync(m.file, 'utf8'), withAlias(CONFIG, 'website', 'site'));
+      const written = JSON.parse(readFileSync(m.file, 'utf8'));
+      assert.deepEqual(Object.keys(written.projects), ['scratch', 'site']);
+      // What stands under the new alias is what stood under the old one, key for key and in its order.
+      assert.deepEqual(written.projects.site, JSON.parse(CONFIG).projects.website);
+      assert.deepEqual(Object.keys(written.projects.site), [
+        'secretNames',
+        'path',
+        'instructions',
+        'allowWrite',
+        'network',
+      ]);
+      assert.equal(written.defaults.project, 'scratch', 'the default project is another one, and stays');
+      assert.equal(readFileSync(m.backup, 'utf8'), CONFIG);
+      assert.deepEqual([modeOf(m.file), modeOf(m.backup)], ['600', '600']);
+      // Nothing but its two files was touched: the directory and what is in it are as they were.
+      assert.deepEqual(touched(before, snapshot(m.home)), ITS_OWN);
+      // The daemon reads the file, and the project it finds under the new alias is the one it had.
+      const config = readConfigFile(m.file, { home: m.home });
+      assert.deepEqual(Object.keys(config.projects), ['scratch', 'site']);
+      assert.deepEqual(config.projects.site, settings);
+      assert.equal(opened(m, 'site'), join(m.home, 'projects', 'website'));
+    },
+  );
+
+  describe('leaves the project where it stands among the others', () => {
+    const rows: readonly (readonly [what: string, alias: string, order: readonly string[]])[] = [
+      ['the first', 'one', ['renamed', 'scratch', 'gone', 'two']],
+      ['the default project, between two others', 'scratch', ['one', 'renamed', 'gone', 'two']],
+      ['one whose directory is gone', 'gone', ['one', 'scratch', 'renamed', 'two']],
+      ['the last', 'two', ['one', 'scratch', 'gone', 'renamed']],
+    ];
+    for (const [what, alias, order] of rows) {
+      it(what, LIMIT, () => {
+        const json = JSON.parse(CONFIG);
+        json.projects = {
+          one: { path: '~/one' },
+          scratch: json.projects.scratch,
+          gone: { path: '~/gone' },
+          two: { path: '~/two' },
+        };
+        const m = machine(textOf(json));
+
+        assert.equal(renameProject(m.deps, alias, 'renamed').outcome, 'done');
+
+        assert.deepEqual(Object.keys(JSON.parse(readFileSync(m.file, 'utf8')).projects), order);
+        assert.equal(readFileSync(m.file, 'utf8'), withAlias(textOf(json), alias, 'renamed'));
+        assert.deepEqual(Object.keys(readConfigFile(m.file, { home: m.home }).projects), order);
+      });
+    }
+  });
+
+  it(
+    'makes defaults.project name the new alias where it named the old one, and leaves it where it names another project',
+    LIMIT,
+    () => {
+      const m = machine();
+
+      assert.deepEqual(renameProject(m.deps, 'scratch', 'practice'), {
+        outcome: 'done',
+        lines: [renamed('scratch', 'practice', '~/agent-scratch'), BACKED_UP, RESTART, THREADS],
+      });
+
+      const written = JSON.parse(readFileSync(m.file, 'utf8'));
+      assert.deepEqual(written.defaults, { project: 'practice', agent: 'claude' });
+      assert.deepEqual(Object.keys(written.defaults), ['project', 'agent']);
+      assert.deepEqual(Object.keys(written.projects), ['practice', 'website']);
+      assert.equal(readFileSync(m.file, 'utf8'), withAlias(CONFIG, 'scratch', 'practice'));
+      // The daemon takes the file, and its default project is the one that was renamed.
+      assert.equal(readConfigFile(m.file, { home: m.home }).defaults.project, 'practice');
+      assert.deepEqual(listProjects(m.deps).lines, [
+        'practice: ~/agent-scratch (기본)',
+        'website: ~/projects/website',
+      ]);
+
+      assert.equal(renameProject(m.deps, 'website', 'site').outcome, 'done');
+      assert.equal(JSON.parse(readFileSync(m.file, 'utf8')).defaults.project, 'practice');
+    },
+  );
+
+  it(
+    'changes nothing but the alias: every other key stays, in its order, and a number is written as a number',
+    LIMIT,
+    () => {
+      const m = machine();
+
+      renameProject(m.deps, 'scratch', 'practice');
+
+      const before = JSON.parse(CONFIG);
+      const after = JSON.parse(readFileSync(m.file, 'utf8'));
+      assert.deepEqual(Object.keys(after), [
+        'notify',
+        'agents',
+        'projects',
+        'limits',
+        'defaults',
+        'slack',
+        'machine',
+      ]);
+      assert.deepEqual(Object.keys(after.slack), ['ownerUserId', 'teamId', 'logChannelId']);
+      assert.equal(after.limits.dailyTokenCap, 20_000_000);
+      assert.deepEqual(
+        { ...after, projects: before.projects, defaults: before.defaults },
+        before,
+        'nothing but the projects and the default project differs',
+      );
+      assert.deepEqual(after.projects, {
+        practice: before.projects.scratch,
+        website: before.projects.website,
+      });
+      assert.deepEqual(after.defaults, { ...before.defaults, project: 'practice' });
+    },
+  );
+
+  it(
+    'renames a project that cannot be worked in like any other, and makes no directory for it',
+    LIMIT,
+    () => {
+      const m = machine();
+      rmSync(join(m.home, 'projects', 'website'), { recursive: true });
+      const before = snapshot(m.home);
+
+      assert.equal(
+        renameProject(m.deps, 'website', 'site').lines[0],
+        renamed('website', 'site', '~/projects/website'),
+      );
+
+      assert.deepEqual(touched(before, snapshot(m.home)), ITS_OWN);
+      assert.deepEqual(listProjects(m.deps).lines, [
+        'scratch: ~/agent-scratch (기본)',
+        `site: ~/projects/website ✖ ${NOT_A_DIRECTORY}`,
+      ]);
+    },
+  );
+
+  it('takes as the new alias what the configuration takes, also a name every object has', LIMIT, () => {
+    for (const to of ['s', 'x-', '9lives', 'web_site', '2024-site', 'git2', 'constructor']) {
+      const m = machine();
+
+      assert.equal(
+        renameProject(m.deps, 'website', to).lines[0],
+        renamed('website', to, '~/projects/website'),
+        to,
+      );
+
+      assert.equal(readFileSync(m.file, 'utf8'), withAlias(CONFIG, 'website', to), to);
+      assert.equal(opened(m, to), join(m.home, 'projects', 'website'), to);
+    }
+  });
+
+  it(
+    'gives an alias back and sets the old one free: renamed twice, the configuration holds what it held',
+    LIMIT,
+    () => {
+      const m = machine();
+
+      assert.equal(renameProject(m.deps, 'scratch', 'practice').outcome, 'done');
+      // The alias the project had is one another project can take.
+      assert.equal(renameProject(m.deps, 'website', 'scratch').outcome, 'done');
+      assert.deepEqual(listProjects(m.deps).lines, [
+        'practice: ~/agent-scratch (기본)',
+        'scratch: ~/projects/website',
+      ]);
+      const once = readFileSync(m.file, 'utf8');
+      assert.equal(renameProject(m.deps, 'scratch', 'website').outcome, 'done');
+      assert.equal(renameProject(m.deps, 'practice', 'scratch').outcome, 'done');
+
+      assert.equal(readFileSync(m.file, 'utf8'), textOf(JSON.parse(CONFIG)));
+      assert.equal(readFileSync(m.backup, 'utf8'), withAlias(once, 'scratch', 'website'));
+    },
+  );
+
+  describe('refuses with one line that says why, and changes nothing on disk', () => {
+    const NOT_REGISTERED = notRegistered(['scratch', 'website']);
+    /** What the configuration takes for no alias, as a person might type it. */
+    const refusedAliases: readonly string[] = [
+      `Book${MARKER}`,
+      `my ${MARKER}`,
+      `-${MARKER}`,
+      `_${MARKER}`,
+      `web.${MARKER}`,
+      `${MARKER}/site`,
+      'Website',
+      '2024',
+      'auto',
+      'claude',
+      'git',
+      'localhost',
+      '__proto__',
+      '',
+    ];
+    const rows: readonly (readonly [what: string, alias: string, to: string, says: string])[] = [
+      ['an alias that is not registered', `no-${MARKER}`, 'other', NOT_REGISTERED],
+      ['an alias in another case', 'Website', 'site', NOT_REGISTERED],
+      ['an empty alias', '', 'site', NOT_REGISTERED],
+      ['a name every object has', 'constructor', 'site', NOT_REGISTERED],
+      ['the prototype', '__proto__', 'site', NOT_REGISTERED],
+      ['a path in the place of an alias', '~/projects/website', 'site', NOT_REGISTERED],
+      // What is wrong with the alias of the project is said before anything about the new one.
+      ['an alias that is not registered, twice', `no-${MARKER}`, `no-${MARKER}`, NOT_REGISTERED],
+      ['an alias that is not registered, for one that is taken', `no-${MARKER}`, 'scratch', NOT_REGISTERED],
+      [
+        'an alias that is not registered, for one the configuration refuses',
+        `no-${MARKER}`,
+        `Not ${MARKER}`,
+        NOT_REGISTERED,
+      ],
+      ['the alias the project has', 'website', 'website', SAME_ALIAS],
+      ['the alias the default project has', 'scratch', 'scratch', SAME_ALIAS],
+      ['a new alias that is taken', 'website', 'scratch', taken('scratch', '~/agent-scratch')],
+      [
+        'a new alias that is taken, for the default project',
+        'scratch',
+        'website',
+        taken('website', '~/projects/website'),
+      ],
+      ...refusedAliases.flatMap((to): [string, string, string, string][] => [
+        [`the new alias ${JSON.stringify(to)}, which the configuration refuses`, 'website', to, ALIAS_RULE],
+        [`the new alias ${JSON.stringify(to)} for the default project`, 'scratch', to, ALIAS_RULE],
+      ]),
+      ['a new alias that holds a character nobody sees', 'website', `si${ZERO_WIDTH_SPACE}te`, ALIAS_UNSEEN],
+      [
+        'a new alias that breaks the rule in plain sight and holds a character nobody sees',
+        'scratch',
+        `Site ${MARKER}${String.fromCharCode(0x202e)}`,
+        ALIAS_UNSEEN,
+      ],
+    ];
+    for (const [what, alias, to, says] of rows) {
+      it(what, LIMIT, () => {
+        const m = machine();
+        place(m.backup, 'an older backup\n');
+        const before = snapshot(m.home);
+
+        assert.deepEqual(renameProject(m.deps, alias, to), { outcome: 'refused', lines: [says] });
+        assert.deepEqual(snapshot(m.home), before);
+        assert.equal(readFileSync(m.file, 'utf8'), CONFIG);
+        assert.equal(readFileSync(m.backup, 'utf8'), 'an older backup\n');
+      });
+    }
+  });
+
+  it(
+    'says of the threads what holds: with the new configuration no session is opened that was started under the old alias',
+    LIMIT,
+    () => {
+      const m = machine();
+      assert.equal(renameProject(m.deps, 'website', 'site').lines.at(-1), THREADS);
+
+      const launch = createLaunch({
+        config: readConfigFile(m.file, { home: m.home }),
+        env: { home: m.home },
+        io: createPathIo({ home: m.home }),
+        base: { path: '/usr/bin:/bin', home: m.home, tmpdir: join(m.home, 'tmp') },
+        agentSecrets: {},
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+      });
+      const cwd = join(m.home, 'projects', 'website');
+      /** A session of a thread as `state.json` keeps it, started in that project. */
+      const session = (project: string): SessionRecord => ({
+        id: 'ses_1',
+        thread: { channel: 'D0000000001', threadTs: '1700000000.000100' },
+        agent: 'claude',
+        project,
+        cwd,
+        mode: 'ask',
+        phase: 'dormant',
+        title: 'a task',
+        waiting: [],
+        createdAt: 0,
+        activeAt: 0,
+        processGroups: [],
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+      });
+
+      assert.throws(
+        () => launch(session('website')),
+        (error: unknown) => error instanceof LaunchError && error.message === '설정에 없는 프로젝트입니다.',
+      );
+      // A task that a new message starts runs under the new alias, in the same directory.
+      assert.equal(launch(session('site')).fence.cwd, cwd);
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- the configuration
@@ -1333,21 +1725,14 @@ describe('every form: a configuration that is not there or cannot be read as one
   ];
 
   for (const row of rows) {
-    for (const [name, run] of FORMS) {
+    for (const [name, run, args] of FORMS) {
       it(`${name}: ${row.what} in the place of config.json`, row.denied === true ? DENIED : LIMIT, () => {
         const m = machine(null);
         mkdirSync(m.dir, { recursive: true, mode: 0o700 });
         row.put(m.file, m.home);
         const before = snapshot(m.home);
 
-        const result =
-          row.endless === true
-            ? elsewhere(
-                name as 'add' | 'list' | 'remove',
-                m.home,
-                name === 'list' ? [] : ['~/projects', 'more'],
-              )
-            : run(m.deps);
+        const result = row.endless === true ? elsewhere(name, m.home, args) : run(m.deps);
 
         assert.deepEqual(result, { outcome: 'refused', lines: [row.says] });
         assert.deepEqual(snapshot(m.home), before);
@@ -1401,13 +1786,32 @@ describe('every form: a configuration that is not there or cannot be read as one
 // ----------------------------------------------------------------------------- writing
 
 describe('writing: the configuration is replaced as a whole', () => {
-  /** A form that writes, on the machine of a test. */
-  const WRITERS: readonly (readonly [name: string, run: (m: Machine) => ProjectResult, text: string])[] = [
-    ['add', (m) => addProject(m.deps, '~/projects', 'more'), withProject(CONFIG, 'more', '~/projects')],
-    ['remove', (m) => removeProject(m.deps, 'website'), withoutProject(CONFIG, 'website')],
+  /**
+   * A form that writes, on the machine of a test: as it is run here, the same arguments as they
+   * are typed for a process of its own, and the configuration it writes.
+   */
+  const WRITERS: readonly (readonly [
+    name: Form,
+    run: (m: Machine) => ProjectResult,
+    args: readonly string[],
+    text: string,
+  ])[] = [
+    [
+      'add',
+      (m) => addProject(m.deps, '~/projects', 'more'),
+      ['~/projects', 'more'],
+      withProject(CONFIG, 'more', '~/projects'),
+    ],
+    ['remove', (m) => removeProject(m.deps, 'website'), ['website'], withoutProject(CONFIG, 'website')],
+    [
+      'rename',
+      (m) => renameProject(m.deps, 'website', 'site'),
+      ['website', 'site'],
+      withAlias(CONFIG, 'website', 'site'),
+    ],
   ];
 
-  for (const [name, run, text] of WRITERS) {
+  for (const [name, run, args, text] of WRITERS) {
     describe(name, () => {
       it(
         'makes the file readable by its owner alone, and the backup too, whatever the mask of the process is',
@@ -1516,9 +1920,8 @@ describe('writing: the configuration is replaced as a whole', () => {
           mkfifo(`${m.file}.tmp`);
           mkfifo(`${m.backup}.tmp`);
           mkfifo(`${m.backup}.old`);
-          const args = name === 'add' ? ['~/projects', 'more'] : ['website'];
 
-          const result = elsewhere(name as 'add' | 'remove', m.home, args);
+          const result = elsewhere(name, m.home, args);
 
           assert.equal(result.outcome, 'done');
           assert.equal(lstatSync(m.backup).isFile(), true);
@@ -1587,9 +1990,8 @@ describe('writing: the configuration is replaced as a whole', () => {
             mkfifo(file);
           }
           mkfifo(join(m.home, '.local', 'state', 'slack-agent-bridge', 'daemon.lock'));
-          const args = name === 'add' ? ['~/projects', 'more'] : ['website'];
 
-          assert.equal(elsewhere(name as 'add' | 'remove', m.home, args).outcome, 'done');
+          assert.equal(elsewhere(name, m.home, args).outcome, 'done');
           assert.equal(elsewhere('list', m.home).outcome, 'done');
           assert.equal(readFileSync(m.file, 'utf8'), text);
         },
@@ -1735,12 +2137,19 @@ describe('writing: the configuration is replaced as a whole', () => {
       const results = await Promise.all([
         ...names.map((name) => meanwhile('add', m.home, [name])),
         meanwhile('remove', m.home, ['website']),
+        meanwhile('rename', m.home, ['scratch', 'practice']),
       ]);
 
-      const aliases = Object.keys(readConfigFile(m.file, { home: m.home }).projects);
-      const changes = [...names.map((name) => aliases.includes(name)), !aliases.includes('website')];
+      const config = readConfigFile(m.file, { home: m.home });
+      const aliases = Object.keys(config.projects);
+      const asked = [...names.map((name) => `add ${name}`), 'remove website', 'rename scratch practice'];
+      const changes = [
+        ...names.map((name) => aliases.includes(name)),
+        !aliases.includes('website'),
+        aliases.includes('practice') && !aliases.includes('scratch'),
+      ];
       for (const [index, result] of results.entries()) {
-        const label = `${index < names.length ? `add ${names[index]}` : 'remove website'}: ${result.lines[0]}`;
+        const label = `${asked[index]}: ${result.lines[0]}`;
         // A form that did not write says that another command was writing or has written.
         if (result.outcome === 'refused')
           assert.equal([BUSY, CHANGED].includes(result.lines[0] ?? ''), true, label);
@@ -1751,7 +2160,9 @@ describe('writing: the configuration is replaced as a whole', () => {
         results.some((result) => result.outcome === 'done'),
         true,
       );
-      assert.equal(aliases.includes('scratch'), true);
+      // The default project is there under one of its two aliases, and is the default project.
+      assert.equal(aliases.includes('scratch') !== aliases.includes('practice'), true);
+      assert.equal(config.defaults.project, aliases.includes('practice') ? 'practice' : 'scratch');
       // Every command is through: what is left is the configuration and the one before it.
       assert.deepEqual(readdirSync(m.dir).sort(), [
         'agent.env',
@@ -1795,9 +2206,19 @@ describe('what the forms say', () => {
       { asked: 'add with a taken alias', result: addProject(d, 'bookmarks', 'website') },
       { asked: 'add', result: addProject(d, 'bookmarks') },
       { asked: 'add again', result: addProject(d, 'bookmarks', 'again') },
+      { asked: 'add again under a refused alias', result: addProject(d, 'bookmarks', `${MARKER} Alias`) },
+      { asked: 'rename nothing', result: renameProject(d, `no-${MARKER}`, `to-${MARKER}`) },
+      { asked: 'rename to a refused alias', result: renameProject(d, 'bookmarks', `${MARKER} Alias`) },
+      {
+        asked: 'rename to an unseen character',
+        result: renameProject(d, 'bookmarks', `${MARKER}${ZERO_WIDTH_SPACE}`),
+      },
+      { asked: 'rename to a taken alias', result: renameProject(d, 'bookmarks', 'website') },
+      { asked: 'rename to the same alias', result: renameProject(d, 'bookmarks', 'bookmarks') },
+      { asked: 'rename', result: renameProject(d, 'bookmarks', 'marks') },
       { asked: 'remove the default', result: removeProject(d, 'scratch') },
       { asked: 'remove nothing', result: removeProject(d, `no-${MARKER}`) },
-      { asked: 'remove', result: removeProject(d, 'bookmarks') },
+      { asked: 'remove', result: removeProject(d, 'marks') },
       {
         asked: 'add without where it was started',
         result: addProject({ ...d, cwd: () => MARKER }, 'bookmarks'),
@@ -1819,7 +2240,7 @@ describe('what the forms say', () => {
       const said = everything();
       assert.deepEqual(
         said.filter(({ result }) => result.outcome === 'done').map(({ asked }) => asked),
-        ['list', 'add', 'remove', 'list with a project that is gone'],
+        ['list', 'add', 'rename', 'remove', 'list with a project that is gone'],
       );
       for (const { asked, result } of said) {
         if (result.outcome === 'refused') assert.equal(result.lines.length, 1, asked);
@@ -1865,8 +2286,10 @@ describe('what the forms say', () => {
       assert.deepEqual(addProject(m.deps, name, 'odd').lines[0], added('odd', '~/odd?name'));
       assert.deepEqual(listProjects(m.deps).lines.at(-1), 'odd: ~/odd?name');
       assert.deepEqual(addProject(m.deps, '~/bookmarks', 'odd').lines, [taken('odd', '~/odd?name')]);
-      assert.equal(removeProject(m.deps, 'odd').lines[0], removed('odd', '~/odd?name'));
-      assert.equal(JSON.parse(readFileSync(m.backup, 'utf8')).projects.odd.path, `~/${name}`);
+      assert.deepEqual(renameProject(m.deps, 'website', 'odd').lines, [taken('odd', '~/odd?name')]);
+      assert.equal(renameProject(m.deps, 'odd', 'even').lines[0], renamed('odd', 'even', '~/odd?name'));
+      assert.equal(removeProject(m.deps, 'even').lines[0], removed('even', '~/odd?name'));
+      assert.equal(JSON.parse(readFileSync(m.backup, 'utf8')).projects.even.path, `~/${name}`);
     },
   );
 
@@ -1880,12 +2303,19 @@ describe('what the forms say', () => {
       const m = machine(textOf(json));
       assert.match(readFileSync(m.file, 'utf8'), /~\/odd\\ud800name/);
 
-      const lines = [...listProjects(m.deps).lines, ...removeProject(m.deps, 'odd').lines];
+      const lines = [
+        ...listProjects(m.deps).lines,
+        ...renameProject(m.deps, 'odd', 'even').lines.slice(0, 1),
+        ...removeProject(m.deps, 'even').lines,
+      ];
 
       const shown = `~/odd${String.fromCharCode(0xfffd)}name`;
       assert.equal(lines[2], `odd: ${shown} ✖ ${NOT_A_DIRECTORY}`);
-      assert.equal(lines[3], removed('odd', shown));
+      assert.equal(lines[3], renamed('odd', 'even', shown));
+      assert.equal(lines[4], removed('even', shown));
       for (const line of lines) assert.equal(line.isWellFormed(), true, JSON.stringify(line));
+      // Under its new alias the project holds the path the file held, half a character and all.
+      assert.match(readFileSync(m.backup, 'utf8'), /"even": \{\s+"path": "~\/odd\\ud800name"/);
     },
   );
 

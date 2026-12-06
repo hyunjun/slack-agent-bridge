@@ -3,8 +3,8 @@
  *
  * The configuration of a machine names its projects: each a working directory under an alias,
  * and the owner names a project in a message by its alias. `init` registers the first one. The
- * three forms of this command add a project, list the projects and remove one, so that nobody
- * has to edit the file by hand.
+ * four forms of this command add a project, list the projects, remove one and give one another
+ * alias, so that nobody has to edit the file by hand.
  *
  * The command reads `config.json` in the configuration directory of the account
  * (`bridgePaths(home).configDir`) and writes that file and `config.json.bak` beside it; on the
@@ -37,7 +37,11 @@
  *    says that the alias can be used as it is only where that is so: where the project of that
  *    alias cannot be worked in, as `list` judges it (the configuration spells its path through
  *    a symbolic link, for one), the line says that instead, and names `project list` for the
- *    reason and `project remove` for a registration that is to be made anew.
+ *    reason and `project remove` for a registration that is to be made anew. A directory is
+ *    registered once and is not added under a second alias, but its alias can be changed: where
+ *    the command would have given the directory another alias than the one it has (the alias
+ *    that was typed, or without one the alias of the directory's name), the line about a
+ *    project that can be worked in names `project rename` as well.
  * 3. **A working directory of the bridge.** The directory must be one the bridge takes. The
  *    rule is the one the daemon opens a project by, `createProjects(...).open`, and what it
  *    refuses is refused here in its own sentence: a path that goes through a symbolic link, a
@@ -79,7 +83,31 @@
  * so. Refused: an alias that is not registered, with a line that lists the ones that are; and
  * the project `defaults.project` names. That one the check refuses, as the daemon would refuse
  * a configuration whose default project is not defined, and the line says that
- * `defaults.project` in `config.json` has to name another project first.
+ * `defaults.project` in `config.json` has to name another project first, and names `project
+ * rename` for a default project that is only to get another alias.
+ *
+ * # `renameProject`: `project rename <alias> <new alias>`
+ *
+ * Gives the project of an alias another alias and changes nothing else about it. In the new
+ * configuration the project stands where it stood among the projects, under the new alias and
+ * with every setting it has, and `defaults.project` names the new alias where it named the old
+ * one. Everything else stays what it was, key for key and in its order. The new configuration
+ * is checked and written as for `add`. No directory is looked at: a project that cannot be
+ * worked in gets its new alias like any other.
+ *
+ * Refused, the first of these that holds: an alias that is not registered, with the line of
+ * `remove` that lists the ones that are; a new alias that is the one the project has, with a
+ * line that says that there is nothing to change; a new alias that is taken, with the line of
+ * `add` that names the directory it stands for; and a new alias the configuration refuses, with
+ * the line of `add` that says the rule of an alias, or the one about a character the person
+ * does not see as a part of it.
+ *
+ * Said: the old alias, the new one and the directory, that the configuration as it was is in
+ * `config.json.bak`, the line of `add` about a daemon that runs, and that the threads that were
+ * started under the old alias cannot be continued once the daemon has started again. The daemon
+ * knows the project of a thread by its alias, and `state.json`, which this command leaves
+ * alone, holds the old one: no session is opened for an alias the configuration does not hold
+ * (`createLaunch`), so the work goes on in a new task that a new message starts.
  *
  * # Writing
  *
@@ -206,6 +234,9 @@ const SAY = {
   behindLink: '경로의 ".."이 심볼릭 링크를 거칩니다. ".." 없이 실제 경로를 적어 주세요.',
   registered: (alias: string): string =>
     `이미 등록된 디렉터리입니다 (별칭: ${alias}). 그 별칭을 그대로 쓰면 됩니다.`,
+  registeredUnderAnother: (alias: string): string =>
+    `이미 등록된 디렉터리입니다 (별칭: ${alias}). 그 별칭을 그대로 쓰면 됩니다. ` +
+    `별칭을 바꾸려면 project rename ${alias} <새 별칭>을 실행해 주세요.`,
   registeredUnusable: (alias: string): string =>
     `이미 등록된 디렉터리입니다 (별칭: ${alias}). 그 프로젝트는 지금 쓸 수 없습니다. ` +
     `project list로 이유를 확인하고, 등록을 바꾸려면 project remove ${alias}로 지운 뒤 다시 등록해 주세요.`,
@@ -225,9 +256,11 @@ const SAY = {
 
   notRegistered: (aliases: readonly string[]): string =>
     `등록되지 않은 별칭입니다. 등록된 별칭: ${aliases.join(', ')}`,
-  isDefault:
+  isDefault: (alias: string): string =>
     '기본 프로젝트는 지울 수 없습니다. ' +
-    '먼저 config.json의 defaults.project가 다른 프로젝트를 가리키게 고쳐 주세요.',
+    '지우려면 먼저 config.json의 defaults.project가 다른 프로젝트를 가리키게 고쳐 주세요. ' +
+    `별칭을 바꾸려면 project rename ${alias} <새 별칭>을 실행해 주세요.`,
+  sameAlias: '새 별칭이 지금 별칭과 같아 바꿀 것이 없습니다. 다른 별칭을 적어 주세요.',
 
   notWritten: (code: string | undefined): string =>
     `설정 파일을 쓰지 못했습니다${inBrackets(code)}. 설정은 바뀌지 않았습니다.`,
@@ -238,10 +271,15 @@ const SAY = {
   removed: (alias: string, directory: string): string =>
     `프로젝트 등록을 지웠습니다. 별칭: ${alias}, 디렉터리: ${directory}`,
   untouched: '디렉터리와 그 안의 파일은 그대로 두었습니다.',
+  renamed: (from: string, to: string, directory: string): string =>
+    `프로젝트의 별칭을 바꿨습니다. 이전 별칭: ${from}, 새 별칭: ${to}, 디렉터리: ${directory}`,
   backedUp: '이전 설정은 config.json.bak으로 남겼습니다.',
   restart:
     '실행 중인 데몬은 시작할 때 설정을 읽습니다. ' +
     '반영하려면 node src/cli.ts service restart를 실행하세요.',
+  threads:
+    '이전 별칭으로 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. ' +
+    '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.',
 
   /** One project of the list: `reason` is why it cannot be worked in, when it cannot. */
   listed: (alias: string, directory: string, isDefault: boolean, reason: string | undefined): string =>
@@ -623,7 +661,11 @@ function add(deps: ProjectDeps, directory: string, alias: string | undefined): P
     if (registered !== undefined) {
       // That alias is the one to use only where its project can be worked in, as `list` judges it.
       const usable = unusable(projectsOf(config, home, io), registered) === undefined;
-      return refused(usable ? SAY.registered(registered) : SAY.registeredUnusable(registered));
+      if (!usable) return refused(SAY.registeredUnusable(registered));
+      // The alias the command would have given the directory: another one is what `rename` gives.
+      const asked = alias ?? aliasFromPath(typed.path);
+      const another = asked !== undefined && asked !== registered;
+      return refused(another ? SAY.registeredUnderAnother(registered) : SAY.registered(registered));
     }
   }
   // Asked before the configuration is: the bridge has a sentence of its own for what it refuses.
@@ -728,7 +770,7 @@ function remove(home: string, alias: string): ProjectResult {
     if (!(error instanceof ConfigError)) throw error;
     // Nothing but the project was taken out, so all the configuration can miss is what named it.
     if (!error.issues.every((issue) => issue.key === 'defaults.project')) throw error;
-    return refused(SAY.isDefault);
+    return refused(SAY.isDefault(alias));
   }
 
   const failure = replaceConfiguration(configuration, text);
@@ -739,4 +781,58 @@ function remove(home: string, alias: string): ProjectResult {
 /** `project remove <alias>`. See the header. */
 export function removeProject(deps: Pick<ProjectDeps, 'home'>, alias: string): ProjectResult {
   return total(() => remove(deps.home, alias));
+}
+
+// ----------------------------------------------------------------------------- rename
+
+function rename(home: string, alias: string, to: string): ProjectResult {
+  const configuration = readConfiguration(home);
+  if ('line' in configuration) return refused(configuration.line);
+  const { config } = configuration;
+  if (!Object.hasOwn(config.projects, alias)) return refused(SAY.notRegistered(Object.keys(config.projects)));
+  if (to === alias) return refused(SAY.sameAlias);
+  if (Object.hasOwn(config.projects, to)) return refused(SAY.aliasTaken(to, spelled(configuration, to)));
+
+  // The project stays where it stands among the others, with everything the file has under it.
+  const projects: [string, unknown][] = Object.entries(writtenProjects(configuration)).map(
+    ([key, project]) => [key === alias ? to : key, project],
+  );
+  // A configuration `parseConfig` takes holds an object under `defaults`.
+  const defaults = configuration.json.defaults as Readonly<Record<string, unknown>>;
+  const text = textOf({
+    ...configuration.json,
+    projects: Object.fromEntries(projects),
+    ...(defaults.project === alias ? { defaults: { ...defaults, project: to } } : {}),
+  });
+  try {
+    parseConfig(JSON.parse(text), { home });
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    const keys = error.issues.map((issue) => issue.key);
+    const [aliasKey, defaultKey] = [`projects.${to}`, 'defaults.project'];
+    // Only the alias was changed, so only the alias can be refused. With it the configuration
+    // can miss its default project: it finds none under an alias it does not take.
+    if (!keys.includes(aliasKey) || !keys.every((key) => key === aliasKey || key === defaultKey)) throw error;
+    // The rule of an alias says nothing to a person who cannot see what breaks it.
+    return refused(UNSEEN.test(to) ? SAY.aliasUnseen : SAY.aliasRule);
+  }
+
+  const failure = replaceConfiguration(configuration, text);
+  if (failure !== undefined) return refused(failure);
+  return done([
+    SAY.renamed(alias, to, spelled(configuration, alias)),
+    SAY.backedUp,
+    SAY.restart,
+    SAY.threads,
+  ]);
+}
+
+/**
+ * `project rename <alias> <new alias>`. See the header.
+ *
+ * @param alias The alias of the project as it was typed.
+ * @param to The alias the project is to have, as it was typed.
+ */
+export function renameProject(deps: Pick<ProjectDeps, 'home'>, alias: string, to: string): ProjectResult {
+  return total(() => rename(deps.home, alias, to));
 }
