@@ -4,10 +4,18 @@
  * A deploy copies one commit of the repository into a release directory and writes a `RELEASE`
  * file into it. The version of the bridge is the version of its package followed by the commit:
  * `0.1.0+1a2b3c4`. A directory without that file is a working copy and calls itself `0.1.0+dev`.
+ *
+ * Neither the `RELEASE` file nor `package.json` is ever waited for: what stands in the place of
+ * one of them and is no regular file (a named pipe, a device, a socket) is taken for a file that
+ * cannot be read, and nothing is read from it. Writing the `RELEASE` file does not wait either:
+ * the temporary file it is written to is made anew, and whatever stood under its name (a named
+ * pipe, a link) is removed and never opened.
  */
 
-import { readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+
+import { readRegularFile } from './config.ts';
 
 /** Name of the file a deploy writes into the root of a release. */
 export const RELEASE_FILE = 'RELEASE';
@@ -28,14 +36,15 @@ export function isCommitId(text: unknown): text is string {
 
 /**
  * Read the `RELEASE` file of a directory.
- * @returns The release, or `undefined` when there is no such file or it does not name a commit
- *   and a time. The time is any text that is not empty: whether it reads as a time is for
- *   whoever orders releases by it. What else the file holds is left out. Never throws.
+ * @returns The release, or `undefined` when there is no such file, it cannot be read, or it does
+ *   not name a commit and a time. The time is any text that is not empty: whether it reads as a
+ *   time is for whoever orders releases by it. What else the file holds is left out. Never
+ *   throws, and never waits: what is no regular file cannot be read.
  */
 export function readRelease(root: string): Release | undefined {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(join(root, RELEASE_FILE), 'utf8'));
+    parsed = JSON.parse(readRegularFile(join(root, RELEASE_FILE)));
   } catch {
     return undefined;
   }
@@ -47,21 +56,34 @@ export function readRelease(root: string): Release | undefined {
 
 /**
  * Write the `RELEASE` file of a directory, as a whole: a file that was there is replaced and
- * never written into. Only the commit and the time are written.
+ * never written into. Only the commit and the time are written. It never waits: the temporary
+ * file it writes beside the `RELEASE` file is made anew, and what stood under that name is
+ * removed and not opened.
  * @throws TypeError when `release.sha` is no full commit id; and when the file cannot be written.
  */
 export function writeRelease(root: string, release: Release): void {
   if (!isCommitId(release.sha)) throw new TypeError('a release names a full commit id');
   const file = join(root, RELEASE_FILE);
   const temporary = `${file}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify({ sha: release.sha, createdAt: release.createdAt })}\n`);
+  // A deploy that was cut off may have left its temporary file behind.
+  rmSync(temporary, { force: true });
+  // Created exclusively: never written through a link or into what somebody else made.
+  const fd = openSync(temporary, 'wx');
+  try {
+    writeFileSync(fd, `${JSON.stringify({ sha: release.sha, createdAt: release.createdAt })}\n`);
+  } finally {
+    closeSync(fd);
+  }
   renameSync(temporary, file);
 }
 
-/** The version the package in a directory gives itself, or `0.0.0` when that cannot be read. */
+/**
+ * The version the package in a directory gives itself, or `0.0.0` when that cannot be read: also
+ * where what stands for `package.json` is no regular file, which is not waited for.
+ */
 function packageVersion(root: string): string {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+    const parsed: unknown = JSON.parse(readRegularFile(join(root, 'package.json')));
     const version = (parsed as { version?: unknown } | null)?.version;
     return typeof version === 'string' && /^[0-9A-Za-z.+-]{1,40}$/.test(version) ? version : '0.0.0';
   } catch {
@@ -71,7 +93,8 @@ function packageVersion(root: string): string {
 
 /**
  * The version of the bridge in `root`: the package version, a plus sign, and the first seven
- * digits of the release's commit, or `dev` for a directory that is no release. Never throws.
+ * digits of the release's commit, or `dev` for a directory that is no release. Never throws, and
+ * never waits for a file.
  */
 export function bridgeVersion(root: string): string {
   const release = readRelease(root);

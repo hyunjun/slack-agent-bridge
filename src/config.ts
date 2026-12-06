@@ -1,12 +1,26 @@
 /**
  * Per-machine configuration: the shape of `config.json`, the bridge's own directories, the paths no
- * agent may touch, and the secrets files.
+ * agent may touch, the secrets files with what in them is a secret, and `readRegularFile`, the
+ * way to read a file that is known by its name without ever waiting for it.
  *
  * Path checks here are lexical: they compare expanded absolute paths segment by segment when the
  * configuration is validated. Resolving symbolic links at run time belongs to `core/paths.ts`.
+ *
+ * Reading a file never waits for it: what stands in the place of a file and is no regular file (a
+ * named pipe, a device, a socket) is refused before anything is read from it. That holds for
+ * `config.json` and the secrets files, which are read here, and for the files other modules read
+ * through `readRegularFile`: the state file, the health file, the `RELEASE` file, `package.json`
+ * and the app manifest of a release, the `package.json` of a pinned agent package, and a person's
+ * Claude Code settings. The function lives in this module because every one of those modules may
+ * import this one, and this one imports none of them: nothing of the bridge but a type.
+ *
+ * No error repeats a value of a file. For `config.json` an error names the file and the keys; for
+ * a secrets file it names the file and the numbers of lines and no key, because a value on a line
+ * of its own reads as one.
  */
 
-import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
+import type { Stats } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, statSync } from 'node:fs';
 
 import { z } from 'zod';
 
@@ -42,6 +56,12 @@ export const AMBIGUOUS_ALIASES: readonly string[] = Object.freeze([
  */
 export const DEFAULT_SECRET_NAMES: readonly string[] = Object.freeze(['.env', '.env.*']);
 
+/**
+ * The efforts the Claude agent can be given: the levels its driver takes. Frozen. The driver
+ * throws for any other word when a session is opened, so the configuration refuses one first.
+ */
+export const CLAUDE_EFFORTS: readonly string[] = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+
 /** The longest wait a time limit may ask for: seven days. */
 const WEEK_SEC = 7 * 24 * 60 * 60;
 const WEEK_MIN = 7 * 24 * 60;
@@ -54,6 +74,26 @@ const HOST_LABEL = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
 const HOST_PATTERN = new RegExp(`^(?:\\*\\.)?${HOST_LABEL}(?:\\.${HOST_LABEL})+$`);
 const REGION_PATTERN = /^[a-z]{2}(?:-[a-z]+)+-[0-9]+$/;
 const CONTROL_CHARACTER = /\p{Cc}/u;
+/**
+ * What no name of one line holds: control characters, the Unicode line and paragraph separators,
+ * and format characters, which are not seen and can reorder what stands around them (the
+ * bidirectional overrides).
+ */
+const NOT_IN_A_NAME = '\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}';
+/** A name of one line that neither starts nor ends with white space. */
+const NAME_PATTERN = new RegExp(
+  `^[^\\s${NOT_IN_A_NAME}](?:[^${NOT_IN_A_NAME}]*[^\\s${NOT_IN_A_NAME}])?$`,
+  'u',
+);
+/**
+ * A model id: one word of visible ASCII characters, without a quote or a backslash. Model ids,
+ * inference profile ids and their ARNs are written in ASCII; whatever else a paste leaves in
+ * one (a zero-width space, a variation selector, a letter of another script that looks the
+ * same) would be stored with it, and every turn would then fail at the model service with
+ * nothing to see. No class of Unicode names every character nobody sees, so the rule names
+ * what an id may hold.
+ */
+const MODEL_PATTERN = /^[!#-&(-[\]-~]+$/;
 /** Characters that turn a path into a pattern for the command sandbox and for permission rules. */
 const GLOB_CHARACTER = /[*?[\]{}]/;
 /** Characters that read as a pattern in a file name. `*` is judged apart: it may end a secret name. */
@@ -70,13 +110,29 @@ function waitSchema(min: number, max: number, unit: string): z.ZodNumber {
 }
 
 const agentSchema = z.strictObject({
-  /** Amazon Bedrock model or inference profile id. */
-  model: z.string().regex(/^[^\s"'\\\p{Cc}]+$/u, 'must be a model id without spaces, quotes or backslashes'),
+  /**
+   * Amazon Bedrock model or inference profile id: one word of visible ASCII characters, without
+   * a quote or a backslash.
+   */
+  model: z
+    .string()
+    .regex(
+      MODEL_PATTERN,
+      'must be a model id of visible ASCII characters, without spaces, quotes or backslashes',
+    ),
   effort: z
     .string()
     .regex(/^[a-z]+$/, 'must be a lower-case word such as "medium"')
     .optional(),
   region: z.string().regex(REGION_PATTERN, 'must be an AWS region such as "us-east-1"'),
+});
+
+/** The Claude agent: its effort is one of `CLAUDE_EFFORTS`, and no other word. */
+const claudeAgentSchema = agentSchema.extend({
+  effort: z
+    .string()
+    .refine((effort) => CLAUDE_EFFORTS.includes(effort), `must be one of ${CLAUDE_EFFORTS.join(', ')}`)
+    .optional(),
 });
 
 const projectSchema = z.strictObject({
@@ -133,10 +189,12 @@ const notifySchema = z.strictObject({
  */
 export const configSchema = z.strictObject({
   machine: z.strictObject({
-    name: z
-      .string()
-      .max(40)
-      .regex(/^[^\s\p{Cc}](?:[^\p{Cc}]*[^\s\p{Cc}])?$/u, 'must be a short single-line name'),
+    /**
+     * Shown in every card and named in the agents' instructions: at most 40 characters on one
+     * line, without white space at either end, and without a control character, a Unicode line or
+     * paragraph separator, or a format character.
+     */
+    name: z.string().max(40).regex(NAME_PATTERN, 'must be a short single-line name'),
   }),
   slack: z.strictObject({
     teamId: z.string().regex(/^T[A-Z0-9]{8,}$/, 'must be a Slack workspace id such as "T0000000001"'),
@@ -153,7 +211,7 @@ export const configSchema = z.strictObject({
   }),
   projects: z.record(z.string(), projectSchema),
   agents: z.strictObject({
-    claude: agentSchema,
+    claude: claudeAgentSchema,
     codex: agentSchema.optional(),
   }),
   limits: limitsSchema.prefault({}),
@@ -360,6 +418,78 @@ function projectPathProblem(path: string, home: string): string | undefined {
   return protectedOverlap(path, home);
 }
 
+// ----------------------------------------------------------------------------- files
+
+/**
+ * How a file that is read whole is opened: without waiting. A plain open of a named pipe waits
+ * until somebody writes to it, which nobody may ever do; this one returns at once, and what it
+ * opened is judged by its kind before anything is read.
+ */
+const READ_WITHOUT_WAITING = constants.O_RDONLY | constants.O_NONBLOCK;
+
+/**
+ * Whether what stands under a name is neither a regular file nor a directory. It is asked where
+ * the open itself failed, because one such thing cannot be opened at all: a socket. Nothing is
+ * opened to tell, so the question never waits; what cannot be told is taken for a file.
+ */
+function isSpecialFile(file: string): boolean {
+  try {
+    const stat = statSync(file);
+    return !stat.isFile() && !stat.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Thrown by `readRegularFile` for what stands in the place of a file and would keep a reader
+ * waiting or never let it come to an end: a named pipe, a device, a socket. Nothing was read
+ * from it.
+ */
+export class NotRegularFileError extends Error {
+  /** The name it stands under, as it was given. */
+  readonly file: string;
+
+  constructor(file: string) {
+    super(`${file} is not a regular file`);
+    this.name = 'NotRegularFileError';
+    this.file = file;
+  }
+}
+
+/**
+ * The content of a regular file as text, read without ever waiting for it: the way to read a file
+ * of the bridge that is known by its name.
+ *
+ * The file is opened without waiting, and what was opened is judged by its kind before anything
+ * is read from it. The judgement is made on the open descriptor, so the file that is read is the
+ * file that was judged. `inspect`, when given, is shown what the system says of a regular file on
+ * that descriptor, before the file is read; what it throws is thrown on, and nothing is read then.
+ *
+ * @throws `NotRegularFileError` for a named pipe, a device or a socket in the place of the file,
+ *   also behind a link. Everything else is the system's own error, as it is: `ENOENT` where there
+ *   is nothing (also where a link leads nowhere), `EACCES` for what the account may not open, and
+ *   `EISDIR` for a directory, which keeps nobody waiting and which the system itself refuses to
+ *   read.
+ */
+export function readRegularFile(file: string, inspect?: (stat: Stats) => void): string {
+  let fd: number;
+  try {
+    fd = openSync(file, READ_WITHOUT_WAITING);
+  } catch (error) {
+    throw isSpecialFile(file) ? new NotRegularFileError(file) : error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (stat.isFile()) inspect?.(stat);
+    else if (!stat.isDirectory()) throw new NotRegularFileError(file);
+    // A directory is left to the system, which refuses the read with its own error.
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // ----------------------------------------------------------------------------- validation
 
 function keyOf(path: readonly PropertyKey[]): string {
@@ -526,11 +656,15 @@ export function parseConfig(json: unknown, env: ConfigEnv): Config {
  * A byte order mark at the start is tolerated.
  *
  * Throws `ConfigError` with `file` set when the file cannot be read (the system's error code is
- * given), is not JSON (with line and column when the parser reports them), or is not a valid
- * configuration (every offending key is listed). The message names the file. It never repeats text
- * or a value from the file, and no underlying error is attached as `cause`: the parser quotes the
- * text around a mistake, and a file that is not valid JSON may be a secrets file put in the wrong
- * place. Throws a plain `Error` when `env.home` is not absolute.
+ * given; `EISDIR` for a directory), is not a regular file, is not JSON (with line and column when
+ * the parser reports them), or is not a valid configuration (every offending key is listed). The
+ * message names the file. It never repeats text or a value from the file, and no underlying error
+ * is attached as `cause`: the parser quotes the text around a mistake, and a file that is not valid
+ * JSON may be a secrets file put in the wrong place. Throws a plain `Error` when `env.home` is not
+ * absolute.
+ *
+ * It never waits for the file: what is no regular file (a named pipe, a device, a socket) is
+ * refused before anything is read from it.
  */
 export function readConfigFile(file: string, env: ConfigEnv): Config {
   normalizeHome(env.home);
@@ -543,13 +677,16 @@ export function readConfigFile(file: string, env: ConfigEnv): Config {
   }
 }
 
+/** The text of `config.json`. What keeps it from being read is said without a word of the file. */
 function readText(file: string): string {
+  const refused = (message: string): ConfigError => new ConfigError([{ key: '(file)', message }], file);
   try {
-    return readFileSync(file, 'utf8');
+    return readRegularFile(file);
   } catch (error) {
+    if (error instanceof NotRegularFileError) throw refused('is not a regular file');
     const code = (error as NodeJS.ErrnoException).code;
     const reason = typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) ? code : 'error';
-    throw new ConfigError([{ key: '(file)', message: `cannot be read (${reason})` }], file);
+    throw refused(`cannot be read (${reason})`);
   }
 }
 
@@ -592,29 +729,33 @@ export function fenceFor(config: Config, alias: string, env: ConfigEnv): Fence {
 
 const SECRET_LINE = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/;
 
-/** Read a file only if nobody but its owner can access it. */
+/** Read a file only if it is a regular file that nobody but its owner can access. Never waits for it. */
 function readPrivateFile(file: string): string {
-  let fd: number;
+  /** Whether a regular file was opened: the inspection is shown such a file and no other. */
+  let opened = false;
   try {
-    fd = openSync(file, 'r');
+    // The mode is checked on the open descriptor, so the file that is read is the file that was checked.
+    return readRegularFile(file, (stat) => {
+      opened = true;
+      const mode = stat.mode & 0o7777;
+      if ((mode & ~0o600) !== 0) {
+        throw new Error(
+          `secrets file ${file} has mode ${mode.toString(8).padStart(4, '0')}; ` +
+            `only its owner may access it. Run: chmod 600 ${file}`,
+        );
+      }
+    });
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code ?? 'error';
-    throw new Error(`cannot open secrets file ${file}: ${code}`, { cause: error });
-  }
-  try {
-    // Checked on the open descriptor, so the file that is read is the file that was checked.
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) throw new Error(`secrets file ${file} is not a regular file`);
-    const mode = stat.mode & 0o7777;
-    if ((mode & ~0o600) !== 0) {
-      throw new Error(
-        `secrets file ${file} has mode ${mode.toString(8).padStart(4, '0')}; ` +
-          `only its owner may access it. Run: chmod 600 ${file}`,
-      );
+    // What went wrong with a file that was opened is thrown as it is: its mode, or the read.
+    if (opened) throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    // A directory is no regular file either: the system refuses to read one.
+    if (error instanceof NotRegularFileError || code === 'EISDIR') {
+      throw new Error(`secrets file ${file} is not a regular file`);
     }
-    return readFileSync(fd, 'utf8');
-  } finally {
-    closeSync(fd);
+    // Whatever else kept a file from being opened: what the system refused, and a name the
+    // system is never asked about (one that holds a NUL).
+    throw new Error(`cannot open secrets file ${file}: ${code ?? 'error'}`, { cause: error });
   }
 }
 
@@ -647,11 +788,17 @@ function secretValue(
  * escapes, so a quoted value cannot hold its own kind of quote, and nothing may follow the value.
  *
  * Fails closed: it throws when the file is missing, is not a regular file, grants any access beyond
- * mode 0600, or holds a line it cannot read or a key twice. Errors name the file and the line number
- * and never repeat a line's content. Nothing is written to `process.env`.
+ * mode 0600, or holds a line it cannot read or a key twice. It never waits for the file: a named
+ * pipe in its place is refused as no regular file, before anything is read from it.
+ *
+ * Errors name the file and line numbers and never repeat anything that stands on a line, not even
+ * a key: a value pasted on a line of its own can end in "=" and read as one. A key that is set
+ * twice is named by the line that set it first. Nothing is written to `process.env`.
  */
 export function loadSecrets(file: string): Record<string, string> {
   const secrets = new Map<string, string>();
+  /** The number of the line that set each key. */
+  const setOn = new Map<string, number>();
   const lines = readPrivateFile(file)
     .replace(/^\uFEFF/, '')
     .split(/\r?\n/);
@@ -664,8 +811,95 @@ export function loadSecrets(file: string): Record<string, string> {
     const key = match[1] ?? '';
     const parsed = secretValue(match[2] ?? '');
     if (parsed.problem !== undefined) throw new Error(`${where}: ${parsed.problem}`);
-    if (secrets.has(key)) throw new Error(`${where}: ${key} is set twice`);
+    const first = setOn.get(key);
+    if (first !== undefined) throw new Error(`${where}: the key of line ${first} is set twice`);
+    setOn.set(key, index + 1);
     secrets.set(key, parsed.value);
   }
   return Object.fromEntries(secrets);
+}
+
+/** Keys of a secrets file that say where the model service is, which model is asked and as whom. */
+const HARMLESS_KEYS: readonly string[] = [
+  'AWS_REGION',
+  'AWS_DEFAULT_REGION',
+  'AWS_PROFILE',
+  'ANTHROPIC_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION',
+];
+/** The model a name such as `haiku` stands for: `ANTHROPIC_DEFAULT_HAIKU_MODEL` and its like. */
+const HARMLESS_MODEL_KEY = /^ANTHROPIC_DEFAULT_[A-Z0-9_]+_MODEL$/;
+/** What the name of a credential holds, in any case. A name with such a word is no model setting. */
+const CREDENTIAL_WORD = /KEY|TOKEN|SECRET|PASSWORD|BEARER|CREDENTIAL/i;
+/** How the keys of the agent's own switches and numbers start and end. */
+const SWITCH_PREFIXES: readonly string[] = ['CLAUDE_CODE_', 'BASH_', 'MCP_', 'DISABLE_'];
+const SWITCH_SUFFIXES: readonly string[] = ['_TIMEOUT_MS', '_MAX_RETRIES'];
+/**
+ * What a switch or a number of the agent holds: a whole or decimal number, with a minus sign in
+ * front when it is below zero, or one of the words `true`, `false`, `yes`, `no`, `on` and `off`
+ * in any case. Nothing else: no exponent, no other base, no sign of grouping, no space.
+ */
+const SWITCH_OR_NUMBER = /^(?:-?[0-9]+(?:\.[0-9]+)?|true|false|yes|no|on|off)$/i;
+
+/** Whether a key of a secrets file is one of the agent's own switches and numbers, by its name. */
+function isSwitchKey(key: string): boolean {
+  return (
+    SWITCH_PREFIXES.some((prefix) => key.startsWith(prefix)) ||
+    SWITCH_SUFFIXES.some((suffix) => key.endsWith(suffix))
+  );
+}
+
+/** Whether what a secrets file holds under a key is a secret. */
+function isSecret(key: string, value: string): boolean {
+  // Under a key of the agent's switches the value decides, whatever else the name holds.
+  if (isSwitchKey(key)) return !SWITCH_OR_NUMBER.test(value);
+  if (CREDENTIAL_WORD.test(key)) return true;
+  return !HARMLESS_KEYS.includes(key) && !HARMLESS_MODEL_KEY.test(key);
+}
+
+/**
+ * Whether a text is written the way a credential of Amazon Bedrock is: in visible ASCII
+ * characters only. A Bedrock key, an access key, its secret and a session token hold nothing
+ * else; a space, a control character, a zero-width space a paste brought along or a letter of
+ * another script makes a value that works in no agent, with nothing to see. The one rule of
+ * it for `init`, which refuses such a key, and for `doctor`, which says so of one that is stored.
+ */
+export function isCredentialText(value: string): boolean {
+  return /^[\x21-\x7E]+$/.test(value);
+}
+
+/**
+ * The values of a secrets file that must never be shown or logged, each once, in the order of the
+ * file. Whoever shows or logs anything strikes these out, and only these: a region, a model id or
+ * the name of a profile is no secret, and struck out it would take ordinary words with it.
+ *
+ * Every value is a secret unless it is known to be none:
+ * - whatever stands under a region or model setting (`AWS_REGION`, `AWS_DEFAULT_REGION`,
+ *   `ANTHROPIC_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL`, `ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION` and
+ *   `ANTHROPIC_DEFAULT_*_MODEL`) or under `AWS_PROFILE`. A name of the last form that holds KEY,
+ *   TOKEN, SECRET, PASSWORD, BEARER or CREDENTIAL, in any case, is no model setting and holds a
+ *   secret (`ANTHROPIC_DEFAULT_TOKEN_MODEL`);
+ * - a switch or a number under a key of the agent's own switches and numbers: a key that starts
+ *   with `CLAUDE_CODE_`, `BASH_`, `MCP_` or `DISABLE_`, or ends in `_TIMEOUT_MS` or
+ *   `_MAX_RETRIES`. A number is whole or decimal (`128000`, `0.5`, `-1`); a switch is `true`,
+ *   `false`, `yes`, `no`, `on` or `off`, in any case.
+ *
+ * Under a key of the agent's switches the value alone decides. Anything that is no switch and no
+ * number is a secret there: such a key can as well hold the address of a proxy with a password in
+ * it. And a switch or a number is none there, also when the name holds a credential word
+ * (`CLAUDE_CODE_MAX_OUTPUT_TOKENS`): struck out, a number takes its digits out of everything that
+ * is shown.
+ *
+ * That list is all that is harmless. A key that is not on it holds a secret, a number as much as
+ * a word, and also a key nobody has heard of yet, so a new credential variable is a secret from
+ * its first day. Keys are compared as they are written: `aws_region` is not `AWS_REGION`. Empty
+ * values are left out.
+ */
+export function secretValues(secrets: Readonly<Record<string, string>>): string[] {
+  const values = new Set<string>();
+  for (const [key, value] of Object.entries(secrets)) {
+    if (typeof value === 'string' && value !== '' && isSecret(key, value)) values.add(value);
+  }
+  return [...values];
 }

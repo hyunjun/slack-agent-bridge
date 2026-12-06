@@ -12,66 +12,125 @@
  *    must have no uncommitted change and no untracked file (`git status --porcelain` prints
  *    nothing); otherwise `refused: dirty`. A directory that is no working copy: `refused:
  *    not_a_checkout`.
- * 2. **Tested.** Unless `ciCheck` is false, the commit's runs on GitHub are asked for
- *    (`gh run list --commit <sha> --json status,conclusion`, in the working copy). There must be
- *    at least one, and every one must be completed with the conclusion `success`; otherwise
- *    `refused: ci`, with a line that says what was found (none, still running, failed, or that
- *    `gh` could not be asked).
- * 3. **Idle.** Unless `force` is set, the state file must hold no session that is at work
- *    (`inspectStateFile`: phases `queued`, `starting`, `running`, `waiting_approval`); otherwise
- *    `refused: busy` with their number. A state file the daemon could not start from:
- *    `refused: state`, also with `force`.
+ * 2. **Tested.** The commit's runs on GitHub are asked for (`gh run list --commit <sha> --json
+ *    status,conclusion`, in the working copy). There must be at least one, and every one must be
+ *    completed with the conclusion `success`; otherwise `refused: ci`, with a line that says what
+ *    was found (none, still running, failed, or that `gh` could not be asked). Only `ciCheck:
+ *    false` leaves this step out: any other value, or none, asks.
+ * 3. **Idle.** The state file must hold no session that is at work (`inspectStateFile`: phases
+ *    `queued`, `starting`, `running`, `waiting_approval`); otherwise `refused: busy` with their
+ *    number. Only `force: true` lets the deploy go on and cut them off: any other value, or
+ *    none, refuses. A state file the daemon could not start from: `refused: state`, also with
+ *    `force`.
  * 4. **Release.** `<installDir>/releases/<sha>`. One that is there with a `RELEASE` file naming
  *    this commit is used as it is. Otherwise it is built beside its final name and moved there
  *    only when complete: the commit's files (`git archive`, unpacked with `tar`), then
- *    `npm ci --omit=dev` inside it, then the `RELEASE` file (`writeRelease`). When a step fails,
- *    what was built is removed and the outcome is `failed: release`.
+ *    `npm ci --omit=dev --ignore-scripts` inside it, then the `RELEASE` file (`writeRelease`).
+ *    The packages are installed the way the checks on GitHub install them, so the release holds
+ *    what was tested, and no install script of a package runs on this machine. When a step
+ *    fails, what was built is removed and the outcome is `failed: release`.
  * 5. **Fit for this machine.** The new release's own `doctor` is run with this machine's
- *    configuration (`<node> <release>/src/cli.ts doctor`). It must exit with 0; otherwise its
- *    output is shown and the outcome is `refused: doctor`. The release stays where it is.
- * 6. **Stop.** When the service is loaded it is stopped (`service.stop`), which lets the daemon
- *    finish in order. From here on nothing runs until step 8.
+ *    configuration, in the form that asks only whether the machine fits the release
+ *    (`<node> <release>/src/cli.ts doctor --fit`). That form leaves out the checks of the daemon
+ *    that runs now, so a daemon that exits at every start does not stand in the way of the
+ *    commit that mends it. It must exit with 0; otherwise its output is shown and the outcome
+ *    is `refused: doctor`. The release stays where it is.
+ * 6. **Stop.** When the service is loaded, the sessions are looked at a second time, as in
+ *    step 3 and with its refusals: a release takes a minute to build, and a session can begin
+ *    meanwhile. Then `deps.hold()` is called and the service is stopped (`service.stop`), which
+ *    lets the daemon finish in order. From here on nothing runs until step 8.
  * 7. **Switch.** The state file is copied to `state.json.before-deploy` (replacing an older
  *    copy), and `current` is pointed at the new release in one step (a link under another name,
- *    renamed over it). The link holds the relative path `releases/<sha>`.
+ *    renamed over it). The link holds the relative path `releases/<sha>`. Without a state file
+ *    there is nothing to copy, and an older copy is removed: a copy that is there always holds
+ *    the state before the last deploy that came this far.
  * 8. **Start and wait.** `service.start`, then the health file is read every `HEALTH_POLL_MS`
  *    until it names the new version (`bridgeVersion` of the release), the state `connected` and
  *    a process that exists. That is `deployed`.
  * 9. **Back.** When that has not happened after `HEALTH_TIMEOUT_MS`, or the service would not
  *    start: stop the service, put the copy of the state file back, point `current` at the
  *    release it pointed at before, start the service, and wait the same way for that version.
- *    The outcome is `rolled_back`, with `healthy` saying whether the old release came up. When
- *    there was no release before, there is nothing to go back to: the service is stopped, the
- *    link is removed, the state file is put back, and the outcome is `failed: unhealthy`.
+ *    The outcome is `rolled_back`: `sha` is the commit the deploy was for, as in `deployed`, and
+ *    `healthy` says whether the old release came up. When there was no release before, there is
+ *    nothing to go back to: the service is stopped, the link is removed, the state file is put
+ *    back, and the outcome is `failed: unhealthy`.
  * 10. **Tidy.** After `deployed`, releases are removed until `RELEASES_KEPT` are left: never
- *    the new one or the one before it, oldest first. Directories left over from a build that
- *    did not finish are removed too. A failure here is said and changes nothing about the outcome.
+ *    the new one or the one before it, oldest first. How old a release is, its `RELEASE` file
+ *    says (`createdAt`), not the age of its directory; one whose time cannot be read is the
+ *    oldest. Directories left over from a build that did not finish are removed too. A failure
+ *    here is said and changes nothing about the outcome.
  *
- * A machine without a service (`deps.service` absent, or the service not installed): steps 6, 8
- * and 9 are left out, the outcome is `deployed` with `started: false`, and a line says to run
- * `service install`.
+ * A machine on which no service is loaded is one of two. `deps.service` is absent: no service is
+ * installed. Or the service is there and says that it is not loaded: it is installed and was
+ * stopped by hand (`service stop`). The caller tells the two apart the way `doctor` does, by the
+ * definition of the service: it hands the deploy a service only where one is installed. On both
+ * machines nothing is stopped, started or waited for (steps 6 and 8 are left out, and step 9 has
+ * no service to stop or start), and the outcome is `deployed` with `started: false`. The last
+ * two lines tell them apart: without a service they say to run `service install`, and for a
+ * service that is not loaded they say that it is stopped and that `service start` starts it.
+ *
+ * From step 6 on, every way out but `deployed` and a refusal of the second look at the sessions
+ * is the way back of step 9, whatever the cause, and has one of its two outcomes: `rolled_back`
+ * when `current` led to a release before the deploy, `failed: unhealthy` when it did not, also
+ * where the health of no daemon was asked about. Only what was done is undone. So where
+ * `current` led to a release, a service that cannot say whether it is loaded ends the deploy as
+ * `rolled_back` with nothing changed and nothing started, and a state file that cannot be
+ * copied as `rolled_back` with the service, if it was stopped, started again; in both,
+ * `healthy` says whether that release is up at the end. A `current` that is something other
+ * than a link was made by no deploy and is replaced by none: it ends the deploy as `failed:
+ * unhealthy`, with nothing changed and the service not asked.
+ *
+ * A stop that fails can have begun all the same: the service may be on its way out, with a
+ * daemon that still runs and can still write its state. What is put back meanwhile can be
+ * written over, and a start that comes meanwhile only waits until the service is gone before
+ * it loads it (`service-launchd.ts`). So the way back asks the service to stop again, where the
+ * stop of step 6 failed and where its own stop fails, before it puts anything back or starts
+ * the service.
+ *
+ * A start that fails is said with the name of its error. Where the service has words of its own
+ * for the failure (`service.startFailure`: launchd kept the service loaded without running it
+ * for as long as the start waited), the deploy says those lines, which are the ones `service
+ * start` says for it: in step 8 before the line that says the deploy goes back, and on the way
+ * back in place of the line that names the error.
  *
  * # Rules
  *
- * - Before step 6 nothing of the running bridge is touched: a refusal or a failure up to there
- *   leaves the machine exactly as it was, apart from a complete release directory.
+ * - Before the service is stopped (before step 7, where nothing is stopped) nothing of the
+ *   running bridge is touched: a refusal or a failure up to there leaves the machine exactly as
+ *   it was, apart from a complete release directory.
  * - From step 6 on, every way out leaves the service started when it was loaded at the
  *   beginning and there is a release to run, also when a step throws: the deploy then goes
  *   back as in step 9.
+ * - From the moment the service is about to be stopped until `deploy` resolves, nothing may cut
+ *   the deploy off: what it leaves half done, nobody finishes. `deps.hold()` is called once,
+ *   right before the stop, and what it returned is called once on every way out after that,
+ *   also when a step throws. Where nothing is stopped (no service, a service that is not
+ *   loaded, a deploy that ends before the stop), `hold` is not called at all. Without a hold
+ *   (`hold` throws, or returns no function) the service is not stopped: the deploy goes back
+ *   with nothing changed.
  * - Programs are run through `deps.run` with a fixed argument list (never through a shell) and
  *   with the environment the caller built: the bridge's base variables, not the environment of
  *   the terminal.
+ * - No file is waited for. The state file is copied the way it is read (`readRegularFile`):
+ *   what stands in its place and is no regular file (a named pipe, a device, a socket) cannot
+ *   be copied, and the deploy goes back as for a state file the account may not read. The copy
+ *   is read the same way when it is put back: what has taken its place and is no regular file
+ *   is not put back, and no line says of it that the copy is left. A copy is written whole into
+ *   a file the deploy has just made beside the copy's place, and renamed into that place: what
+ *   stood under the name of that file (what an earlier deploy left, a link, a named pipe) is
+ *   removed and never opened.
  * - `deps.say` gets Korean lines, one per step begun and one per result. No secret can reach
- *   them: the deploy reads no secrets file. The output of `doctor` is passed on as it is.
+ *   them: the deploy reads no secrets file. The output of `doctor` is passed on as it is, and so
+ *   is what the service says about a start that failed.
  * - `deploy` never rejects.
  */
 
 import {
-  chmodSync,
-  copyFileSync,
-  existsSync,
+  closeSync,
+  fchmodSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readlinkSync,
   realpathSync,
@@ -80,12 +139,13 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import type { CommandResult } from './adapters/service-launchd.ts';
 import { inspectStateFile } from './adapters/store-file.ts';
-import { bridgePaths } from './config.ts';
+import { bridgePaths, readRegularFile } from './config.ts';
 import { healthFile, readHealth } from './health.ts';
 import { bridgeVersion, isCommitId, readRelease, writeRelease } from './release.ts';
 
@@ -113,11 +173,25 @@ export type DeployDeps = {
    * a code other than 0). `cwd` is the directory it runs in.
    */
   run(command: string, args: readonly string[], options?: { cwd?: string }): Promise<CommandResult>;
-  /** The service of the bridge on this machine. Absent where the bridge knows no service manager. */
+  /**
+   * The service of the bridge on this machine, where one is installed. Absent where none is:
+   * a service that is handed in and says that it is not loaded counts as stopped by hand.
+   */
   service?: {
     loaded(): Promise<boolean>;
+    /** Resolves once the daemon is gone, and at once where the service is not loaded. */
     stop(): Promise<void>;
+    /**
+     * Loads the service, which starts the daemon. A service that is on its way out is waited
+     * for and loaded once it is gone. Rejects when nothing was started.
+     */
     start(): Promise<void>;
+    /**
+     * What the service itself says about a start that rejected with `error`: Korean lines for
+     * the person, each one line without a path or a secret. Nothing where it has no words of
+     * its own for the error; the deploy then names the error.
+     */
+    startFailure?(error: unknown): readonly string[] | undefined;
   };
   /** Whether a process with that id exists. */
   isAlive(pid: number): boolean;
@@ -127,9 +201,14 @@ export type DeployDeps = {
   sleep(ms: number): Promise<void>;
   /** Shows one line to the person. */
   say(line: string): void;
-  /** Deploy although sessions are at work. */
+  /**
+   * Holds back whatever could cut the deploy off from now on (a signal from the terminal), and
+   * returns what lets go of it again.
+   */
+  hold(): () => void;
+  /** Deploy although sessions are at work. Only `true` does. */
   force: boolean;
-  /** Ask GitHub whether the commit passed its checks. */
+  /** Ask GitHub whether the commit passed its checks. Only `false` leaves the question out. */
   ciCheck: boolean;
 };
 
@@ -139,6 +218,7 @@ export type DeployResult =
       outcome: 'refused';
       reason: 'not_a_checkout' | 'dirty' | 'ci' | 'busy' | 'state' | 'doctor';
     }
+  /** `sha` is the commit the deploy was for, as in `deployed`: not the release that runs again. */
   | { outcome: 'rolled_back'; sha: string; healthy: boolean }
   | { outcome: 'failed'; reason: 'release' | 'unhealthy' };
 
@@ -198,6 +278,8 @@ const LINE = {
   deployed: (version: string): string => `배포했습니다: ${version}.`,
   noService: '서비스가 없어 데몬은 시작하지 않았습니다.',
   installService: 'service install 명령으로 서비스를 설치해 주세요.',
+  stoppedService: '서비스가 멈춰 있어 데몬은 시작하지 않았습니다.',
+  startService: 'service start 명령으로 서비스를 시작해 주세요.',
   notTidied: (error: string): string => `오래된 릴리스를 정리하지 못했습니다 (${error}).`,
   someNotTidied: (count: number): string => `지우지 못한 릴리스 디렉터리가 ${count}개 있습니다.`,
 
@@ -243,6 +325,27 @@ function nameOf(error: unknown): string {
     return typeof name === 'string' && /^[A-Za-z]{1,40}$/.test(name) ? name : 'Error';
   } catch {
     return 'Error';
+  }
+}
+
+/** A text of one line: not empty, and without a character that breaks a line or acts on a terminal. */
+const ONE_LINE = /^[^\p{Cc}\u2028\u2029]+$/u;
+
+const isLine = (value: unknown): value is string => typeof value === 'string' && ONE_LINE.test(value);
+
+/**
+ * What the service itself says about a start that failed (`service.startFailure`), or no line
+ * where it has no words of its own for the error. Only a list of texts of one line each is
+ * taken for its words: any other answer, and a question that throws, counts as none.
+ */
+function ownWords(service: NonNullable<DeployDeps['service']>, error: unknown): string[] {
+  try {
+    const said: unknown = service.startFailure?.(error);
+    const lines: readonly unknown[] = Array.isArray(said) ? said : [];
+    return lines.every(isLine) ? [...lines] : [];
+  } catch {
+    // A service that cannot be asked has said nothing.
+    return [];
   }
 }
 
@@ -298,6 +401,15 @@ function exists(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
 }
 
+/** Whether a regular file is at a path, also behind a link. The system is asked, and nothing is opened. */
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** Removes what a step that failed left under a name of its own. The failure itself is what gets reported. */
 function removeQuietly(path: string): void {
   try {
@@ -351,9 +463,10 @@ function refuse(deps: DeployDeps, reason: Refusal, line: string): { result: Depl
 }
 
 /**
- * Runs one of the steps 1 to 5. A step in which anything throws (a program that could not be
- * run, the file system, the terminal) ends the deploy as that step's own failure: up to here
- * nothing of the running bridge has been touched, so there is nothing to go back from.
+ * Runs what comes before the stop: one of the steps 1 to 5, or the second look at the sessions.
+ * A step in which anything throws (a program that could not be run, the file system, the
+ * terminal) ends the deploy as that step's own failure: up to here nothing of the running bridge
+ * has been touched, so there is nothing to go back from.
  */
 async function attempt<T>(
   deps: DeployDeps,
@@ -442,12 +555,13 @@ async function testedStep(deps: DeployDeps, sha: string): Promise<Step<undefined
 const AT_WORK = ['queued', 'starting', 'running', 'waiting_approval'] as const;
 
 /**
- * Step 3: no session is at work, and the state file is one a daemon can start from. Only
- * `force: true` lets a deploy cut sessions off.
+ * A look at the sessions: none is at work, and the state file is one a daemon can start from.
+ * Only `force: true` lets a deploy cut sessions off. A line then says how many, once for each
+ * number: a second look that finds what the first one said adds nothing.
+ * @param said How many sessions the look before found at work; nothing for the first look.
+ * @returns How many sessions are at work, which this deploy cuts off.
  */
-function idleStep(deps: DeployDeps): Step<Layout> {
-  deps.say(LINE.idle);
-  const layout = layoutOf(deps.home);
+function idleLook(deps: DeployDeps, layout: Layout, said?: number): Step<number> {
   let busy = 0;
   try {
     const { sessions } = inspectStateFile(layout.stateFile);
@@ -456,8 +570,16 @@ function idleStep(deps: DeployDeps): Step<Layout> {
     return refuse(deps, 'state', LINE.state);
   }
   if (busy > 0 && deps.force !== true) return refuse(deps, 'busy', LINE.busy(busy));
-  if (busy > 0) deps.say(LINE.forced(busy));
-  return { next: layout };
+  if (busy > 0 && busy !== said) deps.say(LINE.forced(busy));
+  return { next: busy };
+}
+
+/** Step 3: the first look at the sessions. */
+function idleStep(deps: DeployDeps): Step<{ layout: Layout; busy: number }> {
+  deps.say(LINE.idle);
+  const layout = layoutOf(deps.home);
+  const look = idleLook(deps, layout);
+  return 'result' in look ? look : { next: { layout, busy: look.next } };
 }
 
 /** The release the deploy makes current. */
@@ -500,7 +622,8 @@ async function assemble(
   const unpacked = await deps.run('tar', ['-xf', archive, '-C', building], { cwd: building });
   if (unpacked.code !== 0) return LINE.exited('tar', unpacked.code);
   rmSync(archive, { force: true });
-  const installed = await deps.run('npm', ['ci', '--omit=dev'], { cwd: building });
+  // As the checks on GitHub install them: the packages of the lock file, and none of their scripts.
+  const installed = await deps.run('npm', ['ci', '--omit=dev', '--ignore-scripts'], { cwd: building });
   if (installed.code !== 0) return LINE.exited('npm ci', installed.code);
   writeRelease(building, { sha, createdAt: new Date(deps.now()).toISOString() });
 
@@ -557,11 +680,15 @@ async function releaseStep(deps: DeployDeps, layout: Layout, sha: string): Promi
   return { result: FAILED_RELEASE };
 }
 
-/** Step 5: the new release's own `doctor` finds this machine fit for it. */
+/**
+ * Step 5: the new release's own `doctor` finds this machine fit for it. It is asked with
+ * `--fit`, which leaves out the daemon that runs now: what is wrong with that one is no reason
+ * to keep it.
+ */
 async function fitStep(deps: DeployDeps, release: NewRelease): Promise<Step<undefined>> {
   deps.say(LINE.doctor);
   const cli = join(release.dir, 'src', 'cli.ts');
-  const report = await deps.run(deps.node, [cli, 'doctor'], { cwd: release.dir });
+  const report = await deps.run(deps.node, [cli, 'doctor', '--fit'], { cwd: release.dir });
   if (report.code === 0) return GO;
   // Both streams are its output: a doctor that could not even start says why on the second.
   for (const line of [...linesOf(report.stdout), ...linesOf(report.stderr)]) deps.say(line);
@@ -581,11 +708,14 @@ type Previous = {
 };
 
 /**
- * What the deploy has done to the machine from step 6 on, as far as the way back needs it.
+ * What the deploy has done to the machine from step 6 on, as far as the way back and the end of
+ * the deploy need it.
  *
  * A mark that stands for a change (`stopped`, `switched`, `started`) is set before the change is
  * begun, so the record never says less than what may have happened. `state` stands for a safety
  * net and is set once the copy is whole, so the record never promises a copy that is not there.
+ * `atRest` is set once the stop has come through, so the record never takes a service for
+ * stopped that may still be on its way out.
  */
 type Progress = {
   /** The new release: built, complete and fit for this machine. */
@@ -594,8 +724,12 @@ type Progress = {
   previous: Previous | undefined;
   /** Whether the service was loaded when the deploy came to step 6. Absent until that was asked. */
   loaded: boolean | undefined;
+  /** What `deps.hold` returned, until it has been called. Absent: nothing holds the deploy. */
+  held: (() => void) | undefined;
   /** `service.stop` was asked for. */
   stopped: boolean;
+  /** The stop of step 6 has come through: the daemon is gone. */
+  atRest: boolean;
   /** `copied`: the state file is kept in `STATE_BACKUP`. `absent`: there was none to keep. */
   state: 'untouched' | 'copied' | 'absent';
   /** `current` was pointed at the new release, or that was begun. */
@@ -651,11 +785,29 @@ function restoreCurrent(layout: Layout, release: NewRelease, previous: Previous 
   }
 }
 
-/** Copies a file of the state directory as a whole: under another name, then renamed. Owner only. */
+/**
+ * Copies a file of the state directory as a whole, for the owner only: written under another
+ * name, then renamed.
+ *
+ * Neither end is waited for. The file is read as the bridge reads its files (`readRegularFile`):
+ * what stands in its place and is no regular file cannot be read, and nothing is read from it.
+ * The copy is written into a file this call has made: what stood under the other name (what a
+ * deploy that was cut off left, a link, a named pipe) is removed and never opened.
+ * @throws what kept the file from being read or the copy from being made; nothing this call
+ *   made is left under the other name then.
+ */
 function copyWhole(from: string, to: string, partial: string): void {
   try {
-    copyFileSync(from, partial);
-    chmodSync(partial, 0o600);
+    const text = readRegularFile(from);
+    rmSync(partial, { force: true });
+    // Created exclusively: never written through a link or into what somebody else made.
+    const fd = openSync(partial, 'wx', 0o600);
+    try {
+      fchmodSync(fd, 0o600);
+      writeFileSync(fd, text);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(partial, to);
   } catch (error) {
     removeQuietly(partial);
@@ -714,22 +866,61 @@ async function comesUp(deps: DeployDeps, layout: Layout, version: string): Promi
   }
 }
 
-/** How steps 6 to 8 ended, when nothing threw. */
-type Switched = { up: true; started: boolean } | { up: false; why: string };
+/**
+ * Has the caller hold back what could cut the deploy off, and gives what lets go of it again.
+ * Only a function does that: after any other answer nothing says that the deploy is held, and
+ * the service is not stopped.
+ */
+function holdOf(deps: DeployDeps): () => void {
+  const held: unknown = deps.hold();
+  if (typeof held !== 'function') throw new TypeError('the caller gave nothing that lets go of the hold');
+  return held as () => void;
+}
+
+/**
+ * Lets go of what `deps.hold` holds back, once: the deploy is over. What the caller's function
+ * throws changes nothing about a result that stands.
+ */
+function letGo(progress: Progress): void {
+  const held = progress.held;
+  progress.held = undefined;
+  if (held === undefined) return;
+  try {
+    held();
+  } catch {
+    // Whoever holds the deploy lets go of it at the latest when the process ends.
+  }
+}
+
+/**
+ * How steps 6 to 8 ended, when nothing threw. With a `result` they ended at the second look at
+ * the sessions: nothing was touched, and there is nothing to go back from. `why` is what the
+ * way back says first; its last line says why the deploy goes back.
+ */
+type Switched =
+  | { up: true; started: boolean }
+  | { up: false; why: readonly string[] }
+  | { result: DeployResult };
 
 /**
  * Steps 6 to 8: stop, switch, start and wait. `progress` says at every moment how far it came,
  * also when something it calls throws.
+ * @param busy How many sessions step 3 found at work.
  */
-async function switchOver(deps: DeployDeps, layout: Layout, progress: Progress): Promise<Switched> {
+async function switchOver(
+  deps: DeployDeps,
+  layout: Layout,
+  progress: Progress,
+  busy: number,
+): Promise<Switched> {
   const { release } = progress;
   const service = deps.service;
 
   // Asked before anything is changed: what there is to go back to, and whether a service runs it.
-  // "Loaded" is all a service tells, so one that is installed and was stopped by hand counts as
-  // not installed: this deploy has nothing to stop and starts nothing.
+  // A service that is not loaded was stopped by hand: this deploy has nothing to stop and starts
+  // nothing, as on a machine without a service.
   const current = currentOf(layout);
-  if (current === 'foreign') return { up: false, why: LINE.foreignCurrent };
+  if (current === 'foreign') return { up: false, why: [LINE.foreignCurrent] };
   progress.previous = current;
   const loaded: unknown = service === undefined ? false : await service.loaded();
   // An answer that is neither yes nor no is no answer. Taken for "not loaded", it would switch
@@ -738,9 +929,15 @@ async function switchOver(deps: DeployDeps, layout: Layout, progress: Progress):
   progress.loaded = loaded;
 
   if (service !== undefined && progress.loaded) {
+    // The release took its time to build, and a session can have begun meanwhile. The look comes
+    // as late as it can: after it, only the hold stands between the deploy and the stop.
+    const idle = await attempt(deps, refused('state'), () => idleLook(deps, layout, busy));
+    if ('result' in idle) return idle;
+    progress.held = holdOf(deps);
     deps.say(LINE.stop);
     progress.stopped = true;
     await service.stop();
+    progress.atRest = true;
   }
 
   deps.say(LINE.switch);
@@ -754,20 +951,45 @@ async function switchOver(deps: DeployDeps, layout: Layout, progress: Progress):
   try {
     await service.start();
   } catch (error) {
-    return { up: false, why: LINE.wouldNotStart(nameOf(error)) };
+    // What the service says about the failure comes before the line that says what follows from it.
+    return { up: false, why: [...ownWords(service, error), LINE.wouldNotStart(nameOf(error))] };
   }
   if (await comesUp(deps, layout, release.version)) return { up: true, started: true };
-  return { up: false, why: LINE.neverUp };
+  return { up: false, why: [LINE.neverUp] };
 }
 
 // ----------------------------------------------------------------------------- step 9
+
+/** How often the way back asks the service to stop before it goes on without. */
+const STOP_TRIES = 2;
+
+/**
+ * Asks the service to stop, again when a try throws. A stop that failed can have begun all the
+ * same: the service is then on its way out, and its daemon runs until it is gone. Asked to stop
+ * again, it is waited for until it is gone, so that nothing is put back under a daemon that
+ * still writes and the start that follows finds a service it can load at once.
+ */
+async function stopAgain(
+  service: NonNullable<DeployDeps['service']>,
+  say: (line: string) => void,
+): Promise<void> {
+  for (let attempt = 1; attempt <= STOP_TRIES; attempt += 1) {
+    try {
+      await service.stop();
+      return;
+    } catch (error) {
+      say(LINE.notStopped(nameOf(error)));
+    }
+  }
+}
 
 /** How often the way back asks the service to start before it gives up. */
 const START_TRIES = 2;
 
 /**
  * Asks the service to start, again when a try throws: a single refusal must not leave a machine
- * that had a running bridge without one.
+ * that had a running bridge without one. A try that failed is said in the service's own words
+ * where it has any, and by the name of the error otherwise.
  * @returns Whether a try went through.
  */
 async function startAgain(
@@ -780,7 +1002,8 @@ async function startAgain(
       await service.start();
       return true;
     } catch (error) {
-      say(LINE.notStarted(nameOf(error)));
+      const own = ownWords(service, error);
+      for (const line of own.length > 0 ? own : [LINE.notStarted(nameOf(error))]) say(line);
     }
     if (attempt === START_TRIES) break;
     try {
@@ -793,14 +1016,19 @@ async function startAgain(
 }
 
 /**
- * Step 9, and the one way out of everything from step 6 on that is not `deployed`: brings the
- * machine back from whatever `progress` says was done.
+ * Step 9, and the one way out of everything from step 6 on that is neither `deployed` nor a
+ * refusal of the second look at the sessions: brings the machine back from whatever `progress`
+ * says was done.
  *
  * Guarantees:
  * - Only what the record names is undone, in the order of step 9, and each part is tried
  *   whether or not the part before it worked.
+ * - The service is brought to rest before anything is put back: it is asked to stop where the
+ *   new release was started, and where the stop of step 6 was asked for and did not come
+ *   through, with `STOP_TRIES` tries.
  * - The state file is put back only when the new release was started: until then nothing has
- *   written it, and it is what the copy holds.
+ *   written it, and it is what the copy holds. When it cannot be put back, one line says so,
+ *   and a second one says where the copy is, as long as a regular file is there.
  * - `current` gets the text it had. Where there was no release before, the link this deploy
  *   made is removed and the service is left as the deploy left it: stopped, when it was stopped.
  * - Where there is a release to go back to and the service was loaded at the beginning, the
@@ -808,33 +1036,33 @@ async function startAgain(
  *   up. Where the service was not this deploy's to start, `healthy` says whether the release is
  *   up as things are.
  * - It never rejects, and it does not depend on the terminal.
+ *
+ * @param why What is said first; its last line says why the deploy goes back.
  */
 async function goBack(
   deps: DeployDeps,
   layout: Layout,
   progress: Progress,
-  why: string,
+  why: readonly string[],
 ): Promise<DeployResult> {
   const say = quiet(deps);
   const { release, previous } = progress;
   const service = deps.service;
-  say(why);
+  for (const line of why) say(line);
 
-  if (progress.started && service !== undefined) {
-    // Nothing of the new release should run while the files are put back.
-    try {
-      await service.stop();
-    } catch (error) {
-      say(LINE.notStopped(nameOf(error)));
-    }
+  // Nothing of the new release should run while the files are put back, and no stop should be
+  // under way when the service is started again: one that failed can have begun all the same.
+  if ((progress.started || (progress.stopped && !progress.atRest)) && service !== undefined) {
+    await stopAgain(service, say);
   }
   if (progress.started && progress.state !== 'untouched') {
     try {
       restoreState(layout, progress.state);
     } catch (error) {
       say(LINE.stateNotRestored(nameOf(error)));
-      // The copy stays where it was made, for the owner to put back by hand.
-      if (existsSync(layout.stateBackup)) say(LINE.stateCopyKept);
+      // The copy stays where it was made, for the owner to put back by hand. What stands under
+      // its name and is no regular file is no copy, and is not said to be one.
+      if (isFile(layout.stateBackup)) say(LINE.stateCopyKept);
     }
   }
   if (progress.switched) {
@@ -928,7 +1156,7 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
 
   const idle = await attempt(deps, refused('state'), () => idleStep(deps));
   if ('result' in idle) return idle.result;
-  const layout = idle.next;
+  const { layout, busy } = idle.next;
 
   const built = await attempt(deps, FAILED_RELEASE, () => releaseStep(deps, layout, sha));
   if ('result' in built) return built.result;
@@ -937,31 +1165,43 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
   const fit = await attempt(deps, refused('doctor'), () => fitStep(deps, release));
   if ('result' in fit) return fit.result;
 
-  // From here on the running bridge is touched, and every way out but `deployed` is `goBack`.
+  // From here on the running bridge is touched, and every way out but `deployed` and a refusal
+  // of the second look at the sessions is `goBack`.
   const progress: Progress = {
     release,
     previous: undefined,
     loaded: undefined,
+    held: undefined,
     stopped: false,
+    atRest: false,
     state: 'untouched',
     switched: false,
     started: false,
   };
-  let switched: Switched;
   try {
-    switched = await switchOver(deps, layout, progress);
-  } catch (error) {
-    switched = { up: false, why: LINE.threw(nameOf(error)) };
-  }
-  if (!switched.up) return goBack(deps, layout, progress, switched.why);
+    let switched: Switched;
+    try {
+      switched = await switchOver(deps, layout, progress, busy);
+    } catch (error) {
+      switched = { up: false, why: [LINE.threw(nameOf(error))] };
+    }
+    if ('result' in switched) return switched.result;
+    // Waited for here, so that the hold lasts until the machine is back.
+    if (!switched.up) return await goBack(deps, layout, progress, switched.why);
 
-  // Deployed. Nothing below changes that, whatever fails.
-  const say = quiet(deps);
-  tidy(say, layout, progress);
-  say(LINE.deployed(release.version));
-  if (!switched.started) {
-    say(LINE.noService);
-    say(LINE.installService);
+    // Deployed. Nothing below changes that, whatever fails.
+    const say = quiet(deps);
+    tidy(say, layout, progress);
+    say(LINE.deployed(release.version));
+    if (!switched.started) {
+      // A service the deploy was handed is installed: one that was not loaded was stopped by hand.
+      const stopped = deps.service !== undefined;
+      say(stopped ? LINE.stoppedService : LINE.noService);
+      say(stopped ? LINE.startService : LINE.installService);
+    }
+    return { outcome: 'deployed', sha, version: release.version, started: switched.started };
+  } finally {
+    // The deploy is over, whichever way it went: nothing is left that must not be cut off.
+    letGo(progress);
   }
-  return { outcome: 'deployed', sha, version: release.version, started: switched.started };
 }

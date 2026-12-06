@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
-import {
+import { execFileSync } from 'node:child_process';
+import fs, {
   chmodSync,
   closeSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -12,9 +14,11 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 
 import { type Health, healthFile, readHealth, removeHealth, writeHealth } from '../../src/health.ts';
 
@@ -25,6 +29,56 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
+
+/** What can stand in the place of the file and never gives its content, or never stops giving it. */
+const ENDLESS: readonly (readonly [name: string, put: (path: string) => void])[] = [
+  [
+    'a named pipe',
+    (path) => {
+      execFileSync('mkfifo', [path], { env: { PATH: '/usr/bin:/bin' } });
+    },
+  ],
+  ['a link to a device that never ends', (path) => symlinkSync('/dev/zero', path)],
+];
+
+/**
+ * What `readHealth` reads from a file, asked in a process of its own with a time limit. A reader
+ * that waits for the file ends with that process, and the test fails instead of holding the
+ * suite for ever.
+ */
+function readElsewhere(file: string): { health: Health | null } {
+  const script = [
+    `import { readHealth } from ${JSON.stringify(new URL('../../src/health.ts', import.meta.url).href)};`,
+    'const [file] = process.argv.slice(1);',
+    'process.stdout.write(JSON.stringify({ health: readHealth(file) ?? null }));',
+  ].join('\n');
+  const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script, file], {
+    env: { PATH: '/usr/bin:/bin' },
+    encoding: 'utf8',
+    timeout: 20_000,
+    killSignal: 'SIGKILL',
+  });
+  return JSON.parse(output);
+}
+
+/**
+ * Writes a record with `writeHealth` in a process of its own with a time limit. A writer that
+ * waits for what stands under a name ends with that process, and the test fails instead of
+ * holding the suite for ever.
+ */
+function writeElsewhere(file: string, record: Health): void {
+  const script = [
+    `import { writeHealth } from ${JSON.stringify(new URL('../../src/health.ts', import.meta.url).href)};`,
+    'const [file, record] = process.argv.slice(1);',
+    'writeHealth(file, JSON.parse(record));',
+  ].join('\n');
+  execFileSync(process.execPath, ['--input-type=module', '--eval', script, file, JSON.stringify(record)], {
+    env: { PATH: '/usr/bin:/bin' },
+    encoding: 'utf8',
+    timeout: 20_000,
+    killSignal: 'SIGKILL',
+  });
+}
 
 const health = (fields: Partial<Health> = {}): Health => ({
   pid: 4242,
@@ -79,6 +133,65 @@ describe('the health file', () => {
     assert.deepEqual(readHealth(file), health({ pid: 4242 }));
     assert.deepEqual(readdirSync(dir).sort(), ['health.json', 'health.json.4243.tmp']);
     assert.equal(readFileSync(`${file}.4243.tmp`, 'utf8'), '{"pid":4243,"vers');
+  });
+
+  it('does not wait for a named pipe under the name it writes beside the file: the pipe is removed, not opened', () => {
+    const file = healthFile(dir);
+    execFileSync('mkfifo', [`${file}.4242.tmp`], { env: { PATH: '/usr/bin:/bin' } });
+    writeElsewhere(file, health({ pid: 4242 }));
+    assert.deepEqual(readHealth(file), health({ pid: 4242 }));
+    assert.equal(lstatSync(file).isFile(), true);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(dir), ['health.json']);
+  });
+
+  it('writes through no link that stands under the name it writes beside the file', () => {
+    const file = healthFile(dir);
+    const elsewhere = join(dir, 'elsewhere');
+    writeFileSync(elsewhere, 'kept');
+    symlinkSync(elsewhere, `${file}.4242.tmp`);
+    writeHealth(file, health({ pid: 4242 }));
+    assert.equal(readFileSync(elsewhere, 'utf8'), 'kept');
+    assert.equal(lstatSync(file).isFile(), true, 'the health file is a file of its own, not the link');
+    assert.deepEqual(readHealth(file), health({ pid: 4242 }));
+    assert.deepEqual(readdirSync(dir).sort(), ['elsewhere', 'health.json']);
+  });
+
+  it('makes its file anew where an earlier process of the same id left one: only the owner can read it', () => {
+    const file = healthFile(dir);
+    writeFileSync(`${file}.4242.tmp`, '{"pid":4242,"vers');
+    chmodSync(`${file}.4242.tmp`, 0o644);
+    writeHealth(file, health({ pid: 4242 }));
+    assert.deepEqual(readHealth(file), health({ pid: 4242 }));
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(dir), ['health.json']);
+  });
+
+  it('makes the file it writes beside the health file exclusively: what takes that name once it was removed is not written into', () => {
+    const file = healthFile(dir);
+    const temporary = `${file}.4242.tmp`;
+    const elsewhere = join(dir, 'elsewhere');
+    writeFileSync(elsewhere, 'kept');
+    // Somebody puts a link under the name between its removal and the making of the file.
+    const remove = fs.rmSync;
+    let taken = false;
+    const watched = mock.method(fs, 'rmSync', ((path: fs.PathLike, options?: fs.RmOptions) => {
+      remove(path, options);
+      if (path === temporary && !taken) {
+        taken = true;
+        symlinkSync(elsewhere, temporary);
+      }
+    }) as typeof fs.rmSync);
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => writeHealth(file, health({ pid: 4242 })), { code: 'EEXIST' });
+    } finally {
+      watched.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(taken, true, 'the name was taken inside the window');
+    assert.equal(readFileSync(elsewhere, 'utf8'), 'kept');
+    assert.deepEqual(readdirSync(dir), ['elsewhere'], 'no health file, and nothing is left beside it');
   });
 
   it('says so by throwing when the file cannot be written', () => {
@@ -153,6 +266,39 @@ describe('the health file', () => {
     assert.equal(readHealth(file), undefined, 'a file that cannot be read');
     chmodSync(file, 0o600);
     assert.deepEqual(readHealth(file), health());
+  });
+
+  for (const [name, put] of ENDLESS) {
+    it(`does not wait for ${name} in the place of the file, and reads nothing from it`, () => {
+      const file = healthFile(dir);
+      put(file);
+      assert.deepEqual(readElsewhere(file), { health: null });
+      // The next record a daemon writes takes that place, as it takes the place of a file.
+      writeHealth(file, health());
+      assert.deepEqual(readElsewhere(file), { health: health() });
+      assert.deepEqual(readdirSync(dir), ['health.json']);
+    });
+  }
+
+  it('reads nothing where a device or a socket stands for the file', async () => {
+    const file = healthFile(dir);
+    symlinkSync('/dev/null', file);
+    assert.equal(readHealth(file), undefined, 'a device');
+    rmSync(file);
+
+    // A socket cannot even be opened.
+    const server = createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(file, resolve);
+    });
+    try {
+      assert.equal(readHealth(file), undefined, 'a socket');
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
   });
 
   it('reads every state a daemon can be in, and the reason of the sandbox only when there is one', () => {

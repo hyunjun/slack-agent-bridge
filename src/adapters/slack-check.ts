@@ -11,8 +11,34 @@
  *   (`127.0.0.1`, `[::1]`, `localhost`), which is what the tests use. Any other URL makes the call
  *   reject with a `TypeError` before anything is sent: that is the only way these functions reject.
  * - Every other failure is an answer, not an exception: no usable reply is `unreachable`, a reply in
- *   which Slack says no is `refused`.
- * - Nothing is retried and nothing is cached. One call sends one request.
+ *   which Slack says no is `refused`. The first says that Slack did not judge the token, so that
+ *   asking again can help; the second that the token will not do as it is.
+ * - A token that no request can carry is not sent. A header value holds the tab, the printable
+ *   characters of ASCII and the bytes 0x80 to 0xFF, and nothing else: a token with any other
+ *   character (a zero-width space left by a paste, a Korean letter, a NUL, a line break) is
+ *   answered as `refused` without a code. Slack would refuse it, and no later try can succeed.
+ * - Nothing is retried and nothing is cached. One call sends one request, or none for a token
+ *   that cannot be sent.
+ *
+ * # What an answer of Slack comes to
+ *
+ * | status              | body                       | answer                          |
+ * | ------------------- | -------------------------- | ------------------------------- |
+ * | no answer           |                            | `unreachable`                   |
+ * | 500 and up          | any                        | `unreachable`                   |
+ * | 429                 | any                        | `unreachable`                   |
+ * | 400 to 499, not 429 | an object with `ok: false` | `refused`, with its code if any |
+ * | 400 to 499, not 429 | anything else              | `refused`                       |
+ * | 300 to 399          | any                        | `unreachable`                   |
+ * | below 300           | an object with `ok: false` | `refused`, with its code if any |
+ * | below 300           | an object with `ok: true`  | the token is confirmed          |
+ * | below 300           | anything else              | `unreachable`                   |
+ *
+ * There is no answer when the request could not be sent, failed, timed out, or what came back
+ * cannot be read as an answer. The status 429 (too many requests) stands apart from the other
+ * statuses from 400 to 499, whatever its body says: Slack has not looked at the token, and
+ * nobody must be sent to look for a new one. A status from 300 to 399 points somewhere else and
+ * says nothing about the token either; `fetch` itself is told to fail on one.
  */
 
 /** Scopes the bot token must carry: `oauth_config.scopes.bot` of the app manifest. */
@@ -30,12 +56,14 @@ export type SlackCheckOptions = {
 };
 
 /**
- * Slack did not confirm the token.
- * - `unreachable`: no usable answer. The request failed or timed out, the status was 500 or
- *   above, or the body was no JSON object with a boolean `ok`.
+ * Slack did not confirm the token. The table at the top of this file says which answer is which.
+ * - `unreachable`: no usable answer, so Slack did not judge the token. The request failed or
+ *   timed out, the status was 429, from 300 to 399, or 500 or above, or the body was no JSON
+ *   object with a boolean `ok`.
  * - `refused`: Slack answered and said no. `code` is its error code when that is one word of
  *   small letters, digits and underscores (`invalid_auth`, `not_allowed_token_type`, …), and is
- *   left out otherwise. A status from 400 to 499 without such a body is `refused` without a code.
+ *   left out otherwise. A status from 400 to 499 other than 429 without such a body is `refused`
+ *   without a code, and so is a token that no request can carry, for which nothing was sent.
  */
 export type SlackRefusal = { ok: false; problem: 'unreachable' | 'refused'; code?: string };
 
@@ -69,6 +97,16 @@ const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', '[::1]', 'loca
 
 /** An error code of Slack: one short word. A longer one is no code Slack is known to answer with. */
 const ERROR_CODE = /^[a-z0-9_]{1,80}$/;
+
+/** The status of an answer to too many requests: Slack did not get as far as the token. */
+const TOO_MANY_REQUESTS = 429;
+
+/**
+ * What a header value may hold (RFC 9110): the tab, the printable characters of ASCII and the
+ * bytes 0x80 to 0xFF. `fetch` carries no other character either: it throws before a request
+ * leaves, or drops the character where it ends the value.
+ */
+const HEADER_VALUE = /^[\t\x20-\x7e\x80-\xff]*$/;
 
 /**
  * A token shorter than this is not looked for in an answer: it would turn up inside ordinary
@@ -192,10 +230,8 @@ function parseJson(text: string): unknown {
 /**
  * Send one request and read its answer whole. Undefined when there was none: the request could
  * not be sent, failed, was redirected or timed out, or what came back cannot be read as an answer.
- * @throws TypeError for a base URL that must not be used, before anything is sent.
  */
-async function post(method: string, token: string, options: SlackCheckOptions): Promise<Reply | undefined> {
-  const url = methodUrl(options.slackApiUrl, method);
+async function post(url: string, token: string, options: SlackCheckOptions): Promise<Reply | undefined> {
   const send = options.fetch ?? globalThis.fetch;
   const now = options.now ?? Date.now;
   try {
@@ -230,32 +266,23 @@ function holdsToken(text: string, token: string): boolean {
 
 const unreachable = (): SlackRefusal => ({ ok: false, problem: 'unreachable' });
 
+/** Whether a request can carry a token in its `Authorization` header. What is no text cannot be carried. */
+function canBeSent(token: string): boolean {
+  return typeof token === 'string' && HEADER_VALUE.test(token);
+}
+
 /** What an answer comes to: a refusal, or the answer and the body in which Slack said yes. */
 type Verdict =
   | { said: 'no'; refusal: SlackRefusal }
   | { said: 'yes'; reply: Reply; body: Record<string, unknown> };
 
-/**
- * What an answer says, by the rules of `SlackRefusal`.
- *
- * | status     | body                       | verdict                       |
- * | ---------- | -------------------------- | ----------------------------- |
- * | no answer  |                            | unreachable                   |
- * | 500 and up | any                        | unreachable                   |
- * | 400 to 499 | an object with `ok: false` | refused, with its code if any |
- * | 400 to 499 | anything else              | refused                       |
- * | 300 to 399 | any                        | unreachable                   |
- * | below 300  | an object with `ok: false` | refused, with its code if any |
- * | below 300  | an object with `ok: true`  | yes                           |
- * | below 300  | anything else              | unreachable                   |
- *
- * The contract names no status from 300 to 399. Such an answer points somewhere else and says
- * nothing about the token, so it counts as no usable answer; `fetch` itself is told to fail on one.
- */
+/** What an answer says, by the table at the top of this file. */
 function verdictOf(reply: Reply | undefined, token: string): Verdict {
   if (reply === undefined || reply.status >= 500) return { said: 'no', refusal: unreachable() };
-  // Judged before the body is looked at: what an answer that points elsewhere says is not Slack's word.
-  if (reply.status >= 300 && reply.status < 400) return { said: 'no', refusal: unreachable() };
+  // Judged before the body is looked at: what such an answer says is not Slack's word about the token.
+  if (reply.status === TOO_MANY_REQUESTS || (reply.status >= 300 && reply.status < 400)) {
+    return { said: 'no', refusal: unreachable() };
+  }
   const body = isRecord(reply.body) && typeof reply.body.ok === 'boolean' ? reply.body : undefined;
   if (reply.status >= 400 || body?.ok === false) {
     const code = body?.ok === false ? body.error : undefined;
@@ -264,6 +291,17 @@ function verdictOf(reply: Reply | undefined, token: string): Verdict {
   }
   if (body === undefined) return { said: 'no', refusal: unreachable() };
   return { said: 'yes', reply, body };
+}
+
+/**
+ * Ask one method of the Web API about a token, and say what the answer comes to. A token that no
+ * request can carry is refused here, and nothing is sent.
+ * @throws TypeError for a base URL that must not be used, before anything is sent.
+ */
+async function ask(method: string, token: string, options: SlackCheckOptions): Promise<Verdict> {
+  const url = methodUrl(options.slackApiUrl, method);
+  if (!canBeSent(token)) return { said: 'no', refusal: { ok: false, problem: 'refused' } };
+  return verdictOf(await post(url, token, options), token);
 }
 
 /** The scopes an `x-oauth-scopes` header lists, each once, in its order. */
@@ -306,13 +344,14 @@ function named(value: unknown, token: string): string | undefined {
  *
  * `ok` only when Slack answers `ok: true` and names a team id and a user id as non-empty text.
  * An answer that says `ok: true` and lacks either is `unreachable` (it is not Slack as we know
- * it). A token that is not shaped like a bot token is still sent: Slack is the judge.
+ * it). A token that is not shaped like a bot token is still sent when a request can carry it:
+ * Slack is the judge.
  */
 export async function askBotToken(
   botToken: string,
   options: SlackCheckOptions = {},
 ): Promise<BotTokenAnswer> {
-  const verdict = verdictOf(await post('auth.test', botToken, options), botToken);
+  const verdict = await ask('auth.test', botToken, options);
   if (verdict.said === 'no') return verdict.refusal;
   const { reply, body } = verdict;
   // An answer that repeats the token where an id belongs is not Slack as we know it either.
@@ -337,6 +376,6 @@ export async function askAppToken(
   appToken: string,
   options: SlackCheckOptions = {},
 ): Promise<AppTokenAnswer> {
-  const verdict = verdictOf(await post('apps.connections.open', appToken, options), appToken);
+  const verdict = await ask('apps.connections.open', appToken, options);
   return verdict.said === 'no' ? verdict.refusal : { ok: true };
 }

@@ -6,6 +6,10 @@
  * mutations of a `batch` are written together instead, as one snapshot, when the outermost batch
  * returns. A crash therefore loses at most the mutation or the batch in flight, as a whole, and never
  * leaves a half-written file. Without a file the same class is the in-memory store that tests use.
+ *
+ * The file is read when the store is opened, and by `inspectStateFile`. Neither ever waits for it:
+ * what stands in its place and is no regular file (a named pipe, a device, a socket) is refused
+ * before anything is read from it.
  */
 
 import {
@@ -14,7 +18,6 @@ import {
   fsyncSync,
   mkdirSync,
   openSync,
-  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -23,6 +26,7 @@ import { dirname } from 'node:path';
 
 import { z } from 'zod';
 
+import { NotRegularFileError, readRegularFile } from '../config.ts';
 import type { ApprovalRecord, SessionRecord, ThreadRef } from '../core/types.ts';
 import type { Clock, PendingPost, Store } from '../ports.ts';
 
@@ -112,6 +116,8 @@ const ownerMessageSchema = z.strictObject({
   id: z.string(),
   text: z.string(),
   directives: z.string().optional(),
+  // The mark of the message the continue button makes (`OwnerMessage.continuation`): `true` or absent.
+  continuation: z.literal(true).optional(),
 });
 
 /**
@@ -340,10 +346,17 @@ function storable<Schema extends z.ZodType>(schema: Schema, value: unknown, what
 
 // ----------------------------------------------------------------------------- file
 
+/**
+ * The text of the snapshot file, or undefined when there is no file. It never waits for the file:
+ * what is no regular file is refused before anything is read from it.
+ */
 function readIfPresent(file: string): string | undefined {
   try {
-    return readFileSync(file, 'utf8');
+    return readRegularFile(file);
   } catch (error) {
+    if (error instanceof NotRegularFileError) {
+      throw new StateFileError(file, 'is not a regular file', { cause: error });
+    }
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw new StateFileError(file, `cannot be read: ${messageOf(error)}`, { cause: error });
   }
@@ -396,7 +409,8 @@ export type StateSummary = {
  *
  * Guarantees: nothing is written, created or locked, so it is safe while a daemon uses the file
  * (a snapshot is replaced by a rename, never changed in place). It accepts exactly the files
- * `createStore` starts from.
+ * `createStore` starts from. And it never waits for the file: what is no regular file is refused
+ * before anything is read from it, as `createStore` refuses it.
  *
  * @throws StateFileError when the daemon could not start from the file, with the same message.
  */
@@ -647,7 +661,9 @@ class SnapshotStore implements Store {
  * 0600, parent directory created with 0700) before each mutating call returns, or once for all the
  * mutations of a batch; a failed write throws and changes nothing. A missing file is empty state. A
  * file that is damaged, fails validation or was written by a newer version throws `StateFileError`
- * instead of starting empty.
+ * instead of starting empty. So does what stands in the place of the file and cannot be read: a
+ * directory, a file the account may not open, and what is no regular file (a named pipe, a
+ * device, a socket). The last is never waited for: it is refused before anything is read from it.
  *
  * Guarantees of the returned store:
  * - `batch` runs its function at once and returns what the function returned. What the function

@@ -2,9 +2,17 @@
  * `doctor`: looks at one machine and says, check by check, whether the bridge can run here and
  * what to do about it when it cannot.
  *
- * It is what a person runs after `init`, before and after a deploy, and when something is off.
+ * It is what a person runs after `init`, before and after a deploy, and when something is off. A
+ * deploy runs it as well, in the form `fit` (below), before it replaces the release that runs.
  * It changes nothing: no file is written, created or removed, no service is touched, no message
  * is sent to chat. Unless `live` is given it costs nothing.
+ *
+ * It reads `config.json`, the secrets files, `state.json`, the health file and the definition of
+ * the service, and waits for none of them: what stands in the place of one and is no regular
+ * file (a named pipe, a device, a socket) is not read. For `config.json`, a secrets file and
+ * `state.json` the check then fails and says so; a health file or a service definition of that
+ * kind counts as not there. The file a service definition runs is not read at all: the system
+ * is asked whether a regular file is there, and nothing is opened.
  *
  * # Checks
  *
@@ -17,13 +25,13 @@
  * | `node`          | the Node version is `MIN_NODE_MAJOR` or newer                                  | fail      |
  * | `config`        | `config.json` is read and valid (`readConfigFile`)                             | fail, with every issue the reader names |
  * | `secrets.slack` | `slack.env` is read (`loadSecrets`) and holds `SLACK_BOT_TOKEN` shaped like a bot token and `SLACK_APP_TOKEN` shaped like an app token | fail |
- * | `secrets.agent` | `agent.env` is read and `agentEnvironment` builds an environment from it for every configured agent this version runs | fail. `warn` when it builds but names no Bedrock credential (`AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY`): a machine may get credentials another way |
+ * | `secrets.agent` | `agent.env` is read and `agentEnvironment` builds an environment from it for every configured agent this version runs | fail; also when a credential of Bedrock that the file holds is not written in visible ASCII characters alone (`isCredentialText`): the variable is named, never its value. `warn` when it builds but names no Bedrock credential (`AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY`): a machine may get credentials another way |
  * | `state`         | the state directory is absent or is a directory only the owner can enter, and `inspectStateFile` accepts `state.json` | fail |
- * | `projects`      | every project of the configuration opens (`createProjects(...).open`) and its directory can be listed | fail, naming each alias with the reason |
+ * | `projects`      | every project of the configuration opens (`createProjects(...).open`: its working directory and every extra directory its commands may write to are places the bridge takes) and its directory can be listed | fail, naming each alias with the reason |
  * | `agent.claude`  | the pinned Claude binary runs `--version` and reports the pinned version (`deps.agentVersion`) | fail when it does not run, warn when the version differs |
  * | `sandbox`       | `deps.sandbox` says the sandbox works                                          | fail, with its reason |
- * | `service`       | the service is loaded and running                                              | warn when it is not installed, fail when it is loaded and not running; skip where `deps.service` is absent |
- * | `health`        | the health file (`readHealth`) names a live process whose state is `connected` | warn when there is no file or the state is `starting`, `disconnected` or `stopping`; fail when the state is `failed` or the process is gone while the service runs |
+ * | `service`       | the service is loaded and running, the Node binary its installed definition names is there as a program (`deps.isProgram`), and so is the file the definition runs | fail when that binary or that file is not there, warn when the service is not loaded, fail when it is loaded and not running; skip where `deps.service` is absent, and with `fit` |
+ * | `health`        | the health file (`readHealth`) names a live process whose state is `connected` | warn when there is no file, and when the process lives and its state is `starting`, `disconnected` or `stopping`; when the state is `failed` or the process is gone, fail while the service is loaded and running and warn otherwise; skip with `fit` |
  * | `slack.bot`     | Slack confirms the bot token, the workspace is the configured one, the token carries every scope of the manifest, and the clocks agree | fail; for the clock see below; skip without `deps.slack` |
  * | `slack.app`     | Slack confirms the app-level token                                             | fail; skip without `deps.slack` |
  * | `live.claude`   | `deps.live` reports a turn that the configured model answered                  | fail; skip without `deps.live` |
@@ -38,12 +46,52 @@
  * `CLOCK_FAIL_MS` or more ahead of Slack's therefore fails the check; one that is off by
  * `CLOCK_WARN_MS` or more in either direction warns.
  *
+ * The service: what its installed definition runs is read from the definition itself
+ * (`installedProgram`), whether or not the service is loaded; where none is installed, or it
+ * names no program as `service install` writes one, there is nothing to look at and the service
+ * counts as not installed. The Node binary a definition names has to be there as a program, a
+ * file the account may run. Whether it is, `deps.isProgram` says, and the check has no judgement
+ * of its own: the command line hands in the one by which `service install` finds the binary it
+ * writes into a definition, so the check and the install never disagree about a binary. An
+ * upgrade of Node can remove the binary, and nothing starts the daemon then: the check fails,
+ * whatever else is found, and says to run `service install` again, which writes a new
+ * definition. The file the definition runs has to be there as well, as a regular file, and is
+ * looked at next. A definition that runs the release link (`<installDir>/current/src/cli.ts`)
+ * has nothing to run where there is no current release: a first deploy that failed with nothing
+ * to go back to leaves the service installed, stopped and without one. The check then fails,
+ * whatever launchd says, and says that the release is missing and that `deploy` makes it. A
+ * definition that runs a file elsewhere (a working copy, `service install --dev`) which is not
+ * there fails the check as well, and its hint is `service install`. Only then is a service that
+ * is not loaded one to bring up: it only warns, and its hint says how. That is `service start`
+ * where the service is installed, which loads it from its definition, and the order of a first
+ * installation where it is not: `deploy` makes a release and starts nothing on a machine
+ * without a service, `service install` then registers the service and starts it.
+ *
+ * The health file: a daemon that stopped in order removes its file, and one whose start failed
+ * leaves it saying `failed` (`app.ts`). So there is no file on a machine whose daemon was
+ * stopped, as on one that never ran one. A record that says `failed`, or that names a process
+ * which is gone, is a failure only while the service is loaded and running: a daemon is meant to
+ * be up then, and is not. Where the service is not running, not loaded, absent or could not be
+ * asked, the same record is what an earlier daemon left behind and only warns; a `failed` record
+ * then says that the last start failed.
+ *
+ * `fit` is the form a deploy runs before it replaces the release that runs (`doctor --fit`). It
+ * asks whether a release fits this machine, not how the daemon is doing that the deploy is about
+ * to replace. With `deps.fit` exactly `true`, `service` and `health`, the two checks that
+ * describe the daemon that runs now, are reported as `skip` with a detail that says so, and
+ * nothing is asked about the service, its definition or a process; every other check runs as
+ * always. So a daemon that exits at every start does not keep the release from being deployed
+ * that repairs it.
+ *
  * # What a result may say
  *
  * `detail` and `hint` are Korean sentences for the owner of the machine. They may name aliases,
  * file names, versions, scopes, a process id and error codes. They never hold a token, a key or
- * any other value of a secrets file, the content of a line of such a file, or an identifier of
- * the workspace or of a person. A path below the home directory is written with `~`.
+ * any other secret of a secrets file (every value `secretValues` returns for it), the content of
+ * a line of such a file, or an identifier of the workspace or of a person. What a secrets file
+ * holds that is no secret (a region, a model id, the name of a profile) is not struck out: it
+ * would take the same letters out of the paths and names a result is made of. A path below the
+ * home directory is written with `~`.
  *
  * `formatReport` turns a report into the text the command prints: one line per check with a
  * mark (✔ ok, ⚠ warn, ✖ fail, – skip), the title and the detail, the hint on a line of its own
@@ -58,15 +106,24 @@ import { buildChildEnv } from './adapters/env.ts';
 import { agentEnvironment, createProjects, type LaunchDeps, LaunchError } from './adapters/launch.ts';
 import { createPathIo } from './adapters/path-io.ts';
 import type { SandboxCheck } from './adapters/sandbox-probe.ts';
-import type { ServiceStatus } from './adapters/service-launchd.ts';
+import type { InstalledProgram, ServiceStatus } from './adapters/service-launchd.ts';
+import { DEFAULT_SERVICE_LABEL, installedProgram } from './adapters/service-launchd.ts';
 import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './adapters/slack-check.ts';
 import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
 import { inspectStateFile, StateFileError, type StateSummary } from './adapters/store-file.ts';
 import type { Config } from './config.ts';
-import { bridgePaths, ConfigError, loadSecrets, readConfigFile } from './config.ts';
+import {
+  bridgePaths,
+  ConfigError,
+  isCredentialText,
+  loadSecrets,
+  readConfigFile,
+  secretValues,
+} from './config.ts';
 import type { AgentKind } from './core/types.ts';
 import { healthFile, readHealth } from './health.ts';
 import type { Logger } from './ports.ts';
+import { readRelease } from './release.ts';
 
 /** The oldest major version of Node the bridge runs on: it relies on type stripping without a flag. */
 export const MIN_NODE_MAJOR = 26;
@@ -99,7 +156,10 @@ export type DoctorReport = {
 };
 
 export type DoctorDeps = {
-  /** Home directory of the account. Configuration, secrets and state are looked for below it. */
+  /**
+   * Home directory of the account. Configuration, secrets, state and the definition of the
+   * service are looked for below it.
+   */
   home: string;
   /** What the daemon would give every agent process. */
   base: BaseEnv;
@@ -121,6 +181,11 @@ export type DoctorDeps = {
   ): { pinned: string; reported(): Promise<string> };
   /** Whether a process with that id exists. */
   isAlive(pid: number): boolean;
+  /**
+   * Whether a program is at that path: a file this account may run. It is asked about the Node
+   * binary that the installed definition of the service names.
+   */
+  isProgram(path: string): boolean;
   /** The service of the bridge on this machine. Absent where the bridge knows no service manager. */
   service?: { status(): Promise<ServiceStatus> };
   /** Asks Slack. Absent for a run that must not use the network. */
@@ -135,6 +200,11 @@ export type DoctorDeps = {
    * so it must be fit for the owner and hold no secret.
    */
   live?(agent: AgentKind, config: Config): Promise<{ model: string; answer: string }>;
+  /**
+   * The form a deploy runs before it replaces the release that runs: with exactly `true`, the
+   * checks of the daemon that runs now (`service` and `health`) are left out.
+   */
+  fit?: boolean;
 };
 
 // ----------------------------------------------------------------------------- what a check says
@@ -269,7 +339,7 @@ type Machine = {
   /** What the service manager said. */
   service?: ServiceStatus;
   /**
-   * What no result may hold, collected as it is read: every value of a secrets file, and the
+   * What no result may hold, collected as it is read: every secret of a secrets file, and the
    * identifiers of the workspace and of its people. A result is written from names, counts and
    * codes alone; this list is the last line behind that, for text a dependency hands over.
    */
@@ -343,6 +413,12 @@ function unusableConfig(machine: Machine, error: ConfigError, file: string): Out
         `${file} 파일의 소유자와 권한을 확인해 주세요.`,
       );
     }
+    if (first.message === 'is not a regular file') {
+      return fail(
+        'config.json 자리에 일반 파일이 아닌 것이 있습니다.',
+        `${file} 경로를 비우고 파일로 다시 만들어 주세요.`,
+      );
+    }
     const place = /^is not valid JSON(?: \(line (\d+) column (\d+)\))?$/.exec(first.message);
     if (place !== null) {
       const where = place[1] === undefined ? '' : ` (${place[1]}번째 줄 ${place[2]}번째 칸)`;
@@ -371,7 +447,10 @@ const LINE_PROBLEMS: readonly (readonly [RegExp, string])[] = [
   [/ is set twice$/, '같은 이름이 두 번 나옵니다'],
 ];
 
-/** Read a secrets file as the daemon does. What it holds is struck out of every result from here on. */
+/**
+ * Read a secrets file as the daemon does. The secrets it holds (`secretValues`) are struck out of
+ * every result from here on; what it holds that is no secret is left in the words of a result.
+ */
 function readSecrets(machine: Machine, file: string): SecretsRead {
   let values: Record<string, string>;
   try {
@@ -379,7 +458,7 @@ function readSecrets(machine: Machine, file: string): SecretsRead {
   } catch (error) {
     return { ok: false, outcome: unreadableSecrets(error, file) };
   }
-  machine.struck.push(...Object.values(values));
+  machine.struck.push(...secretValues(values));
   return { ok: true, values };
 }
 
@@ -450,6 +529,14 @@ function checkSlackSecrets(machine: Machine): Outcome {
   return ok(file);
 }
 
+/** The variables of `agent.env` that carry a credential of Amazon Bedrock. */
+const BEDROCK_CREDENTIALS: readonly string[] = [
+  'AWS_BEARER_TOKEN_BEDROCK',
+  'AWS_ACCESS_KEY_ID',
+  'AWS_SECRET_ACCESS_KEY',
+  'AWS_SESSION_TOKEN',
+];
+
 /** Whether an agent environment names a credential of Amazon Bedrock. An empty value names none. */
 function namesBedrockCredential(env: Readonly<Record<string, string>>): boolean {
   const set = (name: string): boolean => typeof env[name] === 'string' && env[name] !== '';
@@ -493,6 +580,18 @@ function checkAgentSecrets(machine: Machine): Outcome {
     }
   }
   machine.agentSecrets = read.values;
+  // A credential that holds what no credential is written in works in no agent, and nothing
+  // shows why: a turn fails at the model service. The variable is named, never its value.
+  const unwritten = BEDROCK_CREDENTIALS.find((name) => {
+    const value = read.values[name];
+    return typeof value === 'string' && value !== '' && !isCredentialText(value);
+  });
+  if (unwritten !== undefined) {
+    return fail(
+      `agent.env 파일의 ${unwritten} 값에 공백이나 보이지 않는 문자, 또는 키에 쓰이지 않는 문자가 섞여 있습니다.`,
+      `${file} 파일의 그 줄을 고치거나 init --force로 키를 다시 넣어 주세요.`,
+    );
+  }
   if (credential) return ok(file);
   return warn(
     'agent.env 파일에 Bedrock 자격증명이 없습니다.',
@@ -511,6 +610,12 @@ function unusableState(error: StateFileError, stateDir: string): Outcome {
     return fail(
       `state.json 파일을 읽을 수 없습니다 (${errorCode(error.cause)}).`,
       `${stateDir} 디렉터리와 그 안 파일의 소유자와 권한을 확인해 주세요.`,
+    );
+  }
+  if (problem === 'is not a regular file') {
+    return fail(
+      'state.json 자리에 일반 파일이 아닌 것이 있습니다.',
+      `${join(stateDir, 'state.json')} 경로를 비워 주세요.`,
     );
   }
   if (problem.startsWith('is not valid JSON')) {
@@ -665,18 +770,67 @@ async function checkSandbox(machine: Machine): Promise<Outcome> {
 
 // ----------------------------------------------------------------------------- service and daemon
 
+/** Whether a regular file is at that path. The system is asked, and nothing is opened. */
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What is wrong with the installed definition of the service: nothing can be started from it.
+ * The Node binary it names is not there as a program, or, looked at after that, the file it
+ * runs is not there. Undefined when both are there, and when the service is not installed. The
+ * binary counts as there only when that is plainly said.
+ * @param program What the installed definition runs; undefined when the service is not installed.
+ */
+function definitionProblem(deps: DoctorDeps, program: InstalledProgram | undefined): Outcome | undefined {
+  if (program === undefined) return undefined;
+  // An install needs a release to install from, and a deploy is refused while such a service is
+  // installed: without a registered release the service has to go first. The command line names
+  // the same way out for the same machine (`service start`, `service restart`, `deploy`).
+  const installAgain =
+    readRelease(join(bridgePaths(deps.home).installDir, 'current')) === undefined
+      ? 'service uninstall로 서비스를 제거하고 배포한 뒤 service install을 실행해 주세요.'
+      : 'service install을 다시 실행해 주세요.';
+  if (deps.isProgram(program.node) !== true) {
+    return fail('서비스 정의에 적힌 Node 실행 파일이 없습니다.', installAgain);
+  }
+  if (isFile(program.entry)) return undefined;
+  // The release link is what a deploy points at a release: without a current release it leads nowhere.
+  if (program.entry === join(bridgePaths(deps.home).installDir, 'current', 'src', 'cli.ts')) {
+    return fail('서비스가 실행할 현재 릴리스가 없습니다.', 'deploy로 릴리스를 만들어 주세요.');
+  }
+  return fail('서비스 정의에 적힌 프로그램 파일이 없습니다.', installAgain);
+}
+
 async function checkService(machine: Machine): Promise<Outcome> {
   const { deps } = machine;
   if (deps.service == null) throw new Error('no service was given');
   const status = await deps.service.status();
   if (status.loaded === false) {
     machine.service = status;
-    return warn('서비스가 등록되어 있지 않습니다.', 'deploy 또는 service install로 서비스를 등록해 주세요.');
+    const program = installedProgram(deps.home, DEFAULT_SERVICE_LABEL);
+    return (
+      definitionProblem(deps, program) ??
+      warn(
+        '서비스가 등록되어 있지 않습니다.',
+        // An installed service is loaded again from its definition; without one there is nothing to load.
+        program === undefined
+          ? '먼저 deploy로 릴리스를 만들고, 그다음 service install로 서비스를 등록해 시작해 주세요.'
+          : 'service start로 서비스를 시작해 주세요.',
+      )
+    );
   }
   if (status.loaded !== true || typeof status.running !== 'boolean') {
     throw new TypeError('the service status has an unknown shape');
   }
   machine.service = status;
+  // Before what launchd says: the definition is what the next start runs, also of a daemon that runs.
+  const broken = definitionProblem(deps, installedProgram(deps.home, DEFAULT_SERVICE_LABEL));
+  if (broken !== undefined) return broken;
   if (status.running) {
     return ok(Number.isSafeInteger(status.pid) ? `실행 중 (pid ${status.pid})` : '실행 중');
   }
@@ -704,16 +858,16 @@ function checkHealth(machine: Machine): Outcome {
   if (health === undefined) {
     return warn('데몬이 남긴 상태 기록이 없습니다.', '서비스를 등록하고 시작했는지 확인해 주세요.');
   }
-  // "While the service runs" is read as a condition of both failures. The record of a daemon
-  // that failed or is gone is history once nothing is meant to run: a machine whose service is
-  // stopped or not installed must still pass, or a deploy, which runs these checks before it
-  // starts anything, could never follow a start that failed.
+  // A record that says `failed`, or whose process is gone, is a failure only while the service is
+  // loaded and running: a daemon is meant to be up then. Otherwise it is what an earlier daemon
+  // left behind, and a machine on which nothing is meant to run has not failed.
   const serviceRuns = service?.loaded === true && service.running === true;
   const logs = `${join(stateDir, 'logs')} 디렉터리의 로그를 확인해 주세요.`;
   const start = '데몬을 돌리려면 서비스를 등록하거나 시작해 주세요.';
   if (health.state === 'failed') {
-    const detail = '데몬이 시작하지 못했다고 기록했습니다.';
-    return serviceRuns ? fail(detail, logs) : warn(detail, logs);
+    return serviceRuns
+      ? fail('데몬이 시작하지 못했다고 기록했습니다.', logs)
+      : warn('데몬의 마지막 시작이 실패했습니다.', logs);
   }
   if (deps.isAlive(health.pid) !== true) {
     const detail = `상태를 기록한 데몬(pid ${health.pid})이 실행 중이 아닙니다.`;
@@ -738,8 +892,9 @@ function refusedToken(answer: SlackRefusal, hint: string): Outcome {
   if (answer.problem !== 'refused') throw new TypeError('the answer of Slack has an unknown shape');
   const code =
     typeof answer.code === 'string' && /^[a-z0-9_]{1,80}$/.test(answer.code) ? answer.code : undefined;
-  // An answer to too many requests counts as a refusal (`slack-check.ts`: a status from 400 to
-  // 499), and it says nothing about the token: the hint about the token would mislead.
+  // A refusal for too many requests says nothing about the token: the hint about the token would
+  // mislead. (`slack-check.ts` answers `unreachable` for the status 429; this is the same word
+  // of Slack in the body of an answer with another status.)
   if (code === 'ratelimited') {
     return fail(
       'Slack이 요청이 너무 많다며 토큰을 확인해 주지 않았습니다 (ratelimited).',
@@ -883,6 +1038,8 @@ type Check = {
   needs: readonly Fact[];
   /** The check is skipped where the run was not given this. */
   asks?: Asked;
+  /** The check describes the daemon that runs now: the form a deploy runs (`fit`) leaves it out. */
+  ofDaemon?: true;
   /** What the check has found when it passes or only warns. */
   finds?: Fact;
   run(machine: Machine): Outcome | Promise<Outcome>;
@@ -910,8 +1067,8 @@ const CHECKS: readonly Check[] = [
   { id: 'projects', title: '프로젝트', needs: ['config'], run: checkProjects },
   { id: 'agent.claude', title: 'Claude 바이너리', needs: [], finds: 'binary', run: checkClaudeBinary },
   { id: 'sandbox', title: '샌드박스', needs: [], finds: 'sandbox', run: checkSandbox },
-  { id: 'service', title: '서비스', needs: [], asks: 'service', run: checkService },
-  { id: 'health', title: '데몬 상태', needs: [], run: checkHealth },
+  { id: 'service', title: '서비스', needs: [], asks: 'service', ofDaemon: true, run: checkService },
+  { id: 'health', title: '데몬 상태', needs: [], ofDaemon: true, run: checkHealth },
   { id: 'slack.bot', title: 'Slack 봇 토큰', needs: ['slack secrets'], asks: 'slack', run: checkBotToken },
   { id: 'slack.app', title: 'Slack 앱 토큰', needs: ['slack secrets'], asks: 'slack', run: checkAppToken },
   {
@@ -939,9 +1096,13 @@ const NOT_GIVEN: Readonly<Record<Asked, string>> = {
   live: '실제 턴은 비용이 들어 --live를 줄 때만 실행합니다.',
 };
 
+/** Why a check of the daemon that runs now is skipped in the form a deploy runs. */
+const BEFORE_DEPLOY = '배포 전 점검에서는 건너뜁니다.';
+
 /** One check: skipped by the table, or run; whatever it throws is a failure named by its error. */
 async function outcomeOf(check: Check, machine: Machine, found: ReadonlySet<Fact>): Promise<Outcome> {
   try {
+    if (check.ofDaemon === true && machine.deps.fit === true) return skip(BEFORE_DEPLOY);
     if (check.asks !== undefined && machine.deps[check.asks] == null) return skip(NOT_GIVEN[check.asks]);
     const missing = check.needs.find((fact) => !found.has(fact));
     if (missing !== undefined) return skip(WITHOUT[missing]);

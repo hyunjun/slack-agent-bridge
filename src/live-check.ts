@@ -1,7 +1,7 @@
 /**
  * One real turn of an agent on this machine, for `doctor --live`: the proof that the configured
  * model answers with the machine's own credentials, through the same driver, the same profile
- * and the same environment the daemon uses.
+ * and the same environment the daemon uses, but for one variable (see "The retries").
  *
  * It calls the model service, so it costs a little money and is only ever run because a person
  * asked for it. No test calls it against a real service.
@@ -9,13 +9,27 @@
  * What `liveTurn` does:
  * 1. Builds what a session of the default project would be opened with: the working directory
  *    (`createProjects`), fence, model, instructions and environment (`createLaunch`), from the
- *    configuration and `agent.env` exactly as the daemon does.
+ *    configuration and `agent.env` exactly as the daemon does. Then it sets
+ *    `CLAUDE_CODE_MAX_RETRIES` to `LIVE_MAX_RETRIES` in that environment, whatever `agent.env`
+ *    says.
  * 2. Opens the agent with the real driver (`createClaudeDriver`) in ask mode, with a
  *    configuration directory of its own below `tmpdir` that is removed afterwards, so the turn
  *    leaves nothing in the daemon's state.
  * 3. Sends one message, `LIVE_PROMPT`, and reads events until the turn ends. Every permission
  *    request is denied: the turn needs no tool.
- * 4. Closes the agent, also when anything above failed, and waits for it.
+ * 4. Closes the agent, also when anything above failed, and waits until it has ended: its close
+ *    has settled and its events were read to the end. That wait comes on top of `timeoutMs` and
+ *    lasts `LIVE_CLOSE_MS` at most. An agent that has not ended by then is given up: an error
+ *    line in the log says so, and what the turn came to stands, so a turn that was answered
+ *    still resolves with its answer. An agent that opens only after `timeoutMs` has passed is
+ *    closed when it does, and is not waited for.
+ *
+ * The retries: the one deliberate difference to the environment of the daemon's agents. Claude
+ * Code asks the model service again when a request fails, ten times unless it is told another
+ * number, and for a credential the service rejects that takes about three minutes (measured,
+ * docs/probes.md): longer than the check waits. With the daemon's number the check would report
+ * a rejected credential as a turn that did not end in time. With `LIVE_MAX_RETRIES` the agent
+ * ends such a turn as failed within seconds, and the check names the kind of failure.
  *
  * It resolves with the model the agent reported and the text it answered (one line, at most
  * `LIVE_ANSWER_KEPT` characters, made inert for a terminal: no control characters).
@@ -43,7 +57,7 @@ import { createLaunch, createProjects, type LaunchDeps, LaunchError } from './ad
 import { createPathIo } from './adapters/path-io.ts';
 import type { Config } from './config.ts';
 import type { PathIo } from './core/paths.ts';
-import { canonicalize, isProtected } from './core/paths.ts';
+import { canonicalize, inPlace, isProtected } from './core/paths.ts';
 import type { Launch } from './core/sessions.ts';
 import type { AgentEvent, AgentKind, SessionRecord } from './core/types.ts';
 import type { AgentDriver, AgentSession, DriverHost, Logger, SessionSpec } from './ports.ts';
@@ -56,6 +70,12 @@ export const LIVE_ANSWER_KEPT = 200;
 
 /** How long the whole check may take by default. */
 export const LIVE_TIMEOUT_MS = 90_000;
+
+/**
+ * How often the agent of the live turn asks the model service again after a request failed: the
+ * value of `CLAUDE_CODE_MAX_RETRIES` in its environment. See "The retries" in the header.
+ */
+export const LIVE_MAX_RETRIES = 1;
 
 /**
  * How long the agent gets to end once it was told to close, on top of the time the check may
@@ -102,8 +122,7 @@ const SAID = {
   scratch: '에이전트가 쓸 임시 디렉터리를 만들지 못했습니다.',
   noDriver: '이 버전이 실행하지 않는 에이전트입니다.',
   open: '에이전트를 시작하지 못했습니다.',
-  timeout:
-    '정해진 시간 안에 턴이 끝나지 않았습니다(모델 서비스에 닿지 못하는 동안 에이전트는 계속 다시 시도합니다).',
+  timeout: '정해진 시간 안에 턴이 끝나지 않았습니다.',
   ended: '에이전트가 턴을 마치기 전에 종료되었습니다.',
   unfinished: '턴이 끝까지 진행되지 않고 멈췄습니다.',
   silent: '에이전트가 아무 답도 하지 않았습니다.',
@@ -197,7 +216,8 @@ function recordOf(agent: AgentKind, project: string, cwd: string): SessionRecord
 }
 
 /**
- * What a session of the default project is opened with, built the way `startApp` builds it.
+ * What a session of the default project is opened with, built the way `startApp` builds it, with
+ * the retries of the live turn in the environment in place of whatever stood there.
  * @throws LiveCheckError with the message of the `LaunchError` when the project or the agent
  *   cannot be used, and with a sentence of its own for anything else that is thrown.
  */
@@ -210,9 +230,14 @@ function prepare(agent: AgentKind, config: Config, deps: LiveCheckDeps): { launc
     const project = projects.defaultAlias;
     const built = createLaunch(launchDeps)(recordOf(agent, project, projects.open(project).cwd));
     const environment = deps.overrides?.agentEnvironment;
-    if (environment === undefined) return { launch: built, io };
-    const region = config.agents[agent]?.region ?? '';
-    return { launch: { ...built, env: environment(base, agent, region, agentSecrets) }, io };
+    const env =
+      environment === undefined
+        ? built.env
+        : environment(base, agent, config.agents[agent]?.region ?? '', agentSecrets);
+    return {
+      launch: { ...built, env: { ...env, CLAUDE_CODE_MAX_RETRIES: String(LIVE_MAX_RETRIES) } },
+      io,
+    };
   } catch (error) {
     if (error instanceof LaunchError) throw new LiveCheckError(error.message);
     note(logger, 'warn', 'the live check could not build what an agent is opened with', {
@@ -446,6 +471,7 @@ export async function liveTurn(
         createClaudeDriver({
           isProtected: (path, fence) => isProtected(path, fence, io),
           canonicalize: (path) => canonicalize(path, io),
+          inPlace: (fence) => inPlace(fence, io),
           logger: deps.logger,
           claudeConfigDir: scratch,
         });

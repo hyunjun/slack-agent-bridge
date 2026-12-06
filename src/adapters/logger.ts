@@ -6,9 +6,22 @@
  * replaced before a line is written, wherever it turns up.
  *
  * The file is rotated by size, so a bridge that runs for months does not fill the disk.
+ *
+ * The file is never waited for: it is opened without waiting, and what stands in its place and is
+ * no regular file (a named pipe, a device, a socket) is refused before a line is written to it.
  */
 
-import { closeSync, fstatSync, mkdirSync, openSync, renameSync, rmSync, writeSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 
 import type { Logger } from '../ports.ts';
@@ -43,6 +56,14 @@ export type FileLoggerOptions = {
 };
 
 export type FileLogger = Logger & {
+  /**
+   * Open the file now, where the first line would open it by itself: for whoever has to know
+   * that the log can be written before anything is logged. Does nothing while the file is open.
+   * @throws when the file cannot be opened: the system's own error, as it is, or, for what
+   *   stands in the place of the file and is no regular file, an error that says so and names
+   *   the file. Also when the log was closed.
+   */
+  open(): void;
   /** Close the file. Lines logged afterwards are dropped. */
   close(): void;
   /** Lines that could not be written since the logger was created. */
@@ -94,11 +115,73 @@ function formsOf(secrets: readonly string[]): string[] {
 }
 
 /**
- * Open the log.
+ * How the log file is opened: for appending, made when it is missing, and without waiting. A
+ * plain open of a named pipe waits until somebody reads from it, which nobody may ever do; this
+ * one returns at once, and what it opened is judged by its kind before a line is written.
+ */
+const APPEND_WITHOUT_WAITING =
+  constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NONBLOCK;
+
+/**
+ * Whether what stands under a name is neither a regular file nor a directory. It is asked where
+ * the open itself failed, because two such things cannot be opened for writing at all: a socket,
+ * and a named pipe nobody reads from. Nothing is opened to tell, so the question never waits;
+ * what cannot be told is taken for a file.
+ */
+function isSpecialFile(file: string): boolean {
+  try {
+    const stat = statSync(file);
+    return !stat.isFile() && !stat.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * What opening the log file throws for what stands in its place and is no regular file. The
+ * message is one line fit for whoever runs the bridge: it names the file and says what to do.
+ */
+function notRegularFile(file: string): Error {
+  return new Error(`log file ${file} is not a regular file; remove it or move it away`);
+}
+
+/**
+ * Open a log file for appending without ever waiting for it. A file that is missing is made,
+ * for its owner alone; one that is there keeps its mode. What was opened is judged by its kind
+ * on the open descriptor, so the file that is written is the file that was judged.
+ *
+ * @returns The descriptor, and how much the file holds.
+ * @throws an error that says so and names the file, for a named pipe, a device or a socket in
+ *   the place of the file, also behind a link: nothing was written to it. Everything else is the
+ *   system's own error, as it is: `EISDIR` for a directory.
+ */
+function openForAppending(file: string): { fd: number; size: number } {
+  let fd: number;
+  try {
+    fd = openSync(file, APPEND_WITHOUT_WAITING, 0o600);
+  } catch (error) {
+    throw isSpecialFile(file) ? notRegularFile(file) : error;
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) throw notRegularFile(file);
+    return { fd, size: stat.size };
+  } catch (error) {
+    try {
+      closeSync(fd);
+    } catch {
+      // What kept the file from being used is what is thrown on.
+    }
+    throw error;
+  }
+}
+
+/**
+ * Build the log of a file.
  *
  * Guarantees:
- * - No method throws, whatever is logged and whatever happens to the file; a line that cannot be
- *   written is counted in `dropped()`.
+ * - No method but `open()` throws, whatever is logged and whatever happens to the file; a line
+ *   that cannot be written is counted in `dropped()`.
  * - A line is one JSON object on one line: `t` (ISO time), `level`, `msg` and, when given,
  *   `fields`. It is at most `LOG_LINE_LIMIT` characters long; a longer one is replaced by a line
  *   that carries the start of the message and says that it was cut.
@@ -109,6 +192,11 @@ function formsOf(secrets: readonly string[]): string[] {
  *   line that would take it beyond `maxBytes`; at most `keep` rotated files exist.
  * - A file that was deleted while the log was open, alone or with its directory, is made anew
  *   for the next line: no line is written where nobody can read it.
+ * - Nothing is opened before the first line, or before `open()`, and the file is never waited
+ *   for. What stands in its place and is no regular file (a named pipe, a device, a socket,
+ *   also behind a link) is never written to: `open()` throws an error that says so, names the
+ *   file and says what to do about it, and a line for it is lost and counted like a line for
+ *   any file that cannot be opened. A link to a regular file is that file.
  */
 export function createFileLogger(options: FileLoggerOptions): FileLogger {
   const maxBytes = Math.max(1024, options.maxBytes ?? DEFAULT_LOG_BYTES);
@@ -122,8 +210,9 @@ export function createFileLogger(options: FileLoggerOptions): FileLogger {
 
   const open = (): void => {
     mkdirSync(dirname(options.file), { recursive: true, mode: 0o700 });
-    fd = openSync(options.file, 'a', 0o600);
-    size = fstatSync(fd).size;
+    const opened = openForAppending(options.file);
+    fd = opened.fd;
+    size = opened.size;
   };
 
   const shut = (): void => {
@@ -205,10 +294,17 @@ export function createFileLogger(options: FileLoggerOptions): FileLogger {
     }
   };
 
+  /** The file, opened for whoever asks before the first line. What keeps it shut is thrown on. */
+  const openNow = (): void => {
+    if (closed) throw new Error('the log is closed');
+    if (fd === undefined) open();
+  };
+
   return {
     info: (message, fields) => write('info', message, fields),
     warn: (message, fields) => write('warn', message, fields),
     error: (message, fields) => write('error', message, fields),
+    open: openNow,
     close() {
       closed = true;
       shut();

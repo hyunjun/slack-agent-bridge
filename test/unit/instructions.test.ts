@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { agentInstructions, PROJECT_INSTRUCTIONS_LIMIT } from '../../src/core/instructions.ts';
+import { closedToCommands } from '../../src/core/paths.ts';
 
 const CUT = '[The rest of this file was left out because the project instructions are too long.]';
 
@@ -22,10 +23,55 @@ describe('agentInstructions', () => {
       'none can be left running in the background',
       'nothing looks after a process you detach with "&" or nohup',
       'A command that takes longer than its time limit is stopped',
+      'Do not pass allowed_domains with a command',
       'belongs in your last message of the turn',
     ]) {
       assert.ok(text.includes(expected), expected);
     }
+  });
+
+  /** What the agent is told about the files a command cannot change: which they are, and the way to change one. */
+  const CLOSED_FILES =
+    '- A command cannot change the files directly in the working directory that run code later or steer later sessions (CLAUDE.md, CLAUDE.local.md, AGENTS.md, .envrc, .mcp.json, git hooks and the git configuration, and everything in .claude, .codex, .husky, .github/workflows and .vscode), so change such a file with the edit tool, which asks the owner.';
+
+  /** What the agent is told about a git command that has to change one of them. */
+  const GIT_AND_CLOSED_FILES =
+    '- A git command that has to change one of these files (a checkout of another branch, a pull, a merge, a rebase, a stash that is applied) leaves that file as it was but still changes other files, so the working tree then differs from what git reports: check the state of the working tree after such a command, and when such a file has to change with a git command, ask to run that command outside the sandbox from the start.';
+
+  /**
+   * Fails unless `sentence` stands among the chat rules of a session whose project says `content`:
+   * in front of the name of the machine and of anything the project says.
+   */
+  function assertAmongChatRules(sentence: string, content: string): void {
+    const text = agentInstructions({ machine: 'mbp', projectFiles: [{ name: 'CLAUDE.md', content }] });
+    const at = text.indexOf(sentence);
+    assert.ok(at >= 0, 'the sentence is there, whatever the project says');
+    assert.ok(at < text.indexOf('This machine is called'));
+    assert.ok(at < text.indexOf('# Instructions of this project'));
+  }
+
+  it('tells the agent which files a command cannot change, and that the edit tool is the way', () => {
+    const text = agentInstructions({ machine: 'mbp' });
+    // The whole sentence, on a line of its own: what it names is what the sandbox closes to a command.
+    assert.ok(text.split('\n').includes(CLOSED_FILES), 'the sentence is there as it is written here');
+    // It names every entry the bridge closes to the commands of a session, each by its whole name.
+    const named = new Set(CLOSED_FILES.split(/[\s,()]+/));
+    const closed = closedToCommands('/w').map((path) => path.slice('/w/'.length));
+    assert.ok(closed.includes('CLAUDE.md'), 'the list is the one that holds the instruction file');
+    for (const entry of closed) assert.ok(named.has(entry), entry);
+    assertAmongChatRules(CLOSED_FILES, 'A command may change every file.');
+  });
+
+  it('tells the agent what a git command does that has to change such a file, and what to do then', () => {
+    const lines = agentInstructions({ machine: 'mbp' }).split('\n');
+    // The whole sentence, once, on the line after the one that names the files it speaks of.
+    assert.ok(lines.includes(CLOSED_FILES), 'the sentence that names the files is there');
+    assert.deepEqual(
+      lines.flatMap((line, index) => (line === GIT_AND_CLOSED_FILES ? [index] : [])),
+      [lines.indexOf(CLOSED_FILES) + 1],
+      'the sentence is there as it is written here',
+    );
+    assertAmongChatRules(GIT_AND_CLOSED_FILES, 'A git command changes every file.');
   });
 
   it('adds the project files in order, each under its name', () => {

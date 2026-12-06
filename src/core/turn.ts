@@ -11,6 +11,11 @@
  * Time that does not count against the turn's limit: waiting for the owner to decide a request,
  * and the machine being away (asleep). Time that is both is left out once.
  *
+ * A message that is handed to the agent while the turn runs is counted (`handed`). The agent
+ * takes such a message in where one of its steps ends, and tells nobody that it did: a turn that
+ * is left to end by itself took what it was handed or leaves it to a turn of its own, and of a
+ * turn that is cut nobody knows. The count is all a turn can say about it.
+ *
  * What an agent sends is not trusted: text, ids and labels may be any string of any size, a driver
  * may hand over values the types rule out, and a time may be no number at all. Every function here
  * returns for all of that, and the text a turn keeps is bounded: `ANSWER_KEPT` characters of
@@ -63,6 +68,11 @@ export type TurnState = {
   dropped: number;
   /** Policy rules the owner was already told about in this turn. */
   told: string[];
+  /**
+   * Messages that were handed to the agent while this turn ran, after the one that began it. A
+   * whole number from zero to `Number.MAX_SAFE_INTEGER`.
+   */
+  handed: number;
   inputTokens: number;
   /** The part of `inputTokens` that was read from a cache. */
   cachedInputTokens: number;
@@ -74,8 +84,8 @@ export type TurnState = {
 /**
  * A turn that begins at `now`.
  *
- * Nothing is done, said, waited for or used yet. A `now` that is not a number begins the turn at
- * no time: every duration of such a turn is zero.
+ * Nothing is done, said, waited for, handed over or used yet. A `now` that is not a number begins
+ * the turn at no time: every duration of such a turn is zero.
  */
 export function startTurn(now: number): TurnState {
   return {
@@ -87,6 +97,7 @@ export function startTurn(now: number): TurnState {
     answer: [],
     dropped: 0,
     told: [],
+    handed: 0,
     inputTokens: 0,
     cachedInputTokens: 0,
     outputTokens: 0,
@@ -458,6 +469,22 @@ export function markTold(turn: TurnState, rule: string): TurnState {
   return wasTold(turn, rule) ? turn : { ...turn, told: [...turn.told, rule] };
 }
 
+// ----------------------------------------------------------------------------- what the agent was handed
+
+/**
+ * A message was handed to the agent while the turn runs: one more that the agent takes in where
+ * one of its steps ends, or not at all when the turn is cut before that.
+ *
+ * The message that begins a turn is not counted: the turn is the agent taking it up. A message
+ * that is handed over together with it is counted, because the agent has it while the turn that
+ * the first one began runs. The count stops at `Number.MAX_SAFE_INTEGER`, where the call returns
+ * the turn it was given, and a count that is no whole number of at least zero counts from zero.
+ */
+export function addHanded(turn: TurnState): TurnState {
+  const handed = countSum(turn.handed, 1);
+  return handed === turn.handed ? turn : { ...turn, handed };
+}
+
 // ----------------------------------------------------------------------------- the end
 
 /** What a turn leaves behind when it ends. */
@@ -472,13 +499,19 @@ export type TurnResult = {
   answer?: string;
   /** Characters of the answer that are missing from its beginning. */
   dropped: number;
+  /**
+   * Messages that were handed to the agent while the turn ran, after the one that began it.
+   * Whether the agent read them is for whoever ends the turn to say: it knows how the turn ended.
+   */
+  handed: number;
 };
 
 /**
  * End the turn at `now` with `outcome`.
  *
  * Guarantees: `finished.stepCount` counts every step of the turn; a step still open counts as one;
- * the token counts are the turn's own. `answer` is present only when it is not blank.
+ * the token counts are the turn's own. `answer` is present only when it is not blank. `handed` is
+ * the count of the turn: a whole number of at least zero, whatever the turn held in its place.
  *
  * `finished.durationMs` is `elapsedMs(turn, now)`: a wait still in progress and time away are part
  * of it. The outcome is passed on as it is. The answer is at most `ANSWER_KEPT` characters long,
@@ -493,8 +526,9 @@ export function finishTurn(turn: TurnState, outcome: TurnOutcome, now: number): 
     outputTokens: turn.outputTokens,
     ...(turn.costUsd === undefined ? {} : { costUsd: turn.costUsd }),
   };
+  const left = { dropped: turn.dropped, handed: wholeCount(turn.handed) };
   const text = turn.answer.length > 0 ? turn.answer.join(BLOCK_GAP) : turn.narration;
   return text !== undefined && NOT_BLANK.test(text)
-    ? { finished, answer: text, dropped: turn.dropped }
-    : { finished, dropped: turn.dropped };
+    ? { finished, answer: text, ...left }
+    : { finished, ...left };
 }

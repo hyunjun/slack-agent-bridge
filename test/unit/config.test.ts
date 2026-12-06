@@ -1,29 +1,128 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { inspect } from 'node:util';
 
+import type { ClaudeGates } from '../../src/adapters/claude.ts';
+import { buildClaudeOptions } from '../../src/adapters/claude.ts';
 import type { Config } from '../../src/config.ts';
 import {
   AMBIGUOUS_ALIASES,
   bridgePaths,
+  CLAUDE_EFFORTS,
   ConfigError,
   configSchema,
   DEFAULT_SECRET_NAMES,
   defaultMaxRunningTurns,
   fenceFor,
   loadSecrets,
+  NotRegularFileError,
   parseConfig,
   protectedPaths,
   RESERVED_ALIASES,
   readConfigFile,
+  readRegularFile,
+  secretValues,
 } from '../../src/config.ts';
 
 const HOME = '/Users/you';
 const env = { home: HOME };
 
 type Json = Record<string, unknown>;
+
+/** A character by its number: most of those a name must not hold cannot be seen in a source file. */
+const chr = (code: number): string => String.fromCodePoint(code);
+
+/** What can stand in the place of a file and never gives its content, or never stops giving it. */
+const ENDLESS: readonly (readonly [name: string, put: (path: string) => void])[] = [
+  [
+    'a named pipe',
+    (path) => {
+      execFileSync('mkfifo', [path], { env: { PATH: '/usr/bin:/bin' } });
+    },
+  ],
+  ['a link to a device that never ends', (path) => symlinkSync('/dev/zero', path)],
+];
+
+/**
+ * What a reader of the module does with a file, asked in a process of its own with a time limit.
+ * A reader that waits for the file ends with that process, and the test fails instead of holding
+ * the suite for ever.
+ */
+function readElsewhere(
+  reader: 'loadSecrets' | 'readConfigFile' | 'readRegularFile',
+  file: string,
+): { threw: string } | { returned: unknown } {
+  const script = [
+    `import { loadSecrets, readConfigFile, readRegularFile } from ${JSON.stringify(new URL('../../src/config.ts', import.meta.url).href)};`,
+    'const [reader, file, home] = process.argv.slice(1);',
+    'const readers = {',
+    '  loadSecrets: () => loadSecrets(file),',
+    '  readConfigFile: () => readConfigFile(file, { home }),',
+    '  readRegularFile: () => readRegularFile(file),',
+    '};',
+    'let outcome;',
+    'try {',
+    '  outcome = { returned: readers[reader]() };',
+    '} catch (error) {',
+    '  outcome = { threw: error.message };',
+    '}',
+    'process.stdout.write(JSON.stringify(outcome));',
+  ].join('\n');
+  const output = execFileSync(
+    process.execPath,
+    ['--input-type=module', '--eval', script, reader, file, HOME],
+    { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL' },
+  );
+  return JSON.parse(output);
+}
+
+/**
+ * A socket under a name, for as long as `look` takes. It is no regular file either, and the one
+ * such thing that cannot even be opened.
+ */
+async function withSocket(path: string, look: () => void): Promise<void> {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(path, resolve);
+  });
+  try {
+    look();
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+  }
+}
+
+/** Whether this account opens every file, whatever its mode says. */
+const SUPERUSER = process.getuid?.() === 0;
+
+/** Numbers from 0 up to 1 that are the same for the same seed, so a run that fails can be run again. */
+function seeded(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = state;
+    mixed = Math.imul(mixed ^ (mixed >>> 15), mixed | 1);
+    mixed ^= mixed + Math.imul(mixed ^ (mixed >>> 7), mixed | 61);
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32;
+  };
+}
 
 /** The smallest configuration `parseConfig` accepts. */
 function minimal(): Json {
@@ -236,6 +335,52 @@ describe('parseConfig: accepted input', () => {
     assert.equal(parseConfig(json, env).slack.logChannelId, 'C0000000002');
   });
 
+  it('accepts a machine name of one line, in any script, with spaces and marks inside it', () => {
+    const names = [
+      'm',
+      'mbp',
+      'work laptop',
+      'mac-mini.local',
+      '작업용 맥북',
+      // A letter with an accent of its own, a sign with the selector that makes it a picture, and
+      // a space that does not break.
+      `cafe${chr(0x301)}`,
+      `studio ${chr(0x2601)}${chr(0xfe0f)}`,
+      `a${chr(0xa0)}b`,
+      'm'.repeat(40),
+    ];
+    for (const name of names) {
+      const config = parseConfig({ ...minimal(), machine: { name } }, env);
+      assert.equal(config.machine.name, name, JSON.stringify(name));
+    }
+  });
+
+  it('accepts a model id of one visible word, with the signs an id is written with', () => {
+    const models = [
+      'm',
+      'test-model',
+      'provider.test-model-v1:0',
+      'global.provider.test-model-5-2',
+      'test-model[1m]',
+      'arn:aws:bedrock:us-east-1:000000000000:inference-profile/us.provider.test-model-v1:0',
+      'arn:aws:bedrock:us-east-1:000000000000:application-inference-profile/abc123xyz',
+      'a_b+c=d@e,f;g(h)',
+      // Every visible ASCII character but the two quotes and the backslash.
+      '!#$%&()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[]^_`abcdefghijklmnopqrstuvwxyz{|}~',
+    ];
+    for (const model of models) {
+      const json = {
+        ...minimal(),
+        agents: {
+          claude: { model, region: 'us-east-1' },
+          codex: { model, region: 'us-east-1' },
+        },
+      };
+      const { agents } = parseConfig(json, env);
+      assert.deepEqual([agents.claude.model, agents.codex?.model], [model, model], JSON.stringify(model));
+    }
+  });
+
   const expansions: { name: string; path: string; home?: string; expected: string }[] = [
     { name: 'a path under "~"', path: '~/agent-scratch', expected: '/Users/you/agent-scratch' },
     { name: 'an absolute path', path: '/srv/work/site', expected: '/srv/work/site' },
@@ -335,6 +480,73 @@ describe('parseConfig: accepted input', () => {
     assert.equal(parseConfig(json, env).agents.codex?.region, 'ap-northeast-2');
   });
 
+  describe('the effort of an agent', () => {
+    const agent = { model: 'test-model', region: 'us-east-1' };
+
+    /** The configuration as it is read when the Claude agent is given that effort, or none. */
+    function withEffort(effort?: string): Config {
+      const claude = effort === undefined ? agent : { ...agent, effort };
+      return parseConfig({ ...minimal(), agents: { claude } }, env);
+    }
+
+    /**
+     * The options the Claude driver builds for a session of that effort, as it builds them for
+     * every session it opens. It throws for an effort it does not take.
+     */
+    function driverOptions(effort: string | undefined): ReturnType<typeof buildClaudeOptions> {
+      const notCalled = (): never => {
+        throw new Error('nothing is called and no process is started in this test');
+      };
+      const gates: ClaudeGates = { hook: notCalled, canUseTool: notCalled, prompt: notCalled };
+      return buildClaudeOptions(
+        { claudeConfigDir: join(bridgePaths(HOME).stateDir, 'claude-home') },
+        {
+          sessionId: 'session-0001',
+          agent: 'claude',
+          mode: 'ask',
+          fence: fenceFor(withEffort(), 'scratch', env),
+          model: agent.model,
+          ...(effort === undefined ? {} : { effort }),
+          instructions: '',
+          env: {},
+        },
+        gates,
+        notCalled,
+      );
+    }
+
+    it('lists the efforts of the Claude agent, frozen', () => {
+      assert.deepEqual(CLAUDE_EFFORTS, ['low', 'medium', 'high', 'xhigh', 'max']);
+      assert.ok(Object.isFrozen(CLAUDE_EFFORTS));
+    });
+
+    it('accepts for the Claude agent every effort on its list, and none at all', () => {
+      for (const effort of CLAUDE_EFFORTS) {
+        assert.equal(withEffort(effort).agents.claude.effort, effort, effort);
+      }
+      assert.equal('effort' in withEffort().agents.claude, false, 'absent stays absent');
+    });
+
+    it('accepts for the Claude agent only what its driver takes: the driver takes every effort on the list', () => {
+      for (const effort of CLAUDE_EFFORTS) {
+        // Handed on as the daemon hands it on: what the configuration holds goes to the driver.
+        const accepted = withEffort(effort).agents.claude.effort;
+        assert.equal(driverOptions(accepted).effort, effort, effort);
+      }
+      assert.equal('effort' in driverOptions(withEffort().agents.claude.effort), false);
+      // What the driver does with a word that is not on the list: it would end the first session.
+      assert.throws(() => driverOptions('ultra'), /unsupported effort/);
+    });
+
+    it('keeps for the other agent the rule of a lower-case word', () => {
+      for (const effort of ['high', 'minimal', 'ultra', 'x']) {
+        const codex = { ...agent, effort };
+        const config = parseConfig({ ...minimal(), agents: { claude: agent, codex } }, env);
+        assert.equal(config.agents.codex?.effort, effort, effort);
+      }
+    });
+  });
+
   it('leaves the rules that need a home directory out of the bare schema', () => {
     const shape = configSchema.parse(minimal());
     assert.equal(shape.projects.scratch?.path, '~/agent-scratch');
@@ -356,7 +568,16 @@ describe('parseConfig: accepted input', () => {
     assert.deepEqual(Object.keys(config.projects), ['scratch', 'website']);
     assert.equal(config.projects.website?.path, '/Users/you/projects/website');
     assert.deepEqual(config.projects.website?.allowWrite, ['/Users/you/.npm']);
-    assert.ok(config.agents.codex, 'the example shows both agents');
+    // The example shows what this version uses: the one agent it starts, and no log channel.
+    assert.deepEqual(Object.keys(example.agents), ['claude'], 'the example shows the one agent');
+    assert.equal(example.defaults.agent, 'claude', 'the default agent of the example is that one');
+    assert.deepEqual(Object.keys(example.agents.claude).sort(), ['effort', 'model', 'region']);
+    assert.ok(CLAUDE_EFFORTS.includes(example.agents.claude.effort), 'the example shows an effort');
+    assert.deepEqual(
+      Object.keys(example.slack),
+      ['teamId', 'ownerUserId'],
+      'the example shows no log channel',
+    );
     const limits = [
       'maxRunningTurns',
       'idleCloseSec',
@@ -732,6 +953,41 @@ describe('parseConfig: rejected input', () => {
         json: { ...minimal(), machine: { name: 'a\nb' } },
         key: 'machine.name',
       },
+      // The name stands in every card and in the agents' instructions: nothing in it breaks the
+      // line, goes unseen or reorders what is shown around it.
+      ...(
+        [
+          ['a carriage return', 'a\rb'],
+          ['a next-line control character', `a${chr(0x85)}b`],
+          ['a line separator', `a${chr(0x2028)}b`],
+          ['a paragraph separator', `a${chr(0x2029)}b`],
+          ['a right-to-left override', `mbp${chr(0x202e)}gpj.exe`],
+          ['a left-to-right override', `mbp${chr(0x202d)}x`],
+          ['a bidirectional embedding at its start', `${chr(0x202b)}mbp`],
+          ['a pop of the bidirectional formatting at its end', `mbp${chr(0x202c)}`],
+          ['a bidirectional isolate', `a${chr(0x2066)}b${chr(0x2069)}c`],
+          ['a right-to-left mark', `mbp${chr(0x200f)}`],
+          ['an Arabic letter mark', `a${chr(0x061c)}b`],
+          ['a zero-width space', `m${chr(0x200b)}bp`],
+          ['a zero-width joiner', `m${chr(0x200d)}bp`],
+          ['a word joiner', `m${chr(0x2060)}bp`],
+          ['a byte order mark inside it', `m${chr(0xfeff)}bp`],
+          ['a soft hyphen', `m${chr(0xad)}bp`],
+          ['a tag character', `mbp${chr(0xe0061)}`],
+          ['a space at its start', ' mbp'],
+          ['a no-break space at its end', `mbp${chr(0xa0)}`],
+        ] as const
+      ).map(([what, name]) => ({
+        name: `a machine name with ${what}`,
+        json: { ...minimal(), machine: { name } },
+        key: 'machine.name',
+        message: /^must be a short single-line name$/,
+      })),
+      {
+        name: 'a machine name of 41 characters',
+        json: { ...minimal(), machine: { name: 'm'.repeat(41) } },
+        key: 'machine.name',
+      },
       {
         name: 'a team id of the wrong kind',
         json: { ...minimal(), slack: { ...slack, teamId: 'U0000000001' } },
@@ -783,6 +1039,65 @@ describe('parseConfig: rejected input', () => {
         json: { ...minimal(), agents: { claude: { ...agent, model: '' } } },
         key: 'agents.claude.model',
       },
+      // A model id is one visible word: what is not seen in it would be stored with it, and the
+      // model service would then refuse every turn with nothing to see.
+      ...(
+        [
+          ['a zero-width space left by a paste', `test${chr(0x200b)}-model`],
+          ['a zero-width space at its end', `test-model${chr(0x200b)}`],
+          ['a zero-width space at its start', `${chr(0x200b)}test-model`],
+          ['a zero-width non-joiner', `test${chr(0x200c)}-model`],
+          ['a zero-width joiner', `test${chr(0x200d)}-model`],
+          ['a word joiner', `test${chr(0x2060)}-model`],
+          ['a soft hyphen', `test${chr(0xad)}model`],
+          ['a byte order mark at its start', `${chr(0xfeff)}test-model`],
+          ['a left-to-right mark', `test-model${chr(0x200e)}`],
+          ['a right-to-left override', `test${chr(0x202e)}-model`],
+          ['a bidirectional isolate', `test${chr(0x2066)}-model${chr(0x2069)}`],
+          ['an Arabic letter mark', `test${chr(0x061c)}-model`],
+          ['a vowel separator that is not seen', `test${chr(0x180e)}-model`],
+          ['a tag character', `test-model${chr(0xe0061)}`],
+          ['a line separator', `test${chr(0x2028)}-model`],
+          ['a paragraph separator', `test${chr(0x2029)}-model`],
+          ['a next-line control character', `test${chr(0x85)}-model`],
+          ['a NUL', `test${chr(0)}-model`],
+          ['an escape character', `test${chr(0x1b)}-model`],
+          ['a tab', 'test\t-model'],
+          ['a line break at its end', 'test-model\n'],
+          ['a no-break space', `test${chr(0xa0)}model`],
+          ['an ideographic space', `test${chr(0x3000)}model`],
+          ['a single quote', "test'model"],
+          ['a backslash', 'test\\model'],
+          // Ids are written in ASCII. Beyond it stand the characters nobody sees that no class of
+          // Unicode names as such, and letters that look like the ASCII ones.
+          ['a variation selector', `test-model${chr(0xfe0f)}`],
+          ['a combining grapheme joiner', `test${chr(0x034f)}-model`],
+          ['a Hangul filler', `test${chr(0x3164)}-model`],
+          ['a blank braille pattern', `test${chr(0x2800)}-model`],
+          ['a private-use character', `test${chr(0xe000)}-model`],
+          ['half of a surrogate pair', `test${chr(0xd800)}-model`],
+          ['an object replacement character', `test${chr(0xfffc)}-model`],
+          ['a Cyrillic letter that looks like a Latin one', `test-m${chr(0x043e)}del`],
+          ['a letter with an accent', `test-mod${chr(0xe9)}l`],
+          ['Hangul', `${chr(0xbaa8)}${chr(0xb378)}`],
+          ['a full-width letter', `test-${chr(0xff4d)}odel`],
+          ['a delete character', `test${chr(0x7f)}-model`],
+        ] as const
+      ).map(([what, model]) => ({
+        name: `a model with ${what}`,
+        json: { ...minimal(), agents: { claude: { ...agent, model } } },
+        key: 'agents.claude.model',
+        message: /^must be a model id of visible ASCII characters, without spaces, quotes or backslashes$/,
+      })),
+      {
+        name: 'a model of the other agent with a zero-width space',
+        json: {
+          ...minimal(),
+          agents: { claude: agent, codex: { ...agent, model: `test${chr(0x200b)}-model` } },
+        },
+        key: 'agents.codex.model',
+        message: /^must be a model id of visible ASCII characters, without spaces, quotes or backslashes$/,
+      },
       {
         name: 'a region that is not one',
         json: { ...minimal(), agents: { claude: { ...agent, region: 'virginia' } } },
@@ -792,6 +1107,50 @@ describe('parseConfig: rejected input', () => {
         name: 'an effort with a space',
         json: { ...minimal(), agents: { claude: { ...agent, effort: 'very high' } } },
         key: 'agents.claude.effort',
+        message: /^must be one of low, medium, high, xhigh, max$/,
+      },
+      // The Claude agent takes the efforts of its driver and no other word: a typing mistake is
+      // found when the configuration is read, and not when the first session opens.
+      ...(
+        [
+          ['a word its driver does not take', 'ultra'],
+          ['a level that is misspelled', 'medum'],
+          ['a level in capital letters', 'Medium'],
+          ['a level with a space behind it', 'high '],
+          ['a level with a line break behind it', 'high\n'],
+          ['two levels', 'low,high'],
+          ['a level of another agent', 'minimal'],
+          ['the name of a property every object has', 'constructor'],
+          ['an empty word', ''],
+        ] as const
+      ).map(([what, effort]) => ({
+        name: `an effort of the Claude agent that is ${what}`,
+        json: { ...minimal(), agents: { claude: { ...agent, effort } } },
+        key: 'agents.claude.effort',
+        message: /^must be one of low, medium, high, xhigh, max$/,
+      })),
+      {
+        name: 'an effort of the Claude agent that is no text',
+        json: { ...minimal(), agents: { claude: { ...agent, effort: 3 } } },
+        key: 'agents.claude.effort',
+      },
+      {
+        name: 'a misspelled setting of the Claude agent',
+        json: { ...minimal(), agents: { claude: { ...agent, efort: 'medium' } } },
+        key: 'agents.claude.efort',
+        message: /unknown key/,
+      },
+      {
+        name: 'a misspelled setting of the other agent',
+        json: { ...minimal(), agents: { claude: agent, codex: { ...agent, efort: 'medium' } } },
+        key: 'agents.codex.efort',
+        message: /unknown key/,
+      },
+      {
+        name: 'an effort of the other agent that is no lower-case word',
+        json: { ...minimal(), agents: { claude: agent, codex: { ...agent, effort: 'very high' } } },
+        key: 'agents.codex.effort',
+        message: /^must be a lower-case word such as "medium"$/,
       },
       {
         name: 'a project path that is not a string',
@@ -1044,6 +1403,152 @@ describe('fenceFor', () => {
   });
 });
 
+// ----------------------------------------------------------------------------- files
+
+describe('readRegularFile', () => {
+  let dir = '';
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'bridge-file-'));
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** The code of the system's own error that reading a path ends with. */
+  function systemCode(path: string): string | undefined {
+    try {
+      readRegularFile(path);
+    } catch (error) {
+      assert.equal(error instanceof NotRegularFileError, false, 'the error of the system, as it is');
+      return (error as NodeJS.ErrnoException).code;
+    }
+    return assert.fail('expected readRegularFile to throw');
+  }
+
+  it('gives the content of a file as it is, also through a link', () => {
+    const file = join(dir, 'a.txt');
+    const content = `${chr(0xfeff)}first line\r\nsecond line\n한글\n`;
+    writeFileSync(file, content);
+    assert.equal(readRegularFile(file), content);
+    symlinkSync(file, join(dir, 'link'));
+    assert.equal(readRegularFile(join(dir, 'link')), content);
+    writeFileSync(join(dir, 'empty'), '');
+    assert.equal(readRegularFile(join(dir, 'empty')), '');
+  });
+
+  it('throws the error of the system where there is nothing, and for a directory', () => {
+    writeFileSync(join(dir, 'a.txt'), 'content');
+    symlinkSync(join(dir, 'nowhere'), join(dir, 'dangling'));
+    assert.equal(systemCode(join(dir, 'absent')), 'ENOENT');
+    assert.equal(systemCode(join(dir, 'dangling')), 'ENOENT', 'a link that leads nowhere');
+    assert.equal(systemCode(join(dir, 'a.txt', 'below')), 'ENOTDIR');
+    assert.equal(systemCode(dir), 'EISDIR');
+  });
+
+  it('throws the error of the system for a file and for a directory the account may not open', {
+    skip: SUPERUSER ? 'the superuser opens everything' : false,
+  }, () => {
+    const file = join(dir, 'a.txt');
+    writeFileSync(file, 'content');
+    const folder = join(dir, 'folder');
+    mkdirSync(folder);
+    for (const path of [file, folder]) {
+      chmodSync(path, 0o000);
+      try {
+        assert.equal(systemCode(path), 'EACCES');
+      } finally {
+        chmodSync(path, 0o700);
+      }
+    }
+  });
+
+  it('refuses a device in the place of the file before anything is read from it', () => {
+    assert.throws(
+      () => readRegularFile('/dev/null'),
+      (error: unknown) =>
+        error instanceof NotRegularFileError &&
+        error.name === 'NotRegularFileError' &&
+        error.file === '/dev/null' &&
+        error.message === '/dev/null is not a regular file',
+    );
+  });
+
+  for (const [name, put] of ENDLESS) {
+    it(`does not wait for ${name} in the place of the file, and refuses it as no regular file`, () => {
+      const file = join(dir, 'a.txt');
+      put(file);
+      assert.deepEqual(readElsewhere('readRegularFile', file), { threw: `${file} is not a regular file` });
+    });
+  }
+
+  it('refuses a socket in the place of the file as no regular file, although nothing can open it', async () => {
+    const file = join(dir, 'a.txt');
+    await withSocket(file, () => {
+      assert.throws(
+        () => readRegularFile(file),
+        (error: unknown) => error instanceof NotRegularFileError && error.file === file,
+      );
+    });
+  });
+
+  it('shows a regular file to the inspection, and passes on what that throws', () => {
+    const file = join(dir, 'a.txt');
+    writeFileSync(file, 'content');
+    chmodSync(file, 0o640);
+    const seen: string[] = [];
+    const text = readRegularFile(file, (stat) => {
+      seen.push(
+        `${stat.isFile() ? 'a file' : 'no file'} of ${stat.size} bytes, mode ${(stat.mode & 0o777).toString(8)}`,
+      );
+    });
+    assert.equal(text, 'content');
+    assert.deepEqual(seen, ['a file of 7 bytes, mode 640']);
+
+    const refusal = new Error('not this file');
+    assert.throws(
+      () =>
+        readRegularFile(file, () => {
+          throw refusal;
+        }),
+      (error: unknown) => error === refusal,
+    );
+  });
+
+  it('shows the file to the inspection before anything is read from it', () => {
+    const file = join(dir, 'a.txt');
+    writeFileSync(file, 'what the file held when it was opened');
+    assert.equal(
+      readRegularFile(file, () => writeFileSync(file, 'what was written into it during the inspection')),
+      'what was written into it during the inspection',
+    );
+  });
+
+  it('reads the file it showed to the inspection, also when another has taken its place by then', () => {
+    const file = join(dir, 'a.txt');
+    const other = join(dir, 'b.txt');
+    writeFileSync(file, 'the file that was judged');
+    writeFileSync(other, 'another file');
+    assert.equal(
+      readRegularFile(file, () => renameSync(other, file)),
+      'the file that was judged',
+    );
+    assert.equal(readRegularFile(file), 'another file');
+  });
+
+  it('shows the inspection nothing that is no regular file', () => {
+    let shown = 0;
+    const count = (): void => {
+      shown += 1;
+    };
+    assert.throws(() => readRegularFile(dir, count), { code: 'EISDIR' });
+    assert.throws(() => readRegularFile('/dev/null', count), NotRegularFileError);
+    assert.throws(() => readRegularFile(join(dir, 'absent'), count), { code: 'ENOENT' });
+    assert.equal(shown, 0);
+  });
+});
+
 // ----------------------------------------------------------------------------- readConfigFile
 
 describe('readConfigFile', () => {
@@ -1117,6 +1622,46 @@ describe('readConfigFile', () => {
     const { error } = failure(dir);
     assert.equal(error.file, dir);
     assert.match(error.message, /cannot be read \(EISDIR\)/);
+  });
+
+  it('refuses a device in the place of the file before anything is read from it', () => {
+    const { error } = failure('/dev/null');
+    assert.equal(error.file, '/dev/null');
+    assert.deepEqual(error.issues, [{ key: '(file)', message: 'is not a regular file' }]);
+  });
+
+  for (const [name, put] of ENDLESS) {
+    it(`does not wait for ${name} in the place of the file, and refuses it as no regular file`, () => {
+      const file = join(dir, 'config.json');
+      put(file);
+      assert.deepEqual(readElsewhere('readConfigFile', file), {
+        threw: `invalid configuration in ${file}:\n  (file): is not a regular file`,
+      });
+    });
+  }
+
+  it('refuses a socket in the place of the file as no regular file, although nothing can open it', async () => {
+    const file = join(dir, 'config.json');
+    await withSocket(file, () => {
+      const { error } = failure(file);
+      assert.equal(error.message, `invalid configuration in ${file}:\n  (file): is not a regular file`);
+    });
+  });
+
+  it('names the code of the system for a file it may not open and for a directory it may not open', {
+    skip: SUPERUSER ? 'the superuser opens everything' : false,
+  }, () => {
+    const file = configFile(JSON.stringify(minimal()));
+    const folder = join(dir, 'folder');
+    mkdirSync(folder);
+    for (const path of [file, folder]) {
+      chmodSync(path, 0o000);
+      try {
+        assert.deepEqual(failure(path).error.issues, [{ key: '(file)', message: 'cannot be read (EACCES)' }]);
+      } finally {
+        chmodSync(path, 0o700);
+      }
+    }
   });
 
   const notJson: { name: string; content: string; where?: RegExp }[] = [
@@ -1448,8 +1993,53 @@ describe('loadSecrets', () => {
     assert.throws(() => loadSecrets(path), /not a regular file/);
   });
 
+  for (const [name, put] of ENDLESS) {
+    it(`does not wait for ${name} in the place of the file, and refuses it as no regular file`, () => {
+      const file = join(dir, 'slack.env');
+      put(file);
+      assert.deepEqual(readElsewhere('loadSecrets', file), {
+        threw: `secrets file ${file} is not a regular file`,
+      });
+    });
+  }
+
+  it('refuses a socket in the place of the file as no regular file, although nothing can open it', async () => {
+    const file = join(dir, 'slack.env');
+    await withSocket(file, () => {
+      assert.throws(() => loadSecrets(file), { message: `secrets file ${file} is not a regular file` });
+    });
+  });
+
+  it('names the code of the system for a file that is not there and for one it may not open', {
+    skip: SUPERUSER ? 'the superuser opens everything' : false,
+  }, () => {
+    const absent = join(dir, 'absent.env');
+    assert.throws(() => loadSecrets(absent), { message: `cannot open secrets file ${absent}: ENOENT` });
+    const file = secretsFile('KEY=value\n', 0o000);
+    assert.throws(() => loadSecrets(file), { message: `cannot open secrets file ${file}: EACCES` });
+  });
+
+  it('names the code for a file name that no call of the system takes, as for one the system refuses', () => {
+    // A name with a NUL in it, and what is no name at all, are refused before the system is asked.
+    const file = join(dir, `a${chr(0)}b.env`);
+    assert.throws(
+      () => loadSecrets(file),
+      (error) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, `cannot open secrets file ${file}: ERR_INVALID_ARG_VALUE`);
+        assert.equal((error.cause as NodeJS.ErrnoException).code, 'ERR_INVALID_ARG_VALUE');
+        return true;
+      },
+    );
+    assert.throws(() => loadSecrets(undefined as unknown as string), {
+      message: 'cannot open secrets file undefined: ERR_INVALID_ARG_TYPE',
+    });
+  });
+
   describe('lines it cannot read', () => {
     const SECRET = 'do-not-repeat-me';
+    /** A value as it is pasted on a line of its own: with "=" at its end it reads as a key. */
+    const PASTED = 'doNotRepeatMeEither';
     const cases: { name: string; lines: string[]; line: number; message: RegExp }[] = [
       { name: 'a line without "="', lines: ['A=1', SECRET], line: 2, message: /expected KEY=VALUE/ },
       {
@@ -1503,7 +2093,13 @@ describe('loadSecrets', () => {
         name: 'a key set twice',
         lines: [`C=${SECRET}`, '# again', `export C=${SECRET}`],
         line: 3,
-        message: /C is set twice/,
+        message: /: the key of line 1 is set twice$/,
+      },
+      {
+        name: 'a value pasted twice on lines of its own, where it reads as a key',
+        lines: ['A=1', `${PASTED}=`, '', `${PASTED}=`],
+        line: 4,
+        message: /: the key of line 2 is set twice$/,
       },
     ];
 
@@ -1516,21 +2112,148 @@ describe('loadSecrets', () => {
             assert.ok(error instanceof Error);
             assert.ok(error.message.includes(`${file} line ${line}:`), error.message);
             assert.match(error.message, message);
-            assert.equal(error.message.includes(SECRET), false, 'the value must not leak into the error');
+            for (const planted of [SECRET, PASTED]) {
+              assert.equal(error.message.includes(planted), false, 'nothing of a line leaks into the error');
+            }
             return true;
           },
         );
       });
     }
+
+    it('names a key that is set twice by the file and the two lines, and by nothing else', () => {
+      const file = secretsFile('A=1\nB=2\n\nexport A=3\n');
+      assert.throws(() => loadSecrets(file), {
+        message: `secrets file ${file} line 4: the key of line 1 is set twice`,
+      });
+    });
+  });
+
+  describe('a file it refuses, whatever stands in it', () => {
+    /** Stands in every key, every value and every comment of a generated file. */
+    const MARKER = 'PLANTED';
+    /** Files generated for each way of breaking one. */
+    const ROUNDS = 40;
+
+    /**
+     * The ways the reader refuses a line, each as the lines that break a file. `key` and `value`
+     * hold the marker; a way of two lines is one that only the second line shows.
+     */
+    const BROKEN: readonly (readonly [name: string, lines: (key: string, value: string) => string[]])[] = [
+      ['a line without "="', (key, value) => [`${key} ${value}`]],
+      ['a value on a line of its own', (_key, value) => [value]],
+      ['an export without a value', (key) => [`export ${key}`]],
+      ['a key that starts with a digit', (key, value) => [`7${key}=${value}`]],
+      ['a key with a dash', (key, value) => [`${key}-${key}=${value}`]],
+      ['a key with a dot', (key, value) => [`${key}.${key}=${value}`]],
+      ['a key of two words', (key, value) => [`${key} ${key}=${value}`]],
+      ['a missing key', (_key, value) => [`=${value}`]],
+      ['a double quote that is not closed', (key, value) => [`${key}="${value}`]],
+      ['a single quote that is not closed', (key, value) => [`${key}='${value}`]],
+      ['quotes that do not match', (key, value) => [`${key}="${value}'`]],
+      ['text after the closing quote', (key, value) => [`${key}="${value}" ${value}`]],
+      ['a comment after a quoted value', (key, value) => [`${key}='${value}' # ${value}`]],
+      ['a quoted value that holds its own kind of quote', (key, value) => [`${key}="${value}"${value}"`]],
+      ['a bare value with a space', (key, value) => [`${key}=${value} ${value}`]],
+      ['a comment after a bare value', (key, value) => [`${key}=${value} # ${value}`]],
+      ['a key that is set twice', (key, value) => [`${key}=${value}`, `${key}=${value}${value}`]],
+      [
+        'a key that is set twice, once with export',
+        (key, value) => [`export ${key}=${value}`, `${key} = "${value}"`],
+      ],
+      [
+        'a value pasted twice on lines of its own that ends in "="',
+        (_key, value) => [`${value}=`, `${value}=`],
+      ],
+    ];
+
+    /** Everything of an error that somebody could print or log. */
+    const printed = (error: Error): string =>
+      [error.message, String(error), error.stack ?? '', inspect(error, { depth: 8 })].join('\n');
+
+    /** Lines the reader takes, in every form it takes them. Each key, value and comment holds the marker. */
+    const readable = (random: () => number): string[] => {
+      const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)] as T;
+      const lines: string[] = [];
+      const count = 1 + Math.floor(random() * 5);
+      for (let index = 0; index < count; index += 1) {
+        const key = `${pick(['', '_', 'K'])}${MARKER}_${index}`;
+        const value = `${MARKER}${Math.floor(random() * 1e6)}`;
+        lines.push(
+          pick([
+            `${key}=${value}`,
+            `export ${key}=${value}`,
+            `${key} = ${value}`,
+            `${key}="${value} ${value}"`,
+            `${key}='${value}#${value}'`,
+            `  ${key}=${value}=${value}  `,
+            `${key}=`,
+          ]),
+        );
+        if (random() < 0.4) lines.push(pick(['', '   ', `# ${MARKER}`, `  # ${key}=${value}`]));
+      }
+      return lines;
+    };
+
+    for (const [index, [name, breakWith]] of BROKEN.entries()) {
+      it(`names the file and the line of ${name}, and repeats nothing that stands in the file`, () => {
+        for (let round = 0; round < ROUNDS; round += 1) {
+          const random = seeded(index * 1000 + round);
+          const lines = readable(random);
+          const broken = breakWith(`${MARKER}_broken`, `${MARKER}${Math.floor(random() * 1e6)}`);
+          const first = Math.floor(random() * (lines.length + 1));
+          lines.splice(first, 0, broken[0] ?? '');
+          let last = first;
+          if (broken[1] !== undefined) {
+            last = first + 1 + Math.floor(random() * (lines.length - first));
+            lines.splice(last, 0, broken[1]);
+          }
+          const text = `${random() < 0.2 ? chr(0xfeff) : ''}${lines.join(random() < 0.5 ? '\n' : '\r\n')}`;
+          const file = secretsFile(random() < 0.5 ? `${text}\n` : text);
+          const where = `seed ${index * 1000 + round}`;
+          assert.throws(
+            () => loadSecrets(file),
+            (error) => {
+              assert.ok(error instanceof Error, where);
+              assert.equal(printed(error).includes(MARKER), false, `${where}: ${printed(error)}`);
+              assert.ok(error.message.startsWith(`secrets file ${file} line ${last + 1}: `), where);
+              if (last !== first) {
+                assert.ok(error.message.endsWith(`: the key of line ${first + 1} is set twice`), where);
+              }
+              return true;
+            },
+          );
+        }
+      });
+    }
+
+    it('names the file and its mode, and repeats nothing that stands in a file others can access', () => {
+      for (let round = 0; round < ROUNDS; round += 1) {
+        const file = secretsFile(`${readable(seeded(round)).join('\n')}\n`, 0o644);
+        assert.throws(
+          () => loadSecrets(file),
+          (error) => {
+            assert.ok(error instanceof Error);
+            assert.equal(printed(error).includes(MARKER), false, printed(error));
+            return error.message.startsWith(`secrets file ${file} has mode 0644;`);
+          },
+        );
+      }
+    });
+
+    it('reads every generated file that nothing broke', () => {
+      for (let round = 0; round < ROUNDS; round += 1) {
+        const secrets = loadSecrets(secretsFile(`${readable(seeded(round)).join('\n')}\n`));
+        assert.ok(Object.keys(secrets).length > 0);
+        for (const key of Object.keys(secrets)) assert.ok(key.includes(MARKER), key);
+      }
+    });
   });
 
   describe('example files', () => {
     const examples: { name: string; keys: Record<string, string> }[] = [
       { name: 'slack.example.env', keys: { SLACK_BOT_TOKEN: 'replace-me', SLACK_APP_TOKEN: 'replace-me' } },
-      {
-        name: 'agent.example.env',
-        keys: { AWS_BEARER_TOKEN_BEDROCK: 'replace-me', AWS_REGION: 'us-east-1' },
-      },
+      { name: 'agent.example.env', keys: { AWS_BEARER_TOKEN_BEDROCK: 'replace-me' } },
     ];
 
     for (const { name, keys } of examples) {
@@ -1544,6 +2267,340 @@ describe('loadSecrets', () => {
             `${key} is explained by a comment`,
           );
         }
+      });
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- secretValues
+
+describe('secretValues', () => {
+  /** Whatever stands under the key must never be shown or logged. */
+  const SECRET = 'secret';
+  /** Nothing that stands under the key is a secret. */
+  const HARMLESS = 'harmless';
+  /** A key of the agent's own switches and numbers: a switch or a number is no secret, anything else is. */
+  const BY_VALUE = 'by value';
+
+  /** What a key of a secrets file says about the value under it. */
+  const table: readonly (readonly [key: string, holds: 'secret' | 'harmless' | 'by value'])[] = [
+    // What the bridge and its agents authenticate with.
+    ['SLACK_BOT_TOKEN', SECRET],
+    ['SLACK_APP_TOKEN', SECRET],
+    ['AWS_BEARER_TOKEN_BEDROCK', SECRET],
+    ['AWS_ACCESS_KEY_ID', SECRET],
+    ['AWS_SECRET_ACCESS_KEY', SECRET],
+    ['AWS_SESSION_TOKEN', SECRET],
+    ['ANTHROPIC_API_KEY', SECRET],
+    ['ANTHROPIC_AUTH_TOKEN', SECRET],
+    ['OPENAI_API_KEY', SECRET],
+    ['GH_TOKEN', SECRET],
+    // Where the model service is, which model is asked, and as whom.
+    ['AWS_REGION', HARMLESS],
+    ['AWS_DEFAULT_REGION', HARMLESS],
+    ['AWS_PROFILE', HARMLESS],
+    ['ANTHROPIC_MODEL', HARMLESS],
+    ['ANTHROPIC_SMALL_FAST_MODEL', HARMLESS],
+    ['ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION', HARMLESS],
+    ['ANTHROPIC_DEFAULT_HAIKU_MODEL', HARMLESS],
+    ['ANTHROPIC_DEFAULT_SONNET_MODEL', HARMLESS],
+    ['ANTHROPIC_DEFAULT_OPUS_MODEL', HARMLESS],
+    ['ANTHROPIC_DEFAULT_OPUS_4_MODEL', HARMLESS],
+    // Switches and numbers of the agent.
+    ['CLAUDE_CODE_USE_BEDROCK', BY_VALUE],
+    ['CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', BY_VALUE],
+    ['CLAUDE_CODE_MAX_RETRIES', BY_VALUE],
+    ['CLAUDE_CODE_HTTPS_PROXY', BY_VALUE],
+    ['CLAUDE_CODE_', BY_VALUE],
+    ['BASH_DEFAULT_TIMEOUT_MS', BY_VALUE],
+    ['BASH_MAX_OUTPUT_LENGTH', BY_VALUE],
+    ['MCP_TIMEOUT', BY_VALUE],
+    ['MCP_TOOL_TIMEOUT', BY_VALUE],
+    ['DISABLE_TELEMETRY', BY_VALUE],
+    ['DISABLE_AUTOUPDATER', BY_VALUE],
+    ['API_TIMEOUT_MS', BY_VALUE],
+    ['API_MAX_RETRIES', BY_VALUE],
+    // The same keys with a credential word in the name: there too the value decides.
+    ['CLAUDE_CODE_MAX_OUTPUT_TOKENS', BY_VALUE],
+    ['CLAUDE_CODE_OAUTH_TOKEN', BY_VALUE],
+    ['CLAUDE_CODE_CREDENTIALS_TIMEOUT_MS', BY_VALUE],
+    ['MCP_API_KEY', BY_VALUE],
+    ['MCP_BEARER', BY_VALUE],
+    ['BASH_PASSWORD', BY_VALUE],
+    ['DISABLE_SECRET_SCAN', BY_VALUE],
+    ['TOKEN_TIMEOUT_MS', BY_VALUE],
+    ['KEY_MAX_RETRIES', BY_VALUE],
+    // A key nobody has heard of holds a secret.
+    ['HTTPS_PROXY', SECRET],
+    ['AWS_CONFIG_FILE', SECRET],
+    ['ANTHROPIC_BEDROCK_BASE_URL', SECRET],
+    ['MAX_THINKING_TOKENS', SECRET],
+    ['SOMETHING_NEW', SECRET],
+    ['X', SECRET],
+    ['__proto__', SECRET],
+    ['constructor', SECRET],
+    // So does a key that only resembles a harmless one: a key is compared as it is written.
+    ['aws_region', SECRET],
+    ['Aws_Profile', SECRET],
+    ['AWS_REGION_', SECRET],
+    ['XAWS_REGION', SECRET],
+    ['AWS_PROFILES', SECRET],
+    ['ANTHROPIC_MODEL_ID', SECRET],
+    ['ANTHROPIC_DEFAULT_MODEL', SECRET],
+    ['ANTHROPIC_DEFAULT__MODEL', SECRET],
+    ['ANTHROPIC_DEFAULT_HAIKU_MODELS', SECRET],
+    ['anthropic_default_haiku_model', SECRET],
+    ['CLAUDE_CODE', SECRET],
+    ['claude_code_use_bedrock', SECRET],
+    ['MY_CLAUDE_CODE_SWITCH', SECRET],
+    ['BASH', SECRET],
+    ['MCP', SECRET],
+    ['XMCP_TIMEOUT', SECRET],
+    ['DISABLED', SECRET],
+    ['TIMEOUT_MS', SECRET],
+    ['API_TIMEOUT_MS_X', SECRET],
+    ['api_timeout_ms', SECRET],
+    ['MAX_RETRIES', SECRET],
+    ['Mcp_Token', SECRET],
+    // And a model setting whose name holds a credential word: it is no model setting.
+    ['ANTHROPIC_DEFAULT_TOKEN_MODEL', SECRET],
+    ['ANTHROPIC_DEFAULT_API_KEY_MODEL', SECRET],
+  ];
+
+  /** What can stand under a key, and whether it is a switch or a number. */
+  const values: readonly (readonly [value: string, switchOrNumber: boolean])[] = [
+    // Whole and decimal numbers, also below zero.
+    ['0', true],
+    ['1', true],
+    ['10', true],
+    ['128000', true],
+    ['600000', true],
+    ['007', true],
+    ['9'.repeat(40), true],
+    ['0.5', true],
+    ['3.14159', true],
+    ['-1', true],
+    ['-0.25', true],
+    // Switches, in any case.
+    ['true', true],
+    ['false', true],
+    ['yes', true],
+    ['no', true],
+    ['on', true],
+    ['off', true],
+    ['TRUE', true],
+    ['False', true],
+    ['YES', true],
+    ['No', true],
+    ['oN', true],
+    ['OFF', true],
+    // Words and addresses.
+    ['the-value', false],
+    ['http://user:password@example.com:8080', false],
+    ['us-east-1', false],
+    ['a-model-id', false],
+    ['/usr/local/bin/tool', false],
+    // What only looks like a number.
+    ['1,000', false],
+    ['1_000', false],
+    ['1 000', false],
+    ['1e3', false],
+    ['0x10', false],
+    ['+1', false],
+    ['--1', false],
+    ['1-', false],
+    ['-', false],
+    ['1.', false],
+    ['.5', false],
+    ['1.2.3', false],
+    [' 1', false],
+    ['1 ', false],
+    ['1\n', false],
+    ['1\n2', false],
+    ['12ab', false],
+    ['NaN', false],
+    ['Infinity', false],
+    // Digits of another script: full-width, and Arabic-Indic.
+    [`${chr(0xff11)}${chr(0xff12)}${chr(0xff13)}`, false],
+    [`${chr(0x661)}${chr(0x662)}${chr(0x663)}`, false],
+    // What only looks like a switch.
+    ['truee', false],
+    ['untrue', false],
+    ['true\n', false],
+    ['true false', false],
+    ['yes,no', false],
+    ['y', false],
+    ['n', false],
+    ['t', false],
+    ['enabled', false],
+    ['disabled', false],
+    ['null', false],
+    ['none', false],
+    // A letter that only reads like one of the word: the long s.
+    [`ye${chr(0x17f)}`, false],
+    [`fal${chr(0x17f)}e`, false],
+  ];
+
+  const NAMES = {
+    [SECRET]: 'returns whatever stands under',
+    [HARMLESS]: 'leaves out whatever stands under',
+    [BY_VALUE]: 'leaves out a switch or a number, and returns anything else, under',
+  } as const;
+
+  for (const [key, holds] of table) {
+    it(`${NAMES[holds]} ${key}`, () => {
+      for (const [value, switchOrNumber] of values) {
+        const secret = holds === SECRET || (holds === BY_VALUE && !switchOrNumber);
+        assert.deepEqual(secretValues({ [key]: value }), secret ? [value] : [], JSON.stringify(value));
+      }
+    });
+  }
+
+  it('takes the address of a proxy with its password, and leaves a number of tokens in what is shown', () => {
+    assert.deepEqual(
+      secretValues({
+        CLAUDE_CODE_HTTPS_PROXY: 'http://user:password@example.com:8080',
+        CLAUDE_CODE_MAX_OUTPUT_TOKENS: '128000',
+        CLAUDE_CODE_USE_BEDROCK: '1',
+        DISABLE_TELEMETRY: 'true',
+      }),
+      ['http://user:password@example.com:8080'],
+    );
+  });
+
+  describe('a key that looks like a credential holds a secret, but for a switch or a number of the agent', () => {
+    const WORDS: readonly string[] = ['KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'BEARER', 'CREDENTIAL'];
+    /** A word in capitals, in small letters, with a capital in front, and in a mix of both. */
+    const casesOf = (word: string): string[] => [
+      word,
+      word.toLowerCase(),
+      `${word[0]}${word.slice(1).toLowerCase()}`,
+      [...word].map((letter, index) => (index % 2 === 0 ? letter.toLowerCase() : letter)).join(''),
+    ];
+    /** Whether a name starts or ends the way the keys of the agent's switches and numbers do. */
+    const namesSwitch = (name: string): boolean =>
+      ['CLAUDE_CODE_', 'BASH_', 'MCP_', 'DISABLE_'].some((start) => name.startsWith(start)) ||
+      ['_TIMEOUT_MS', '_MAX_RETRIES'].some((end) => name.endsWith(end));
+
+    it('wherever the word stands in a name that holds no secret without it', () => {
+      const plain = table
+        .filter(([key, holds]) => holds !== SECRET && !WORDS.some((word) => key.includes(word)))
+        .map(([key]) => key);
+      assert.ok(plain.length >= 20, 'the table names what holds no secret');
+      let switches = 0;
+      for (const key of plain) {
+        for (const word of WORDS.flatMap(casesOf)) {
+          for (let at = 0; at <= key.length; at += 1) {
+            const name = `${key.slice(0, at)}${word}${key.slice(at)}`;
+            assert.deepEqual(secretValues({ [name]: 'the-value' }), ['the-value'], name);
+            // A number stays out of the secrets only under a key of the agent's switches.
+            const kept = namesSwitch(name);
+            assert.deepEqual(secretValues({ [name]: '128000' }), kept ? [] : ['128000'], name);
+            assert.deepEqual(secretValues({ [name]: 'Off' }), kept ? [] : ['Off'], name);
+            if (kept) switches += 1;
+          }
+        }
+      }
+      assert.ok(switches > 1000, 'many of the names are still keys of the agent');
+    });
+
+    it('whatever else its name is made of', () => {
+      const random = seeded(20_261_206);
+      const pick = <T>(of: readonly T[]): T => of[Math.floor(random() * of.length)] as T;
+      const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_';
+      const some = (): string =>
+        Array.from({ length: Math.floor(random() * 12) }, () => pick([...LETTERS])).join('');
+      const starts = ['', 'CLAUDE_CODE_', 'BASH_', 'MCP_', 'DISABLE_', 'ANTHROPIC_DEFAULT_', 'AWS_'];
+      const ends = ['', '_TIMEOUT_MS', '_MAX_RETRIES', '_MODEL', '_REGION', '_AWS_REGION'];
+      const seen = { kept: 0, taken: 0 };
+      for (let round = 0; round < 5000; round += 1) {
+        const word = [...pick(WORDS)]
+          .map((letter) => (random() < 0.5 ? letter.toLowerCase() : letter))
+          .join('');
+        const name = `${pick(starts)}${some()}${word}${some()}${pick(ends)}`;
+        const value = `value-${round}`;
+        assert.deepEqual(secretValues({ AWS_REGION: 'us-east-1', [name]: value }), [value], name);
+        const number = String(round);
+        const kept = namesSwitch(name);
+        assert.deepEqual(
+          secretValues({ AWS_REGION: 'us-east-1', [name]: number }),
+          kept ? [] : [number],
+          name,
+        );
+        seen[kept ? 'kept' : 'taken'] += 1;
+      }
+      assert.ok(seen.kept > 500 && seen.taken > 500, 'both kinds of name were made');
+    });
+  });
+
+  it('leaves out empty values, and returns every other value once, in the order of the file', () => {
+    assert.deepEqual(
+      secretValues({
+        SLACK_BOT_TOKEN: 'second-in-the-alphabet',
+        AWS_REGION: 'us-east-1',
+        SLACK_APP_TOKEN: 'first-in-the-alphabet',
+        EMPTY_TOKEN: '',
+        SLACK_OTHER_TOKEN: 'second-in-the-alphabet',
+      }),
+      ['second-in-the-alphabet', 'first-in-the-alphabet'],
+    );
+    assert.deepEqual(secretValues({}), []);
+    assert.deepEqual(secretValues({ AWS_REGION: 'us-east-1', AWS_PROFILE: 'bridge' }), []);
+  });
+
+  it('returns a value that stands under a secret key also when a harmless key holds the same', () => {
+    assert.deepEqual(secretValues({ AWS_PROFILE: 'the-same', AWS_BEARER_TOKEN_BEDROCK: 'the-same' }), [
+      'the-same',
+    ]);
+  });
+
+  it('does not change what it is given', () => {
+    const secrets = { AWS_REGION: 'us-east-1', AWS_BEARER_TOKEN_BEDROCK: 'not-a-key' };
+    secretValues(secrets).length = 0;
+    assert.deepEqual(secrets, { AWS_REGION: 'us-east-1', AWS_BEARER_TOKEN_BEDROCK: 'not-a-key' });
+  });
+
+  describe('of a file as loadSecrets reads it', () => {
+    let dir = '';
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), 'bridge-secret-values-'));
+    });
+    afterEach(() => {
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const read = (content: string): Record<string, string> => {
+      const file = join(dir, 'agent.env');
+      writeFileSync(file, content, { mode: 0o600 });
+      return loadSecrets(file);
+    };
+
+    it('takes the credential and the address of a proxy, and leaves the region, the models, the profile, the switches and the numbers', () => {
+      const content = [
+        'AWS_BEARER_TOKEN_BEDROCK=not-a-real-key',
+        'AWS_REGION=us-east-1',
+        'AWS_PROFILE=bridge',
+        'ANTHROPIC_MODEL="a-model-id"',
+        'ANTHROPIC_DEFAULT_HAIKU_MODEL=a-small-model-id',
+        'export CLAUDE_CODE_USE_BEDROCK=1',
+        'CLAUDE_CODE_MAX_OUTPUT_TOKENS=128000',
+        'CLAUDE_CODE_HTTPS_PROXY=http://user:password@example.com:8080',
+        'DISABLE_TELEMETRY="True"',
+        'API_TIMEOUT_MS=600000',
+        '__proto__=an-unusual-key',
+        '',
+      ].join('\n');
+      assert.deepEqual(secretValues(read(content)), [
+        'not-a-real-key',
+        'http://user:password@example.com:8080',
+        'an-unusual-key',
+      ]);
+    });
+
+    for (const name of ['slack.example.env', 'agent.example.env']) {
+      it(`takes what ${name} asks to be filled in, and nothing else`, () => {
+        const content = readFileSync(new URL(`../../${name}`, import.meta.url), 'utf8');
+        assert.deepEqual(secretValues(read(content)), ['replace-me']);
       });
     }
   });

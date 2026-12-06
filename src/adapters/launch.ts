@@ -3,6 +3,20 @@
  * project's working directory really is, what an agent of a session is opened with, and the
  * policy's judgement bound to this machine's file system.
  *
+ * A directory the configuration names for a project, as its working directory or as an extra
+ * directory commands may write to, has to be a real place: the path as it is written, made
+ * absolute, is its own canonical path. Names are compared in Unicode NFC, and without regard to
+ * case where the volume ignores case. On macOS a sandboxed command can remove the very directory
+ * it may write and put a symbolic link in its place (measured, docs/probes.md). A link that was
+ * followed would hand the next session the place it leads to, as its working directory or as
+ * writable. So a path that goes through a link, in its last part or in a directory above it, is
+ * refused when a project or a session is opened, wherever the link leads; `createJudge` is the
+ * guard for a directory that is swapped while a session runs. Whether the directories of a
+ * session are still the places they were is judged in one place, `inPlace` of `core/paths.ts`:
+ * `createJudge` asks it for every request the bridge decides, and the Claude driver
+ * (`adapters/claude.ts`) asks it with every prompt and every tool call, which it sees also where
+ * the bridge is not asked.
+ *
  * Everything here that reaches the owner is a short Korean sentence without a path or a value of
  * the configuration: the owner knows their projects by alias.
  */
@@ -14,7 +28,7 @@ import { bridgePaths, fenceFor } from '../config.ts';
 import type { Projects } from '../core/bridge.ts';
 import { agentInstructions } from '../core/instructions.ts';
 import type { PathIo } from '../core/paths.ts';
-import { canonicalize, isInside, isProtected } from '../core/paths.ts';
+import { canonicalize, expandHome, inPlace, isInside, isProtected, samePlace } from '../core/paths.ts';
 import type { Decision } from '../core/policy.ts';
 import { decide } from '../core/policy.ts';
 import type { Launch } from '../core/sessions.ts';
@@ -54,11 +68,28 @@ function isDirectoryOnDisk(path: string): boolean {
 }
 
 /**
+ * Whether a directory is where the configuration says it is: the path as it is written, made
+ * absolute ("~" is the home directory, "." and empty segments say nothing), is the canonical one.
+ * It is not when any part of the written path is a symbolic link.
+ *
+ * @param canonical What `canonicalize` made of the written path. It refuses a relative path, so
+ *   none comes here.
+ * @throws when the written path holds a ".." segment: such a path cannot be compared.
+ */
+function isWrittenPlace(written: string, canonical: string, io: PathIo): boolean {
+  const segments = expandHome(written, io.home)
+    .split('/')
+    .filter((segment) => segment !== '' && segment !== '.');
+  return samePlace(canonical, `/${segments.join('/')}`, io.caseInsensitive);
+}
+
+/**
  * The canonical working directory of a project, or the reason it cannot be one.
  *
- * A working directory is an existing directory that is not the home directory, is not protected,
- * and does not contain one of the bridge's own directories: an agent that works there could read
- * the bridge's secrets or rewrite its state.
+ * A working directory is a real place (see the top of this file) and an existing directory that
+ * is not the home directory, is not protected, and does not contain one of the bridge's own
+ * directories: an agent that works there could read the bridge's secrets or rewrite its state.
+ * A path that goes through a link is refused as that, before what the link leads to is looked at.
  */
 function workingDirectory(deps: LaunchDeps, alias: string): string {
   const { config, env, io } = deps;
@@ -67,10 +98,15 @@ function workingDirectory(deps: LaunchDeps, alias: string): string {
   }
   const fence = fenceFor(config, alias, env);
   let cwd: string;
+  let real: boolean;
   try {
     cwd = canonicalize(fence.cwd, io);
+    real = isWrittenPlace(fence.cwd, cwd, io);
   } catch {
     throw new LaunchError('프로젝트 디렉터리의 경로를 확인할 수 없습니다.');
+  }
+  if (!real) {
+    throw new LaunchError('프로젝트 디렉터리의 경로가 심볼릭 링크를 거칩니다. 실제 경로를 적어 주세요.');
   }
   const isDirectory = deps.isDirectory ?? isDirectoryOnDisk;
   if (!isDirectory(cwd)) throw new LaunchError('프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.');
@@ -97,18 +133,24 @@ function workingDirectory(deps: LaunchDeps, alias: string): string {
 /**
  * The extra directories of a project that commands may write to, each at its canonical place.
  *
- * The configuration was checked as it is written, and a symbolic link can lead an entry anywhere.
- * Where it really is, an entry must still be nothing the configuration refuses: it lies in no
- * protected path and holds none, which rules out the home directory, everything above it and the
- * bridge's own directories. An entry that does not exist yet is kept as it is written.
+ * Every entry is a real place (see the top of this file): one whose path goes through a link is
+ * refused as that, before what the link leads to is looked at. An entry that does not exist yet
+ * is one too, as long as no directory above it is a link, and is kept as it is written.
+ *
+ * The configuration was checked as it is written, against the protected paths as they are
+ * written, and a protected path can itself be reached through a link. Where it really is, an
+ * entry must still be nothing the configuration refuses: it lies in no protected path and holds
+ * none, which rules out the home directory, everything above it and the bridge's own directories.
  */
 function writableDirectories(fence: Fence, io: PathIo): string[] {
   if (fence.allowWrite.length === 0) return [];
   let places: string[];
+  let real: boolean;
   let overlapping: boolean;
   try {
     const guarded = fence.protectedPaths.map((entry) => canonicalize(entry, io));
     places = fence.allowWrite.map((entry) => canonicalize(entry, io));
+    real = fence.allowWrite.every((entry, index) => isWrittenPlace(entry, places[index] ?? '', io));
     overlapping = places.some((place) =>
       guarded.some(
         (path) => isInside(place, path, io.caseInsensitive) || isInside(path, place, io.caseInsensitive),
@@ -117,6 +159,11 @@ function writableDirectories(fence: Fence, io: PathIo): string[] {
   } catch {
     throw new LaunchError('프로젝트의 추가 쓰기 디렉터리의 경로를 확인할 수 없습니다.');
   }
+  if (!real) {
+    throw new LaunchError(
+      '프로젝트의 추가 쓰기 디렉터리의 경로가 심볼릭 링크를 거칩니다. 실제 경로를 적어 주세요.',
+    );
+  }
   if (overlapping) throw new LaunchError('프로젝트의 추가 쓰기 디렉터리가 보호된 경로와 겹칩니다.');
   return places;
 }
@@ -124,15 +171,23 @@ function writableDirectories(fence: Fence, io: PathIo): string[] {
 /**
  * The projects of this machine as the bridge sees them.
  *
- * Guarantees of `open`: the directory it returns is canonical (every symbolic link resolved), is
- * an existing directory, is neither the home directory nor above it, is not a protected path and
- * contains none of the bridge's own directories. Otherwise it throws a `LaunchError`.
+ * Guarantees of `open`: the directory it returns is canonical and is the place the configuration
+ * names (no part of the written path is a symbolic link), is an existing directory, is neither
+ * the home directory nor above it, is not a protected path and contains none of the bridge's own
+ * directories. And `createLaunch` would take every extra writable directory of the project as it
+ * is now. Otherwise it throws a `LaunchError`, with the sentence `createLaunch` would throw: a
+ * project whose directories cannot be used is refused where a task names it, and is not found
+ * out only when its first agent is started.
  */
 export function createProjects(deps: LaunchDeps): Projects {
   return {
     aliases: Object.keys(deps.config.projects),
     defaultAlias: deps.config.defaults.project,
-    open: (alias) => ({ cwd: workingDirectory(deps, alias) }),
+    open: (alias) => {
+      const cwd = workingDirectory(deps, alias);
+      writableDirectories(fenceFor(deps.config, alias, deps.env), deps.io);
+      return { cwd };
+    },
   };
 }
 
@@ -186,11 +241,13 @@ export function agentEnvironment(
  *
  * Guarantees:
  * - The fence is the project's, with the session's own working directory as its `cwd`. A session
- *   whose project is gone from the configuration, or whose directory is no longer where the
- *   project is, cannot be opened: a `LaunchError` says so.
- * - The extra directories commands may write to are in the fence at their canonical places
- *   (every symbolic link resolved). A session with one that cannot be resolved, or that leads
- *   into a protected path or around one, cannot be opened either.
+ *   whose project is gone from the configuration, whose directory is no longer where the
+ *   project is, or whose project directory has become a link since the session was opened,
+ *   cannot be opened: a `LaunchError` says so.
+ * - The extra directories commands may write to are in the fence at their canonical places,
+ *   which are the places the configuration names. A session with one that cannot be resolved,
+ *   whose path goes through a link, or that lies in a protected path or around one, cannot be
+ *   opened either.
  * - The instructions are the chat rules, followed by the project's instruction files when the
  *   project allows them.
  * - The environment is `agentEnvironment` for the session's agent. What that throws over the
@@ -232,29 +289,16 @@ export function createLaunch(deps: LaunchDeps): (record: SessionRecord) => Launc
 }
 
 /**
- * Whether every directory a fence opens is still where it was when `createLaunch` made the
- * fence. Each of them was canonical then, so it resolves to itself for as long as it is in its
- * place; names that differ only in case are one place where the volume takes them for one.
- */
-function inPlace(fence: Fence, io: PathIo): boolean {
-  try {
-    return [fence.cwd, ...fence.allowWrite].every((directory) => {
-      const now = canonicalize(directory, io);
-      return isInside(now, directory, io.caseInsensitive) && isInside(directory, now, io.caseInsensitive);
-    });
-  } catch {
-    return false;
-  }
-}
-
-/**
  * The policy's verdict with this machine's file system: what `SessionsDeps.judge` is.
  *
- * A verdict holds for the directories the session was opened with. When the working directory
- * or an extra writable directory resolves to another place at the moment of a request, a link
- * stands where the directory was, and the policy, which resolves every path anew, would take
- * the place the link leads to for the inside of the session. Such a request cannot be judged:
- * it is denied (`path-unresolvable`), whatever it asks for and in whatever mode.
+ * A verdict holds for the directories the session was opened with, each of which `createLaunch`
+ * put into the fence canonical. Whether they are still the places they were is asked of
+ * `inPlace` (`core/paths.ts`) at the moment of every request. When the working directory or an
+ * extra writable directory resolves to another place, a link stands where the directory was,
+ * and the policy, which resolves every path anew, would take the place the link leads to for
+ * the inside of the session; when the working directory is gone, there is no inside. Such a
+ * request cannot be judged: it is denied (`path-unresolvable`), whatever it asks for and in
+ * whatever mode.
  */
 export function createJudge(
   io: PathIo,

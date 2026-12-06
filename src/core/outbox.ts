@@ -12,12 +12,15 @@
  * in the store until it has been sent or given up, so a restart still delivers it (`recover`).
  *
  * The activity lane carries the one message per session that shows a turn in progress. It is
- * edited in place, only the latest state matters, and states in between may be skipped. Edits of
- * one message are at least `max(activityIntervalMs, activityPerSessionMs x messages being shown)`
- * apart, and all edits together never exceed `activityPerMinute`. The first post of an activity
- * message and its last state travel on the reliable lane of its thread. The distance is kept
- * between edits, and the post is not one: the first edit of a message goes at once after its
- * first post, as far as `activityPerMinute` allows.
+ * edited in place, and every edit carries the state that is the latest when it starts. States in
+ * between may be skipped; the latest state is not: edits are made until one that carries it gets
+ * through, unless the chat service rejects that state or the message is gone (see the table of
+ * failures). Edits of one message are at least
+ * `max(activityIntervalMs, activityPerSessionMs x messages being shown)` apart, and all edits
+ * together never exceed `activityPerMinute`. The first post of an activity message and its last
+ * state travel on the reliable lane of its thread. The distance is kept between edits, and the
+ * post is not one: the first edit of a message goes at once after its first post, as far as
+ * `activityPerMinute` allows.
  *
  * At most one request is in flight for one message, whichever lane it comes from.
  *
@@ -43,11 +46,11 @@
  *
  * | code           | reliable lane                                                          | activity edits  |
  * | -------------- | ---------------------------------------------------------------------- | --------------- |
- * | `rate_limited` | wait what the service asked for, then the same request                 | skip this state |
- * | `unavailable`  | try again after a delay that doubles from `retryMinMs` to `retryMaxMs` | skip this state |
- * | `rejected`     | try the next alternative; with none left, give the item up             | stop editing    |
+ * | `rate_limited` | wait what the service asked for, then the same request                 | edit again      |
+ * | `unavailable`  | try again after a delay that doubles from `retryMinMs` to `retryMaxMs` | edit again      |
+ * | `rejected`     | try the next alternative; with none left, give the item up             | skip this state |
  * | `gone`         | give the item up                                                       | stop editing    |
- * | `unauthorized` | try again every `unauthorizedRetryMs`; logged once as an error         | skip this state |
+ * | `unauthorized` | try again every `unauthorizedRetryMs`; logged once as an error         | edit again      |
  *
  * A rate limit that names a delay is waited out, but never for less than `retryMinMs` and never
  * for more than `retryMaxWaitMs` at a time; one that names none backs off like `unavailable`.
@@ -66,7 +69,8 @@
  *
  * The replacement of a message (`update`) is cosmetic unless it is handed in as durable. A
  * cosmetic one is given up after `updateAttempts` failures of any kind and is not kept across a
- * restart, which suits a card that is redrawn. It does not suit a replacement that nobody would
+ * restart, which suits a replacement whose loss leaves nothing wrong behind (the line put on a
+ * clicked card whose request is no longer open). It does not suit a replacement that nobody would
  * hand in again: the run that closes an activity message a previous run left open is the last
  * to know where that message is, so when its replacement is lost, the message shows a turn in
  * progress, with its stop button, for good. Such a replacement is handed in as durable. It is
@@ -74,6 +78,18 @@
  * `updateAttempts` applies to neither. Each is repeated like a post, by a later run as well
  * when this one stops first, and is given up for what a post is given up for: it is `rejected`,
  * its place is `gone`, or its failures count while other requests get through.
+ *
+ * An edit of the activity lane that fails as `rate_limited`, `unavailable` or `unauthorized` is
+ * followed by another edit of that message, which carries the state that is the latest by then:
+ * the one that failed, when no newer one was handed in. It waits for the pace of edits like any
+ * edit, and after the failure for `retryMinMs`, whichever of the three it was; only a rate limit
+ * that names a delay makes it wait for that delay instead, within the bounds given under the
+ * table. Such a failure never counts against a state, whatever else gets through meanwhile: the
+ * edits go on for as long as the activity lasts.
+ *
+ * An edit of the activity lane that is `rejected` is not repeated: the chat service refused the
+ * card it carried, not the message. The message goes on showing what it showed, and the state
+ * that follows the rejected one is sent like any other, when the pace allows.
  *
  * `unauthorized` is logged as an error once until a request gets through again: one line for
  * both lanes and the reactions together, however many requests are refused meanwhile.
@@ -152,7 +168,7 @@ export type OutboxOptions = {
   retryMinMs: number;
   /** Longest wait between two attempts while the service is unavailable. */
   retryMaxMs: number;
-  /** Wait between two attempts while the service does not accept this app. */
+  /** Wait between two attempts of an item of the reliable lane while the service does not accept this app. */
   unauthorizedRetryMs: number;
   /** Longest single wait, whatever the chat service asked for. */
   retryMaxWaitMs: number;
@@ -435,7 +451,10 @@ type Activity = {
   readonly to: PostTarget;
   /** What the message is to show: the latest card handed in, or the last state once the activity has ended. */
   card: Card;
-  /** `card` is newer than what the message shows and than what a request in flight carries. */
+  /**
+   * `card` is still to be shown: it is newer than what the message shows and than what a request
+   * in flight carries, and the chat service has not rejected it.
+   */
   dirty: boolean;
   /** Where the message is, once its first post was made. */
   ref: MessageRef | undefined;
@@ -446,15 +465,17 @@ type Activity = {
   endedAt: number | undefined;
   /** The message shows the last state. */
   final: boolean;
-  /** An edit was refused for good: the message is not edited any more. */
+  /** An edit found the message gone: it is not edited any more. */
   frozen: boolean;
+  /** True from a state the chat service rejected until an edit of the message gets through: one log line for all of them. */
+  rejected: boolean;
   /** An edit of the activity lane is in flight. */
   editing: boolean;
   /** An edit waits for another request for the same message to come back. */
   parked: boolean;
   /** When the last edit started. */
   editedAt: number | undefined;
-  /** Cancels the timer of an edit that waits for its pace. */
+  /** Cancels the timer an edit waits for: its pace, or the wait after an edit that failed. */
   cancel: (() => void) | undefined;
   /** The item that makes the first post. */
   first: Item | undefined;
@@ -1219,9 +1240,10 @@ export function createOutbox(deps: OutboxDeps): Outbox {
   }
 
   /**
-   * Show the latest card of `activity` in its message when it is not shown yet: now when the pace
-   * allows and no other request is in flight for the message, otherwise as soon as both hold. The
-   * card is read when the edit starts, so the states in between are never sent.
+   * Show the latest card of `activity` in its message when it is still to be shown: now when
+   * nothing keeps the edit back, otherwise as soon as that is so. What keeps it back is the pace,
+   * the wait after an edit that failed, and another request in flight for the message. The card
+   * is read when the edit starts, so the states in between are never sent.
    */
   function edit(activity: Activity): void {
     const ref = activity.ref;
@@ -1255,20 +1277,40 @@ export function createOutbox(deps: OutboxDeps): Outbox {
     void attempt({ op: 'update', ref, message }).then((outcome) => edited(activity, ref, outcome));
   }
 
-  /** An edit came back. A state that failed is skipped, never repeated: the next one replaces it. */
+  /**
+   * An edit came back. One that found the message gone ends its editing. One that the chat service
+   * rejected is not repeated: the card was refused, and the next state takes its place. Any other
+   * failure says nothing about the state, so the message still has to show the latest one, which
+   * is the state that failed when no newer one was handed in: the next edit carries it once the
+   * wait after the failure is over and the pace allows.
+   */
   function edited(activity: Activity, ref: MessageRef, outcome: Outcome): void {
     activity.editing = false;
     landed(ref);
     if (stopped) return;
     if (outcome.ok) {
       gotThrough();
+      activity.rejected = false;
     } else {
       const code = codeOf(outcome.error);
-      if (code === 'rejected' || code === 'gone') {
+      if (code === 'gone') {
         activity.frozen = true;
         log('warn', 'outbox: an activity message is not edited any more', { code });
-      } else if (code === 'unauthorized') {
-        appWasRefused('update');
+      } else if (code === 'rejected') {
+        if (!activity.rejected) log('warn', 'outbox: a state of an activity message was rejected', { code });
+        activity.rejected = true;
+      } else {
+        if (code === 'unauthorized') appWasRefused('update');
+        // An activity that has ended is not edited: its last state is an item of the reliable lane.
+        if (!activity.ended) {
+          activity.dirty = true;
+          const delay = code === 'rate_limited' ? namedDelay(outcome.error) : undefined;
+          const wait = delay === undefined ? options.retryMinMs : namedWait(delay);
+          activity.cancel = clock.after(wait, () => {
+            activity.cancel = undefined;
+            edit(activity);
+          });
+        }
       }
     }
     edit(activity);
@@ -1423,6 +1465,7 @@ export function createOutbox(deps: OutboxDeps): Outbox {
         endedAt: undefined,
         final: false,
         frozen: false,
+        rejected: false,
         editing: false,
         parked: false,
         editedAt: undefined,

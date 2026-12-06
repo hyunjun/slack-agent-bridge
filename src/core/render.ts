@@ -385,7 +385,7 @@ function modeLabel(mode: Mode): string {
 
 const MODE_HINT: Readonly<Record<Mode, string>> = {
   ask: '수정과 명령 실행 전에 승인을 요청합니다',
-  auto: '작업 디렉터리 안에서는 묻지 않고 진행하고, 경계를 넘는 요청만 승인을 요청합니다',
+  auto: '작업 디렉터리 안의 수정과 샌드박스 안 명령은 묻지 않고 진행하고, 경계를 넘는 요청과 실행 관련 파일 수정은 승인을 요청합니다',
 };
 
 /** What a mode does, as a clause without a full stop; nothing for a mode this version does not know. */
@@ -589,7 +589,9 @@ function activityFacts(view: ActivityView, total: number, failed: number, stoppi
   if (!stopping && view.phase === 'queued' && view.queuedPosition !== undefined) {
     facts.push(`대기열 ${count(view.queuedPosition)}번째`);
   }
-  facts.push(`${formatDuration(view.elapsedMs)} 경과`);
+  // Only a running turn has its card redrawn as time passes: a time on any other card would
+  // stand still and read as the truth to whoever opens the thread later.
+  if (!stopping && view.phase === 'running') facts.push(`${formatDuration(view.elapsedMs)} 경과`);
   if (total > 0) facts.push(`단계 ${count(total)}개${failed > 0 ? ` (실패 ${count(failed)}개)` : ''}`);
   return facts;
 }
@@ -597,9 +599,11 @@ function activityFacts(view: ActivityView, total: number, failed: number, stoppi
 /**
  * The single message edited in place while a turn runs.
  *
- * Guarantees: its size does not depend on the length of the turn. It shows the phase, the elapsed
- * time, the number of steps and failures, the queue position while queued, the last five steps
- * with a status mark, and at most one line of narration. Step labels and narration are agent text
+ * Guarantees: its size does not depend on the length of the turn. It shows the phase, the number
+ * of steps and failures, the queue position while queued, the last five steps with a status mark,
+ * and at most one line of narration. The elapsed time is shown for a running turn only, whose
+ * card is redrawn as time passes; a task that waits (in the queue, for its agent, for the owner)
+ * or is being stopped shows none, because nothing would keep it true. Step labels and narration are agent text
  * and are made inert. Buttons: stop, and the switch to the other mode; both carry the session id.
  * The switch to automatic is left out where automatic mode cannot be used (`autoAvailable` is
  * anything but `true` or absent). A phase or a step status that is none of the known ones is shown
@@ -616,14 +620,14 @@ export function activityCard(view: ActivityView): Card {
   const total = whole(fields.totals?.steps ?? steps.length);
   const failed = whole(fields.totals?.failed ?? steps.filter((step) => step.status === 'failed').length);
   const { mark, label } = stopping ? STOPPING_STATUS : own(PHASE_STATUS, fields.phase, PHASE_STATUS_UNKNOWN);
-  const facts = activityFacts(fields, total, failed, stopping).join(' · ');
+  const facts = [label, ...activityFacts(fields, total, failed, stopping)];
   const shown = steps.slice(-ACTIVITY_STEPS_SHOWN);
   const earlier = total - shown.length;
   const note = fields.note === undefined ? '' : inertLine(fields.note, 300);
   return buildCard({
-    fallback: `${label} · ${facts}`,
+    fallback: facts.join(' · '),
     lines: [
-      `${mark} *${label}* · ${facts}`,
+      [`${mark} *${label}*`, ...facts.slice(1)].join(' · '),
       earlier > 0 ? `… 이전 단계 ${count(earlier)}개` : undefined,
       ...shown.map((step) => {
         const stepMark = own(STEP_MARK, step.status, STEP_MARK_UNKNOWN);
@@ -945,7 +949,7 @@ const RESOLVED: Readonly<Record<ApprovalOutcome, string>> = {
   denied: '🚫 거부함',
   superseded: '↩️ 답글을 받아 거부함',
   expired: '⌛ 만료됨',
-  cancelled: '⏹️ 작업 중지 또는 재시작으로 취소됨',
+  cancelled: '⏹️ 취소됨',
 };
 
 /** For a state the types rule out: it must not read as any of the real outcomes. */
@@ -987,9 +991,10 @@ function deniedByPolicy(rule: string): string {
  *
  * Guarantees: one line naming the outcome and the request summary, made inert; no buttons, no code.
  * `allowed` says that the request runs because the session was switched to automatic mode, not
- * because the owner approved it. `cancelled` says why nobody decided: the task was stopped or the
- * bridge restarted, and the request no longer exists. An outcome that is none of the six reads as
- * unknown, never as approved.
+ * because the owner approved it. `cancelled` says that the request no longer exists and names no
+ * cause: the task was stopped, the bridge restarted, the agent took the request back or its turn
+ * ended, and where a cause matters the thread has a message of its own for it. An outcome that is
+ * none of the six reads as unknown, never as approved.
  *
  * @param rule The policy rule that decided, when the policy did and not the owner. With it a
  *   denial reads as the policy's: the owner approved and the policy refused at that moment, or
@@ -1066,6 +1071,40 @@ export type StoppedReason = 'owner' | 'shutdown' | 'timeout' | 'approval_expired
 /** What is said of a stop: the sentence, whether starting afresh is offered, and how the task goes on. */
 type Stopped = { text: string; fresh: boolean; next: string };
 
+/** What a stop or a death took with it, besides the turn. */
+export type Lost = {
+  /** Messages of the owner that waited and were dropped with the stop. */
+  dropped?: number;
+  /**
+   * Messages that were handed to the agent behind the one that began the turn that was cut. The
+   * agent takes such a message in at the end of one of its steps; nobody knows whether it still
+   * did.
+   */
+  unread?: number;
+};
+
+/**
+ * The line about waiting messages a stop dropped; nothing when there are none. It does not use
+ * the words of `heldLine`, which can stand right above it: a reader has to tell the message that
+ * still waits from the one that was cancelled.
+ */
+function droppedLine(dropped: unknown): string | undefined {
+  const total = whole(dropped as number);
+  return total > 0 ? `중지할 때 대기 중이던 메시지 ${count(total)}개는 취소했습니다.` : undefined;
+}
+
+/**
+ * The line about messages the agent may not have read before its turn was cut; nothing when
+ * there are none. It says what became of the messages, not when the owner sent them: some were
+ * sent while the turn ran, others waited with the task and were handed over with it.
+ */
+function unreadLine(unread: unknown): string | undefined {
+  const total = whole(unread as number);
+  return total > 0
+    ? `에이전트에 넘긴 메시지 ${count(total)}개는 읽히기 전에 턴이 끝났을 수 있습니다. 필요하면 다시 보내 주세요.`
+    : undefined;
+}
+
 const STOPPED: Readonly<Record<StoppedReason, Stopped>> = {
   owner: { text: '요청에 따라 작업을 중지했습니다.', fresh: true, next: REPLY_CONTINUES },
   timeout: { text: '턴이 제한 시간을 넘겨 작업을 중지했습니다.', fresh: true, next: REPLY_CONTINUES },
@@ -1096,20 +1135,51 @@ const STOPPED_UNKNOWN: Stopped = { text: '작업을 중지했습니다.', fresh:
  * offer to start afresh. Buttons carry the session id. A reason that is none of the four names no
  * cause and keeps both buttons. No code: nothing here is agent text.
  *
- * @param undelivered How many messages were accepted and not carried out. With at least one, a
+ * @param undelivered How many messages of the owner were accepted and not carried out. With at least one, a
  *   line between the two says how many and that continuing hands them to the agent first. A
  *   value that is not a number of at least one adds no line.
+ * @param lost What the stop took with it: a line each for waiting messages it dropped and for
+ *   messages the agent may not have read, where their number is at least one.
  */
-export function stoppedCard(reason: StoppedReason, sessionId: string, undelivered: number = 0): Card {
+export function stoppedCard(
+  reason: StoppedReason,
+  sessionId: string,
+  undelivered: number = 0,
+  lost: Lost = {},
+): Card {
   const { text, fresh, next } = own(STOPPED, reason, STOPPED_UNKNOWN);
+  const taken = fieldsOf(lost);
   return buildCard({
     fallback: text,
-    lines: [`⏹️ ${text}`, heldLine(undelivered, HELD_GO_FIRST), next],
+    lines: [
+      `⏹️ ${text}`,
+      heldLine(undelivered, HELD_GO_FIRST),
+      droppedLine(taken.dropped),
+      unreadLine(taken.unread),
+      next,
+    ],
     buttons: sessionButtons(sessionId, true, fresh),
   });
 }
 
-/** Why the runner itself, and not the driver of an agent, did not open the agent of a session. */
+/**
+ * The message for a stop of the owner that found a task which had not begun: nothing of it ever
+ * reached an agent, so there is nothing to continue.
+ *
+ * Guarantees: says that the task was cancelled before it began and how to ask for it again; a
+ * line says how many waiting messages went with it when `dropped` is at least one. No buttons:
+ * there is nothing to continue, and a continue asked for all the same starts nothing and is
+ * answered with `notices.nothingToContinue`. No code.
+ */
+export function cancelledBeforeStart(dropped: number = 0): Card {
+  const others = whole(dropped);
+  return notice('⏹️ 아직 시작하지 않은 작업을 취소했습니다.', [
+    others > 0 ? `함께 대기하던 메시지 ${count(others)}개도 취소했습니다.` : undefined,
+    '아직 필요하면 새 메시지로 다시 보내 주세요.',
+  ]);
+}
+
+/** Why no agent of a session was opened, where the reason is the runner's to give. */
 export type OpenRefusal =
   /** The driver did not answer in time. */
   | 'timeout'
@@ -1125,6 +1195,8 @@ export type OpenRefusal =
   | 'noDriver'
   /** The bridge is shutting down. */
   | 'shutdown'
+  /** The driver refused or failed to open the agent; what it said is in the bridge's log. */
+  | 'driver'
   /** Something failed that left no reason behind. */
   | 'unknown';
 
@@ -1136,6 +1208,7 @@ const OPEN_REFUSALS: Readonly<Record<OpenRefusal, string>> = {
   noSlot: '이 작업에 배정된 실행 자리가 없습니다.',
   noDriver: '이 머신에는 이 작업의 에이전트를 실행할 드라이버가 없습니다.',
   shutdown: '브리지가 종료되는 중입니다.',
+  driver: '에이전트 실행에 실패했습니다. 자세한 원인은 이 머신의 브리지 로그에 기록했습니다.',
   // Not the sentence of `openFailedCard`, which stands right above it: the card would say it twice.
   unknown: '시작하지 못한 원인을 알 수 없습니다.',
 };
@@ -1147,9 +1220,10 @@ function shownName(text: unknown): string {
 }
 
 /**
- * What the session runner says in the place of a driver's reason when it is the runner that
- * found the failure. Each is plain text for the `message` of `openFailedCard` or `diedCard`,
- * which show it as preformatted text: nothing in it acts as markup there.
+ * The session runner's own reasons for an agent that was not opened or that it gave up on:
+ * where the runner found the failure, and where a driver refused (what the driver said goes to
+ * the log, never to chat). Each is plain text for the `message` of `openFailedCard` or
+ * `diedCard`, which show it as preformatted text: nothing in it acts as markup there.
  *
  * Guarantees: one line each, of fixed Korean text and, where named, names on one line of at most
  * 120 characters. Never throws.
@@ -1186,11 +1260,15 @@ export const agentFailures = {
  *   card never offers to drop a conversation that can go on. `undelivered`: how many messages
  *   were accepted and not carried out; with at least one, a line says how many and what becomes of
  *   them: continuing hands them over first, starting afresh begins the new conversation with them.
+ *   `unread`: how many messages were handed to the agent behind the one that began the turn
+ *   that was cut; with at least one, a line says that the agent may not have read them.
+ *   `dropped`: how many waiting messages a stop of the owner took back before the agent had
+ *   ended; with at least one, a line says so.
  */
 export function diedCard(
   message: string,
   sessionId: string,
-  options: { lost: boolean; undelivered: number },
+  options: { lost: boolean; undelivered: number; unread?: number; dropped?: number },
 ): Card {
   const fields = fieldsOf(options);
   const lost = fields.lost === true;
@@ -1202,6 +1280,8 @@ export function diedCard(
     lines: [
       `⚠️ ${text}`,
       heldLine(fields.undelivered, lost ? HELD_START_AFRESH : HELD_GO_FIRST),
+      droppedLine(fields.dropped),
+      unreadLine(fields.unread),
       lost ? `새로 시작 버튼이나 ${codeSpan('!new')}로 새 대화를 시작해 주세요.` : REPLY_CONTINUES,
     ],
     code: failureCode(message),
@@ -1212,11 +1292,13 @@ export function diedCard(
 /**
  * The message posted when the agent of a session could not be started.
  *
- * Guarantees: says so; `message`, the reason as the runner or the driver gave it, is shown as
- * preformatted text, cut like the message of `errorCard`. With `undelivered` of at least one, a
- * line says how many messages were accepted and not carried out and that continuing hands them
- * over first. One button, continue, which carries the session id; a reply in the thread does the
- * same.
+ * Guarantees: says so; `message`, the reason as the runner or the launch of the session gave it,
+ * is shown as preformatted text, cut like the message of `errorCard`. With `undelivered` of at least one, a
+ * line says how many messages of the owner were accepted and not carried out and that continuing hands them
+ * over first. One button, continue, which carries the session id; a reply in the thread goes on
+ * with the task as well. Where the task has neither a conversation nor a waiting message, the
+ * button is answered with `notices.nothingToContinue` and a reply begins a conversation with the
+ * reply alone.
  */
 export function openFailedCard(message: string, sessionId: string, undelivered: number): Card {
   const text = '에이전트를 시작하지 못했습니다.';
@@ -1234,9 +1316,11 @@ export function openFailedCard(message: string, sessionId: string, undelivered: 
  *
  * Guarantees: says that the bridge restarted, and that the turn in progress was interrupted unless
  * `what.cut` is exactly `false`: a turn that may have been cut is not passed over in silence. With
- * `what.undelivered` of at least one, a line says how many messages were accepted and not carried
+ * `what.undelivered` of at least one, a line says how many messages of the owner were accepted and not carried
  * out and that continuing hands them over first. One button, continue, which carries the session
- * id; a reply in the thread does the same. No code: nothing here is agent text.
+ * id; a reply in the thread goes on with the task as well. Where the task has neither a
+ * conversation nor a waiting message, the button is answered with `notices.nothingToContinue`
+ * and a reply begins a conversation with the reply alone. No code: nothing here is agent text.
  */
 export function restartCard(sessionId: string, what: { cut: boolean; undelivered: number }): Card {
   const fields = fieldsOf(what);
@@ -1587,7 +1671,7 @@ export const notices = {
   /**
    * The conversation of the thread cannot be continued, and what was just sent was not passed on.
    * Its one button starts afresh and carries the session id.
-   * @param undelivered How many messages were accepted and are kept for a new conversation. With
+   * @param undelivered How many messages of the owner were accepted and are kept for a new conversation. With
    *   at least one, the notice says that starting afresh begins the new conversation with them;
    *   otherwise it asks to send the message again afterwards.
    */
@@ -1620,9 +1704,9 @@ export const notices = {
    *
    * With `kept` naming at least one message, those messages were accepted and wait in the
    * session: the notice says how many, that continuing hands them over, and carries the continue
-   * button of that session, so that nobody sends them a second time. Without `kept` nothing
-   * waits (the owner asked to continue a session that holds no message), and the notice says to
-   * try again once the cap is lifted.
+   * button of that session, so that nobody sends them a second time. Without `kept` no message
+   * of the owner waits (the owner asked to continue a session that holds none), and the notice
+   * says to try again once the cap is lifted.
    *
    * @param kept `undelivered`: how many messages wait; less than one, or no number, is none and
    *   gives the notice without `kept`, and so does a `kept` that is no object. `sessionId`: the
@@ -1727,6 +1811,16 @@ export const notices = {
       total > 0 ? `받아 둔 메시지 ${count(total)}개를 취소했습니다.` : '받아 둔 메시지를 취소했습니다.',
       ['이 스레드에는 실행 중인 작업이 없습니다.'],
     );
+  },
+
+  /**
+   * The owner asked to continue a task that has no conversation to continue and holds no
+   * message: it was cancelled before it began, taken back, cut before its agent had a
+   * conversation, or its conversation was dropped with `!new`. Nothing is started: an agent that
+   * is handed only "continue" knows nothing.
+   */
+  nothingToContinue(): Card {
+    return notice('이어갈 작업이 없습니다.', ['새 메시지로 작업을 다시 보내 주세요.']);
   },
 
   /** A message did not reach the agent, which ended first. */
@@ -1925,7 +2019,7 @@ export function helpText(options: HelpOptions = {}): string {
   const lines = [
     title,
     '',
-    '- 봇에게 DM을 보내거나 채널에서 메시지 맨 앞에 봇을 멘션하면 새 작업이 시작됩니다.',
+    '- 봇에게 DM을 보내면 새 작업이 시작됩니다.',
     '- 작업 스레드에 답글을 달면 그 작업을 이어갑니다.',
     '- 메시지를 받으면 👀 반응을 답니다. 10초 안에 반응이 없으면 이 머신이 메시지를 받지 못한 것입니다.',
     '',
@@ -2081,6 +2175,13 @@ export type ProjectsView = {
   projects: readonly { alias: string; cwd: string; problem?: string }[];
 };
 
+/** What stands in place of the directory of a project that cannot be used; nothing for one that can. */
+function unusable(problem: unknown): string | undefined {
+  if (problem === undefined) return undefined;
+  const reason = oneLine(textOf(problem));
+  return reason === '' ? '⚠️ 사용할 수 없음' : `⚠️ 사용할 수 없음: ${markdownCode(reason, 160)}`;
+}
+
 /**
  * The answer to `!projects`, as Markdown.
  *
@@ -2092,13 +2193,6 @@ export type ProjectsView = {
  * chosen. Aliases, paths and reasons are inert, and the text is a fixed point of
  * `neutralizeMarkdown` whatever they hold. The text fits into one message.
  */
-/** What stands in place of the directory of a project that cannot be used; nothing for one that can. */
-function unusable(problem: unknown): string | undefined {
-  if (problem === undefined) return undefined;
-  const reason = oneLine(textOf(problem));
-  return reason === '' ? '⚠️ 사용할 수 없음' : `⚠️ 사용할 수 없음: ${markdownCode(reason, 160)}`;
-}
-
 export function projectsText(view: ProjectsView): string {
   const fields = fieldsOf(view);
   const projects = recordsOf(fields.projects);

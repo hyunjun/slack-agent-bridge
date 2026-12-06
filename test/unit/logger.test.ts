@@ -1,13 +1,20 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
+  lstatSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -15,6 +22,83 @@ import { afterEach, describe, it } from 'node:test';
 import { createFileLogger, type FileLogger, LOG_LINE_LIMIT } from '../../src/adapters/logger.ts';
 
 const T0 = Date.UTC(2026, 0, 2, 3, 4, 5, 678);
+
+function mkfifo(path: string): void {
+  execFileSync('mkfifo', [path], { env: { PATH: '/usr/bin:/bin' } });
+}
+
+/**
+ * What can stand in the place of the log file and is no regular file. A plain open of the first
+ * waits for a reader that never comes; the others would take every line and keep none, or hand
+ * it to whoever reads.
+ */
+const NO_REGULAR_FILE: readonly (readonly [name: string, put: (path: string) => void, read: boolean])[] = [
+  ['a named pipe nobody reads from', mkfifo, false],
+  ['a named pipe somebody reads from', mkfifo, true],
+  [
+    'a link to a named pipe',
+    (path) => {
+      mkfifo(`${path}.pipe`);
+      symlinkSync(`${path}.pipe`, path);
+    },
+    false,
+  ],
+  ['a link to a device', (path) => symlinkSync('/dev/null', path), false],
+];
+
+/** What the logger says of such a thing when it is asked to open it: one line that names the file. */
+function refusalOf(file: string): string {
+  return `log file ${file} is not a regular file; remove it or move it away`;
+}
+
+/**
+ * What a logger makes of a file, asked in a process of its own with a time limit: how many of
+ * two lines it lost, what it says when it is then asked to open the file, and what arrived at
+ * whoever reads from the file. A logger that waits for the file ends with that process, and the
+ * test fails instead of holding the suite for ever.
+ *
+ * @param read Whether somebody reads from the file while the logger is at work: a named pipe
+ *   can be opened for writing only then.
+ */
+function logElsewhere(
+  file: string,
+  read = false,
+): { dropped: number; refused: string | null; arrived: string } {
+  const script = [
+    "import { closeSync, constants, openSync, readSync } from 'node:fs';",
+    `import { createFileLogger } from ${JSON.stringify(new URL('../../src/adapters/logger.ts', import.meta.url).href)};`,
+    'const [file, read] = process.argv.slice(1);',
+    "const reader = read === 'read' ? openSync(file, constants.O_RDONLY | constants.O_NONBLOCK) : undefined;",
+    'const logger = createFileLogger({ file });',
+    "logger.info('one');",
+    "logger.warn('two');",
+    'const dropped = logger.dropped();',
+    'let refused = null;',
+    'try {',
+    '  logger.open();',
+    '} catch (error) {',
+    '  refused = error.message;',
+    '}',
+    'logger.close();',
+    "let arrived = '';",
+    'if (reader !== undefined) {',
+    '  const buffer = Buffer.alloc(4096);',
+    '  try {',
+    "    arrived = buffer.toString('utf8', 0, readSync(reader, buffer));",
+    '  } catch (error) {',
+    "    if (error.code !== 'EAGAIN') throw error;",
+    '  }',
+    '  closeSync(reader);',
+    '}',
+    'process.stdout.write(JSON.stringify({ dropped, refused, arrived }));',
+  ].join('\n');
+  const output = execFileSync(
+    process.execPath,
+    ['--input-type=module', '--eval', script, file, read ? 'read' : 'alone'],
+    { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 20_000, killSignal: 'SIGKILL' },
+  );
+  return JSON.parse(output);
+}
 
 describe('createFileLogger', () => {
   const roots: string[] = [];
@@ -39,6 +123,8 @@ describe('createFileLogger', () => {
       .split('\n')
       .filter((line) => line !== '')
       .map((line) => JSON.parse(line));
+  /** How many files and sockets this process holds open. */
+  const openDescriptors = (): number => readdirSync('/dev/fd').length;
 
   it('writes one JSON object per line with the time, the level, the message and the fields', () => {
     const file = join(dir(), 'logs', 'bridge.log');
@@ -334,6 +420,128 @@ describe('createFileLogger', () => {
       lines(file).map((line) => (line as { msg: string }).msg),
       ['one', 'two'],
     );
+  });
+
+  it('appends to a regular file that is already there and leaves its mode as it is, also through a link', () => {
+    const root = dir();
+    const file = join(root, 'bridge.log');
+    const old = `${JSON.stringify({ t: '2026-01-01T00:00:00.000Z', level: 'info', msg: 'old' })}\n`;
+    writeFileSync(file, old);
+    chmodSync(file, 0o640);
+    const logger = open({ file });
+    logger.info('new');
+    assert.equal(
+      readFileSync(file, 'utf8'),
+      `${old}${JSON.stringify({ t: '2026-01-02T03:04:05.678Z', level: 'info', msg: 'new' })}\n`,
+    );
+    assert.equal(statSync(file).mode & 0o777, 0o640);
+    assert.equal(logger.dropped(), 0);
+
+    // A link to a regular file is that file, as it is for a plain open.
+    const link = join(root, 'link.log');
+    symlinkSync(file, link);
+    open({ file: link }).info('through the link');
+    assert.deepEqual(
+      lines(file).map((line) => (line as { msg: string }).msg),
+      ['old', 'new', 'through the link'],
+    );
+    assert.equal(lstatSync(link).isSymbolicLink(), true);
+    assert.equal(statSync(file).mode & 0o777, 0o640);
+  });
+
+  for (const [name, put, read] of NO_REGULAR_FILE) {
+    it(`does not wait for ${name} in the place of the file: it writes no line to it and says that it is no regular file`, () => {
+      const file = join(dir(), 'bridge.log');
+      put(file);
+      assert.deepEqual(logElsewhere(file, read), { dropped: 2, refused: refusalOf(file), arrived: '' });
+      assert.equal(lstatSync(file).isFile(), false, 'what stood there stands there still');
+    });
+  }
+
+  it('writes no line to a socket in the place of the file, and says that it is no regular file', async () => {
+    const file = join(dir(), 'bridge.log');
+    const server = createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(file, resolve);
+    });
+    try {
+      const logger = open({ file });
+      logger.info('lost');
+      assert.equal(logger.dropped(), 1);
+      assert.throws(() => logger.open(), new Error(refusalOf(file)));
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+  });
+
+  it('closes again what it opened and refused: nothing of a device in the place of the file stays open', () => {
+    const file = join(dir(), 'bridge.log');
+    symlinkSync('/dev/null', file);
+    const logger = open({ file });
+    const before = openDescriptors();
+    logger.info('lost');
+    logger.warn('lost');
+    assert.throws(() => logger.open(), new Error(refusalOf(file)));
+    assert.equal(openDescriptors(), before, 'every try closed what it had opened');
+    assert.equal(logger.dropped(), 2);
+  });
+
+  it('opens the file when it is asked to, before the first line, and does nothing when the file is open', () => {
+    const root = dir();
+    const file = join(root, 'logs', 'bridge.log');
+    const logger = open({ file });
+    assert.equal(existsSync(file), false, 'nothing is opened before it is asked for');
+    const before = openDescriptors();
+    logger.open();
+    assert.equal(openDescriptors(), before + 1, 'the file is open');
+    assert.equal(statSync(file).size, 0);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    assert.equal(statSync(join(root, 'logs')).mode & 0o777, 0o700);
+    logger.open();
+    logger.info('one');
+    logger.open();
+    assert.equal(openDescriptors(), before + 1, 'a file that is open is not opened a second time');
+    assert.deepEqual(
+      lines(file).map((line) => (line as { msg: string }).msg),
+      ['one'],
+    );
+    assert.equal(logger.dropped(), 0);
+  });
+
+  it('throws the error of the system when it is asked to open a file that cannot be opened, and opens it once it can', () => {
+    const root = dir();
+    // A directory stands where the file belongs.
+    const taken = join(root, 'bridge.log');
+    mkdirSync(taken);
+    assert.throws(() => open({ file: taken }).open(), { code: 'EISDIR' });
+
+    // The place of the directory is taken by a file, so neither it nor the log can be made.
+    writeFileSync(join(root, 'logs'), 'not a directory');
+    const file = join(root, 'logs', 'bridge.log');
+    const logger = open({ file });
+    assert.throws(
+      () => logger.open(),
+      (error: NodeJS.ErrnoException) => /^E[A-Z]+$/.test(error.code ?? ''),
+    );
+    assert.equal(logger.dropped(), 0, 'no line was lost: none was logged');
+    rmSync(join(root, 'logs'));
+    logger.open();
+    logger.info('written');
+    assert.deepEqual(
+      lines(file).map((line) => (line as { msg: string }).msg),
+      ['written'],
+    );
+  });
+
+  it('refuses to open a log that was closed', () => {
+    const file = join(dir(), 'bridge.log');
+    const logger = open({ file });
+    logger.close();
+    assert.throws(() => logger.open(), /^Error: the log is closed$/);
+    assert.equal(existsSync(file), false);
   });
 
   it('gives every written line to the mirror, redacted, and survives a mirror that throws', () => {

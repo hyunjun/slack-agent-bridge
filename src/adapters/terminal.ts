@@ -15,6 +15,14 @@
  *   break is written when the answer ends. The terminal is put back into its earlier mode before
  *   the promise settles, whatever happens. When the input is no terminal the next line is read
  *   as it is: nothing echoes there.
+ * - No line break is written behind a question that got its answer as a line. On a terminal the
+ *   person's Enter, which the terminal shows, has ended the line of the question by then. When
+ *   the input is no terminal (a pipe, a file) nothing is shown there, so nothing ends that line:
+ *   what is written next follows the question on the same line.
+ * - Input answers the questions in the order it arrives, whenever it arrives. A line that comes
+ *   while no question is open is not dropped: it waits and answers the next question, a secret
+ *   one as well, and the lines after it answer the questions after that. On a terminal such a
+ *   line was shown when it was typed, whatever the question it answers asks for.
  * - One question at a time: a second `ask` while one is open rejects with a `TypeError`.
  * - `ask` rejects with `InputEnded` when the input ends before an answer came, also for every
  *   later question.

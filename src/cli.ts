@@ -4,15 +4,20 @@
  * | command                                        | does                                                             |
  * | ---------------------------------------------- | ---------------------------------------------------------------- |
  * | `run`                                          | runs the daemon until it is told to stop (`runDaemon`)           |
- * | `doctor [--offline] [--live]`                  | checks this machine (`runDoctor`) and prints the report          |
+ * | `doctor [--offline] [--live] [--fit]`          | checks this machine (`runDoctor`) and prints the report          |
  * | `init [--force]`                               | sets this machine up: tokens, owner, configuration (`runInit`)   |
- * | `service install [--dev] | uninstall | restart | status` | manages the service of the bridge on this machine      |
+ * | `service install [--dev] | uninstall | restart | stop | start | status` | manages the service of the bridge on this machine |
  * | `deploy [--force] [--no-ci-check]`             | makes the commit of this working copy the running release (`deploy`) |
  * | `version`                                      | prints the version (`bridgeVersion`)                             |
  * | `help`, `--help`, `-h`                         | prints the usage                                                 |
  *
  * `main` reads the command line, calls the command and resolves with the exit code; it never
- * ends the process. The file ends the process with that code only when it is run as a program.
+ * ends the process. `runAsProgram` is the file run as a program: it runs the command line of
+ * this process through `main` and ends the process with that code. The file calls it only when
+ * it is the program, and does nothing when it is imported. `runAsProgram` takes commands to use
+ * in place of the real ones, and a command line in place of the arguments of the process, so
+ * that the entry file of a test, which has arguments of its own, starts the real program with
+ * one command replaced.
  *
  * # Rules for every command
  *
@@ -26,38 +31,154 @@
  *   read (`baseEnvOf`). Nothing else of it reaches the bridge, an agent or a command: the shell
  *   a person types in can hold credentials. A command that needs `HOME` or `PATH` and finds it
  *   missing, empty or not absolute says so and exits with 1.
- * - What is printed is for the person at the terminal, in Korean, one fact per line. It never
- *   holds a token, a key or a value of a secrets file. An error that is not one of the bridge's
- *   own is printed by its name, not by its message.
- * - A command never throws and `main` never rejects.
+ * - `doctor` and `init` need the app manifest of the directory the program lives in
+ *   (`manifest/slack-app.json`). When it cannot be read or is no JSON, the command says so and
+ *   exits with 1; `init --force` looks for a running daemon before it looks for the manifest.
+ *   The manifest is never waited for: what stands in its place and is no regular file (a named
+ *   pipe, a device, a socket) cannot be read.
+ * - Everything the command line says itself is for the person at the terminal, in Korean, one
+ *   fact per line (the line of `version` is a name and a number). It never holds a token, a key
+ *   or a value of a secrets file. An error that is not one of the bridge's own is printed by its
+ *   name, not by its message.
+ * - What the bridge logs and what its daemon prints is not the command line's own. It is passed
+ *   on, and it is English like the log: under `run` the lines the daemon prints, unchanged, and
+ *   on a terminal the mirror of the log; under `doctor --live` what the real turn logs.
+ * - A command never throws and `main` never rejects. Run as a program, the file names an error
+ *   nothing caught in one line, as it names an error a command threw, and ends the program with
+ *   1 (`endOnUncaught`). Under `run` that holds until the daemon has its lock: from then on such
+ *   an error is the daemon's, which stops the bridge in order.
+ * - Run as a program, the file ends the process with the exit code of the command, and only
+ *   once everything that was printed has left the process: an output that is a pipe takes what
+ *   fits into it, and a process that ends meanwhile loses the rest (docs/probes.md). An output
+ *   whose reader went away is not an error: the program ends with its exit code all the same.
  *
  * # The commands
  *
  * `run`: `runDaemon` with the home directory, the base environment, the version of the directory
  * the program lives in, the machine's total memory, and a mirror of the log to the terminal when
- * the output is one. The result is the daemon's exit code.
+ * the output is one. What the daemon prints goes to the error output as it is: the service
+ * manager writes that to its output file, where it is read beside the log. The result is the
+ * daemon's exit code.
  *
  * `doctor`: `runDoctor` with the real probes; `--offline` leaves Slack out, `--live` adds the
- * real turn. The report is printed with `formatReport`.
+ * real turn. `--fit` is the form a deploy runs before it replaces a release: the checks of the
+ * daemon that is running now are left out (`DoctorDeps.fit`). Whether the Node binary of the
+ * installed service definition is there, the checks ask the command line's own judgement of a
+ * binary (`isProgram`, see `service`). The report is printed with `formatReport`. What the real
+ * turn logs goes to the error output, so that an agent that could not be closed is not lost in
+ * silence: one line per entry with its level, its message and those of its fields that name
+ * something, and without any secret of `agent.env` (`liveLogger`).
+ *
+ * `init`: `runInit` on the terminal of the process. `--force` replaces an existing
+ * configuration, and it does not run beside the daemon: both would hold a connection with the
+ * same app token, Slack hands each event to one of them, and the pairing message can go to the
+ * daemon. When a daemon of the account runs (`runningDaemon`: its lock is live, by the daemon's
+ * own rule), `init --force` says so, names `service stop`, asks nothing and exits with 1. When
+ * what lies under the name of the lock does not let it tell, it says that and where the lock
+ * lies, asks nothing and exits with 1 as well.
  *
  * `service`: on macOS the launchd agent of `service-launchd.ts`, under `DEFAULT_SERVICE_LABEL`.
- * `install` writes a definition that runs `run` with this Node binary from the current release
- * (`<installDir>/current`), and refuses when there is none: a service must not run from a
- * working copy that changes under it. `--dev` installs from the directory the program lives in
- * instead, for trying things out. The PATH written into the definition is the PATH of the
- * process without entries that are not absolute, each entry once. On another platform the
- * command says that the service is not supported there yet and exits with 1.
+ * On another platform the command says that the service is not supported there yet and exits
+ * with 1.
+ *
+ * - `install` writes a definition that runs `run` from the current release
+ *   (`<installDir>/current`), and refuses when there is none: a service must not run from a
+ *   working copy that changes under it. `--dev` installs from the directory the program lives
+ *   in instead, for trying things out. The PATH written into the definition is the PATH of the
+ *   process without entries that are not absolute, each entry once.
+ * - The Node binary written into the definition is `node` as that PATH finds it, when that
+ *   leads to the very binary that runs the command (the same real path): under a package
+ *   manager the binary's own path names one version and is gone with the next upgrade, while
+ *   the path on the PATH is a link that is kept. Otherwise it is the binary's own path
+ *   (`serviceNode`).
+ * - A binary is there when its path leads to a program: a file this account may run
+ *   (`isProgram`). The command line has this one judgement of it: `install` finds `node` on the
+ *   PATH by it, `doctor` is handed it for the binary the installed definition names, and
+ *   `deploy`, `start` and `restart` ask it about that binary before they touch the service
+ *   (`installedService`). Once the path that was written names no such binary any more, launchd
+ *   has nothing to start: `service install` has to be run again, and `doctor` says so.
+ * - A service whose definition names a Node binary that is not there is neither started nor
+ *   restarted. launchd takes such a definition and starts nothing from it, and a restart, which
+ *   ends the daemon that runs, never answers for such a service (docs/probes.md). So `start`
+ *   and `restart` take the look at the installed definition that `deploy` takes, before they
+ *   ask launchd anything. When the binary is not there, they ask launchd nothing and change
+ *   nothing, say that the binary is not there and name the way out as `deploy` does (see
+ *   `deploy`), and exit with 1: also where the service is loaded and its daemon runs. The same
+ *   holds, looked at second, for a definition whose entry file is not there: for the release
+ *   link without a current release they name `deploy`, which makes one, and for any other
+ *   definition `service install`, in the words `doctor` has for the two. Where such another
+ *   definition stands on a machine without a current release, `service install` installs
+ *   nothing, and they name the way out a `deploy` names there (see `deploy`). A `deploy` is not
+ *   kept from running by a missing entry file: it is what makes it.
+ * - `stop` unloads the service and waits until launchd has let go of it; `start` loads it again
+ *   from the installed definition. Each asks first how the service stands and says so when
+ *   there was nothing to do: `stop` when the service is not loaded, `start` when it is loaded
+ *   and running. A `start` without a definition says that the service is not installed and
+ *   names `service install`.
+ * - A service that is loaded and not running is neither up nor gone: launchd is letting go of
+ *   it, or is between two starts of its daemon. `start` waits until it is one of the two and
+ *   loads it once it is gone (`service-launchd.ts`). When it is still loaded without running
+ *   after that wait, nothing was started: the command says so, names `doctor` and exits with 1.
+ * - `stop`, `uninstall` and `install` unload a service that is loaded, and that waits for the
+ *   daemon to stop; `start` waits for a service that is loaded and not running. Each asks
+ *   first, and where it is going to wait, one line says before the wait what the command waits
+ *   for, so that nobody takes the silence for a hang.
+ * - A failure of the service is named from the fields of the `LaunchdError`, never from its
+ *   message: the verb of `launchctl` and what it exited with, or the definition, with the
+ *   system's code where the system refused a file. Any other error is named like every error.
+ * - A call of `launchctl` that `SIGINT`, `SIGHUP` or `SIGTERM` ended is made again, a bounded
+ *   number of times (`callLaunchctl`): a terminal sends its signals to every process of the
+ *   command line, also to a `launchctl` that is at work for it.
+ *
+ * `deploy`: `deploy` for the working copy the program lives in.
+ *
+ * - On macOS the deploy is handed the service only when the installed definition runs the
+ *   release link with a Node binary that is there: `installedProgram` names the entry file
+ *   `<installDir>/current/src/cli.ts` and a Node binary that is a program (`isProgram`).
+ *   Without a definition as `service install` writes it, the deploy gets no service. So a
+ *   service the deploy is handed is an installed one: where launchd does not have it loaded, it
+ *   was stopped by hand, and the deploy names `service start` where it names `service install`
+ *   on a machine without a service (`deploy.ts`).
+ * - With the service the deploy is handed what `service start` says about a start that left the
+ *   service loaded without a daemon (`DeployDeps.service.startFailure`). The two lines are
+ *   written once (`NOT_RUNNING`), and a deploy whose start fails that way says them as well.
+ * - A definition that runs anything but the release link was installed with `--dev` or by
+ *   hand. A deploy would stop that service, switch a link it does not use and wait in vain for
+ *   the new version. So the command says that the service runs from a working copy and how to
+ *   change that, and exits with 1 having touched nothing.
+ * - A definition that runs the release link and names a Node binary that is not there starts
+ *   nothing: an upgrade of Node has removed the binary, and the daemon that was started before
+ *   runs on. A deploy would stop that daemon and could start neither the new release nor, on
+ *   its way back, the old one. So the command says that the binary is not there and how to
+ *   change that, and exits with 1 having touched nothing.
+ * - The way out of both is `service install`, which writes a new definition, where there is a
+ *   current release, and `service uninstall` before the deploy where there is none: without a
+ *   release `service install` installs nothing. `service start` and `service restart` name the
+ *   same way out for a binary that is not there (`refuseWithoutNode`), and for an entry file
+ *   that is not there where the definition runs anything but the release link
+ *   (`refuseWithoutEntry`).
+ * - While the deploy holds (`DeployDeps.hold`: from the moment it is about to stop the service
+ *   until it is through), `SIGINT`, `SIGHUP` and `SIGTERM` do not end the process. The first of
+ *   them says in one line that the deploy cannot be interrupted between stopping and starting
+ *   the service; the later ones say nothing. Afterwards the signals act as before. A call of
+ *   `launchctl` that such a signal ended meanwhile is made again (see `service`), so the signal
+ *   does not fail the deploy that it cannot end.
  *
  * `version`: one line, `slack-agent-bridge <version>`.
  */
 
 import { execFile } from 'node:child_process';
 import { randomInt } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { hostname, totalmem, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 
-import { claudeBinaryPath, codexBinaryPath, installedVersion } from './adapters/binaries.ts';
+import {
+  claudeBinaryPath,
+  codexBinaryPath,
+  installedVersion,
+  pinnedClaudeCodeVersion,
+} from './adapters/binaries.ts';
 import { type BaseEnv, buildChildEnv } from './adapters/env.ts';
 import { createProcessPort } from './adapters/processes.ts';
 import { probeSandbox } from './adapters/sandbox-probe.ts';
@@ -65,14 +186,16 @@ import {
   type CommandResult,
   createLaunchdService,
   DEFAULT_SERVICE_LABEL,
+  installedProgram,
+  LaunchdError,
   type LaunchdService,
   STOP_WAIT_MS,
 } from './adapters/service-launchd.ts';
 import type { TerminalInput } from './adapters/terminal.ts';
 import type { AppOptions } from './app.ts';
-import { bridgePaths, type Config, loadSecrets } from './config.ts';
+import { bridgePaths, type Config, loadSecrets, readRegularFile, secretValues } from './config.ts';
 import type { AgentKind } from './core/types.ts';
-import { type DaemonHost, EXIT, errorName, runDaemon } from './daemon.ts';
+import { type DaemonHost, EXIT, errorName, LOCK_FILE, runDaemon, runningDaemon } from './daemon.ts';
 import type { DeployDeps } from './deploy.ts';
 import type { DoctorDeps } from './doctor.ts';
 import type { Logger } from './ports.ts';
@@ -129,21 +252,24 @@ const USAGE = [
   '사용법: node src/cli.ts <명령> [옵션]',
   '',
   '명령:',
-  '  run                               데몬을 실행합니다. 중지 신호를 받을 때까지 돕니다.',
-  '  doctor [--offline] [--live]       이 머신을 점검하고 결과를 출력합니다.',
-  '  init [--force]                    이 머신을 설정합니다: 토큰, 소유자, 설정 파일.',
-  '  service install [--dev]           브리지를 서비스로 설치합니다.',
-  '  service uninstall                 서비스를 제거합니다.',
-  '  service restart                   서비스를 다시 시작합니다.',
-  '  service status                    서비스가 실행 중인지 알려 줍니다.',
-  '  deploy [--force] [--no-ci-check]  이 작업 사본의 커밋을 실행 릴리스로 만듭니다.',
-  '  version                           버전을 출력합니다.',
-  '  help, --help, -h                  이 사용법을 출력합니다.',
+  '  run                                  데몬을 실행합니다. 중지 신호를 받을 때까지 돕니다.',
+  '  doctor [--offline] [--live] [--fit]  이 머신을 점검하고 결과를 출력합니다.',
+  '  init [--force]                       이 머신을 설정합니다: 토큰, 소유자, 설정 파일.',
+  '  service install [--dev]              브리지를 서비스로 설치합니다.',
+  '  service uninstall                    서비스를 제거합니다.',
+  '  service restart                      서비스를 다시 시작합니다.',
+  '  service stop                         서비스를 멈춥니다.',
+  '  service start                        멈춘 서비스를 시작합니다.',
+  '  service status                       서비스가 실행 중인지 알려 줍니다.',
+  '  deploy [--force] [--no-ci-check]     이 작업 사본의 커밋을 실행 릴리스로 만듭니다.',
+  '  version                              버전을 출력합니다.',
+  '  help, --help, -h                     이 사용법을 출력합니다.',
   '',
   '옵션:',
   '  doctor --offline       Slack에 묻지 않습니다.',
   '  doctor --live          에이전트로 실제 턴을 한 번 실행합니다. 비용이 듭니다.',
-  '  init --force           이미 있는 설정을 새로 만듭니다.',
+  '  doctor --fit           배포가 릴리스를 바꾸기 전에 하는 점검입니다. 실행 중인 데몬은 보지 않습니다.',
+  '  init --force           이미 있는 설정을 새로 만듭니다. 데몬이 실행 중이면 하지 않습니다.',
   '  service install --dev  현재 릴리스 대신 이 디렉터리의 코드로 실행하게 설치합니다.',
   '  deploy --force         작업 중인 세션이 있어도 배포합니다.',
   '  deploy --no-ci-check   GitHub의 검사 결과를 확인하지 않습니다.',
@@ -167,9 +293,9 @@ const ACCEPTS: {
   readonly [Name in keyof Commands]: readonly string[] | Readonly<Record<string, readonly string[]>>;
 } = {
   run: [],
-  doctor: ['--offline', '--live'],
+  doctor: ['--offline', '--live', '--fit'],
   init: ['--force'],
-  service: { install: ['--dev'], uninstall: [], restart: [], status: [] },
+  service: { install: ['--dev'], uninstall: [], restart: [], stop: [], start: [], status: [] },
   deploy: ['--force', '--no-ci-check'],
   version: [],
 };
@@ -202,16 +328,27 @@ function printText(print: (line: string) => void, text: string): void {
 
 const ERROR_CODE = /^[A-Z][A-Z0-9_]{1,40}$/;
 
-/** An error as it may be shown: its name, and the error code of the system when it has one. */
-function nameAndCode(error: unknown): string {
-  const name = errorName(error);
+/** The error code of the system an error carries, when it carries one. */
+function systemCode(error: unknown): string | undefined {
   let code: unknown;
   try {
     code = (error as { code?: unknown } | null | undefined)?.code;
   } catch {
     code = undefined;
   }
-  return typeof code === 'string' && ERROR_CODE.test(code) ? `${name}, ${code}` : name;
+  return typeof code === 'string' && ERROR_CODE.test(code) ? code : undefined;
+}
+
+/** An error as it may be shown: its name, and the error code of the system when it has one. */
+function nameAndCode(error: unknown): string {
+  const name = errorName(error);
+  const code = systemCode(error);
+  return code === undefined ? name : `${name}, ${code}`;
+}
+
+/** An error behind another one, as it may be shown: the error code of the system, or its name. */
+function codeOrName(error: unknown): string {
+  return systemCode(error) ?? errorName(error);
 }
 
 /** The line that says why a command ended early. */
@@ -375,21 +512,25 @@ export function processHost(
 /** The most a program may print before it is ended: the report of a doctor fits many times. */
 const OUTPUT_LIMIT = 64 * 1024 * 1024;
 
+/** What a program answered, and the signal that ended it when one from elsewhere did. */
+export type ProgramResult = CommandResult & { signal?: NodeJS.Signals };
+
 /**
  * Run a program with a fixed argument list, never through a shell, in exactly the environment
  * given: nothing of this process's own environment reaches it.
  *
  * Resolves with what it answered, also when it failed: a program that could not be started
- * answers with 127, one that was ended by a signal or the time limit with 1. At its time limit a
- * program is killed, not asked to end: one that does not listen would run on, and pass for one
- * that worked when it ends well afterwards (docs/probes.md). The program gets no input: its
- * standard input is at its end from the start, so one that reads it does not wait for ever.
+ * answers with 127, one that was ended by a signal or the time limit with 1. A signal that
+ * somebody else sent it is named in the answer; the kill at the time limit is not. At its time
+ * limit a program is killed, not asked to end: one that does not listen would run on, and pass
+ * for one that worked when it ends well afterwards (docs/probes.md). The program gets no input:
+ * its standard input is at its end from the start, so one that reads it does not wait for ever.
  */
 export function runProgram(
   command: string,
   args: readonly string[],
   options: { env: Readonly<Record<string, string>>; cwd?: string; timeoutMs?: number },
-): Promise<CommandResult> {
+): Promise<ProgramResult> {
   return new Promise((resolveRun) => {
     try {
       const child = execFile(
@@ -404,12 +545,17 @@ export function runProgram(
         },
         (error, stdout, stderr) => {
           let code = 0;
+          let signal: unknown;
           if (error !== null) {
             const status: unknown = error.code;
             if (typeof status === 'number' && status !== 0) code = status;
             else code = status === 'ENOENT' ? 127 : 1;
+            // `killed` says that the kill was this function's own: over its time, or over its output.
+            if (error.killed !== true) signal = error.signal;
           }
-          resolveRun({ code, stdout, stderr });
+          const result: ProgramResult = { code, stdout, stderr };
+          if (typeof signal === 'string') result.signal = signal as NodeJS.Signals;
+          resolveRun(result);
         },
       );
       // A program that has ended, or never started, has nothing left to close.
@@ -433,6 +579,43 @@ export const LAUNCHCTL_ENV: Readonly<Record<string, string>> = Object.freeze({
  * measured, so a call gets longer than launchd gives the daemon to stop.
  */
 const LAUNCHCTL_TIMEOUT_MS = STOP_WAIT_MS + 20_000;
+
+/** The signals a person, a terminal that closes and the system end a command with. */
+const INTERRUPTS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGHUP', 'SIGTERM'];
+
+/**
+ * How often a call of `launchctl` that such a signal ended is made again, and how long the
+ * command waits before each time: together long enough for a key that is held down to be let
+ * go of.
+ */
+const LAUNCHCTL_REPEATS = 40;
+const LAUNCHCTL_REPEAT_MS = 250;
+
+/**
+ * One call of `launchctl`, in its own environment and with its time limit.
+ *
+ * A terminal sends its signals to every process of a command line, so to a `launchctl` that is
+ * at work as well: the signal ends that program, while this process lives on where it holds
+ * the signal. A deploy that holds must not lose the call either. So a call that `SIGINT`,
+ * `SIGHUP` or `SIGTERM` ended is made again after `LAUNCHCTL_REPEAT_MS`, at most
+ * `LAUNCHCTL_REPEATS` times; then its answer is passed on as it is. Every call the service
+ * makes can be made again without harm: `print` only asks, a `bootout` of a service that is
+ * going or gone and a `bootstrap` of one that is loaded change nothing, and a second
+ * `kickstart -k` restarts the daemon once more.
+ */
+async function callLaunchctl(
+  run: typeof runProgram,
+  pause: (ms: number) => Promise<void>,
+  command: string,
+  args: readonly string[],
+): Promise<ProgramResult> {
+  for (let repeats = 0; ; repeats += 1) {
+    const result = await run(command, args, { env: LAUNCHCTL_ENV, timeoutMs: LAUNCHCTL_TIMEOUT_MS });
+    const interrupted = result.signal !== undefined && INTERRUPTS.includes(result.signal);
+    if (!interrupted || repeats >= LAUNCHCTL_REPEATS) return result;
+    await pause(LAUNCHCTL_REPEAT_MS);
+  }
+}
 
 /** How long a binary gets to print its version before it is killed. */
 const VERSION_TIMEOUT_MS = 30_000;
@@ -474,18 +657,21 @@ const VERSION_NUMBER = /\d+\.\d+\.\d+[0-9A-Za-z.+-]*/;
  * version number the binary prints when it is run in `env` (`2.1.336` of `2.1.336 (Claude
  * Code)`, `0.174.0` of `codex-cli 0.174.0`).
  *
- * Agent SDK 0.3.N bundles Claude Code 2.1.N; the Codex binary has the version of its package.
+ * The pinned version of Claude Code is the one the installed Agent SDK names as the one it
+ * bundles (`pinnedClaudeCodeVersion`); the Codex binary has the version of its package.
  * `reported` rejects when the binary is not installed for this platform or does not run.
+ *
+ * @param claudeCode Names the pinned version of Claude Code; tests replace it.
+ * @throws when the Agent SDK does not name the version of Claude Code it bundles.
  */
 export function pinnedAgent(
   agent: AgentKind,
   env: Readonly<Record<string, string>>,
   run: (binary: string, env: Readonly<Record<string, string>>) => Promise<string> = printedVersion,
+  claudeCode: () => string = pinnedClaudeCodeVersion,
 ): { pinned: string; reported(): Promise<string> } {
   const claude = agent === 'claude';
-  const pinned = claude
-    ? `2.1.${installedVersion('@anthropic-ai/claude-agent-sdk').split('.')[2] ?? ''}`
-    : installedVersion('@openai/codex');
+  const pinned = claude ? claudeCode() : installedVersion('@openai/codex');
   return {
     pinned,
     async reported() {
@@ -496,10 +682,106 @@ export function pinnedAgent(
   };
 }
 
-/** The app manifest of the directory the program lives in: the scopes the Slack app needs. */
+/**
+ * Whether a binary is there: its path leads to a program, a file this account may run. The one
+ * judgement of that for `service install`, `doctor`, `deploy`, `service start` and `service
+ * restart` (see `service` in the header).
+ */
+function isProgram(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The path of the Node binary a service definition names (see `service` in the header).
+ *
+ * `node` as `path` finds it is the first entry that holds a file of that name which this account
+ * may run. When that leads to `node` itself (the two have the same real path), it is the path
+ * to write. In every other case (no `node` on `path`, one that is another binary, a path that
+ * cannot be resolved) it is `node` as it was given.
+ *
+ * @param path The PATH that goes into the definition.
+ * @param node The binary that runs this program.
+ */
+export function serviceNode(path: string, node: string): string {
+  const found = path
+    .split(':')
+    .filter((entry) => entry.startsWith('/'))
+    .map((entry) => join(entry, 'node'))
+    .find(isProgram);
+  if (found === undefined) return node;
+  try {
+    return realpathSync(found) === realpathSync(node) ? found : node;
+  } catch {
+    return node;
+  }
+}
+
+/** The part of `process` that takes a signal in place of its default action. */
+export type SignalSource = {
+  on(signal: NodeJS.Signals, listener: () => void): unknown;
+  off(signal: NodeJS.Signals, listener: () => void): unknown;
+};
+
+const NOT_INTERRUPTED = '서비스를 멈추고 다시 시작하는 사이에는 배포를 중단할 수 없습니다.';
+
+/**
+ * What a deploy holds the signals with (`DeployDeps.hold`).
+ *
+ * While a hold is out, `SIGINT`, `SIGHUP` and `SIGTERM` do not end the process. The first of
+ * them says in one line that the deploy cannot be interrupted between stopping and starting the
+ * service; the later ones say nothing. Once every hold was given back the signals act as before:
+ * nothing of this is left on the process. A hold is given back once, however often that is
+ * asked. `letGo` gives back whatever is still out.
+ */
+function signalHold(of: SignalSource, say: (line: string) => void): { hold(): () => void; letGo(): void } {
+  const out = new Set<object>();
+  let said = false;
+  const onSignal = (): void => {
+    if (said) return;
+    said = true;
+    try {
+      say(NOT_INTERRUPTED);
+    } catch {
+      // The terminal is gone. The deploy goes on all the same.
+    }
+  };
+  const unwatch = (): void => {
+    for (const signal of INTERRUPTS) of.off(signal, onSignal);
+  };
+  return {
+    hold() {
+      if (out.size === 0) {
+        said = false;
+        for (const signal of INTERRUPTS) of.on(signal, onSignal);
+      }
+      const held = {};
+      out.add(held);
+      return () => {
+        if (out.delete(held) && out.size === 0) unwatch();
+      };
+    },
+    letGo() {
+      if (out.size === 0) return;
+      out.clear();
+      unwatch();
+    },
+  };
+}
+
+/**
+ * The app manifest of the directory the program lives in: the scopes the Slack app needs. It is
+ * never waited for: what stands in its place and is no regular file cannot be read.
+ * @throws a `CliError` that says so when the manifest cannot be read or is no JSON.
+ */
 function readManifest(root: string): unknown {
   try {
-    return JSON.parse(readFileSync(join(root, 'manifest', 'slack-app.json'), 'utf8'));
+    return JSON.parse(readRegularFile(join(root, 'manifest', 'slack-app.json')));
   } catch {
     throw new CliError('manifest/slack-app.json을 읽을 수 없습니다. 설치가 온전한지 확인해 주세요.');
   }
@@ -534,28 +816,49 @@ export type Wiring = {
     env: Readonly<Record<string, string>>,
   ): { pinned: string; reported(): Promise<string> };
   runDaemon: typeof runDaemon;
+  /** The daemon of the account with that home directory that runs now, if one does: `runningDaemon`. */
+  daemon(home: string): Promise<number | undefined>;
+  /** Where a deploy holds the signals that would end this process. */
+  signals: SignalSource;
   /** The streams `init` talks to the person on. */
   terminal(): { input: TerminalInput; output: NodeJS.WritableStream };
   modules: Modules;
 };
 
+/** Waits that long. */
+function wait(ms: number): Promise<void> {
+  return new Promise((resolveWait) => {
+    setTimeout(resolveWait, ms);
+  });
+}
+
 /**
  * The wiring of this process. Building it does nothing: every part acts only when it is called.
  * @param run Starts the programs of the service manager; `runProgram` unless a test replaces it.
+ * @param pause Waits before a call of `launchctl` is made again; a timer unless a test replaces it.
  */
-export function processWiring(run: typeof runProgram = runProgram): Wiring {
+export function processWiring(
+  run: typeof runProgram = runProgram,
+  pause: (ms: number) => Promise<void> = wait,
+): Wiring {
   return {
     node: process.execPath,
     launchd: (home) =>
       createLaunchdService({
         // launchctl gets a fixed environment of its own and nothing of this process's.
-        run: (command, args) => run(command, args, { env: LAUNCHCTL_ENV, timeoutMs: LAUNCHCTL_TIMEOUT_MS }),
+        run: (command, args) => callLaunchctl(run, pause, command, args),
         uid: process.getuid?.() ?? userInfo().uid,
         home,
       }),
     sandbox: probeSandbox,
     agentVersion: pinnedAgent,
     runDaemon,
+    daemon(home) {
+      // A command is no daemon: it only asks about the lock, and prints nothing through the host.
+      const host = processHost(() => {});
+      return runningDaemon(home, host);
+    },
+    signals: process,
     terminal: () => ({ input: process.stdin, output: process.stdout }),
     modules: {
       doctor: () => import('./doctor.ts'),
@@ -582,14 +885,113 @@ async function runCommand({ io }: CommandContext, wiring: Wiring): Promise<numbe
   return wiring.runDaemon({ app, host: processHost((line) => io.printError(line)) });
 }
 
-/** A logger that keeps nothing: what `doctor --live` has to say, it says in its report. */
-const SILENT: Logger = { info() {}, warn() {}, error() {} };
+/** A secret shorter than this is not searched for: it would turn up inside ordinary words. */
+const SHORTEST_SECRET = 6;
+
+/** What stands in a line of the live turn's log where a secret was struck out of it. */
+const REDACTED = '[redacted]';
+
+/** How much of the message of an entry is passed on, and how many of its fields. */
+const LOG_MESSAGE_KEPT = 200;
+const LOG_FIELDS_KEPT = 8;
+
+/** The longest list of numbers a field is shown with. */
+const LOG_LIST_KEPT = 16;
+
+/** Characters that would break a line in two or act on a terminal. */
+const UNPRINTABLE = /[\p{Cc}\p{Cf}\u2028\u2029]+/gu;
+
+/** The key of a field: a plain word. */
+const FIELD_KEY = /^[A-Za-z][A-Za-z0-9_]{0,39}$/;
+
+/** A text that names something: one short line of letters, digits, spaces and the signs `_.:-`. */
+const NAME = /^[A-Za-z0-9][A-Za-z0-9 _.:-]{0,79}$/;
+
+/**
+ * A field of a log entry as a line shows it, when it names something: a number, a yes or no, a
+ * short list of whole numbers, or a text that reads like a name (`NAME`). Undefined for
+ * everything else: a text with any other sign in it or of more than a line (a path, a quotation,
+ * what an agent printed), and a value inside a value.
+ */
+function named(value: unknown): string | undefined {
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : undefined;
+  if (typeof value === 'string') return NAME.test(value) ? value : undefined;
+  const list: readonly unknown[] = Array.isArray(value) ? value : [];
+  if (list.length === 0 || list.length > LOG_LIST_KEPT) return undefined;
+  return list.every((item) => Number.isSafeInteger(item)) ? list.join(' ') : undefined;
+}
+
+/**
+ * The log of the real turn of `doctor --live`, written to `say` (see `doctor` in the header).
+ *
+ * An entry becomes one line, English like the log of the bridge: its level, its message, and in
+ * brackets those of its fields that name something (`named`), as `key: value`.
+ *
+ * Guarantees:
+ * - A line holds no value of `secrets` that is `SHORTEST_SECRET` characters or longer: such a
+ *   value is struck out wherever it stands, in the message and in a field.
+ * - A field that does not name something is left out with its key. The driver also logs the
+ *   messages of errors and what an agent printed, for a log file only the owner reads: of
+ *   those, nothing that holds a path, a quotation or more than one short line reaches `say`.
+ * - A line is one line without characters that act on a terminal, and its message is cut to
+ *   `LOG_MESSAGE_KEPT` characters.
+ * - No method throws, whatever is logged and whatever `say` does.
+ */
+export function liveLogger(say: (line: string) => void, secrets: readonly string[]): Logger {
+  const struck = [...new Set(secrets)]
+    .filter((secret) => typeof secret === 'string' && secret.length >= SHORTEST_SECRET)
+    // The longest first, so that a secret that begins with another one is struck whole.
+    .sort((left, right) => right.length - left.length);
+  const strike = (text: string): string =>
+    struck.reduce((out, secret) => out.replaceAll(secret, REDACTED), text);
+
+  const write = (level: string, message: unknown, fields: unknown): void => {
+    try {
+      const shown: string[] = [];
+      try {
+        const entries = typeof fields === 'object' && fields !== null ? Object.entries(fields) : [];
+        for (const [key, value] of entries) {
+          if (shown.length >= LOG_FIELDS_KEPT) break;
+          const text = FIELD_KEY.test(key) ? named(value) : undefined;
+          if (text !== undefined) shown.push(`${key}: ${text}`);
+        }
+      } catch {
+        // Fields that cannot be read are left out. The message still says what happened.
+      }
+      // Struck before it is put on one line and cut: a cut through a secret would leave half of it.
+      const text = strike(typeof message === 'string' ? message : '')
+        .replace(UNPRINTABLE, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, LOG_MESSAGE_KEPT)
+        .toWellFormed();
+      const parts = [`${level}:`];
+      if (text !== '') parts.push(text);
+      if (shown.length > 0) parts.push(`(${shown.join(', ')})`);
+      say(strike(parts.join(' ')));
+    } catch {
+      // A line that cannot be said changes nothing about the turn.
+    }
+  };
+
+  return {
+    info: (message, fields) => write('info', message, fields),
+    warn: (message, fields) => write('warn', message, fields),
+    error: (message, fields) => write('error', message, fields),
+  };
+}
 
 /**
  * The real turn of `doctor --live`, with the machine's own `agent.env`. Whatever goes wrong, it
- * rejects with a `LiveCheckError`, whose message is fit for the owner.
+ * rejects with a `LiveCheckError`, whose message is fit for the owner. What the turn logs is
+ * said through `say`, without the secrets of `agent.env` (`liveLogger`).
  */
-function liveTurnOf(wiring: Wiring, base: BaseEnv): NonNullable<DoctorDeps['live']> {
+function liveTurnOf(
+  wiring: Wiring,
+  base: BaseEnv,
+  say: (line: string) => void,
+): NonNullable<DoctorDeps['live']> {
   return async (agent: AgentKind, config: Config) => {
     const { liveTurn, LiveCheckError } = await wiring.modules.liveCheck();
     let agentSecrets: Record<string, string>;
@@ -599,7 +1001,8 @@ function liveTurnOf(wiring: Wiring, base: BaseEnv): NonNullable<DoctorDeps['live
       throw new LiveCheckError('agent.env를 읽을 수 없어 실제 턴을 실행하지 못했습니다.');
     }
     try {
-      return await liveTurn(agent, config, { home: base.home, base, agentSecrets, logger: SILENT });
+      const logger = liveLogger(say, secretValues(agentSecrets));
+      return await liveTurn(agent, config, { home: base.home, base, agentSecrets, logger });
     } catch (error) {
       if (error instanceof LiveCheckError) throw error;
       throw new LiveCheckError(`실제 턴을 실행하지 못했습니다 (${errorName(error)}).`);
@@ -618,6 +1021,7 @@ async function doctorCommand({ io, args }: CommandContext, wiring: Wiring): Prom
     sandbox: (path) => wiring.sandbox({ path, platform: io.platform }),
     agentVersion: (agent, env) => wiring.agentVersion(agent, env),
     isAlive: (pid) => processExists(pid),
+    isProgram,
   };
   if (io.platform === 'darwin') {
     const service = wiring.launchd(base.home);
@@ -629,7 +1033,8 @@ async function doctorCommand({ io, args }: CommandContext, wiring: Wiring): Prom
       askAppToken: async (token) => (await wiring.modules.slackCheck()).askAppToken(token),
     };
   }
-  if (args.includes('--live')) deps.live = liveTurnOf(wiring, base);
+  if (args.includes('--live')) deps.live = liveTurnOf(wiring, base, (line) => io.printError(line));
+  if (args.includes('--fit')) deps.fit = true;
 
   const { runDoctor, formatReport } = await wiring.modules.doctor();
   const report = await runDoctor(deps);
@@ -640,6 +1045,25 @@ async function doctorCommand({ io, args }: CommandContext, wiring: Wiring): Prom
 
 async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promise<number> {
   const home = homeOf(io.env);
+  if (args.includes('--force')) {
+    // Asked before the terminal is touched: the pairing must not share the app's connection with a daemon.
+    const lock = join(bridgePaths(home).stateDir, LOCK_FILE);
+    let daemon: number | undefined;
+    try {
+      daemon = await wiring.daemon(home);
+    } catch (error) {
+      io.printError(
+        `데몬이 실행 중인지 확인하지 못해 init --force를 시작하지 않았습니다 (${nameAndCode(error)}).`,
+      );
+      io.printError(`${lock} 경로에 있는 것을 확인해 주세요.`);
+      return EXIT.failed;
+    }
+    if (daemon !== undefined) {
+      io.printError(`데몬이 실행 중이어서 init --force를 시작하지 않았습니다 (pid ${daemon}).`);
+      io.printError('service stop으로 데몬을 멈춘 뒤 다시 실행해 주세요.');
+      return EXIT.failed;
+    }
+  }
   const manifest = readManifest(io.root);
   const [init, terminal, slack] = await Promise.all([
     wiring.modules.init(),
@@ -660,13 +1084,14 @@ async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promis
         askAppToken: (token) => slack.askAppToken(token),
       },
       pairingCode: () => pairingCode(init.PAIRING_CODE_DIGITS),
-      pair: (tokens, expected, signal) =>
+      pair: (tokens, expected, signal, listening) =>
         init.pairWithOwner({
           botToken: tokens.botToken,
           appToken: tokens.appToken,
           code: expected.code,
           teamId: expected.teamId,
           signal,
+          listening,
         }),
       importClaude: () => init.importClaudeSettings(home),
       after(ms, fn) {
@@ -685,15 +1110,121 @@ async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promis
   }
 }
 
-/** What launchd answered, as far as the service adapter's error names it; else its name and code. */
+/** The verbs of `launchctl` a failure of the service names. */
+const LAUNCHCTL_VERBS: readonly string[] = ['print', 'bootstrap', 'bootout', 'kickstart'];
+
+/**
+ * What a failure of the service was about, read from the fields of the adapter's error and
+ * never from its message: the verb of `launchctl` and what it exited with, or the definition,
+ * with the system's code where the system refused a file of it. An error that is no
+ * `LaunchdError` is named like every other error.
+ */
 function serviceFailure(error: unknown): string {
-  const answer =
-    error instanceof Error
-      ? /\(launchctl (bootstrap|bootout|kickstart|print) exited with (-?\d{1,6})\)$/.exec(
-          String(error.message),
-        )
-      : null;
-  return answer === null ? nameAndCode(error) : `launchctl ${answer[1]} 종료 코드 ${answer[2]}`;
+  if (!(error instanceof LaunchdError)) return nameAndCode(error);
+  let verb: unknown;
+  let code: unknown;
+  let cause: unknown;
+  try {
+    ({ verb, code, cause } = error);
+  } catch {
+    return nameAndCode(error);
+  }
+  if (verb === 'plist') {
+    return cause === undefined ? '서비스 정의에 쓸 수 없는 값' : `서비스 정의 파일, ${codeOrName(cause)}`;
+  }
+  if (typeof verb !== 'string' || !LAUNCHCTL_VERBS.includes(verb)) return nameAndCode(error);
+  const exit = typeof code === 'number' && Number.isSafeInteger(code) ? String(code) : '?';
+  return `launchctl ${verb} 종료 코드 ${exit}`;
+}
+
+/** Said before a call that waits for the daemon to stop: the wait is silent and can be long. */
+const WAITS_FOR_DAEMON = `데몬이 멈추기를 기다립니다 (길면 ${STOP_WAIT_MS / 1000}초쯤).`;
+
+/**
+ * Said before a `start` of a service that is loaded and not running: the adapter then waits,
+ * `STOP_WAIT_MS` at most, until its daemon runs or the service is gone.
+ */
+const WAITS_FOR_SERVICE = `데몬이 실행되거나 서비스가 내려가기를 기다립니다 (길면 ${STOP_WAIT_MS / 1000}초쯤).`;
+
+/**
+ * What `start` alone reports: launchd could be asked, and the service stayed loaded without
+ * running for as long as the adapter waited (`service-launchd.ts`). Nothing was started.
+ */
+function stayedLoaded(error: unknown): boolean {
+  return error instanceof LaunchdError && error.verb === 'print' && error.code === 0;
+}
+
+/** Said about a start that failed that way: by `service start`, and by a deploy, which is handed it. */
+const NOT_RUNNING: readonly string[] = Object.freeze([
+  '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
+  'doctor로 원인을 확인해 주세요.',
+]);
+
+/**
+ * What the installed definition of the service runs, for a command that is about to touch the
+ * service (see `service` in the header): its entry file, whether the Node binary it names is
+ * there, and whether the entry file is (`file`: a stat, nothing is opened). Undefined where
+ * there is no definition as `service install` writes it. The one look of `deploy`, `service
+ * start` and `service restart` at the definition.
+ */
+function installedService(home: string): { entry: string; node: boolean; file: boolean } | undefined {
+  const program = installedProgram(home, DEFAULT_SERVICE_LABEL);
+  if (program === undefined) return undefined;
+  let file = false;
+  try {
+    file = statSync(program.entry).isFile();
+  } catch {
+    // Not there, or not to be looked at: nothing a daemon could be started from.
+  }
+  return { entry: program.entry, node: isProgram(program.node), file };
+}
+
+/**
+ * The way out of a refusal over the installed definition: `install`, the line that names
+ * `service install`, where there is a current release. Where there is none, `service install`
+ * has nothing to install and the service has to go first: the line says that instead.
+ */
+function wayOut(home: string, install: string): string {
+  return readRelease(join(bridgePaths(home).installDir, 'current')) === undefined
+    ? 'service uninstall로 서비스를 제거하고 배포한 뒤 service install을 실행해 주세요.'
+    : install;
+}
+
+/**
+ * The refusal of a command that leaves the service alone because the Node binary of its
+ * definition is not there (see `service` in the header): what the command did not do, and the
+ * way out. The one sentence about the binary of `deploy`, `service start` and `service restart`.
+ * @param notDone What the command did not do: how the first line ends.
+ * @param install The second line where `service install` is the way out.
+ * @returns The exit code of the command.
+ */
+function refuseWithoutNode(io: CliIo, home: string, notDone: string, install: string): number {
+  io.printError(`서비스 정의에 적힌 Node 실행 파일이 없어 ${notDone}`);
+  io.printError(wayOut(home, install));
+  return EXIT.failed;
+}
+
+/**
+ * The refusal of `service start` and `service restart` for a definition whose entry file is not
+ * there (see `service` in the header): what the command did not do, and the way out. For the
+ * release link that is a machine without a current release, which a deploy makes; any other
+ * definition is written anew by `service install`. The words are those `doctor` has for it.
+ * Such another definition on a machine without a current release has the way out of every
+ * refusal over the definition there (`wayOut`): `service install` would install nothing.
+ * @param notDone What the command did not do: how the first line ends.
+ * @returns The exit code of the command.
+ */
+function refuseWithoutEntry(io: CliIo, home: string, entry: string, notDone: string): number {
+  const release = entry === join(bridgePaths(home).installDir, 'current', 'src', 'cli.ts');
+  io.printError(
+    release
+      ? `서비스가 실행할 현재 릴리스가 없어 ${notDone}`
+      : `서비스 정의에 적힌 프로그램 파일이 없어 ${notDone}`,
+  );
+  io.printError(
+    release ? 'deploy로 릴리스를 만들어 주세요.' : wayOut(home, 'service install을 다시 실행해 주세요.'),
+  );
+  return EXIT.failed;
 }
 
 async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Promise<number> {
@@ -704,6 +1235,16 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
   const [action] = args;
   const home = homeOf(io.env);
   const label = DEFAULT_SERVICE_LABEL;
+
+  /**
+   * Whether the service is loaded, asked before a call that unloads it. Such a call waits for
+   * the daemon of a loaded service to stop, and one line says so before the wait begins.
+   */
+  const loadedBeforeWait = async (service: LaunchdService): Promise<boolean> => {
+    const { loaded } = await service.status(label);
+    if (loaded) io.print(WAITS_FOR_DAEMON);
+    return loaded;
+  };
 
   if (action === 'install') {
     const base = baseEnvOf(io.env);
@@ -716,9 +1257,11 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
       return EXIT.failed;
     }
     try {
-      await wiring.launchd(home).install({
+      const service = wiring.launchd(home);
+      await loadedBeforeWait(service);
+      await service.install({
         label,
-        node: wiring.node,
+        node: serviceNode(base.path, wiring.node),
         entry: join(directory, 'src', 'cli.ts'),
         args: ['run'],
         workingDirectory: directory,
@@ -738,12 +1281,65 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
 
   if (action === 'uninstall') {
     try {
-      await wiring.launchd(home).uninstall(label);
+      const service = wiring.launchd(home);
+      await loadedBeforeWait(service);
+      await service.uninstall(label);
     } catch (error) {
       io.printError(`서비스를 제거하지 못했습니다 (${serviceFailure(error)}).`);
       return EXIT.failed;
     }
     io.print('서비스를 제거했습니다.');
+    return EXIT.ok;
+  }
+
+  if (action === 'stop') {
+    let loaded: boolean;
+    try {
+      const service = wiring.launchd(home);
+      loaded = await loadedBeforeWait(service);
+      await service.stop(label);
+    } catch (error) {
+      io.printError(`서비스를 멈추지 못했습니다 (${serviceFailure(error)}).`);
+      return EXIT.failed;
+    }
+    io.print(loaded ? '서비스를 멈췄습니다.' : '서비스가 올라와 있지 않습니다.');
+    return EXIT.ok;
+  }
+
+  // Looked at before launchd is asked anything: from a definition whose binary or entry file is
+  // gone nothing starts, and a restart would end the daemon that runs.
+  if (action === 'start' || action === 'restart') {
+    const installed = installedService(home);
+    const notDone =
+      action === 'start' ? '서비스를 시작하지 않았습니다.' : '서비스를 다시 시작하지 않았습니다.';
+    if (installed?.node === false) {
+      return refuseWithoutNode(io, home, notDone, 'service install을 다시 실행해 주세요.');
+    }
+    if (installed?.file === false) return refuseWithoutEntry(io, home, installed.entry, notDone);
+  }
+
+  if (action === 'start') {
+    let up: boolean;
+    try {
+      const service = wiring.launchd(home);
+      const status = await service.status(label);
+      up = status.loaded && status.running;
+      // Loaded and not running, the service is waited for until its daemon runs or it is gone.
+      if (status.loaded && !status.running) io.print(WAITS_FOR_SERVICE);
+      await service.start(label);
+    } catch (error) {
+      if (error instanceof LaunchdError && error.verb === 'plist') {
+        // Of `start`, a failure about the definition is that there is none.
+        io.printError('서비스가 설치되어 있지 않아 시작하지 못했습니다.');
+        io.printError('먼저 service install을 실행해 주세요.');
+      } else if (stayedLoaded(error)) {
+        for (const line of NOT_RUNNING) io.printError(line);
+      } else {
+        io.printError(`서비스를 시작하지 못했습니다 (${serviceFailure(error)}).`);
+      }
+      return EXIT.failed;
+    }
+    io.print(up ? '서비스가 이미 올라와 있습니다.' : '서비스를 시작했습니다.');
     return EXIT.ok;
   }
 
@@ -783,8 +1379,29 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
 
 async function deployCommand({ io, args }: CommandContext, wiring: Wiring): Promise<number> {
   const base = baseEnvOf(io.env);
+  // What the installed service runs (see `deploy` in the header): the release link with a Node
+  // binary that is there, or something a deploy does not touch.
+  const installed = io.platform === 'darwin' ? installedService(base.home) : undefined;
+  if (installed !== undefined) {
+    if (installed.entry !== join(bridgePaths(base.home).installDir, 'current', 'src', 'cli.ts')) {
+      io.printError('서비스가 작업 사본의 코드를 실행하도록 설치되어 있어 배포하지 않았습니다.');
+      io.printError(
+        wayOut(base.home, 'service install을 실행해 현재 릴리스로 실행하게 바꾼 뒤 다시 배포해 주세요.'),
+      );
+      return EXIT.failed;
+    }
+    if (!installed.node) {
+      return refuseWithoutNode(
+        io,
+        base.home,
+        '배포하지 않았습니다.',
+        'service install을 다시 실행한 뒤 배포해 주세요.',
+      );
+    }
+  }
   // Everything the deploy starts gets the base variables and nothing of the terminal's environment.
   const env = buildChildEnv(base);
+  const signals = signalHold(wiring.signals, (line) => io.printError(line));
   const deps: DeployDeps = {
     home: base.home,
     checkout: io.root,
@@ -798,20 +1415,27 @@ async function deployCommand({ io, args }: CommandContext, wiring: Wiring): Prom
         setTimeout(resolveSleep, ms);
       }),
     say: (line) => io.print(line),
+    hold: () => signals.hold(),
     force: args.includes('--force'),
     ciCheck: !args.includes('--no-ci-check'),
   };
-  if (io.platform === 'darwin') {
+  if (installed !== undefined) {
     const service = wiring.launchd(base.home);
     deps.service = {
       loaded: async () => (await service.status(DEFAULT_SERVICE_LABEL)).loaded,
       stop: () => service.stop(DEFAULT_SERVICE_LABEL),
       start: () => service.start(DEFAULT_SERVICE_LABEL),
+      startFailure: (error) => (stayedLoaded(error) ? NOT_RUNNING : undefined),
     };
   }
-  const { deploy } = await wiring.modules.deploy();
-  const result = await deploy(deps);
-  return result.outcome === 'deployed' ? EXIT.ok : EXIT.failed;
+  try {
+    const { deploy } = await wiring.modules.deploy();
+    const result = await deploy(deps);
+    return result.outcome === 'deployed' ? EXIT.ok : EXIT.failed;
+  } finally {
+    // Whatever the deploy still holds ends with it: afterwards the signals act as before.
+    signals.letGo();
+  }
 }
 
 async function versionCommand({ io }: CommandContext): Promise<number> {
@@ -878,7 +1502,27 @@ export function endOnUncaught(of: Watched, say: (line: string) => void, end: (co
   }
 }
 
-if (import.meta.main) {
+/**
+ * The file run as a program: runs one command line on this process through `main`, and ends the
+ * process with the exit code of the command. It never returns.
+ *
+ * Guarantees:
+ * - The process is what `main` is given: its environment, its two outputs, whether the standard
+ *   output is a terminal, its platform, and as the root the directory this file lives in.
+ * - An output whose reader went away does not turn the last lines into an error nothing caught:
+ *   the process still ends with the exit code of the command.
+ * - An error nothing caught is said in one line and ends the process with 1 (`endOnUncaught`).
+ * - The process ends only once everything written to the two outputs has left it.
+ *
+ * @param commands Replacements for single commands, as `main` takes them; the real ones where
+ *   none is named. The entry file of a test starts the real program with one command replaced.
+ * @param argv The command line: the arguments of the process after the program's own name,
+ *   unless an entry file that takes arguments of its own names another.
+ */
+export async function runAsProgram(
+  commands: Partial<Commands> = {},
+  argv: readonly string[] = process.argv.slice(2),
+): Promise<never> {
   // A reader that went away must not turn the last lines into an error nothing caught.
   process.stdout.on('error', () => {});
   process.stderr.on('error', () => {});
@@ -889,19 +1533,24 @@ if (import.meta.main) {
     },
     (code) => process.exit(code),
   );
-  const code = await main({
-    argv: process.argv.slice(2),
-    env: process.env,
-    print: (line) => {
-      process.stdout.write(`${line}\n`);
+  const code = await main(
+    {
+      argv,
+      env: process.env,
+      print: (line) => {
+        process.stdout.write(`${line}\n`);
+      },
+      printError: (line) => {
+        process.stderr.write(`${line}\n`);
+      },
+      isTerminal: process.stdout.isTTY === true,
+      root: dirname(import.meta.dirname),
+      platform: process.platform,
     },
-    printError: (line) => {
-      process.stderr.write(`${line}\n`);
-    },
-    isTerminal: process.stdout.isTTY === true,
-    root: dirname(import.meta.dirname),
-    platform: process.platform,
-  });
+    commands,
+  );
   await Promise.all([flushed(process.stdout), flushed(process.stderr)]);
-  process.exit(code);
+  return process.exit(code);
 }
+
+if (import.meta.main) await runAsProgram();

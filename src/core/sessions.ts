@@ -16,14 +16,36 @@
  * order. No effect is awaited before the next input: a post that is retried for an hour, or an
  * agent that does not answer, never keeps a stop from being applied.
  *
- * Everything one input writes (the record, approvals, durable messages, the day's tokens) is one
- * `Store.batch` of the runner's own; callers do not wrap `begin` or `deliver` in a batch of
- * theirs. Memory is the truth while the process lives: an input is applied and its effects are
- * carried out whether or not the write succeeds. When a write fails, the failure is logged, the
- * record is written again with the next input of that session, and the owner is told once per
- * outage, in the thread of the session that hit it. A session touched since the start stays in
- * memory until it is dormant or failed with nothing waiting; a record read from the store later
- * that a previous run left at work is settled as in `recover` before any input is applied to it.
+ * Everything one input writes (the record, approvals, durable messages and replacements, the
+ * day's tokens) is one `Store.batch` of the runner's own; callers do not wrap `begin` or
+ * `deliver` in a batch of theirs. Memory is the truth while the process lives: an input is
+ * applied and its effects are carried out whether or not the write succeeds. When a write fails,
+ * the failure is logged, the record is written again with the next input of that session, and
+ * the owner is told once per outage, in the thread of the session that hit it. A session touched
+ * since the start stays in memory until it is dormant or failed with nothing waiting; a record
+ * read from the store later that a previous run left at work is settled as in `recover` before
+ * any input is applied to it.
+ *
+ * ## Once the runner is over
+ *
+ * The runner is over when `shutdown` has resolved, and from then on no input is applied but one.
+ * The outbox goes on sending what is left for a while (`Outbox.drained`), and a message of a
+ * session that is posted in that time answers `posted` like any other: a message with a slot,
+ * and the first activity message of a turn. That input is still applied: `reduce`, then one
+ * write with the record and with what the effects hand to the store and to the outbox
+ * (`put_approval`, `usage`, and everything that goes to chat). No other effect is carried out:
+ * no timer is started, no slot is taken or given back, nothing is done on an agent, and no
+ * `log` effect is written. Every other input is dropped.
+ *
+ * Without it the record would not name a message that stands in the thread. The mode button of
+ * a control card would switch the mode and leave the card as it is, and a control card that was
+ * on its way while the mode was switched would go on showing the mode before. The card of a
+ * request that the stop decided before the card arrived would offer its buttons for good. The
+ * session draws such a control card again, and replaces such a card of a request, when it
+ * learns its place (`posted` in `session.ts`). What it puts there is durable, and the outbox
+ * stores a durable item at the moment it is handed one, whether or not it still sends: a
+ * replacement that does not leave before the outbox stops is in the store with the record that
+ * names the place, and the next run sends it (`Outbox.recover`).
  *
  * ## Effects
  *
@@ -34,7 +56,12 @@
  *   was given up because its place is `gone` answers `thread_gone`. The outbox says why it gave
  *   something up for those two only: an activity message that could not be shown and a
  *   replacement that was not applied answer nothing, so a thread that is gone is noticed with
- *   the next post into it.
+ *   the next post into it. A post, an upload and a replacement are handed to the outbox as
+ *   durable where the presentation says so, and the outbox stores a durable item at the moment
+ *   it is handed one: inside the write of the input. So the line that replaces the card of a
+ *   decided approval is in the store with the decided record or not at all, and a control card
+ *   that is drawn again is there with the record that holds its mode or not at all: a run that
+ *   goes away before either was sent leaves it to the next (`Outbox.recover`).
  * - `agent_open`: first kill what the record still names of an earlier run (`ProcessPort`), and
  *   answer `open_failed` when something survives; groups without a reading time are left alone,
  *   as in `recover`, and keep no agent from opening. Then build the spec from the record and
@@ -63,10 +90,17 @@
  *
  * The runner has no words of its own for the owner. Where it is the runner that refuses an open
  * or gives one up (`OpenRefusal`), the reason in `open_failed` is the line `agentFailures.open`
- * of `render.ts` has for it; a reason that `deps.launch` or the driver threw is passed on as it
- * is, cut to what a message can show. The message of a `fatal` event the runner makes up is
- * `agentFailures.wrongModel` or `agentFailures.brokenStream`. Its log names the reason or the
- * kind of the error and never holds such a line.
+ * of `render.ts` has for it. A reason that `deps.launch` threw is passed on as it is, cut to
+ * what a message can show: a launch throws a sentence for the owner. A driver throws words for
+ * a log, which can name a path of the machine, and the text of what it threw never reaches the
+ * session. An `open` that the driver refused answers `open_failed` with the line that says the
+ * reason is in the log (`agentFailures.open('driver')`). Of a `send`, a `setMode`, an `interrupt` or a
+ * `close` that failed the session hears at most that it failed (`send_failed`). A read of the
+ * events that rejects is told with `agentFailures.brokenStream`, which names the kind of the
+ * error; that line and `agentFailures.wrongModel` are the messages of the `fatal` events the
+ * runner makes up. What an agent reports in an event of its own (the message of a `fatal`
+ * event, the error of a turn) is passed on with the event. The log names the reason or the
+ * kind of the error and never holds a line of `render.ts`.
  *
  * ## Permission requests
  *
@@ -144,8 +178,11 @@
  * ## A log line
  *
  * names things and never quotes them: ids, stages, types, counts and durations, never message
- * text, a request's content, an agent's text or an environment. The text of an error a port
- * threw is logged only where the port says it is safe; otherwise its name.
+ * text, a request's content, an agent's text or an environment. An error is logged by its kind.
+ * One line holds the text of an error as well: what a driver threw from `open`, cut to
+ * `ERROR_LOGGED` characters. The owner is told the runner's own line in its place, so the log is
+ * where the reason can be read: a file only the owner can read, out of which the logger strikes
+ * the secrets of the machine (`adapters/logger.ts`).
  */
 
 import type {
@@ -162,7 +199,7 @@ import type {
   Store,
 } from '../ports.ts';
 import { approvalSubject, denyMessage, resolved } from './approvals.ts';
-import type { Delivery, Outbox, PostOptions } from './outbox.ts';
+import type { Delivery, Outbox, PostOptions, UpdateOptions } from './outbox.ts';
 import type { Decision } from './policy.ts';
 import type { ChatEffect, Outbound, PresentContext } from './present.ts';
 import { interruptedActivity, present, restartNotice } from './present.ts';
@@ -335,18 +372,23 @@ export interface Sessions {
    * when its activity message is still open (`activityTs`), and when it says that a turn is
    * still open (`turnOpen`), whatever its phase says. For every such session, in this order:
    * kill what is left of its process groups (`killGroups` with `processGroupsAt`); then, as one
-   * write: queue the restart notice (durable, with a mention) when a turn was cut or messages
-   * are waiting; replace its activity message, if the record names one, by the card for an
-   * interrupted turn (`Outbox.update`, durable); store the record as `dormant` (as `failed`
-   * when that was its phase) with no activity message and no open turn, the waiting messages
-   * kept, `processGroups` holding only what survived.
+   * write: queue the restart notice (durable, with a mention) when a turn was cut or anything is
+   * waiting; replace its activity message, if the record names one, by the card for an
+   * interrupted turn (`Outbox.update`, durable); cancel its approvals that are still `pending`
+   * and replace the card of each (see below); store the record as `dormant` (as `failed` when
+   * that was its phase) with no activity message and no open turn, the waiting messages kept,
+   * `processGroups` holding only what survived.
+   *
+   * The notice names how many messages of the owner wait. The continue message (`resume` in
+   * `session.ts`) is none and is not counted; where it is all that waits, the notice is posted
+   * all the same and names no message: the owner asked to continue, and that has not happened.
    *
    * The notice is the word the owner was owed about the turn, so the record stops saying that a
-   * turn is open in the write that queues the notice. The notice and the replacement are in the
-   * store with the settled record or not at all: when the bridge goes away again before they
-   * were sent, the next run finds a record at rest, sends both from the store
+   * turn is open in the write that queues the notice. The notice and the replacements are in
+   * the store with the settled record or not at all: when the bridge goes away again before
+   * they were sent, the next run finds a record at rest, sends them from the store
    * (`Outbox.recover`) and says nothing a second time. A write that fails takes nothing back:
-   * the session is settled in memory, the notice and the replacement go out, and the record is
+   * the session is settled in memory, the notice and the replacements go out, and the record is
    * written with the next input of the session.
    *
    * A turn was cut when the record says that one is open (`turnOpen`), in every phase: the owner
@@ -365,7 +407,22 @@ export interface Sessions {
    * it was at work or at rest. No record enters the runner otherwise: `begin`, and a record that
    * is read from the store later, take `auto` as `ask` as well.
    *
-   * Every approval that is still `pending` becomes `cancelled`, and its card is replaced.
+   * Every approval that is still `pending` becomes `cancelled`, and its card is replaced by the
+   * line that says so (`Outbox.update`, durable), in the thread of its session where the store
+   * has that session. The replacement is queued in the write that stores the approval as
+   * cancelled: for the approvals of a session that is settled that is the write that settles
+   * it, for those of a session at rest and of one that is gone it is one write of their own. A
+   * run that finds an approval cancelled queues nothing for it, so the replacement is in the
+   * store with the cancelled record or not at all: when the bridge goes away again before it
+   * was sent, the next run sends it from the store (`Outbox.recover`), and the card does not go
+   * on offering its buttons. Where the write that settles a session fails, its approvals are
+   * still `pending` in the store: the write that cancels the approvals of the sessions at rest
+   * cancels them as well and queues the replacement of each card once more, and that
+   * replacement is the one the store holds. An approval that a previous run decided is left as
+   * it is: where that run knew the place of its card, the line that replaces the card was stored
+   * with the decided record (see "Effects"), and `Outbox.recover` sends it where it had not
+   * left. A card whose place that run did not learn is not replaced by this one either: no
+   * record names where it stands.
    *
    * Retention, here and once a day: a session that is `dormant` or `failed`, has nothing waiting
    * and was last active more than `SESSION_RETENTION_MS` ago is removed, with its stored
@@ -377,8 +434,30 @@ export interface Sessions {
    * Stop for good. From this call on `begin` throws, `deliver` returns false, no slot is granted
    * and no agent is opened. Every session that is not dormant gets `stop` with reason `shutdown`.
    * After `timeoutMs` the process groups of every agent that has not ended are killed
-   * (`ProcessPort`); the records of those sessions stay as they are, so the next `recover`
-   * settles them.
+   * (`ProcessPort`), and every such agent counts as killed, whatever becomes of it afterwards.
+   * One whose stream of events ends before this call resolves reaches its session as
+   * `agent_ended` like any other: the session says what it has to say and comes to rest. A
+   * session whose agent has not ended by then is not told: its record stays at work, so the
+   * next `recover` settles it. Either way the owner hears once of a turn that was cut: from the
+   * session during the stop, or from the notice of the next `recover`.
+   *
+   * When this call has resolved the runner is over. The one input it still applies is `posted`:
+   * the outbox goes on sending for a while (`Outbox.drained`), and a message of a session that
+   * leaves then has a place its record does not know. The rules are asked as ever, and of what
+   * they answer the runner carries out the writes to the store and the requests to the outbox,
+   * as one write, and nothing else: no timer is started, no slot is taken or given back, nothing
+   * is done on an agent, and no `log` effect is written. So the record names the place of a
+   * control card that was posted late, and where the mode was switched while that card was on
+   * its way, the card is drawn again in the write that stores its place. The card of a request
+   * that the stop had decided is replaced by the line that says so, in the write that stores
+   * its place with the decided record. Both replacements are durable: where one does not leave
+   * before the outbox stops, it is in the store, and the next run sends it (`Outbox.recover`).
+   * Every other input is dropped.
+   *
+   * A `recover` that is under way when the runner is over goes on to its end: what the previous
+   * run left running is killed and its records are settled, and nothing is started for them.
+   * Whoever stops the bridge waits for that `recover` (`Runtime.stop`): a bridge that ended
+   * before it would leave those processes running.
    * @returns The number of agents that had to be killed.
    */
   shutdown(timeoutMs: number): Promise<number>;
@@ -522,12 +601,24 @@ const OWNER_INPUTS: ReadonlySet<string> = new Set<OwnerInput['type']>([
   'fresh',
 ]);
 
-/** Longest reason of a launch or a driver that is passed on to the session. */
+/** Longest reason of a launch that is passed on to the session. */
 const REASON_SHOWN = 2000;
+
+/** Longest text of an error that goes into the log. */
+const ERROR_LOGGED = 1000;
 
 /** What kind of error it is, for a log line: never its text. */
 function errorName(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
+}
+
+/**
+ * The text of an error, cut for the one log line that holds it: the message of an error, or a
+ * text that was thrown in place of one. Empty when it has none.
+ */
+function errorText(error: unknown): string {
+  const text = error instanceof Error ? error.message : error;
+  return typeof text === 'string' ? text.slice(0, ERROR_LOGGED) : '';
 }
 
 /** The text of an error that is fit to be shown, or `fallback` when it has none. */
@@ -613,6 +704,14 @@ function turnWasCut(record: SessionRecord): boolean {
   return record.activityTs !== undefined && record.phase !== 'queued' && record.phase !== 'starting';
 }
 
+/**
+ * How many of the waiting messages of a record are the owner's. The continue message is none
+ * (`OwnerMessage.continuation`): it waits with them and is not counted.
+ */
+function ownerWaiting(record: SessionRecord): number {
+  return record.waiting.filter((message) => message.continuation !== true).length;
+}
+
 function threadOf(record: SessionRecord): PostTarget {
   return { channel: record.thread.channel, threadTs: record.thread.threadTs };
 }
@@ -683,7 +782,10 @@ export function createSessions(deps: SessionsDeps): Sessions {
   let held = 0;
   /** `shutdown` was called. */
   let stopping = false;
-  /** `shutdown` has resolved: nothing is applied, stored or started any more. */
+  /**
+   * `shutdown` has resolved: the runner is over. Nothing is started any more, and the one input
+   * that is still applied and stored is `posted` (see "Once the runner is over").
+   */
   let dead = false;
   /** The machine was restarted since the previous run: no recorded process group can be alive. */
   let rebooted = false;
@@ -856,15 +958,21 @@ export function createSessions(deps: SessionsDeps): Sessions {
 
   /**
    * Hand an input to a session. It is applied before this returns, unless another input of the
-   * session is being applied or its record is still being settled: then it waits its turn.
+   * session is being applied or its record is still being settled: then it waits its turn. Once
+   * the runner is over, `posted` is applied at once, and every other input is dropped.
    * @param owner Whether the input is what the owner did (`deliver`).
    */
   function handIn(target: Sess, input: SessionInput, applied?: () => void, owner = false): void {
-    if (dead) return;
+    if (dead && input.type !== 'posted') return;
     try {
       look();
       const sess = sessions.get(target.id) ?? target;
       sessions.set(sess.id, sess);
+      if (dead) {
+        // No mailbox is involved: nothing else is applied any more.
+        apply(sess, input);
+        return;
+      }
       const entry: Entry = { input, owner, cancelled: false, applied };
       if (input.type === 'slot') sess.slotEntries.push(entry);
       sess.mailbox.push(entry);
@@ -921,7 +1029,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
    * Inside the batch, in the order of the effects: the record first (when it is not what the
    * store holds), then `put_approval`, `usage`, and everything that goes to chat (`say`,
    * `redraw_control`, `approval_outcome`, `activity`, `activity_done`), because the outbox stores
-   * a durable message at the moment it is handed one.
+   * a durable message or replacement at the moment it is handed one.
    *
    * After the batch, in the order of the effects: the calls on the agent (`agent_open`,
    * `agent_send`, `agent_set_mode`, `agent_stop`, `agent_close`), `permit`, `slot_request`,
@@ -930,6 +1038,9 @@ export function createSessions(deps: SessionsDeps): Sessions {
    *
    * A write that fails takes nothing back: the state stays, every effect is carried out, and the
    * record stays marked as not stored, so the next input of the session writes it again.
+   *
+   * Once the runner is over, what comes after the batch is left out: only the writes and what
+   * goes to chat are carried out (see "Once the runner is over").
    */
   function apply(sess: Sess, input: SessionInput): void {
     const now = clock.now();
@@ -989,6 +1100,8 @@ export function createSessions(deps: SessionsDeps): Sessions {
       }
     }
 
+    // A runner that is over carries out nothing else: no timer, no slot, nothing on an agent, no `log`.
+    if (dead) return;
     for (const effect of effects) {
       if (!isKept(effect)) carryOut(sess, effect);
     }
@@ -1134,9 +1247,11 @@ export function createSessions(deps: SessionsDeps): Sessions {
             (delivery) => delivered(sess, delivery, undefined),
           );
           break;
-        case 'update':
-          follow(sess, outbox.update(outbound.ref, outbound.message, to), () => {});
+        case 'update': {
+          const options: UpdateOptions = { durable: outbound.durable };
+          follow(sess, outbox.update(outbound.ref, outbound.message, to, options), () => {});
           break;
+        }
         case 'activity': {
           const first = !sess.activityShown;
           const round = sess.activityRound;
@@ -1358,8 +1473,13 @@ export function createSessions(deps: SessionsDeps): Sessions {
     try {
       port = await driver.open(spec, hostOf(agent));
     } catch (error) {
-      note('warn', 'a driver could not open an agent', { sessionId: sess.id, error: errorName(error) });
-      if (agent.live) openFailed(agent, reasonOf(error, agentFailures.open('unknown')));
+      // The text is for the log and goes nowhere else: the session hears the runner's own line.
+      note('warn', 'a driver could not open an agent', {
+        sessionId: sess.id,
+        error: errorName(error),
+        message: errorText(error),
+      });
+      if (agent.live) openFailed(agent, agentFailures.open('driver'));
       return;
     }
     // The open has settled. From here on the session can be opened again, also by the slot that
@@ -2091,11 +2211,11 @@ export function createSessions(deps: SessionsDeps): Sessions {
    * Settle the record of a session that was at work when the process that wrote it went away, in
    * the order `recover` promises: the kill, then one write with the notice, the last state of the
    * activity message and the record. The stored approvals of the session that nobody decided are
-   * cancelled in that write.
+   * cancelled in that write, and the lines that replace their cards are queued in it.
    */
   async function settleRecord(sess: Sess, record: SessionRecord): Promise<void> {
     const cut = turnWasCut(record);
-    const undelivered = record.waiting.length;
+    const undelivered = ownerWaiting(record);
 
     const groups = groupsIn(record.processGroups);
     let survivors: number[] = [];
@@ -2109,7 +2229,9 @@ export function createSessions(deps: SessionsDeps): Sessions {
       }
     }
 
-    const notice = cut || undelivered > 0 ? restartNoticeFor(sess, { cut, undelivered }) : [];
+    // Whether the notice is posted goes by everything that waits, the continue message included:
+    // the owner asked to continue, and that has not happened. The number it names is the owner's.
+    const notice = cut || record.waiting.length > 0 ? restartNoticeFor(sess, { cut, undelivered }) : [];
     const { activityTs: shown, turnOpen: _told, processGroupsAt: readAt, ...rest } = usable(record);
     // A conversation that cannot be continued is not made one that can by being settled.
     const phase = record.phase === 'failed' ? 'failed' : 'dormant';
@@ -2118,10 +2240,12 @@ export function createSessions(deps: SessionsDeps): Sessions {
     const cancelled = cancelledApprovals((approval) => approval.sessionId === record.id);
     sess.state = rules.initialState(next);
     // The outbox stores a durable item at the moment it is handed one: handed in inside the write
-    // of the record, the notice and the last state of the activity message are part of that write.
+    // of the record, the notice, the last state of the activity message and the lines that
+    // replace the cards of the cancelled approvals are part of that write.
     const tell = (): void => {
       for (const outbound of notice) send(sess, outbound);
       if (shown !== undefined) replaceOpenActivity(sess, { channel: record.thread.channel, ts: shown });
+      for (const approval of cancelled) replaceCancelledCard(sess, approval);
     };
     let entered = false;
     try {
@@ -2137,10 +2261,6 @@ export function createSessions(deps: SessionsDeps): Sessions {
       // A store that refused before it ran anything has started nothing: the messages still go out.
       if (!entered) tell();
       storeFailed(sess, error);
-    }
-    for (const approval of cancelled) {
-      if (approval.message === undefined) continue;
-      send(sess, { op: 'update', ref: approval.message, message: decidedCard(approval) });
     }
     note('info', 'a session that was at work when the bridge went away was settled', {
       sessionId: sess.id,
@@ -2202,6 +2322,22 @@ export function createSessions(deps: SessionsDeps): Sessions {
   }
 
   /**
+   * Replace the card of an approval that the settling of its session cancels by the line that
+   * says so; an approval whose card was never posted has nothing to replace. The replacement is
+   * durable: a run that finds the approval cancelled queues nothing for it, so a replacement
+   * that got lost would leave the card offering its buttons for good.
+   */
+  function replaceCancelledCard(sess: Sess, approval: ApprovalRecord): void {
+    if (approval.message === undefined) return;
+    try {
+      const to = threadOf(sess.state.record);
+      follow(sess, outbox.update(approval.message, decidedCard(approval), to, { durable: true }), () => {});
+    } catch (error) {
+      note('error', 'the outbox failed', { sessionId: sess.id, op: 'update', error: errorName(error) });
+    }
+  }
+
+  /**
    * The stored approvals nobody decided, among those `belongs` picks, as they are once they are
    * cancelled. An approval that is open in memory is not one of them.
    */
@@ -2223,26 +2359,41 @@ export function createSessions(deps: SessionsDeps): Sessions {
       .map((approval) => resolved(approval, 'cancelled', now));
   }
 
-  /** Cancel the stored approvals that no session settled: those of sessions that were at rest or are gone. */
+  /**
+   * Cancel the stored approvals that no session settled: those of sessions that were at rest or
+   * are gone, and those of a session whose settling could not be written. The lines that replace
+   * their cards are durable, like those of a session that is settled, and are queued inside the
+   * write that stores the approvals as cancelled: a restart finds both or neither.
+   */
   function cancelOrphans(): void {
     const cancelled = cancelledApprovals(() => true);
     if (cancelled.length === 0) return;
+    const cards = cancelled.flatMap((approval) => {
+      if (approval.message === undefined) return [];
+      const record = sessions.get(approval.sessionId)?.state.record ?? storedSession(approval.sessionId);
+      const thread = record === undefined ? undefined : threadOf(record);
+      return [{ ref: approval.message, message: decidedCard(approval), thread }];
+    });
+    const replace = (): void => {
+      for (const { ref, message, thread } of cards) {
+        try {
+          Promise.resolve(outbox.update(ref, message, thread, { durable: true })).catch(() => {});
+        } catch (error) {
+          note('error', 'the outbox failed', { op: 'update', error: errorName(error) });
+        }
+      }
+    };
+    let entered = false;
     try {
       store.batch(() => {
+        entered = true;
+        replace();
         for (const approval of cancelled) store.putApproval(approval);
       });
     } catch (error) {
+      // A store that refused before it ran anything has started nothing: the replacements still go out.
+      if (!entered) replace();
       note('error', 'the store could not be written', { what: 'approvals', error: errorName(error) });
-    }
-    for (const approval of cancelled) {
-      if (approval.message === undefined) continue;
-      const record = sessions.get(approval.sessionId)?.state.record ?? storedSession(approval.sessionId);
-      const thread = record === undefined ? undefined : threadOf(record);
-      try {
-        Promise.resolve(outbox.update(approval.message, decidedCard(approval), thread)).catch(() => {});
-      } catch (error) {
-        note('error', 'the outbox failed', { op: 'update', error: errorName(error) });
-      }
     }
   }
 
@@ -2392,9 +2543,12 @@ export function createSessions(deps: SessionsDeps): Sessions {
   }
 
   /**
-   * Kill the process groups of every agent that has not ended. The sessions are not told: their
-   * records stay as they are, and the next `recover` settles them.
-   * @returns How many agents that were.
+   * Kill the process groups of every agent that has not ended, and tell its driver that the
+   * session is over. No session is told anything here. An agent whose stream of events ends
+   * while the groups are being killed reaches its session as `agent_ended`, as the end of any
+   * stream does; the record of a session whose agent has not ended when the runner is over
+   * stays at work, and the next `recover` settles it.
+   * @returns How many agents that were, whatever became of them since.
    */
   async function killWhatIsLeft(): Promise<number> {
     const left = [...agents].filter((agent) => agent.port !== undefined && !agent.ended);

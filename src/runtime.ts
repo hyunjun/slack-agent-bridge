@@ -10,20 +10,33 @@
  *
  * 1. `createRuntime(parts)` builds it. Nothing is read, sent or started yet.
  * 2. `recover()` settles what the previous run left: what was still to be sent is queued again
- *    (`Outbox.recover`), then the sessions are settled (`Sessions.recover`). It comes before the
- *    first event is taken.
+ *    (`Outbox.recover`), then the sessions are settled (`Sessions.recover`): what they left
+ *    running is killed at once, whatever the chat service does. It comes before the first event
+ *    is taken. Nothing is sent to chat yet: every request to the chat port waits for step 3, in
+ *    the order it was made, and what is to be kept is in the store meanwhile.
  * 3. `open(identity)`, once the connection says who the app is, makes the bridge: from here on
- *    events can be handed to it. It throws when the tokens belong to another workspace than the
- *    configuration names; nothing is taken then. The owner is told that the bridge is up, in the
+ *    events can be handed to it, and what waited for chat leaves. It throws when the tokens
+ *    belong to another workspace than the configuration names; nothing is taken then and
+ *    nothing is ever sent with those tokens: what the previous run left to say stays in the
+ *    store, for a start that can work. The owner is told that the bridge is up, in the
  *    conversation of their direct messages with the bot, once the bridge knows which that is
  *    (from the first direct message on), and at most once in `ANNOUNCE_EVERY_MS`.
  * 4. `close()`: the bridge takes no more events. The caller closes the connection after it.
  * 5. `stop()`: every agent is stopped, and killed when it has not ended after
- *    `SHUTDOWN_AGENTS_MS`; what is still to be sent gets `SHUTDOWN_SEND_MS` to leave; then
- *    nothing is sent any more. Of what did not leave, the messages that matter beyond the moment
+ *    `SHUTDOWN_AGENTS_MS`. A `recover()` that is still under way is waited for, however early
+ *    the stop comes: the runtime is not over before what the previous run left running is
+ *    killed and its sessions are settled (`ProcessPort` bounds how long a kill takes). What is
+ *    still to be sent gets `SHUTDOWN_SEND_MS` to leave (a runtime that was never opened lets
+ *    none of it leave and does not wait for it); then nothing is sent any more.
+ *    Where a message of a session is posted in that time, its place is still recorded
+ *    (`Sessions.shutdown`): the card of a request that the stop cancelled is replaced by its
+ *    outcome, in the same stop where the time allows, and the header of a task keeps its place
+ *    for the next run. Of what did not leave, the messages that matter beyond the moment
  *    (answers, notices of a stop, the last state of an activity message, the replacement of an
- *    activity message that a previous run left open) are in the store and are sent by the next
- *    run; the rest is dropped. No timer of the runtime is left behind.
+ *    activity message that a previous run left open, of the card of a request that was decided
+ *    or that a start or the stop cancelled, and the redraw of the header of a task) are in the
+ *    store and are sent by the next run; the rest is dropped. No timer of the runtime is left
+ *    behind.
  *
  * A machine whose sandbox does not work starts no agent at all: a new task is refused with the
  * reason where it names its project, and a session that exists cannot be opened.
@@ -146,6 +159,40 @@ export type Runtime = {
   stop(): Promise<number>;
 };
 
+/**
+ * The chat port as the outbox gets it: no request reaches the chat service before `open()`.
+ * A request that is made earlier waits and goes out then, in the order the requests were made.
+ * After `shut()` a request that still waits never goes out, and `open()` does nothing.
+ */
+function held(chat: ChatPort): { chat: ChatPort; open(): void; shut(): void; isOpen(): boolean } {
+  let state: 'held' | 'open' | 'shut' = 'held';
+  let release: () => void = () => {};
+  const opened = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  // Open, a request goes straight through: the outbox sees the chat port itself.
+  const pass = <T>(request: () => Promise<T>): Promise<T> =>
+    state === 'open' ? request() : opened.then(request);
+  return {
+    chat: {
+      post: (to, message) => pass(() => chat.post(to, message)),
+      update: (ref, message) => pass(() => chat.update(ref, message)),
+      react: (ref, emoji) => pass(() => chat.react(ref, emoji)),
+      upload: (to, file) => pass(() => chat.upload(to, file)),
+    },
+    open() {
+      if (state !== 'held') return;
+      state = 'open';
+      release();
+    },
+    shut() {
+      // What waits goes on waiting for a promise that never resolves.
+      if (state === 'held') state = 'shut';
+    },
+    isOpen: () => state === 'open',
+  };
+}
+
 /** The limits of a configuration as the session runner takes them, in milliseconds. */
 export function limitsOf(config: Config, totalMemoryBytes: number): SessionsDeps['limits'] {
   return {
@@ -212,7 +259,9 @@ export function createRuntime(parts: RuntimeParts): Runtime {
 
   const limits = limitsOf(config, parts.totalMemoryBytes);
 
-  const made = createOutbox({ chat: parts.chat, store, clock, ids, logger });
+  // Nothing is said with tokens the connection has not vouched for: see step 3 of the header.
+  const gate = held(parts.chat);
+  const made = createOutbox({ chat: gate.chat, store, clock, ids, logger });
   const outbox = parts.wrapOutbox === undefined ? made : parts.wrapOutbox(made);
   const sessions = createSessions({
     drivers,
@@ -234,6 +283,9 @@ export function createRuntime(parts: RuntimeParts): Runtime {
   });
 
   let bridge: Bridge | undefined;
+
+  /** The settling of what the previous run left, while it is under way. */
+  let recovering: Promise<void> | undefined;
 
   /**
    * Tell the owner that the bridge is up. A machine that never heard from its owner stays silent,
@@ -263,13 +315,20 @@ export function createRuntime(parts: RuntimeParts): Runtime {
 
     async recover() {
       outbox.recover();
-      await sessions.recover();
+      const settling = sessions.recover();
+      recovering = settling;
+      try {
+        await settling;
+      } finally {
+        if (recovering === settling) recovering = undefined;
+      }
     },
 
     open(identity) {
       if (identity.teamId !== config.slack.teamId) {
         throw new Error('the Slack tokens belong to another workspace than the configuration names');
       }
+      gate.open();
       bridge = createBridge({
         owner: { teamId: config.slack.teamId, ownerUserId: config.slack.ownerUserId, appId: identity.appId },
         selfUserId: identity.botUserId,
@@ -288,7 +347,8 @@ export function createRuntime(parts: RuntimeParts): Runtime {
         autoAvailable: sandbox.ok,
         maxRunningTurns: limits.maxRunningTurns,
       });
-      announce();
+      // A runtime that was stopped tells nobody that it is up: the word could not leave.
+      if (gate.isOpen()) announce();
       return bridge;
     },
 
@@ -300,15 +360,25 @@ export function createRuntime(parts: RuntimeParts): Runtime {
 
     async stop() {
       const killed = await sessions.shutdown(SHUTDOWN_AGENTS_MS);
-      let cancelDeadline: () => void = () => {};
-      await Promise.race([
-        outbox.drained(),
-        new Promise<void>((resolveWait) => {
-          cancelDeadline = clock.after(SHUTDOWN_SEND_MS, resolveWait);
-        }),
-      ]);
-      // When everything left in time, the deadline is not left to run out behind the stop.
-      cancelDeadline();
+      // A stop that comes while what the previous run left is being settled does not end the
+      // runtime before that run's processes are killed: see step 5 of the header.
+      if (recovering !== undefined) await recovering.catch(() => {});
+      if (gate.isOpen()) {
+        let cancelDeadline: () => void = () => {};
+        await Promise.race([
+          // Asked twice: the first answers for the moment the last item left, and what its
+          // sender handed in on being told (the line that replaces a card that left just now)
+          // is what the second waits for.
+          outbox.drained().then(() => outbox.drained()),
+          new Promise<void>((resolveWait) => {
+            cancelDeadline = clock.after(SHUTDOWN_SEND_MS, resolveWait);
+          }),
+        ]);
+        // When everything left in time, the deadline is not left to run out behind the stop.
+        cancelDeadline();
+      }
+      // A runtime that was never opened lets nothing leave, now or later: there is nothing to wait for.
+      gate.shut();
       outbox.stop();
       return killed;
     },

@@ -1,15 +1,20 @@
 /**
  * What `createRuntime` and `limitsOf` promise by themselves, over the fakes; and of `startApp` the
  * order of a start and a stop, as far as a fake of the Slack service on 127.0.0.1 shows it: that
- * it is ready once it is connected, that a stop that comes early ends the start, and that its
- * log says why a start failed. What a whole bridge does with events is for the black-box tests.
+ * it is ready once it is connected, that a stop that comes early ends the start, that its log
+ * says why a start failed and its health file that it did, and that the log strikes out the
+ * secrets of the machine and nothing else. What a whole bridge does with events is for the
+ * black-box tests.
  */
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -47,11 +52,12 @@ import type {
   Card,
   InboundAction,
   InboundMessage,
+  MessageRef,
   Outgoing,
   SessionRecord,
   ThreadRef,
 } from '../../src/core/types.ts';
-import { healthFile, readHealth } from '../../src/health.ts';
+import { healthFile, readHealth, writeHealth } from '../../src/health.ts';
 import { ChatError, type Logger } from '../../src/ports.ts';
 import {
   ANNOUNCE_EVERY_MS,
@@ -163,9 +169,13 @@ type WorldOptions = {
   left?: (store: MemoryStore, world: { home: string; clock: ManualClock; chat: FakeChat }) => void;
   parts?: Partial<RuntimeParts>;
   awake?: boolean;
+  /** The run before this one on the same machine: its home, clock, chat and store are this run's. */
+  after?: World;
 };
 
 const homes: string[] = [];
+/** The homes that were removed when their test was over. */
+const removed: string[] = [];
 const worlds: World[] = [];
 
 afterEach(() => {
@@ -177,15 +187,30 @@ afterEach(() => {
     }
   } finally {
     worlds.length = 0;
-    for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+    for (const home of homes.splice(0)) {
+      rmSync(home, { recursive: true, force: true });
+      removed.push(home);
+    }
   }
 });
 
+// A bridge that still writes its state file when its test is over brings its home back.
+after(() => {
+  assert.deepEqual(
+    removed.filter((home) => existsSync(home)),
+    [],
+    'a bridge wrote into its home after its test was over',
+  );
+});
+
 function build(options: WorldOptions = {}): World {
-  const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-runtime-')));
-  homes.push(home);
-  for (const alias of ['scratch', 'site']) mkdirSync(join(home, 'work', alias), { recursive: true });
-  mkdirSync(join(home, 'tmp'));
+  const { after } = options;
+  const home = after?.home ?? realpathSync(mkdtempSync(join(tmpdir(), 'bridge-runtime-')));
+  if (after === undefined) {
+    homes.push(home);
+    for (const alias of ['scratch', 'site']) mkdirSync(join(home, 'work', alias), { recursive: true });
+    mkdirSync(join(home, 'tmp'));
+  }
   const config = parseConfig(
     {
       machine: { name: MACHINE },
@@ -197,9 +222,9 @@ function build(options: WorldOptions = {}): World {
     },
     { home },
   );
-  const clock = new ManualClock();
-  const chat = new FakeChat(clock, OWNER);
-  const store = new MemoryStore(clock);
+  const clock = after?.clock ?? new ManualClock();
+  const chat = after?.chat ?? new FakeChat(clock, OWNER);
+  const store = after?.store ?? new MemoryStore(clock);
   options.left?.(store, { home, clock, chat });
   const driver = new FakeDriver();
   const processes = new FakeProcesses();
@@ -852,6 +877,7 @@ describe('createRuntime, where an agent cannot be opened', QUICK, () => {
     world.driver.script(plainAnswer('Done.'));
     await world.runtime.recover();
     assert.equal(world.store.getSession('s-left')?.mode, 'ask');
+    world.runtime.open(IDENTITY);
 
     const reply = { id: '1700000200.000100', text: 'please go on with the notes' };
     assert.equal(world.runtime.sessions.deliver('s-left', { type: 'message', message: reply }), true);
@@ -918,6 +944,7 @@ describe('createRuntime, where an agent cannot be opened', QUICK, () => {
     });
     world.driver.script(plainAnswer('Done.'));
     await world.runtime.recover();
+    world.runtime.open(IDENTITY);
     const reply = { id: '1700000200.000100', text: 'please go on with the notes' };
     assert.equal(world.runtime.sessions.deliver('s-left', { type: 'message', message: reply }), true);
     await delivered(world);
@@ -955,6 +982,12 @@ describe('createRuntime, from recover to close', QUICK, () => {
     await world.runtime.recover();
     assert.equal(world.processes.bootIdCalls, 1);
     assert.equal(world.store.getSession('s-left')?.phase, 'dormant');
+    // Nothing leaves before the connection has said whose tokens these are, however long that takes.
+    await advance(world, 60_000);
+    assert.deepEqual(world.chat.calls(), []);
+    assert.equal(world.store.listPendingPosts().length, 2, 'what is to be said is kept meanwhile');
+
+    world.runtime.open(IDENTITY);
     await delivered(world);
     assert.deepEqual(
       world.chat.thread(thread).map((message) => message.content),
@@ -965,6 +998,136 @@ describe('createRuntime, from recover to close', QUICK, () => {
     );
     assert.deepEqual(world.store.listPendingPosts(), []);
     assert.deepEqual(world.driver.opened, [], 'no agent is started by a recovery');
+  });
+
+  it('sends nothing with the tokens of another workspace, and leaves what the run before had to say to a start that can work', async () => {
+    let thread: ThreadRef = { channel: DM, threadTs: '' };
+    const first = build({
+      left: (store, { home, clock, chat }) => {
+        thread = { channel: DM, threadTs: chat.userMessage({ channel: DM }, 'a task of the run before').ts };
+        store.putSession(
+          leftSession(home, thread, clock.now(), { phase: 'running', agentSessionId: 'claude-session-9' }),
+        );
+        store.putPendingPost({
+          id: 'post-of-the-run-before',
+          to: { channel: thread.channel, threadTs: thread.threadTs },
+          item: { kind: 'markdown', text: 'What the run before still had to say.' },
+          sessionId: 's-left',
+          createdAt: clock.now(),
+        });
+      },
+    });
+    await first.runtime.recover();
+    assert.throws(
+      () => first.runtime.open({ ...IDENTITY, teamId: OTHER_TEAM }),
+      /belong to another workspace than the configuration names/,
+    );
+    await advance(first, 60_000);
+    assert.deepEqual(first.chat.calls(), [], 'nothing was sent with tokens that were not the right ones');
+
+    // What cannot leave is not waited for: the stop is through without the clock moving.
+    const began = first.clock.now();
+    assert.deepEqual(await settledBy(first.runtime.stop()), { done: true, value: 0 });
+    assert.equal(first.clock.now(), began);
+    assert.equal(first.clock.pending(), 0);
+    // Not even when the connection vouches for the tokens after all: what the stop left behind stays.
+    first.runtime.open(IDENTITY);
+    await advance(first, 60_000);
+    assert.deepEqual(first.chat.calls(), [], 'and nothing leaves once it is stopped');
+    assert.deepEqual(
+      first.store.listPendingPosts().map((post) => post.item.kind),
+      ['markdown', 'card'],
+      'the store still holds what the run before had to say, and the notice of this start',
+    );
+    assert.equal(first.store.getSession('s-left')?.phase, 'dormant');
+
+    const second = build({ after: first });
+    await second.runtime.recover();
+    second.runtime.open(IDENTITY);
+    await delivered(second);
+    assert.deepEqual(
+      second.chat.thread(thread).map((message) => message.content),
+      [
+        { kind: 'markdown', text: 'What the run before still had to say.' },
+        card(withMention(restartCard('s-left', { cut: true, undelivered: 0 }), OWNER)),
+      ],
+      'the thread is told once, by the start that can work',
+    );
+    assert.deepEqual(second.store.listPendingPosts(), []);
+  });
+
+  it('holds back a post, a replacement, a reaction and a file alike until it is opened, and lets them leave in the order they were made', async () => {
+    // What the run before left is put in place here: a runtime reads nothing before it recovers.
+    const world = build();
+    const { chat, store, clock } = world;
+    const taskIn = (channel: string): MessageRef => chat.userMessage({ channel }, 'a task of the run before');
+    const told = taskIn(DM);
+    const switched = taskIn(CHANNEL);
+    const shared = taskIn(DM);
+    // The header of a task as the run before drew it, and as that run still had to draw it again.
+    const view = {
+      sessionId: 's-left',
+      agent: 'claude',
+      machine: MACHINE,
+      cwd: join(world.home, 'work', 'scratch'),
+      project: 'scratch',
+      home: world.home,
+      autoAvailable: true,
+    } as const;
+    const header = await chat.post(
+      { channel: switched.channel, threadTs: switched.ts },
+      card(controlCard({ ...view, mode: 'ask' })),
+    );
+    const before = chat.calls().length;
+    store.putPendingPost({
+      id: 'post-of-the-run-before',
+      to: { channel: told.channel, threadTs: told.ts },
+      item: { kind: 'markdown', text: 'What the run before still had to say.' },
+      createdAt: clock.now(),
+    });
+    store.putPendingPost({
+      id: 'redraw-of-the-run-before',
+      to: { channel: switched.channel, threadTs: switched.ts },
+      item: card(controlCard({ ...view, mode: 'auto' })),
+      replaces: header,
+      createdAt: clock.now(),
+    });
+    store.putPendingPost({
+      id: 'file-of-the-run-before',
+      to: { channel: shared.channel, threadTs: shared.ts },
+      item: { kind: 'file', file: { name: 'answer.md', content: 'What the run before still had to share.' } },
+      createdAt: clock.now(),
+    });
+
+    // The post and the redraw are asked for at once. The file goes into the conversation of the
+    // post and waits for that conversation's next turn; a receipt is asked for before it comes.
+    await world.runtime.recover();
+    await advance(world, DEFAULT_OUTBOX_OPTIONS.postIntervalMs / 2);
+    world.runtime.outbox.react(told, RECEIPT_EMOJI);
+    await advance(world, 60_000);
+    assert.deepEqual(chat.calls().slice(before), [], 'no kind of request leaves before the bridge is opened');
+
+    world.runtime.open(IDENTITY);
+    await delivered(world);
+    assert.deepEqual(
+      chat
+        .calls()
+        .slice(before)
+        .map((call) => call.method),
+      ['post', 'update', 'react', 'upload'],
+      'each leaves once, in the order it was asked for',
+    );
+    assert.deepEqual(
+      chat.thread(told).map((message) => message.content),
+      [{ kind: 'markdown', text: 'What the run before still had to say.' }],
+    );
+    assert.deepEqual(chat.content(header), card(controlCard({ ...view, mode: 'auto' })));
+    assert.deepEqual(chat.reactions(told), [RECEIPT_EMOJI]);
+    assert.deepEqual(
+      chat.uploads().map((call) => [call.to, call.file.name]),
+      [[{ channel: shared.channel, threadTs: shared.ts }, 'answer.md']],
+    );
+    assert.deepEqual(store.listPendingPosts(), []);
   });
 
   it('makes no bridge for another workspace than the configuration names, and says nothing there', async () => {
@@ -1065,6 +1228,16 @@ describe('createRuntime, from recover to close', QUICK, () => {
     assert.deepEqual(world.driver.opened, []);
   });
 
+  it('does not record that it told the owner it is up when it was stopped before it was opened', async () => {
+    // The word could not leave, and a note that it was said would keep the next start silent.
+    const world = build({ left: (store) => store.setValue(OWNER_DM_KEY, DM) });
+    assert.equal(await world.runtime.stop(), 0);
+    world.runtime.open(IDENTITY);
+    await advance(world, 1000);
+    assert.equal(world.store.getValue(ANNOUNCED_KEY), undefined);
+    assert.deepEqual(world.chat.calls(), []);
+  });
+
   it('has nothing to close before a bridge was made', async () => {
     const world = build();
     world.driver.script(plainAnswer('Done.'));
@@ -1154,6 +1327,7 @@ describe('createRuntime, stop', QUICK, () => {
 
   it('lets what is still to be sent leave, and is through as soon as it has left', async () => {
     const world = build();
+    world.runtime.open(IDENTITY);
     const to = threadIn(world);
     const outcomes = [1, 2, 3].map((index) => world.runtime.outbox.post(to, note(index), { durable: true }));
     const began = world.clock.now();
@@ -1175,6 +1349,7 @@ describe('createRuntime, stop', QUICK, () => {
 
   it('gives what is still to be sent its time and no more, keeps what was to be kept and drops the rest', async () => {
     const world = build();
+    world.runtime.open(IDENTITY);
     const to = threadIn(world);
     // One message a second goes into a conversation: these are three more than the time has room for.
     const fits = SHUTDOWN_SEND_MS / DEFAULT_OUTBOX_OPTIONS.postIntervalMs;
@@ -1229,8 +1404,74 @@ describe('createRuntime, stop', QUICK, () => {
     assert.deepEqual(world.driver.opened, []);
   });
 
+  it('is not through, when it is stopped while it settles what the previous run left, before what that run left running is killed', async () => {
+    // The system takes its time to kill the processes of the run before: one call at a time, each
+    // until the test says that it is done.
+    const kills: { groups: number[]; done(): void }[] = [];
+    const left = ['s-left', 's-other'];
+    const world = build({
+      left: (store, { home, clock, chat }) => {
+        for (const [index, id] of left.entries()) {
+          const root = chat.userMessage({ channel: DM }, 'a task of the run before');
+          store.putSession(
+            leftSession(home, { channel: root.channel, threadTs: root.ts }, clock.now(), {
+              id,
+              phase: 'running',
+              turnOpen: true,
+              processGroups: [2_000_000_001 + index],
+              processGroupsAt: clock.now(),
+            }),
+          );
+        }
+      },
+      parts: {
+        processes: {
+          bootId: async () => 'boot-1',
+          killGroups: (groups) =>
+            new Promise<number[]>((resolve) => {
+              kills.push({ groups: [...groups], done: () => resolve([]) });
+            }),
+        },
+      },
+    });
+    const asked = (): number[][] => kills.map((kill) => kill.groups);
+    const phases = (): unknown[] => left.map((id) => world.store.getSession(id)?.phase);
+
+    const recovering = world.runtime.recover();
+    await settle();
+    assert.deepEqual(asked(), [[2_000_000_001]], 'the processes of the first session are being killed');
+
+    // The stop comes now. It is not through while a process of the run before may still run.
+    const stopping = world.runtime.stop();
+    assert.equal((await settledBy(stopping)).done, false);
+    assert.deepEqual(phases(), ['running', 'running']);
+    kills[0]?.done();
+    assert.equal((await settledBy(stopping)).done, false);
+    assert.deepEqual(asked(), [[2_000_000_001], [2_000_000_002]], 'the second session has its turn');
+    assert.deepEqual(phases(), ['dormant', 'running']);
+    kills[1]?.done();
+    assert.deepEqual(await settledBy(stopping), { done: true, value: 0 });
+    await recovering;
+
+    // Both sessions are settled. What their threads are owed was not sent: it is kept for the next start.
+    assert.deepEqual(
+      left.map((id) => world.store.getSession(id)).map((record) => [record?.phase, record?.processGroups]),
+      [
+        ['dormant', []],
+        ['dormant', []],
+      ],
+    );
+    assert.deepEqual(
+      world.store.listPendingPosts().map((post) => post.item),
+      left.map((id) => card(withMention(restartCard(id, { cut: true, undelivered: 0 }), OWNER))),
+    );
+    assert.deepEqual(world.chat.calls(), []);
+    assert.equal(world.clock.pending(), 0, 'no timer of the runtime is left');
+  });
+
   it('does not wait for messages that the chat service does not take', async () => {
     const world = build();
+    world.runtime.open(IDENTITY);
     const to = threadIn(world);
     // More failures than the bridge has time to meet: it tries again later and later.
     for (let attempt = 0; attempt < 20; attempt += 1) {
@@ -1252,7 +1493,26 @@ describe('createRuntime, stop', QUICK, () => {
 // ----------------------------------------------------------------------------- the whole bridge
 
 describe('startApp', QUICK, () => {
-  type Machine = { home: string; fake: FakeSlack; stateDir: string; start(): Promise<App> };
+  type Machine = {
+    home: string;
+    fake: FakeSlack;
+    stateDir: string;
+    /** Every state the daemon wrote into its health file, in the order it wrote them. */
+    states: string[];
+    /**
+     * Resolves once the daemon has written that many states into its health file, and after
+     * `WRITTEN_WITHIN_MS` at the latest: what it wrote by then is for the test to judge.
+     */
+    written(count: number): Promise<void>;
+    start(): Promise<App>;
+  };
+
+  /** What `agent.env` holds beside the credential: settings that are no secret. */
+  const PROFILE = 'runtime-profile';
+  const SMALL_MODEL = 'runtime-small-model';
+
+  /** How long a test waits for the daemon to write a state into its health file. */
+  const WRITTEN_WITHIN_MS = 3000;
 
   const fakes: FakeSlack[] = [];
   const apps: App[] = [];
@@ -1287,13 +1547,40 @@ describe('startApp', QUICK, () => {
       }),
     );
     file('slack.env', `SLACK_BOT_TOKEN=${BOT_TOKEN}\nSLACK_APP_TOKEN=${APP_TOKEN}\n`);
-    file('agent.env', `AWS_BEARER_TOKEN_BEDROCK=${CREDENTIAL}\n`);
+    file(
+      'agent.env',
+      [
+        `AWS_BEARER_TOKEN_BEDROCK=${CREDENTIAL}`,
+        `AWS_REGION=${REGION}`,
+        `AWS_PROFILE=${PROFILE}`,
+        `ANTHROPIC_DEFAULT_HAIKU_MODEL=${SMALL_MODEL}`,
+        '',
+      ].join('\n'),
+    );
     const fake = await new FakeSlack().start();
     fakes.push(fake);
+    const states: string[] = [];
+    /** Tells whoever waits for a state that one was written. */
+    let wrote: () => void = () => {};
     return {
       home,
       fake,
       stateDir,
+      states,
+      written(count) {
+        return new Promise<void>((resolve) => {
+          const over = (): void => {
+            clearTimeout(deadline);
+            wrote = () => {};
+            resolve();
+          };
+          const deadline = setTimeout(over, WRITTEN_WITHIN_MS);
+          wrote = () => {
+            if (states.length >= count) over();
+          };
+          wrote();
+        });
+      },
       async start() {
         const app = await startApp({
           home,
@@ -1304,6 +1591,11 @@ describe('startApp', QUICK, () => {
             slackApiUrl: fake.apiUrl,
             sandbox: { ok: true },
             drivers: { claude: new FakeDriver() },
+            writeHealth: (file, health) => {
+              states.push(health.state);
+              writeHealth(file, health);
+              wrote();
+            },
           },
         });
         apps.push(app);
@@ -1311,6 +1603,9 @@ describe('startApp', QUICK, () => {
       },
     };
   };
+
+  /** How many files and sockets this process holds open. */
+  const openDescriptors = (): number => readdirSync('/dev/fd').length;
 
   /** The lines of the bridge's log, as the objects they are. */
   const logOf = (stateDir: string): { level: string; msg: string; fields?: Record<string, unknown> }[] =>
@@ -1380,6 +1675,35 @@ describe('startApp', QUICK, () => {
     );
   });
 
+  it('says that it is connected only once it takes events, and what the connection says from then on', async () => {
+    const { fake, stateDir, states, written, start } = await machine();
+    const app = await start();
+    await app.ready;
+    assert.deepEqual(states, ['starting', 'connected']);
+
+    // The connection drops, and the file says so. The adapter waits seconds before it opens
+    // another, which is longer than this test goes on: the stop comes first.
+    fake.terminateConnection();
+    await written(3);
+    assert.deepEqual(states, ['starting', 'connected', 'disconnected']);
+    assert.equal(readHealth(healthFile(stateDir))?.state, 'disconnected');
+
+    assert.equal(await app.stop(), 0);
+    assert.equal(await fake.waitForNoConnections(), true);
+    assert.deepEqual(states, ['starting', 'connected', 'disconnected', 'stopping']);
+  });
+
+  it('never says that it is connected when its tokens belong to another workspace', async () => {
+    // The connection stands for a moment before the workspace is compared: whoever waits for the
+    // health file (the deploy) must not take that moment for a bridge that works.
+    const { fake, states, start } = await machine(TEAM);
+    const app = await start();
+    await assert.rejects(app.ready, /another workspace/);
+    assert.equal(await app.stop(), 0);
+    assert.equal(await fake.waitForNoConnections(), true);
+    assert.deepEqual(states, ['starting', 'failed']);
+  });
+
   it('writes into its log why it could not start', async () => {
     // The tokens belong to the workspace of the fake, and the configuration names another one.
     const { fake, stateDir, start } = await machine(TEAM);
@@ -1404,5 +1728,91 @@ describe('startApp', QUICK, () => {
     assert.equal(await fake.waitForNoConnections(), true);
     // The file still says that the start failed: whoever looks later finds why nothing runs.
     assert.equal(readHealth(healthFile(stateDir))?.state, 'failed');
+  });
+
+  it('says in its health file that the start failed, and in its log why, when it cannot be put together', async () => {
+    const { fake, stateDir, start } = await machine();
+    // A state file the bridge cannot start from: the start fails after the health file was written.
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(stateDir, 'state.json'), '{');
+    const descriptors = openDescriptors();
+
+    await assert.rejects(
+      start(),
+      (error: unknown) => error instanceof Error && error.name === 'StateFileError',
+    );
+
+    const health = readHealth(healthFile(stateDir));
+    assert.deepEqual(
+      [health?.state, health?.pid, health?.version],
+      ['failed', process.pid, VERSION],
+      'the file does not say that a start is under way',
+    );
+    const log = logOf(stateDir);
+    assert.deepEqual(
+      log.map((entry) => [entry.level, entry.msg, entry.fields?.error]),
+      [['error', 'the bridge could not start', 'StateFileError']],
+    );
+    assert.match(String(log[0]?.fields?.message), /state\.json is not valid JSON/);
+    assert.equal(openDescriptors(), descriptors, 'the log is closed: nobody got an app to stop');
+    await fake.barrier();
+    assert.deepEqual(
+      fake.requests.map((request) => request.method),
+      [],
+      'nothing was asked of the Slack service',
+    );
+    assert.deepEqual(fake.connections, []);
+  });
+
+  it('writes nothing when the configuration or a secrets file cannot be used', async () => {
+    const unusable: readonly (readonly [name: string, content: string, says: RegExp])[] = [
+      ['config.json', '{', /config\.json:\n {2}\(file\): is not valid JSON/],
+      ['slack.env', `SLACK_BOT_TOKEN=${BOT_TOKEN}\n`, /slack\.env does not set SLACK_APP_TOKEN$/],
+      ['agent.env', 'neither a key nor a value\n', /agent\.env line 1: expected KEY=VALUE$/],
+    ];
+    for (const [name, content, says] of unusable) {
+      const { home, stateDir, start } = await machine();
+      writeFileSync(join(bridgePaths(home).configDir, name), content);
+      await assert.rejects(start(), says);
+      assert.equal(existsSync(stateDir), false, `${name}: no state directory, no health file and no log`);
+    }
+  });
+
+  it('does not start without a log it can write, and says which file stands in its way', async () => {
+    // What a daemon without a log would do: connect, take events, and leave nothing to read
+    // when something goes wrong. A named pipe is not waited for, and nothing is written into it.
+    const blocked: readonly (readonly [what: string, put: (file: string) => void, says: RegExp])[] = [
+      [
+        'a named pipe',
+        (file) => {
+          execFileSync('mkfifo', [file]);
+        },
+        /: log file .*bridge\.log is not a regular file; /,
+      ],
+      ['a directory', (file) => mkdirSync(file), /EISDIR: .*bridge\.log/],
+    ];
+    for (const [what, put, says] of blocked) {
+      const { fake, stateDir, states, start } = await machine();
+      mkdirSync(join(stateDir, 'logs'), { recursive: true });
+      put(join(stateDir, 'logs', 'bridge.log'));
+      await assert.rejects(start(), says, what);
+      assert.deepEqual(states, [], `${what}: no health file is written by a start that has no log`);
+      assert.deepEqual(fake.requests, [], `${what}: Slack is not asked anything`);
+      assert.deepEqual(readdirSync(stateDir), ['logs'], `${what}: nothing else is made`);
+    }
+  });
+
+  it('strikes the secrets of the machine out of its log, and leaves readable what its secrets files hold that is no secret', async () => {
+    const { stateDir, start } = await machine();
+    const app = await start();
+    // An error that quotes everything the secrets files of the machine hold.
+    const quoting = (credential: string, token: string): string =>
+      `${credential} of ${PROFILE} was refused in ${REGION} for ${SMALL_MODEL}, and so was ${token}`;
+    app.report('an error nothing caught', new Error(quoting(CREDENTIAL, BOT_TOKEN)));
+    assert.equal(await app.stop(), 0);
+    await assert.rejects(app.ready, /stopped before it had started/);
+
+    const reported = logOf(stateDir).find((entry) => entry.msg === 'an error nothing caught');
+    assert.deepEqual(reported?.fields, { error: 'Error', message: quoting('[redacted]', '[redacted]') });
   });
 });

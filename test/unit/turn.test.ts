@@ -8,6 +8,7 @@ import type { TurnState } from '../../src/core/turn.ts';
 import {
   ANSWER_KEPT,
   addAway,
+  addHanded,
   applyStep,
   applyText,
   applyUsage,
@@ -111,7 +112,7 @@ function splitsPair(text: string, at: number): boolean {
 // ----------------------------------------------------------------------------- startTurn
 
 describe('startTurn', () => {
-  it('begins at the given time with nothing done, said, waited for or used', () => {
+  it('begins at the given time with nothing done, said, waited for, handed over or used', () => {
     assert.deepEqual(startTurn(T0), {
       startedAt: T0,
       uncountedMs: 0,
@@ -121,6 +122,7 @@ describe('startTurn', () => {
       answer: [],
       dropped: 0,
       told: [],
+      handed: 0,
       inputTokens: 0,
       cachedInputTokens: 0,
       outputTokens: 0,
@@ -1447,6 +1449,46 @@ describe('wasTold and markTold', () => {
   });
 });
 
+// ----------------------------------------------------------------------------- what the agent was handed
+
+describe('addHanded', () => {
+  it('counts every message that is handed to the agent while the turn runs', () => {
+    let turn = frozen(startTurn(T0));
+    assert.equal(turn.handed, 0);
+    for (let count = 1; count <= 3; count += 1) {
+      turn = frozen(addHanded(turn));
+      assert.equal(turn.handed, count);
+    }
+  });
+
+  it('changes nothing but the count', () => {
+    const before = play([say('note'), start('a'), say('answer')]);
+    assert.deepEqual(addHanded(before), { ...before, handed: 1 });
+  });
+
+  it('counts whatever else the turn does meanwhile, and nothing else counts', () => {
+    const turn = play([say('note'), start('a'), end('a', false), say('answer')], addHanded(startTurn(T0)));
+    assert.equal(turn.handed, 1);
+    const later = markTold(beginWait(applyUsage(turn, { inputTokens: 5, outputTokens: 5 }), T0), 'a-rule');
+    assert.equal(later.handed, 1);
+    assert.equal(addAway(endWait(later, T0 + 1000), 500).handed, 1);
+  });
+
+  it('stops at the largest whole number it can count to, and returns the turn it was given there', () => {
+    const almost = frozen({ ...startTurn(T0), handed: MAX - 1 });
+    const full = addHanded(almost);
+    assert.equal(full.handed, MAX);
+    assert.equal(addHanded(frozen(full)), full);
+  });
+
+  it('counts from zero where the turn holds no whole number of at least zero', () => {
+    for (const handed of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '2', null, undefined]) {
+      const turn = frozen({ ...startTurn(T0), handed: untyped<number>(handed) });
+      assert.equal(addHanded(turn).handed, 1, String(handed));
+    }
+  });
+});
+
 // ----------------------------------------------------------------------------- finishTurn
 
 describe('finishTurn', () => {
@@ -1492,7 +1534,30 @@ describe('finishTurn', () => {
       },
       answer: 'The tests fail in a.ts.\n\nI have fixed them.',
       dropped: 0,
+      handed: 0,
     });
+  });
+
+  it('reports how many messages the turn was handed while it ran, whatever its outcome', () => {
+    const handed = addHanded(addHanded(busy()));
+    for (const outcome of ['completed', 'interrupted', 'limit', 'failed', 'something else']) {
+      assert.equal(finishTurn(handed, untyped<TurnOutcome>(outcome), T0 + 1).handed, 2, outcome);
+    }
+    assert.equal(finishTurn(busy(), 'interrupted', T0 + 1).handed, 0);
+    // A turn that wrote nothing was handed what it was handed all the same.
+    const silent = finishTurn(addHanded(startTurn(T0)), 'interrupted', T0 + 1);
+    assert.deepEqual(silent, {
+      finished: { outcome: 'interrupted', durationMs: 1, stepCount: 0, inputTokens: 0, outputTokens: 0 },
+      dropped: 0,
+      handed: 1,
+    });
+  });
+
+  it('reports a count that is no whole number of at least zero as none', () => {
+    for (const handed of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, '2', null, undefined]) {
+      const turn = { ...startTurn(T0), handed: untyped<number>(handed) };
+      assert.equal(finishTurn(turn, 'interrupted', T0).handed, 0, String(handed));
+    }
   });
 
   it('counts a step that is still open as one, and a failed one like any other', () => {
@@ -1634,6 +1699,7 @@ describe('every function', () => {
       () => wasTold(turn, 'protected-path'),
       () => markTold(turn, 'another-rule'),
       () => markTold(turn, 'protected-path'),
+      () => addHanded(turn),
       () => finishTurn(turn, 'completed', T0 + 5000),
     ];
     for (const [index, call] of calls.entries()) {
@@ -1685,6 +1751,7 @@ describe('every function', () => {
             beginWait(turn, untyped(one)),
             endWait(turn, untyped(one)),
             addAway(turn, untyped(one)),
+            addHanded({ ...turn, handed: untyped(one) }),
           ];
           for (const [index, result] of results.entries()) {
             const where = `result ${index + 1} for ${String(one)} and ${String(other)}`;
@@ -1838,6 +1905,8 @@ type Model = {
   steps: number;
   failed: number;
   told: string[];
+  /** Messages that were handed to the agent while the turn ran. */
+  handed: number;
   input: bigint;
   cached: bigint;
   output: bigint;
@@ -1855,6 +1924,7 @@ function newModel(): Model {
     steps: 0,
     failed: 0,
     told: [],
+    handed: 0,
     input: 0n,
     cached: 0n,
     output: 0n,
@@ -1875,6 +1945,7 @@ type Stats = {
   notesCut: number;
   dropped: number;
   pairsSpared: number;
+  handed: number;
 };
 
 function newStats(): Stats {
@@ -1889,6 +1960,7 @@ function newStats(): Stats {
     notesCut: 0,
     dropped: 0,
     pairsSpared: 0,
+    handed: 0,
   };
 }
 
@@ -2047,7 +2119,7 @@ function assertBounds(turn: TurnState, where: string): void {
     assert.equal(turn.note, turn.note.trim(), `${where}: the note is not trimmed`);
   }
 
-  for (const count of [turn.inputTokens, turn.cachedInputTokens, turn.outputTokens]) {
+  for (const count of [turn.inputTokens, turn.cachedInputTokens, turn.outputTokens, turn.handed]) {
     assert.ok(Number.isSafeInteger(count) && count >= 0, `${where}: a count of ${count}`);
   }
   assert.ok(turn.cachedInputTokens <= turn.inputTokens, `${where}: more cached input than input`);
@@ -2079,6 +2151,7 @@ function assertFollows(turn: TurnState, model: Model, where: string): void {
   );
   assert.deepEqual(turn.totals, { steps: model.steps, failed: model.failed }, where);
   assert.deepEqual(turn.told, model.told, where);
+  assert.equal(turn.handed, model.handed, where);
   assert.equal(BigInt(turn.inputTokens), model.input, where);
   assert.equal(BigInt(turn.cachedInputTokens), model.cached, where);
   assert.equal(BigInt(turn.outputTokens), model.output, where);
@@ -2178,6 +2251,11 @@ function step(roll: Dice, { turn, model }: Generated, stats: Stats, long: boolea
     }
     return flooded;
   }
+  if (kind >= 99) {
+    // The owner sends a message while the turn runs.
+    model.handed += 1;
+    return addHanded(turn);
+  }
   const id = model.open.at(roll.int(0, 3))?.id ?? 'a';
   modelEnd(model, id, 'Closing', false, stats);
   return applyStep(turn, { id, phase: 'end', label: 'Closing', ok: false });
@@ -2190,7 +2268,7 @@ describe('generated turns', () => {
     assert.notDeepEqual(Array.from({ length: 8 }, seeded(11)), Array.from({ length: 8 }, seeded(12)));
   });
 
-  it('keep every guarantee about steps, text and usage through 400 seeded streams of events', () => {
+  it('keep every guarantee about steps, text, usage and what the agent was handed through 400 seeded streams of events', () => {
     const stats = newStats();
     for (let seed = 1; seed <= 400; seed += 1) {
       const roll = dice(seed);
@@ -2222,6 +2300,8 @@ describe('generated turns', () => {
       assert.equal(BigInt(result.finished.inputTokens), model.input, `seed ${seed}`);
       assert.equal(BigInt(result.finished.outputTokens), model.output, `seed ${seed}`);
       assert.equal(result.finished.costUsd, model.cost, `seed ${seed}`);
+      assert.equal(result.handed, model.handed, `seed ${seed}`);
+      stats.handed += model.handed;
 
       // Once every open call has ended, nothing is listed as running any more.
       let closed = turn;
@@ -2249,6 +2329,7 @@ describe('generated turns', () => {
     assert.ok(stats.listedAgain > 100, `only ${stats.listedAgain} steps listed again`);
     assert.ok(stats.forgotten > 100, `only ${stats.forgotten} calls forgotten`);
     assert.ok(stats.notesCut > 50, `only ${stats.notesCut} notes cut`);
+    assert.ok(stats.handed > 200, `only ${stats.handed} messages handed over while a turn ran`);
   });
 
   it('keep the end of the text, and say how much went, through 40 seeded streams of long text', () => {

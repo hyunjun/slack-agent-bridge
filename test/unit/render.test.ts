@@ -19,6 +19,7 @@ import {
   answerCutNote,
   approvalCard,
   approvalResolved,
+  cancelledBeforeStart,
   cardMessage,
   controlCard,
   diedCard,
@@ -30,6 +31,7 @@ import {
   helpText,
   INLINE_DETAIL_LIMIT,
   inertLine,
+  type Lost,
   mentionPrefix,
   notices,
   type OpenRefusal,
@@ -147,6 +149,7 @@ const EVERY_NOTICE: { readonly [Name in keyof typeof notices]: () => Card } = {
   noAnswer: () => notices.noAnswer(),
   retracted: () => notices.retracted(),
   waitingDropped: () => notices.waitingDropped(2),
+  nothingToContinue: () => notices.nothingToContinue(),
   sendAgain: () => notices.sendAgain(),
   policyDenied: () => notices.policyDenied('protected-path', 'Read'),
   arrivedLate: () => notices.arrivedLate(),
@@ -690,9 +693,29 @@ describe('activityCard', () => {
     assert.equal(card.lines[1], '… 이전 단계 1,231개');
   });
 
+  it('shows the elapsed time for a running turn only: a time nothing keeps up to date is not shown', () => {
+    assert.equal(
+      activityCard(activity({ phase: 'running', elapsedMs: 65_000 })).lines[0],
+      '⏳ *작업 중* · 1분 5초 경과',
+    );
+    const waiting: readonly (readonly [ActivityView['phase'], string])[] = [
+      ['queued', '🕒 *대기 중*'],
+      ['starting', '🚀 *시작하는 중*'],
+      ['waiting_approval', '✋ *승인 대기 중*'],
+    ];
+    for (const [phase, line] of waiting) {
+      const card = activityCard(activity({ phase, elapsedMs: 65_000 }));
+      assert.equal(card.lines[0], line, phase);
+      assert.doesNotMatch(text(card), /경과/, phase);
+      assert.doesNotMatch(card.fallback, /경과/, phase);
+      assertCard(card, `waiting in ${phase}`);
+    }
+    assert.doesNotMatch(text(activityCard(activity({ phase: 'running', stopping: true }))), /경과/);
+  });
+
   it('shows the queue position while queued', () => {
     const card = activityCard(activity({ phase: 'queued', queuedPosition: 2, elapsedMs: 3000 }));
-    assert.equal(card.lines[0], '🕒 *대기 중* · 대기열 2번째 · 3초 경과');
+    assert.equal(card.lines[0], '🕒 *대기 중* · 대기열 2번째');
     assert.deepEqual(actionIds(card), [ACTIONS.stop, ACTIONS.setAuto]);
     const running = activityCard(activity({ phase: 'running', queuedPosition: 2 }));
     assert.doesNotMatch(text(running), /대기열/);
@@ -729,8 +752,8 @@ describe('activityCard', () => {
     // `idle` is a phase of a session, but not one in which a turn is in progress.
     for (const phase of ['idle', 'surprise', 'constructor', 'toString', '__proto__', '']) {
       const card = activityCard(activity({ phase: phase as 'running', steps: steps(2) }));
-      assert.equal(card.lines[0], '❔ *상태를 알 수 없음* · 1분 5초 경과 · 단계 2개', phase);
-      assert.equal(card.fallback, '상태를 알 수 없음 · 1분 5초 경과 · 단계 2개', phase);
+      assert.equal(card.lines[0], '❔ *상태를 알 수 없음* · 단계 2개', phase);
+      assert.equal(card.fallback, '상태를 알 수 없음 · 단계 2개', phase);
       assert.deepEqual(actionIds(card), [ACTIONS.stop, ACTIONS.setAuto], phase);
       assertCard(card, `phase ${JSON.stringify(phase)}`);
     }
@@ -769,8 +792,8 @@ describe('activityCard', () => {
       { label: 'Bash npm test', status: 'running' },
     ];
     const card = activityCard(activity({ steps: list, note: '테스트를 돌리는 중입니다', stopping: true }));
-    assert.equal(card.lines[0], '⏹️ *중지하는 중* · 1분 5초 경과 · 단계 2개');
-    assert.equal(card.fallback, '중지하는 중 · 1분 5초 경과 · 단계 2개');
+    assert.equal(card.lines[0], '⏹️ *중지하는 중* · 단계 2개');
+    assert.equal(card.fallback, '중지하는 중 · 단계 2개');
     assert.deepEqual(card.lines.slice(1), [
       '✅ Read src/a.ts',
       '▶️ Bash npm test',
@@ -802,7 +825,7 @@ describe('activityCard', () => {
             }),
           );
           assert.equal(card.buttons, undefined, label);
-          assert.equal(card.lines[0], '⏹️ *중지하는 중* · 1분 5초 경과', label);
+          assert.equal(card.lines[0], '⏹️ *중지하는 중*', label);
           assertCard(card, label);
         }
       }
@@ -1568,7 +1591,7 @@ describe('approvalResolved', () => {
     denied: '🚫 거부함 · npm test',
     superseded: '↩️ 답글을 받아 거부함 · npm test',
     expired: '⌛ 만료됨 · npm test',
-    cancelled: '⏹️ 작업 중지 또는 재시작으로 취소됨 · npm test',
+    cancelled: '⏹️ 취소됨 · npm test',
   };
 
   for (const [outcome, line] of Object.entries(outcomes)) {
@@ -1641,11 +1664,13 @@ describe('approvalResolved', () => {
     assertCard(card, 'hostile rule');
   });
 
-  it('says of a cancelled request why nobody decided it, and never that it was approved or denied', () => {
+  it('says of a cancelled request that it was cancelled, without a cause, and never that it was approved or denied', () => {
     const line = approvalResolved('cancelled', 'rm -rf build').lines[0] ?? '';
-    assert.match(line, /작업 중지 또는 재시작으로 취소됨/);
+    assert.equal(line, '⏹️ 취소됨 · rm -rf build');
+    // A request is also cancelled when the agent takes it back or its turn ends: the line must
+    // not name a stop or a restart that did not happen.
+    assert.doesNotMatch(line, /중지|재시작/);
     assert.doesNotMatch(line, /승인함|거부함|만료됨|알 수 없음/);
-    assert.ok(line.endsWith(' · rm -rf build'), line);
   });
 
   it('gives every outcome a line of its own', () => {
@@ -2657,7 +2682,7 @@ describe('notices', () => {
   it('mode changed: names the new mode and what it does', () => {
     assert.deepEqual(notices.modeChanged('auto').lines, [
       '자동 모드로 전환했습니다.',
-      '작업 디렉터리 안에서는 묻지 않고 진행하고, 경계를 넘는 요청만 승인을 요청합니다.',
+      '작업 디렉터리 안의 수정과 샌드박스 안 명령은 묻지 않고 진행하고, 경계를 넘는 요청과 실행 관련 파일 수정은 승인을 요청합니다.',
     ]);
     assert.deepEqual(notices.modeChanged('ask', 'now').lines, [
       '승인 모드로 전환했습니다.',
@@ -3042,6 +3067,13 @@ describe('notices', () => {
       );
     }
     assertCard(notices.waitingDropped(1234), 'waiting dropped');
+  });
+
+  it('nothing to continue: says so and asks for the task again, with no button', () => {
+    const card = notices.nothingToContinue();
+    assert.deepEqual(card.lines, ['이어갈 작업이 없습니다.', '새 메시지로 작업을 다시 보내 주세요.']);
+    assert.equal(card.buttons, undefined);
+    assertCard(card, 'nothing to continue');
   });
 
   it('send again: says that a message did not reach the agent and asks to send it again', () => {
@@ -3561,6 +3593,17 @@ describe('helpText', () => {
     assert.ok(help.length < 4000);
   });
 
+  it('says that a direct message starts a task, and promises nothing about channels', () => {
+    const lines = helpText().split('\n');
+    assert.ok(lines.includes('- 봇에게 DM을 보내면 새 작업이 시작됩니다.'));
+    // The app of this stage is sent direct messages only: apart from the commands that are made
+    // for channels, a line about them would not be true.
+    assert.deepEqual(
+      lines.filter((line) => line.includes('채널') && !line.startsWith('- `!')),
+      [],
+    );
+  });
+
   it('says of the mode command that it shows the current mode when it is typed without an argument', () => {
     const line = helpText()
       .split('\n')
@@ -3878,6 +3921,77 @@ describe('statusText', () => {
   });
 });
 
+describe('what a stop took with it', () => {
+  it('says on the stopped card how many waiting messages went with the stop and how many the agent may not have read', () => {
+    const card = stoppedCard('owner', SESSION, 0, { dropped: 2, unread: 1 });
+    assert.deepEqual(card.lines, [
+      '⏹️ 요청에 따라 작업을 중지했습니다.',
+      '중지할 때 대기 중이던 메시지 2개는 취소했습니다.',
+      '에이전트에 넘긴 메시지 1개는 읽히기 전에 턴이 끝났을 수 있습니다. 필요하면 다시 보내 주세요.',
+      '이 스레드에 답글을 달면 이어서 진행합니다.',
+    ]);
+    assertCard(card, 'stopped with losses');
+    assert.deepEqual(stoppedCard('timeout', SESSION, 0, { unread: 3 }).lines.slice(1, 2), [
+      '에이전트에 넘긴 메시지 3개는 읽히기 전에 턴이 끝났을 수 있습니다. 필요하면 다시 보내 주세요.',
+    ]);
+  });
+
+  it('adds no line for a loss that is no count of at least one, and none without the argument', () => {
+    const plain = stoppedCard('owner', SESSION, 1);
+    assert.deepEqual(stoppedCard('owner', SESSION, 1, {}), plain);
+    for (const none of [0, -1, 0.4, Number.NaN, undefined, null, '2', [2]]) {
+      const lost = { dropped: none as number, unread: none as number };
+      assert.deepEqual(stoppedCard('owner', SESSION, 1, lost), plain, String(none));
+    }
+    for (const odd of [null, 7, 'lost', []]) {
+      assert.deepEqual(stoppedCard('owner', SESSION, 1, odd as unknown as Lost), plain, String(odd));
+    }
+  });
+
+  it('says on the card of an agent that died how many messages it may not have read', () => {
+    const card = diedCard('the process is gone', SESSION, { lost: false, undelivered: 0, unread: 2 });
+    assert.ok(
+      card.lines.includes(
+        '에이전트에 넘긴 메시지 2개는 읽히기 전에 턴이 끝났을 수 있습니다. 필요하면 다시 보내 주세요.',
+      ),
+      card.lines.join(' / '),
+    );
+    assertCard(card, 'died with unread');
+    assert.deepEqual(
+      diedCard('x', SESSION, { lost: false, undelivered: 0, unread: 0 }),
+      diedCard('x', SESSION, { lost: false, undelivered: 0 }),
+    );
+    assert.ok(
+      diedCard('x', SESSION, { lost: false, undelivered: 0, dropped: 2 }).lines.includes(
+        '중지할 때 대기 중이던 메시지 2개는 취소했습니다.',
+      ),
+      'a stop of the owner that followed the death took two waiting messages back',
+    );
+    assert.deepEqual(
+      diedCard('x', SESSION, { lost: false, undelivered: 0, dropped: 0 }),
+      diedCard('x', SESSION, { lost: false, undelivered: 0 }),
+    );
+  });
+
+  it('tells a task that was stopped before it began that it was cancelled, with nothing to continue', () => {
+    const card = cancelledBeforeStart();
+    assert.deepEqual(card.lines, [
+      '⏹️ 아직 시작하지 않은 작업을 취소했습니다.',
+      '아직 필요하면 새 메시지로 다시 보내 주세요.',
+    ]);
+    assert.equal(card.buttons, undefined, 'continuing would start an agent that knows nothing of the task');
+    assertCard(card, 'cancelled before start');
+    assert.deepEqual(cancelledBeforeStart(3).lines, [
+      '⏹️ 아직 시작하지 않은 작업을 취소했습니다.',
+      '함께 대기하던 메시지 3개도 취소했습니다.',
+      '아직 필요하면 새 메시지로 다시 보내 주세요.',
+    ]);
+    for (const none of [0, -2, Number.NaN, undefined, null, '3']) {
+      assert.deepEqual(cancelledBeforeStart(none as number), cancelledBeforeStart(), String(none));
+    }
+  });
+});
+
 describe('agentFailures', () => {
   /** The line of every reason the runner has for not opening an agent. A reason without a line does not compile. */
   const REFUSED: Readonly<Record<OpenRefusal, string>> = {
@@ -3888,6 +4002,7 @@ describe('agentFailures', () => {
     noSlot: '이 작업에 배정된 실행 자리가 없습니다.',
     noDriver: '이 머신에는 이 작업의 에이전트를 실행할 드라이버가 없습니다.',
     shutdown: '브리지가 종료되는 중입니다.',
+    driver: '에이전트 실행에 실패했습니다. 자세한 원인은 이 머신의 브리지 로그에 기록했습니다.',
     unknown: '시작하지 못한 원인을 알 수 없습니다.',
   };
   const REFUSALS = Object.keys(REFUSED) as OpenRefusal[];
@@ -4771,8 +4886,15 @@ const STRANGE_CARDS: Readonly<Record<string, readonly ((s: Strange) => Card)[]>>
     (s) => approvalResolved(s.word as ApprovalOutcome, s.text),
   ],
   errorCard: [(s) => errorCard(s.word as ErrorClass, s.text, s.id)],
-  stoppedCard: [(s) => stoppedCard(s.word as StoppedReason, s.id, s.number)],
-  diedCard: [(s) => diedCard(s.text, s.id, { lost: s.flag, undelivered: s.number })],
+  stoppedCard: [
+    (s) => stoppedCard(s.word as StoppedReason, s.id, s.number),
+    (s) => stoppedCard(s.word as StoppedReason, s.id, s.number, { dropped: s.number, unread: s.number }),
+  ],
+  cancelledBeforeStart: [(s) => cancelledBeforeStart(s.number)],
+  diedCard: [
+    (s) => diedCard(s.text, s.id, { lost: s.flag, undelivered: s.number }),
+    (s) => diedCard(s.text, s.id, { lost: s.flag, undelivered: s.number, unread: s.number }),
+  ],
   openFailedCard: [(s) => openFailedCard(s.text, s.id, s.number)],
   restartCard: [(s) => restartCard(s.id, { cut: s.flag, undelivered: s.number })],
   plainTextCard: [(s) => plainTextCard(s.text)],
@@ -4813,6 +4935,7 @@ const STRANGE_NOTICES: { readonly [Name in keyof typeof notices]: (s: Strange) =
   noAnswer: () => notices.noAnswer(),
   retracted: (s) => notices.retracted(s.number),
   waitingDropped: (s) => notices.waitingDropped(s.number),
+  nothingToContinue: () => notices.nothingToContinue(),
   sendAgain: () => notices.sendAgain(),
   // The rule is a word of the policy for one half of the inputs and any text for the other.
   policyDenied: (s) => notices.policyDenied(s.flag ? s.word : s.text, s.text),

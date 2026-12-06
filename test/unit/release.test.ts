@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
-import {
+import { execFileSync } from 'node:child_process';
+import fs, {
   closeSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
@@ -10,9 +12,10 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 
 import { bridgeVersion, isCommitId, RELEASE_FILE, readRelease, writeRelease } from '../../src/release.ts';
 
@@ -25,6 +28,56 @@ beforeEach(() => {
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
+
+/** What can stand in the place of a file and never gives its content, or never stops giving it. */
+const ENDLESS: readonly (readonly [name: string, put: (path: string) => void])[] = [
+  [
+    'a named pipe',
+    (path) => {
+      execFileSync('mkfifo', [path], { env: { PATH: '/usr/bin:/bin' } });
+    },
+  ],
+  ['a link to a device that never ends', (path) => symlinkSync('/dev/zero', path)],
+];
+
+/**
+ * The release and the version of a directory, asked in a process of its own with a time limit.
+ * A reader that waits for a file ends with that process, and the test fails instead of holding
+ * the suite for ever.
+ */
+function readElsewhere(root: string): { release: unknown; version: string } {
+  const script = [
+    `import { bridgeVersion, readRelease } from ${JSON.stringify(new URL('../../src/release.ts', import.meta.url).href)};`,
+    'const [root] = process.argv.slice(1);',
+    'process.stdout.write(JSON.stringify({ release: readRelease(root) ?? null, version: bridgeVersion(root) }));',
+  ].join('\n');
+  const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script, root], {
+    env: { PATH: '/usr/bin:/bin' },
+    encoding: 'utf8',
+    timeout: 20_000,
+    killSignal: 'SIGKILL',
+  });
+  return JSON.parse(output);
+}
+
+/**
+ * Writes a release with `writeRelease` in a process of its own with a time limit. A writer that
+ * waits for what stands under a name ends with that process, and the test fails instead of
+ * holding the suite for ever.
+ */
+function writeElsewhere(root: string, release: { sha: string; createdAt: string }): void {
+  const script = [
+    `import { writeRelease } from ${JSON.stringify(new URL('../../src/release.ts', import.meta.url).href)};`,
+    'const [root, release] = process.argv.slice(1);',
+    'writeRelease(root, JSON.parse(release));',
+  ].join('\n');
+  execFileSync(process.execPath, ['--input-type=module', '--eval', script, root, JSON.stringify(release)], {
+    env: { PATH: '/usr/bin:/bin' },
+    encoding: 'utf8',
+    timeout: 20_000,
+    killSignal: 'SIGKILL',
+  });
+}
 
 describe('release', () => {
   it('knows a full commit id from everything else', () => {
@@ -84,6 +137,64 @@ describe('release', () => {
     assert.deepEqual(readdirSync(dir), [RELEASE_FILE]);
   });
 
+  it('does not wait for a named pipe under the name it writes beside the file: the pipe is removed, not opened', () => {
+    execFileSync('mkfifo', [join(dir, 'RELEASE.tmp')], { env: { PATH: '/usr/bin:/bin' } });
+    writeElsewhere(dir, { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' });
+    assert.deepEqual(readRelease(dir), { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' });
+    assert.equal(lstatSync(join(dir, RELEASE_FILE)).isFile(), true);
+    assert.deepEqual(readdirSync(dir), [RELEASE_FILE]);
+  });
+
+  it('writes through no link that stands under the name it writes beside the file', () => {
+    const elsewhere = join(dir, 'elsewhere');
+    writeFileSync(elsewhere, 'kept');
+    symlinkSync(elsewhere, join(dir, 'RELEASE.tmp'));
+    writeRelease(dir, { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' });
+    assert.equal(readFileSync(elsewhere, 'utf8'), 'kept');
+    assert.equal(
+      lstatSync(join(dir, RELEASE_FILE)).isFile(),
+      true,
+      'the file is one of its own, not the link',
+    );
+    assert.deepEqual(readRelease(dir), { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' });
+    assert.deepEqual(readdirSync(dir).sort(), [RELEASE_FILE, 'elsewhere']);
+  });
+
+  it('replaces what a deploy that was cut off left under the name it writes beside the file', () => {
+    writeFileSync(join(dir, 'RELEASE.tmp'), '{"sha":"0123');
+    writeRelease(dir, { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' });
+    assert.deepEqual(readRelease(dir), { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' });
+    assert.deepEqual(readdirSync(dir), [RELEASE_FILE]);
+  });
+
+  it('makes the file it writes beside the RELEASE file exclusively: what takes that name once it was removed is not written into', () => {
+    const temporary = join(dir, 'RELEASE.tmp');
+    const elsewhere = join(dir, 'elsewhere');
+    writeFileSync(elsewhere, 'kept');
+    // Somebody puts a link under the name between its removal and the making of the file.
+    const remove = fs.rmSync;
+    let taken = false;
+    const watched = mock.method(fs, 'rmSync', ((path: fs.PathLike, options?: fs.RmOptions) => {
+      remove(path, options);
+      if (path === temporary && !taken) {
+        taken = true;
+        symlinkSync(elsewhere, temporary);
+      }
+    }) as typeof fs.rmSync);
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => writeRelease(dir, { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' }), {
+        code: 'EEXIST',
+      });
+    } finally {
+      watched.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(taken, true, 'the name was taken inside the window');
+    assert.equal(readFileSync(elsewhere, 'utf8'), 'kept');
+    assert.equal(readRelease(dir), undefined, 'no release was written');
+  });
+
   it('refuses to write a release that names no full commit id', () => {
     assert.throws(
       () => writeRelease(dir, { sha: 'abc1234', createdAt: '2026-01-01T00:00:00.000Z' }),
@@ -96,6 +207,16 @@ describe('release', () => {
     assert.throws(() =>
       writeRelease(join(dir, 'missing'), { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' }),
     );
+  });
+
+  it('throws with a code of the system for a directory under the name it writes beside the file, and leaves it', () => {
+    mkdirSync(join(dir, 'RELEASE.tmp'));
+    assert.throws(
+      () => writeRelease(dir, { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' }),
+      (error: NodeJS.ErrnoException) => /^(?:ERR_FS_)?EISDIR$/.test(error.code ?? ''),
+    );
+    assert.deepEqual(readdirSync(dir), ['RELEASE.tmp']);
+    assert.equal(readRelease(dir), undefined);
   });
 
   it('takes any text that is not empty for the time of a release, and hands it on as it is', () => {
@@ -138,6 +259,23 @@ describe('release', () => {
       assert.equal(readRelease(dir), undefined, content);
     }
   });
+
+  for (const [name, put] of ENDLESS) {
+    it(`does not wait for ${name} in the place of the RELEASE file, and reads no release from it`, () => {
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '0.1.0' }));
+      put(join(dir, RELEASE_FILE));
+      assert.deepEqual(readElsewhere(dir), { release: null, version: '0.1.0+dev' });
+    });
+
+    it(`does not wait for ${name} in the place of package.json, and still names a version`, () => {
+      writeRelease(dir, { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' });
+      put(join(dir, 'package.json'));
+      assert.deepEqual(readElsewhere(dir), {
+        release: { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' },
+        version: '0.0.0+0123456',
+      });
+    });
+  }
 
   it('calls a release by its package version and commit, and a working copy by `dev`', () => {
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ version: '0.1.0' }));

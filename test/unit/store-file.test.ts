@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs, {
   chmodSync,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -14,6 +16,7 @@ import fs, {
   writeFileSync,
 } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
@@ -2485,6 +2488,22 @@ describe('store file', () => {
       assert.throws(() => open(), StateFileError);
       assert.equal(existsSync(stateFile()), true);
     });
+
+    it('a link to a device: it is no regular file, and nothing is read from it', () => {
+      symlinkSync('/dev/null', stateFile());
+      assert.throws(
+        () => open(),
+        (error) => {
+          assert.ok(error instanceof StateFileError, 'a StateFileError');
+          assert.equal(error.file, stateFile());
+          assert.equal(error.message, `state file ${stateFile()} is not a regular file`);
+          assert.equal((error.cause as Error).name, 'NotRegularFileError');
+          return true;
+        },
+      );
+      assert.equal(lstatSync(stateFile()).isSymbolicLink(), true, 'what was refused is left as it was');
+      assert.deepEqual(readdirSync(dir), ['state.json']);
+    });
   });
 });
 
@@ -2518,6 +2537,31 @@ describe('optional fields of records', () => {
     assert.equal(restarted.getSession('s-1')?.turnOpen, true);
     assert.ok(!('turnOpen' in (restarted.getSession('s-2') ?? {})));
     assert.throws(() => store.putSession(session({ turnOpen: 'yes' as unknown as boolean })), TypeError);
+  });
+
+  it('keeps the mark of the message the continue button made across a restart, and refuses one that is not true', () => {
+    const file = join(dir, 'state.json');
+    const store = createStore({ file, clock: fakeClock() });
+    const waiting: OwnerMessage[] = [
+      { id: 'm-1', text: 'go on', continuation: true },
+      { id: 'm-2', text: 'and this' },
+    ];
+    store.putSession(session({ waiting }));
+
+    const restarted = createStore({ file, clock: fakeClock() });
+    assert.deepEqual(restarted.getSession('s-1')?.waiting, waiting);
+    assert.ok(!('continuation' in (restarted.getSession('s-1')?.waiting[1] ?? {})));
+    for (const mark of [false, 'true', 1, null]) {
+      assert.throws(
+        () =>
+          store.putSession(
+            session({ waiting: [{ id: 'm-1', text: 'x', continuation: mark as unknown as true }] }),
+          ),
+        TypeError,
+        String(mark),
+      );
+    }
+    assert.deepEqual(createStore({ file, clock: fakeClock() }).getSession('s-1')?.waiting, waiting);
   });
 
   it('refuses directives and a rule that are no text', () => {
@@ -2681,6 +2725,79 @@ describe('inspectStateFile', () => {
     assert.equal(inspectSays(), storeSays(), 'a file nobody may read');
     chmodSync(stateFile(), 0o600);
     assert.equal(inspectSays(), 'started');
+  });
+
+  /** What can stand in the place of the file and never gives its content, or never stops giving it. */
+  const ENDLESS: readonly (readonly [name: string, put: (path: string) => void])[] = [
+    [
+      'a named pipe',
+      (path) => {
+        execFileSync('mkfifo', [path], { env: { PATH: '/usr/bin:/bin' } });
+      },
+    ],
+    ['a link to a device that never ends', (path) => symlinkSync('/dev/zero', path)],
+  ];
+
+  /**
+   * What the store and `inspectStateFile` say of a state file, asked in a process of its own
+   * with a time limit. A reader that waits for the file ends with that process, and the test
+   * fails instead of holding the suite for ever.
+   */
+  function saidElsewhere(file: string): { store: string; inspect: string } {
+    const script = [
+      `import { createStore, inspectStateFile } from ${JSON.stringify(new URL('../../src/adapters/store-file.ts', import.meta.url).href)};`,
+      'const [file] = process.argv.slice(1);',
+      'const clock = { now: () => 0, after: () => () => {}, soon: () => {} };',
+      'const said = (read) => {',
+      '  try {',
+      '    read();',
+      "    return 'started';",
+      '  } catch (error) {',
+      "    return error.name + ': ' + error.message;",
+      '  }',
+      '};',
+      'const store = said(() => createStore({ file, clock }));',
+      'const inspect = said(() => inspectStateFile(file));',
+      'process.stdout.write(JSON.stringify({ store, inspect }));',
+    ].join('\n');
+    const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script, file], {
+      env: { PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+      timeout: 20_000,
+      killSignal: 'SIGKILL',
+    });
+    return JSON.parse(output);
+  }
+
+  for (const [name, put] of ENDLESS) {
+    it(`does not wait for ${name} in the place of the file, and refuses it as no regular file, as the store does`, () => {
+      put(stateFile());
+      const refusal = `StateFileError: state file ${stateFile()} is not a regular file`;
+      assert.deepEqual(saidElsewhere(stateFile()), { store: refusal, inspect: refusal });
+      assert.deepEqual(readdirSync(dir), ['state.json'], 'nothing was made beside it');
+    });
+  }
+
+  it('refuses a device and a socket in the place of the file as no regular file, as the store does', async () => {
+    symlinkSync('/dev/null', stateFile());
+    assert.equal(storeSays(), `state file ${stateFile()} is not a regular file`);
+    assert.equal(inspectSays(), storeSays(), 'a device');
+    rmSync(stateFile());
+
+    // A socket cannot even be opened: it is no regular file all the same.
+    const server = createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(stateFile(), resolve);
+    });
+    try {
+      assert.equal(storeSays(), `state file ${stateFile()} is not a regular file`);
+      assert.equal(inspectSays(), storeSays(), 'a socket');
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
   });
 
   it('takes every file the store starts from, and counts what the store then holds', () => {

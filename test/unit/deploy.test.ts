@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import {
+import fs, {
   chmodSync,
   existsSync,
   lstatSync,
@@ -14,16 +14,19 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 
 import {
   type CommandResult,
   createLaunchdService,
   DEFAULT_SERVICE_LABEL,
+  LaunchdError,
   plistPath,
 } from '../../src/adapters/service-launchd.ts';
 import { inspectStateFile, SCHEMA_VERSION } from '../../src/adapters/store-file.ts';
@@ -101,7 +104,23 @@ const CHANGED = '{"schemaVersion":2,"written":"by the new release"}\n';
 type Call = { command: string; args: readonly string[]; cwd: string | undefined };
 type Program = 'head' | 'status' | 'gh' | 'archive' | 'tar' | 'npm' | 'doctor';
 type Answer = Partial<CommandResult>;
-type Dependency = 'service.loaded' | 'service.stop' | 'service.start' | 'isAlive' | 'now' | 'sleep' | 'say';
+/** `letGo` is what `hold` returned. */
+type Dependency =
+  | 'service.loaded'
+  | 'service.stop'
+  | 'service.start'
+  | 'isAlive'
+  | 'now'
+  | 'sleep'
+  | 'say'
+  | 'hold'
+  | 'letGo';
+
+/**
+ * One call of `hold` or of what it returned: the last line said by then, and what the service was
+ * asked by then.
+ */
+type Held = { what: 'hold' | 'let go'; after: string | undefined; service: readonly string[] };
 
 /** One dependency that fails once. */
 type Fault = {
@@ -119,10 +138,13 @@ type Fault = {
 type Options = {
   force?: boolean;
   ciCheck?: boolean;
-  /** `absent`: the machine knows no service manager. */
+  /** `absent`: no service is installed on the machine. Otherwise one is, loaded or not. */
   service?: 'absent';
-  /** What a program answers in place of success. It has done its work first, as far as it does any. */
-  programs?: Partial<Record<Program, Answer | (() => Answer)>>;
+  /**
+   * What a program answers in place of success, also by how it was called. It has done its work
+   * first, as far as it does any.
+   */
+  programs?: Partial<Record<Program, Answer | ((call: Call) => Answer)>>;
   /**
    * A runner that breaks its contract: what it resolves with for a program, made from the answer
    * the program gave, in place of that answer.
@@ -196,6 +218,7 @@ function machine(options: Options = {}) {
   const lines: string[] = [];
   const naps: number[] = [];
   const serviceLog: string[] = [];
+  const holds: Held[] = [];
   /** Every call of a dependency from step 6 on, with the step it fell into. */
   const trace: { at: Dependency; nth: number; step: number }[] = [];
   /** Where the script was not followed: a program nobody scripted, a wait without end. */
@@ -208,6 +231,10 @@ function machine(options: Options = {}) {
   let pid = 4000;
   let late = false;
   let step = 6;
+  /** Whether the deploy is held: from `hold` until what it returned is called. */
+  let holding = false;
+  /** The deploy has let go of its hold: it is over, and calls nothing any more. */
+  let over = false;
 
   /** The environment of the real programs: nothing of this process's own. */
   const environment = {
@@ -222,6 +249,7 @@ function machine(options: Options = {}) {
 
   /** Counts a call and says whether the fault of this machine strikes it. */
   const struck = (name: Dependency): boolean => {
+    if (over) problems.push(`${name} was called after the deploy had let go of its hold`);
     const all = (counted.all.get(name) ?? 0) + 1;
     counted.all.set(name, all);
     let nth: number | undefined;
@@ -331,6 +359,7 @@ function machine(options: Options = {}) {
     },
     stop: () => {
       serviceLog.push('stop');
+      if (!holding) problems.push('the service was stopped while nothing held the deploy');
       return later('service.stop', () => {
         options.onStop?.();
         report({ state: 'stopping' });
@@ -358,7 +387,9 @@ function machine(options: Options = {}) {
     ciCheck: options.ciCheck ?? true,
     ...(options.service === 'absent' ? {} : { service }),
     run: async (command, args, runOptions) => {
-      calls.push({ command, args: [...args], cwd: runOptions?.cwd });
+      const call: Call = { command, args: [...args], cwd: runOptions?.cwd };
+      calls.push(call);
+      if (over) problems.push(`${command} was run after the deploy had let go of its hold`);
       if (options.real === true && (command === 'git' || command === 'tar')) {
         return execute(command, args, runOptions?.cwd, environment);
       }
@@ -368,7 +399,7 @@ function machine(options: Options = {}) {
         return { code: 127, stdout: '', stderr: '' };
       }
       const scripted = options.programs?.[program];
-      const answer = typeof scripted === 'function' ? scripted() : scripted;
+      const answer = typeof scripted === 'function' ? scripted(call) : scripted;
       work(program, args, runOptions?.cwd);
       if (program === 'doctor') late = true;
       const result: CommandResult = { code: 0, stdout: '', stderr: '', ...answers[program], ...answer };
@@ -400,6 +431,23 @@ function machine(options: Options = {}) {
         lines.push(line);
       });
     },
+    hold: () => {
+      holds.push({ what: 'hold', after: lines.at(-1), service: [...serviceLog] });
+      return atOnce('hold', () => {
+        if (holding) problems.push('the deploy was held a second time');
+        holding = true;
+        return () => {
+          holds.push({ what: 'let go', after: lines.at(-1), service: [...serviceLog] });
+          if (!holding) problems.push('what hold returned was called a second time');
+          holding = false;
+          try {
+            atOnce('letGo', () => {});
+          } finally {
+            over = true;
+          }
+        };
+      });
+    },
   };
 
   return {
@@ -417,6 +465,8 @@ function machine(options: Options = {}) {
     lines,
     naps,
     serviceLog,
+    /** Every call of `hold` and of what it returned. */
+    holds,
     trace,
     deps,
     environment,
@@ -451,11 +501,14 @@ function machine(options: Options = {}) {
     },
 
     /**
-     * Deploys. What holds for every deploy is asserted here: the script was followed, and no
-     * line holds more than one line, a path of the machine or the message of an error.
+     * Deploys. What holds for every deploy is asserted here: the script was followed; the service
+     * is stopped only while the deploy is held, and the hold is let go of once, at the very end;
+     * and no line holds more than one line, a path of the machine or the message of an error.
      */
     async deploy(): Promise<DeployResult> {
+      over = false;
       const result = await deploy(deps);
+      if (holding) problems.push('the deploy ended without letting go of its hold');
       assert.deepEqual(problems, []);
       for (const line of lines) {
         assert.equal(/[\n\r]/.test(line), false, `one line: ${line}`);
@@ -475,6 +528,24 @@ function installed(options: Options = {}): Machine {
   m.pointAt(OLD);
   m.writeState(STATE);
   m.serve();
+  return m;
+}
+
+/**
+ * An installed machine whose daemon writes its state file anew while the release is built: by
+ * the time the service is to be stopped, the state is another than the one the deploy saw first.
+ */
+function writingMeanwhile(state: string, options: Options = {}): Machine {
+  const m: Machine = installed({
+    ...options,
+    programs: {
+      ...options.programs,
+      npm: () => {
+        m.writeState(state);
+        return {};
+      },
+    },
+  });
   return m;
 }
 
@@ -574,8 +645,8 @@ describe('deploy', () => {
           cwd: m.checkout,
         },
         { command: 'tar', args: ['-xf', `${building}.tar`, '-C', building], cwd: building },
-        { command: 'npm', args: ['ci', '--omit=dev'], cwd: building },
-        { command: NODE, args: [join(release, 'src', 'cli.ts'), 'doctor'], cwd: release },
+        { command: 'npm', args: ['ci', '--omit=dev', '--ignore-scripts'], cwd: building },
+        { command: NODE, args: [join(release, 'src', 'cli.ts'), 'doctor', '--fit'], cwd: release },
       ]);
       assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start']);
       assert.equal(m.running(), versionOf(NEW));
@@ -612,6 +683,26 @@ describe('deploy', () => {
       '배포했습니다: 1.2.3+aaaaaaa.',
     ]);
   });
+
+  it(
+    'deploys over a daemon that exits at every start: the doctor is asked only whether the machine fits',
+    LIMIT,
+    async () => {
+      const m = installed({
+        // The daemon of the release that runs has failed and is gone. The one of the new release comes up.
+        reports: (version) => (version === versionOf(OLD) ? { state: 'failed', pid: 99 } : {}),
+        // The doctor of the bridge on such a machine: asked about everything, it finds the daemon failed.
+        programs: {
+          doctor: (call) => (call.args.includes('--fit') ? {} : { code: 1, stdout: '✖ 데몬 상태\n' }),
+        },
+      });
+
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      assert.equal(m.running(), versionOf(NEW));
+      assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+    },
+  );
 
   it(
     'copies the state and switches the link while nothing runs: after the stop, before the start',
@@ -1007,6 +1098,7 @@ describe('deploy: a refusal before the service is stopped', () => {
       );
       assert.match(m.lines.at(-1) ?? '', refusal.line);
       assert.deepEqual(m.serviceLog, [], 'the service is not stopped, and not even asked');
+      assert.deepEqual(m.holds, [], 'nothing is held for a deploy that stops nothing');
       assert.equal(m.running(), versionOf(OLD));
       const after = snapshot(m.root);
       if (refusal.built === true) {
@@ -1179,9 +1271,11 @@ describe('deploy: a release that cannot be built', () => {
       line: /\(npm ci 종료 코드 1\)\.$/,
     },
     {
+      // A directory under the name the file is written under. Which call meets it first, and
+      // with which of the two codes, is the writer's own business.
       name: 'the RELEASE file cannot be written',
       options: { files: { ...FILES, [`${RELEASE_FILE}.tmp`]: null } },
-      line: /\(EISDIR\)\.$/,
+      line: /\((?:ERR_FS_)?EISDIR\)\.$/,
     },
     {
       name: 'the clock gives no time for the RELEASE file',
@@ -1438,6 +1532,23 @@ describe('deploy: sessions at work', () => {
       assert.deepEqual(await m.deploy(), atWork ? refused('busy') : deployed(true));
       assert.deepEqual(m.serviceLog, atWork ? [] : ['loaded', 'stop', 'start']);
     });
+
+    it(
+      `a session that came to be ${phase} while the release was built ${atWork ? 'stops' : 'does not stop'} a deploy`,
+      LIMIT,
+      async () => {
+        const m = writingMeanwhile(stateText([phase]));
+
+        assert.deepEqual(await m.deploy(), atWork ? refused('busy') : deployed(true));
+
+        assert.deepEqual(
+          inspectStateFile(m.stateFile).sessions,
+          { [phase]: 1 },
+          'the daemon reads the fixture',
+        );
+        assert.deepEqual(m.serviceLog, atWork ? ['loaded'] : ['loaded', 'stop', 'start']);
+      },
+    );
   }
 
   it('says how many sessions are at work', LIMIT, async () => {
@@ -1447,6 +1558,188 @@ describe('deploy: sessions at work', () => {
     );
     assert.deepEqual(await m.deploy(), refused('busy'));
     assert.equal(m.lines.at(-1), '배포하지 않습니다: 작업 중인 세션이 5개 있습니다.');
+  });
+
+  describe('looks at the sessions a second time, right before the service is stopped', () => {
+    /** When a session begins, each time after the first look; the last moment is the latest there is. */
+    const moments: readonly (readonly [string, (begin: (m: Machine) => void) => Machine])[] = [
+      [
+        'while the packages are installed',
+        (begin) => {
+          const m: Machine = installed({
+            programs: {
+              npm: () => {
+                begin(m);
+                return {};
+              },
+            },
+          });
+          return m;
+        },
+      ],
+      [
+        'while the doctor of the new release runs',
+        (begin) => {
+          const m: Machine = installed({
+            programs: {
+              doctor: () => {
+                begin(m);
+                return {};
+              },
+            },
+          });
+          return m;
+        },
+      ],
+      [
+        'when the service has said that it is loaded',
+        (begin) => {
+          const m = installed();
+          const service = m.deps.service;
+          assert.ok(service !== undefined);
+          m.deps.service = {
+            ...service,
+            loaded: async () => {
+              const loaded = await service.loaded();
+              begin(m);
+              return loaded;
+            },
+          };
+          return m;
+        },
+      ],
+    ];
+
+    for (const [moment, make] of moments) {
+      it(`a session that begins ${moment}: refused (busy), and the machine is as it was`, LIMIT, async () => {
+        const began = stateText(['idle', 'running']);
+        const m = make((machine) => machine.writeState(began));
+        const before = snapshot(m.root);
+
+        assert.deepEqual(await m.deploy(), refused('busy'));
+
+        assert.equal(m.lines.at(-1), '배포하지 않습니다: 작업 중인 세션이 1개 있습니다.');
+        assert.deepEqual(m.serviceLog, ['loaded'], 'the service is asked, and not stopped');
+        assert.deepEqual(m.holds, [], 'nothing is held for a deploy that stops nothing');
+        assert.equal(m.running(), versionOf(OLD));
+        assert.equal(isComplete(m, NEW), true, 'the release stays where it is, complete');
+        assert.equal(readFileSync(m.stateFile, 'utf8'), began, 'the state is what the daemon wrote');
+        const state = relative(m.root, m.stateFile);
+        assert.deepEqual(
+          { ...withoutRelease(m, snapshot(m.root), NEW), [state]: before[state] },
+          before,
+          'nothing but the release is new',
+        );
+      });
+    }
+
+    it('says how many sessions are at work by then', LIMIT, async () => {
+      const m = writingMeanwhile(stateText(['running', 'idle', 'queued', 'waiting_approval']));
+      assert.deepEqual(await m.deploy(), refused('busy'));
+      assert.equal(m.lines.at(-1), '배포하지 않습니다: 작업 중인 세션이 3개 있습니다.');
+    });
+
+    it('refuses a state file the daemon could not start from any more, also with force', LIMIT, async () => {
+      for (const force of [false, true]) {
+        const m = writingMeanwhile('{"schemaVersion": 1, "claims": [', { force });
+
+        assert.deepEqual(await m.deploy(), refused('state'), `force ${force}`);
+
+        assert.equal(m.lines.at(-1), '배포하지 않습니다: 데몬이 읽을 수 없는 상태 파일입니다.');
+        assert.deepEqual(m.serviceLog, ['loaded'], 'the service is asked, and not stopped');
+        assert.deepEqual(m.holds, []);
+        assert.equal(m.running(), versionOf(OLD));
+        assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+        assert.equal(existsSync(m.backup), false, 'no copy is made of a state that is not switched from');
+      }
+    });
+
+    it('does not look again where nothing is stopped: no session is cut off there', LIMIT, async () => {
+      for (const service of ['absent', undefined] as const) {
+        const m: Machine = machine({
+          ...(service === undefined ? {} : { service }),
+          programs: {
+            npm: () => {
+              m.writeState(stateText(['running']));
+              return {};
+            },
+          },
+        });
+        m.addRelease(OLD);
+        m.pointAt(OLD);
+        m.writeState(STATE);
+
+        assert.deepEqual(await m.deploy(), deployed(false));
+
+        assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+        assert.deepEqual(m.serviceLog, service === 'absent' ? [] : ['loaded']);
+      }
+    });
+
+    describe('with force, says how many sessions it cuts off, once for each number it finds', () => {
+      const cut = (count: number): string => `작업 중인 세션 ${count}개를 중단하고 배포합니다.`;
+      const working = (count: number): string =>
+        stateText([...Array.from({ length: count }, () => 'running'), 'idle']);
+
+      /** Sessions at work at the first look and at the second, and the numbers that are said. */
+      const table: readonly (readonly [number, number, readonly number[]])[] = [
+        [0, 0, []],
+        [2, 2, [2]],
+        [0, 1, [1]],
+        [2, 3, [2, 3]],
+        [2, 1, [2, 1]],
+        [2, 0, [2]],
+      ];
+      for (const [first, second, said] of table) {
+        const name = `${first} at work before the release is built and ${second} after it`;
+        it(`${name}: ${said.length === 0 ? 'no line' : said.join(', then ')}`, LIMIT, async () => {
+          const m = writingMeanwhile(working(second), { force: true });
+          m.writeState(working(first));
+
+          assert.deepEqual(await m.deploy(), deployed(true));
+
+          assert.deepEqual(
+            m.lines.filter((line) => line.includes('중단하고')),
+            said.map(cut),
+          );
+          if (second > 0 && second !== first) {
+            assert.equal(
+              m.lines[m.lines.indexOf('서비스를 멈춥니다.') - 1],
+              cut(second),
+              'the number that is cut off is said right before the stop',
+            );
+          }
+          assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start']);
+        });
+      }
+    });
+
+    it(
+      'ends as a refusal when the terminal does not take what the second look says: nothing was touched',
+      LIMIT,
+      async () => {
+        const m = writingMeanwhile(stateText(['running']), { force: true });
+        const say = m.deps.say;
+        m.deps.say = (line) => {
+          if (line.includes('중단하고')) throw new Error('the terminal is gone');
+          say(line);
+        };
+        const before = snapshot(m.root);
+
+        assert.deepEqual(await m.deploy(), refused('state'));
+
+        assert.equal(m.lines.at(-1), '배포하지 않습니다: 확인하는 중에 오류가 났습니다 (Error).');
+        assert.deepEqual(m.serviceLog, ['loaded'], 'the service is asked, and not stopped');
+        assert.deepEqual(m.holds, []);
+        assert.equal(m.running(), versionOf(OLD));
+        const state = relative(m.root, m.stateFile);
+        assert.deepEqual(
+          { ...withoutRelease(m, snapshot(m.root), NEW), [state]: before[state] },
+          before,
+          'nothing but the release is new',
+        );
+      },
+    );
   });
 
   it('deploys without a state file: there is no session', LIMIT, async () => {
@@ -1517,6 +1810,18 @@ describe('deploy: sessions at work', () => {
         assert.deepEqual(await m.deploy(), cuts ? deployed(true) : refused('busy'));
         assert.deepEqual(m.serviceLog, cuts ? ['loaded', 'stop', 'start'] : []);
       });
+
+      it(
+        `force ${name}: sessions that began while the release was built are ${cuts ? 'cut off' : 'not cut off'}`,
+        LIMIT,
+        async () => {
+          const m = writingMeanwhile(stateText(['running']));
+          m.deps.force = force as boolean;
+
+          assert.deepEqual(await m.deploy(), cuts ? deployed(true) : refused('busy'));
+          assert.deepEqual(m.serviceLog, cuts ? ['loaded', 'stop', 'start'] : ['loaded']);
+        },
+      );
     }
 
     /** What a caller hands over as `ciCheck`, and whether GitHub is asked. */
@@ -1558,13 +1863,20 @@ describe('deploy: sessions at work', () => {
   });
 });
 
-// ----------------------------------------------------------------------------- a machine without a service
+// ----------------------------------------------------------------------------- a machine on which no service is loaded
 
-describe('deploy: a machine without a service', () => {
+describe('deploy: a machine on which no service is loaded', () => {
+  /** The last lines on a machine without a service. */
   const NO_SERVICE = [
     '배포했습니다: 1.2.3+aaaaaaa.',
     '서비스가 없어 데몬은 시작하지 않았습니다.',
     'service install 명령으로 서비스를 설치해 주세요.',
+  ];
+  /** The last lines where the service is installed and not loaded: it was stopped by hand. */
+  const STOPPED_SERVICE = [
+    '배포했습니다: 1.2.3+aaaaaaa.',
+    '서비스가 멈춰 있어 데몬은 시작하지 않았습니다.',
+    'service start 명령으로 서비스를 시작해 주세요.',
   ];
 
   it('deploys for the first time: no link, no state file, no service manager', LIMIT, async () => {
@@ -1589,17 +1901,70 @@ describe('deploy: a machine without a service', () => {
     );
   });
 
-  it('deploys for the first time where the service is not installed', LIMIT, async () => {
-    const m = machine();
+  it(
+    'deploys where the service is installed and was stopped by hand: it is asked, neither stopped nor started, and service start is named',
+    LIMIT,
+    async () => {
+      const m = machine();
+      m.addRelease(OLD);
+      m.pointAt(OLD);
+      m.writeState(STATE);
 
-    assert.deepEqual(await m.deploy(), deployed(false));
+      assert.deepEqual(await m.deploy(), deployed(false));
 
-    assert.deepEqual(m.serviceLog, ['loaded'], 'the service is asked, and neither stopped nor started');
-    assert.equal(m.isLoaded(), false);
-    assert.equal(readlinkSync(m.current), `releases/${NEW}`);
-    assert.deepEqual(m.naps, []);
-    assert.deepEqual(m.lines.slice(-3), NO_SERVICE);
-  });
+      assert.deepEqual(m.serviceLog, ['loaded'], 'the service is asked, and neither stopped nor started');
+      assert.equal(m.isLoaded(), false);
+      assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+      assert.deepEqual(m.naps, []);
+      assert.deepEqual(m.lines.slice(-3), STOPPED_SERVICE);
+      assert.equal(
+        m.lines.some((line) => /멈춥니다|시작하고/.test(line)),
+        false,
+        'steps 6 and 8 are left out',
+      );
+    },
+  );
+
+  it(
+    'tells a service that was stopped by hand from a machine without a service by its last two lines, and by nothing else it says or does',
+    LIMIT,
+    async () => {
+      const before = (m: Machine): Machine => {
+        m.addRelease(OLD);
+        m.pointAt(OLD);
+        m.writeState(STATE);
+        return m;
+      };
+      const stopped = before(machine());
+      const without = before(machine({ service: 'absent' }));
+
+      assert.deepEqual(await stopped.deploy(), await without.deploy());
+
+      assert.deepEqual(stopped.lines.slice(-3), STOPPED_SERVICE);
+      assert.deepEqual(without.lines.slice(-3), NO_SERVICE);
+      assert.deepEqual(stopped.lines.slice(0, -2), without.lines.slice(0, -2));
+      assert.deepEqual(
+        withoutRelease(stopped, snapshot(stopped.root), NEW),
+        withoutRelease(without, snapshot(without.root), NEW),
+        'the two machines end alike',
+      );
+      for (const line of [...STOPPED_SERVICE, ...NO_SERVICE]) assert.match(line, /[가-힣]/);
+    },
+  );
+
+  it(
+    'deploys for the first time where a service is installed and not loaded, and names service start as well',
+    LIMIT,
+    async () => {
+      const m = machine();
+
+      assert.deepEqual(await m.deploy(), deployed(false));
+
+      assert.deepEqual(m.serviceLog, ['loaded']);
+      assert.equal(readlinkSync(m.current), `releases/${NEW}`);
+      assert.deepEqual(m.lines.slice(-3), STOPPED_SERVICE);
+    },
+  );
 
   it('switches from the release before and keeps the state, without starting anything', LIMIT, async () => {
     const m = machine({ service: 'absent' });
@@ -1972,6 +2337,263 @@ describe('deploy: a new release that does not come up', () => {
     ]);
   });
 
+  describe('a start that fails, and what the service itself says about it', () => {
+    /** What a service says of a start that left it loaded without a daemon, as `service start` says it. */
+    const OWN_WORDS = [
+      '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
+      'doctor로 원인을 확인해 주세요.',
+    ];
+
+    /**
+     * An installed machine whose service refuses the starts the test names, counted from 1, and
+     * is asked what it says about each refusal. `asked` holds what it was asked about.
+     */
+    const refusing = (
+      failing: readonly number[],
+      startFailure: unknown,
+      options: Options = {},
+    ): { m: Machine; refusals: Error[]; asked: unknown[] } => {
+      const m = installed(options);
+      const service = m.deps.service;
+      assert.ok(service !== undefined);
+      const refusals: Error[] = [];
+      const asked: unknown[] = [];
+      let starts = 0;
+      m.deps.service = {
+        ...service,
+        start: async () => {
+          starts += 1;
+          if (!failing.includes(starts)) return service.start();
+          // The message holds a path, which no line may repeat.
+          const refusal = new Error(`launchd kept the service loaded below ${m.root}`);
+          refusals.push(refusal);
+          throw refusal;
+        },
+        startFailure:
+          typeof startFailure !== 'function'
+            ? (startFailure as never)
+            : (error: unknown) => {
+                asked.push(error);
+                return (startFailure as (error: unknown) => readonly string[] | undefined)(error);
+              },
+      };
+      return { m, refusals, asked };
+    };
+
+    it(
+      'says the words of the service before the line that says the deploy goes back, when the new release is not started',
+      LIMIT,
+      async () => {
+        const { m, refusals, asked } = refusing([1], () => OWN_WORDS);
+
+        assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+        assert.deepEqual(m.lines.slice(-5), [
+          `서비스를 시작하고 새 버전이 연결되기를 최대 ${HEALTH_TIMEOUT_MS / 1000}초 기다립니다.`,
+          ...OWN_WORDS,
+          '서비스가 시작되지 않아 되돌립니다 (Error).',
+          '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+        ]);
+        assert.equal(refusals.length, 1);
+        assert.deepEqual(asked, refusals, 'the service is asked about the very error of the start');
+        assert.equal(m.running(), versionOf(OLD));
+      },
+    );
+
+    it(
+      'says the words of the service in place of the name of the error, for each start that fails on the way back',
+      LIMIT,
+      async () => {
+        const { m, refusals, asked } = refusing([2, 3], () => OWN_WORDS, { reports: onlyOldComesUp });
+
+        assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+        assert.deepEqual(m.lines.slice(-6), [
+          `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+          ...OWN_WORDS,
+          ...OWN_WORDS,
+          '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+        ]);
+        assert.equal(refusals.length, 2, 'two tries on the way back');
+        assert.deepEqual(asked, refusals);
+        assert.equal(
+          m.lines.some((line) => line.startsWith('서비스를 시작하지 못했습니다')),
+          false,
+          'the line that only names the error is not said beside them',
+        );
+      },
+    );
+
+    it('says the words for the start they are about, and names the error of another one', LIMIT, async () => {
+      const first: unknown[] = [];
+      const { m } = refusing(
+        [2, 3],
+        (error: unknown) => {
+          first.push(error);
+          return first.length === 1 ? OWN_WORDS : undefined;
+        },
+        { reports: onlyOldComesUp },
+      );
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+      assert.deepEqual(m.lines.slice(-4), [
+        ...OWN_WORDS,
+        '서비스를 시작하지 못했습니다 (Error).',
+        '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+      ]);
+    });
+
+    describe('names the error where the service has no words of its own for it', () => {
+      /** What a service answers in place of lines, and a service that cannot be asked at all. */
+      const answers: readonly (readonly [string, unknown])[] = [
+        ['a service that is asked nothing of the kind', undefined],
+        ['nothing', () => undefined],
+        ['null', () => null],
+        ['no line', () => []],
+        ['a text that is no list', () => OWN_WORDS[0]],
+        ['a list that holds something else than a text', () => [OWN_WORDS[0], 7]],
+        ['a line that is empty', () => [OWN_WORDS[0], '']],
+        ['a text of two lines', () => [OWN_WORDS.join('\n')]],
+        ['a text that would act on a terminal', () => [`${OWN_WORDS[0]}\u001b[2J`]],
+        ['a promise of lines', () => Promise.resolve(OWN_WORDS)],
+        ['an object', () => ({ lines: OWN_WORDS })],
+        [
+          'a question that throws',
+          () => {
+            throw new Error('the service cannot say');
+          },
+        ],
+        ['something that cannot be asked', 'no function'],
+      ];
+      for (const [name, startFailure] of answers) {
+        it(name, LIMIT, async () => {
+          const early = refusing([1], startFailure);
+          assert.deepEqual(await early.m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+          assert.deepEqual(early.m.lines.slice(-3), [
+            `서비스를 시작하고 새 버전이 연결되기를 최대 ${HEALTH_TIMEOUT_MS / 1000}초 기다립니다.`,
+            '서비스가 시작되지 않아 되돌립니다 (Error).',
+            '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+          ]);
+
+          const late = refusing([2, 3], startFailure, { reports: onlyOldComesUp });
+          assert.deepEqual(await late.m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+          assert.deepEqual(late.m.lines.slice(-4), [
+            `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+            '서비스를 시작하지 못했습니다 (Error).',
+            '서비스를 시작하지 못했습니다 (Error).',
+            '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+          ]);
+        });
+      }
+    });
+
+    it('asks the service about no failure but that of a start', LIMIT, async () => {
+      const asked: unknown[] = [];
+      const m = installed({ fault: { at: 'service.stop', nth: 1, how: 'rejects' } });
+      const service = m.deps.service;
+      assert.ok(service !== undefined);
+      m.deps.service = {
+        ...service,
+        startFailure: (error) => {
+          asked.push(error);
+          return OWN_WORDS;
+        },
+      };
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+      assert.deepEqual(asked, []);
+      assert.deepEqual(m.lines.slice(-2), [
+        '오류가 나서 되돌립니다 (Error).',
+        '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ]);
+    });
+  });
+
+  it(
+    'asks a service whose stop failed to stop again on the way back, twice and no more often',
+    LIMIT,
+    async () => {
+      const m = installed();
+      const service = m.deps.service;
+      assert.ok(service !== undefined);
+      // The service refuses every stop and goes on running the old release.
+      let stops = 0;
+      m.deps.service = {
+        ...service,
+        stop: async () => {
+          stops += 1;
+          throw new Error('launchd did not unload the service');
+        },
+      };
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+      assert.equal(stops - 1, 2, 'two tries on the way back');
+      assert.equal(m.running(), versionOf(OLD));
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+      assert.deepEqual(m.lines.slice(-4), [
+        '오류가 나서 되돌립니다 (Error).',
+        '서비스를 멈추지 못했습니다 (Error).',
+        '서비스를 멈추지 못했습니다 (Error).',
+        '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ]);
+    },
+  );
+
+  it(
+    'asks the service to stop a second time on the way back when the first try fails, and no more often',
+    LIMIT,
+    async () => {
+      const m = installed({ reports: onlyOldComesUp });
+      const service = m.deps.service;
+      assert.ok(service !== undefined);
+      // The service stops for the switch and then refuses every further stop.
+      let stops = 0;
+      m.deps.service = {
+        ...service,
+        stop: async () => {
+          stops += 1;
+          if (stops > 1) throw new Error('launchd did not unload the service');
+          await service.stop();
+        },
+      };
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+      assert.equal(stops - 1, 2, 'two tries on the way back');
+      assert.equal(m.running(), versionOf(NEW), 'what would not stop still runs');
+      assert.equal(
+        readlinkSync(m.current),
+        `releases/${OLD}`,
+        'the link and the state are back all the same',
+      );
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+      assert.deepEqual(m.lines.slice(-4), [
+        `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+        '서비스를 멈추지 못했습니다 (Error).',
+        '서비스를 멈추지 못했습니다 (Error).',
+        '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+      ]);
+    },
+  );
+
+  it('asks a service whose stop came through to stop no second time on the way back', LIMIT, async () => {
+    const m = installed();
+    const say = m.deps.say;
+    // The service is stopped; then the terminal does not take the line that begins the switch.
+    m.deps.say = (line) => {
+      if (line === '새 릴리스로 전환합니다.') throw new Error('the terminal is gone');
+      say(line);
+    };
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.deepEqual(m.serviceLog, ['loaded', 'stop', 'start']);
+    assert.equal(m.running(), versionOf(OLD));
+  });
+
   it('removes on the way back a state file the new release made where there was none', LIMIT, async () => {
     const m: Machine = installed({
       reports: onlyOldComesUp,
@@ -2096,9 +2718,10 @@ describe('deploy: a new release that does not come up', () => {
     assert.equal(readFileSync(m.stateFile, 'utf8'), CHANGED, 'the state is what the new release left');
     assert.equal(readFileSync(m.backup, 'utf8'), STATE, 'the copy is kept');
     assert.equal(readlinkSync(m.current), `releases/${OLD}`, 'the link is put back all the same');
-    // Which error the system gives for a directory in the place of a file differs between systems.
-    // It is the error of the copy that is named, not one of clearing up after it.
-    assert.match(m.lines.at(-3) ?? '', /^상태 파일을 되돌리지 못했습니다 \(E[A-Z]+\)\.$/);
+    // What stands under that name is removed before the state is written there, and a directory
+    // is not removed. It is that error which is named, not one of clearing up after it.
+    assert.equal(m.lines.at(-3), '상태 파일을 되돌리지 못했습니다 (ERR_FS_EISDIR).');
+    assert.equal(statSync(`${m.stateFile}.restoring`).isDirectory(), true, 'the directory is left alone');
     assert.deepEqual(m.lines.slice(-2), [
       `상태 파일의 사본은 ${STATE_BACKUP}에 남아 있습니다.`,
       '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
@@ -2193,7 +2816,654 @@ describe('deploy: a new release that does not come up', () => {
       assert.deepEqual(await m.deploy(), deployed(true));
       assert.equal(m.running(), versionOf(NEW));
     });
+
+    it(
+      'leaves the service stopped when the state cannot be copied: there is nothing to start',
+      LIMIT,
+      async () => {
+        const m = fresh();
+        m.writeState(STATE);
+        // A directory under the name of the copy: the copy is made beside it and cannot replace it.
+        mkdirSync(join(m.backup, 'in the way'), { recursive: true });
+
+        assert.deepEqual(await m.deploy(), { outcome: 'failed', reason: 'unhealthy' });
+
+        assert.deepEqual(m.serviceLog, ['loaded', 'stop'], 'the new release is not started');
+        assert.equal(lstatSync(m.current, { throwIfNoEntry: false }), undefined, 'no link is made');
+        assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+        assert.equal(m.lines.at(-1), '배포하지 못했습니다: 이전 릴리스가 없어 서비스를 멈춘 채로 둡니다.');
+      },
+    );
   });
+});
+
+// ----------------------------------------------------------------------------- the copy of the state
+
+describe('deploy: the copy of the state file', () => {
+  /** What lies elsewhere on the machine and is not the deploy's to write. */
+  const ELSEWHERE = 'what lies elsewhere\n';
+  const elsewhere = (m: Machine): string => join(m.root, 'elsewhere.txt');
+
+  /** What can stand under the name a copy is written under before it is renamed into its place. */
+  const IN_THE_WAY: readonly (readonly [name: string, put: (m: Machine, path: string) => void])[] = [
+    [
+      'what a deploy that was cut off left',
+      (_m, path) => writeFileSync(path, 'half a copy', { mode: 0o644 }),
+    ],
+    ['a link to a file elsewhere', (m, path) => symlinkSync(elsewhere(m), path)],
+    ['a link that leads nowhere', (_m, path) => symlinkSync('gone.json', path)],
+  ];
+
+  for (const [name, put] of IN_THE_WAY) {
+    it(
+      `keeps the state in a file of its own where ${name} stands under the name the copy is written under`,
+      LIMIT,
+      async () => {
+        const m = installed();
+        writeFileSync(elsewhere(m), ELSEWHERE);
+        put(m, `${m.backup}.tmp`);
+
+        assert.deepEqual(await m.deploy(), deployed(true));
+
+        assert.equal(lstatSync(m.backup).isFile(), true, 'the copy is a file, not what stood there');
+        assert.equal(readFileSync(m.backup, 'utf8'), STATE);
+        assert.equal(statSync(m.backup).mode & 0o777, 0o600);
+        assert.equal(readFileSync(elsewhere(m), 'utf8'), ELSEWHERE, 'nothing is written through a link');
+        assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json', STATE_BACKUP]);
+      },
+    );
+
+    it(
+      `puts the state back into a file of its own where ${name} stands under the name it is written under`,
+      LIMIT,
+      async () => {
+        const m: Machine = installed({
+          reports: onlyOldComesUp,
+          onStart: (version) => {
+            if (version !== versionOf(NEW)) return;
+            m.writeState(CHANGED);
+            put(m, `${m.stateFile}.restoring`);
+          },
+        });
+        writeFileSync(elsewhere(m), ELSEWHERE);
+
+        assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+        assert.equal(lstatSync(m.stateFile).isFile(), true, 'the state is a file, not what stood there');
+        assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+        assert.equal(statSync(m.stateFile).mode & 0o777, 0o600);
+        assert.equal(readFileSync(elsewhere(m), 'utf8'), ELSEWHERE, 'nothing is written through a link');
+        assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json', STATE_BACKUP]);
+      },
+    );
+  }
+
+  it(
+    'gives the copy and the state it puts back the mode 0600, whatever the file mode mask of the process takes from a new file',
+    LIMIT,
+    async () => {
+      const m: Machine = installed({
+        reports: onlyOldComesUp,
+        onStart: (version) => {
+          if (version === versionOf(NEW)) writeFileSync(m.stateFile, CHANGED);
+        },
+      });
+      // Nothing is built: under this mask a directory the deploy made could not be written into.
+      m.addRelease(NEW);
+      const usual = process.umask(0o277);
+      let result: DeployResult;
+      try {
+        result = await m.deploy();
+      } finally {
+        process.umask(usual);
+      }
+
+      assert.deepEqual(result, { outcome: 'rolled_back', sha: NEW, healthy: true });
+      assert.equal(statSync(m.backup).mode & 0o777, 0o600);
+      assert.equal(statSync(m.stateFile).mode & 0o777, 0o600);
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+    },
+  );
+
+  /**
+   * Somebody who puts a link to the file elsewhere under a name at the moment the deploy has
+   * cleared it: between the removal of what stood there and the making of the file a copy is
+   * written into. `letGo` ends the watch; `taken` says whether the name was taken.
+   */
+  const takenOnceCleared = (m: Machine, name: string): { letGo(): void; taken(): boolean } => {
+    const remove = fs.rmSync;
+    let taken = false;
+    const watched = mock.method(fs, 'rmSync', ((path: fs.PathLike, options?: fs.RmOptions) => {
+      remove(path, options);
+      if (path === name && !taken) {
+        taken = true;
+        symlinkSync(elsewhere(m), name);
+      }
+    }) as typeof fs.rmSync);
+    syncBuiltinESMExports();
+    return {
+      letGo() {
+        watched.mock.restore();
+        syncBuiltinESMExports();
+      },
+      taken: () => taken,
+    };
+  };
+
+  it(
+    'makes the file the copy is written into exclusively: what takes that name once it was cleared is not written into, and the deploy goes back',
+    LIMIT,
+    async () => {
+      const m = installed();
+      writeFileSync(elsewhere(m), ELSEWHERE);
+      const watch = takenOnceCleared(m, `${m.backup}.tmp`);
+      let result: DeployResult;
+      try {
+        result = await m.deploy();
+      } finally {
+        watch.letGo();
+      }
+
+      assert.equal(watch.taken(), true, 'the name was taken inside the window');
+      assert.deepEqual(result, { outcome: 'rolled_back', sha: NEW, healthy: true });
+      assert.deepEqual(m.lines.slice(-2), [
+        '오류가 나서 되돌립니다 (EEXIST).',
+        '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ]);
+      assert.equal(readFileSync(elsewhere(m), 'utf8'), ELSEWHERE, 'nothing is written through the link');
+      assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json'], 'no copy is made');
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+    },
+  );
+
+  it(
+    'makes the file the state is put back into exclusively: what takes that name once it was cleared is not written into, and the copy is left',
+    LIMIT,
+    async () => {
+      const m: Machine = installed({
+        reports: onlyOldComesUp,
+        onStart: (version) => {
+          if (version === versionOf(NEW)) m.writeState(CHANGED);
+        },
+      });
+      writeFileSync(elsewhere(m), ELSEWHERE);
+      const watch = takenOnceCleared(m, `${m.stateFile}.restoring`);
+      let result: DeployResult;
+      try {
+        result = await m.deploy();
+      } finally {
+        watch.letGo();
+      }
+
+      assert.equal(watch.taken(), true, 'the name was taken inside the window');
+      assert.deepEqual(result, { outcome: 'rolled_back', sha: NEW, healthy: true });
+      assert.deepEqual(m.lines.slice(-4), [
+        `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+        '상태 파일을 되돌리지 못했습니다 (EEXIST).',
+        `상태 파일의 사본은 ${STATE_BACKUP}에 남아 있습니다.`,
+        '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ]);
+      assert.equal(readFileSync(elsewhere(m), 'utf8'), ELSEWHERE, 'nothing is written through the link');
+      assert.equal(readFileSync(m.stateFile, 'utf8'), CHANGED, 'the state is what the new release left');
+      assert.equal(readFileSync(m.backup, 'utf8'), STATE, 'the copy is kept');
+      assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json', STATE_BACKUP]);
+    },
+  );
+
+  /** The process the health file of these machines names: the daemon that is up. */
+  const DAEMON = 4242;
+
+  /**
+   * A deploy of `NEW` on the files of a machine, made in a process of its own with a time limit.
+   * A deploy that waits for a file ends with that process, and the test fails instead of holding
+   * the suite for ever. The machine holds the releases of `OLD` and `NEW`, runs `OLD`, and its
+   * service is loaded and does at once what it is asked.
+   * @param scene `up`: the release whose daemon is up whenever the deploy looks. `pipe`: where a
+   *   named pipe takes the place of what is there, while the service stops or while it starts
+   *   the new release. `changed`: what the new release makes of the state file when it starts.
+   */
+  function deployedElsewhere(
+    m: Machine,
+    scene: { up: string; pipe?: { at: string; when: 'stop' | 'start' }; changed?: string },
+  ): { result: DeployResult; lines: string[]; asked: string[] } {
+    m.addRelease(OLD);
+    m.addRelease(NEW);
+    m.pointAt(OLD);
+    m.writeState(STATE);
+    writeHealth(m.health, {
+      pid: DAEMON,
+      version: versionOf(scene.up),
+      startedAt: new Date(T0).toISOString(),
+      state: 'connected',
+      updatedAt: new Date(T0).toISOString(),
+    });
+    const script = [
+      "import { execFileSync } from 'node:child_process';",
+      "import { rmSync, writeFileSync } from 'node:fs';",
+      `import { deploy } from ${JSON.stringify(new URL('../../src/deploy.ts', import.meta.url).href)};`,
+      'const [home, checkout, sha, stateFile, daemon, pipeAt, pipeWhen, changed] = process.argv.slice(1);',
+      'const lines = [];',
+      'const asked = [];',
+      'let clock = 0;',
+      'let starts = 0;',
+      'const putPipe = (when) => {',
+      '  if (pipeWhen !== when) return;',
+      '  rmSync(pipeAt, { force: true });',
+      "  execFileSync('mkfifo', [pipeAt]);",
+      '};',
+      'const result = await deploy({',
+      '  home,',
+      '  checkout,',
+      "  node: '/opt/node/bin/node',",
+      '  force: false,',
+      '  ciCheck: false,',
+      '  run: async (command, args) => ({',
+      '    code: 0,',
+      "    stdout: command === 'git' && args[0] === 'rev-parse' ? sha + '\\n' : '',",
+      "    stderr: '',",
+      '  }),',
+      '  service: {',
+      '    loaded: async () => {',
+      "      asked.push('loaded');",
+      '      return true;',
+      '    },',
+      '    stop: async () => {',
+      "      asked.push('stop');",
+      "      putPipe('stop');",
+      '    },',
+      '    start: async () => {',
+      "      asked.push('start');",
+      '      starts += 1;',
+      '      if (starts > 1) return;',
+      "      if (changed !== '') writeFileSync(stateFile, changed, { mode: 0o600 });",
+      "      putPipe('start');",
+      '    },',
+      '  },',
+      '  isAlive: (pid) => pid === Number(daemon),',
+      '  now: () => clock,',
+      '  sleep: async (ms) => {',
+      '    clock += ms;',
+      '  },',
+      '  say: (line) => {',
+      '    lines.push(line);',
+      '  },',
+      '  hold: () => () => {},',
+      '});',
+      'process.stdout.write(JSON.stringify({ result, lines, asked }));',
+    ].join('\n');
+    const args = [
+      m.home,
+      m.checkout,
+      NEW,
+      m.stateFile,
+      String(DAEMON),
+      scene.pipe?.at ?? '',
+      scene.pipe?.when ?? '',
+      scene.changed ?? '',
+    ];
+    const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script, ...args], {
+      env: { PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+      timeout: 20_000,
+      killSignal: 'SIGKILL',
+    });
+    return JSON.parse(output);
+  }
+
+  const isPipe = (path: string): boolean => lstatSync(path).isFIFO();
+
+  it(
+    'is not waited for where a named pipe has taken the place of the state file by the time it is copied: the deploy goes back as for a state file it may not read',
+    LIMIT,
+    () => {
+      const m = machine();
+
+      const { result, lines, asked } = deployedElsewhere(m, {
+        up: OLD,
+        pipe: { at: m.stateFile, when: 'stop' },
+      });
+
+      assert.deepEqual(result, { outcome: 'rolled_back', sha: NEW, healthy: true });
+      assert.deepEqual(lines.slice(-2), [
+        '오류가 나서 되돌립니다 (NotRegularFileError).',
+        '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ]);
+      assert.deepEqual(asked, ['loaded', 'stop', 'start'], 'the new release is not started');
+      assert.equal(isPipe(m.stateFile), true, 'the pipe is neither read nor removed');
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+      assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json'], 'no copy is begun');
+    },
+  );
+
+  it(
+    'is written without a wait where a named pipe stands under the name the copy is written under: the pipe is removed and never opened',
+    LIMIT,
+    () => {
+      const m = machine();
+      mkdirSync(m.stateDir, { recursive: true, mode: 0o700 });
+      execFileSync('mkfifo', [`${m.backup}.tmp`], { env: { PATH: '/usr/bin:/bin' } });
+
+      const { result, asked } = deployedElsewhere(m, { up: NEW });
+
+      assert.deepEqual(result, deployed(true));
+      assert.deepEqual(asked, ['loaded', 'stop', 'start']);
+      assert.equal(lstatSync(m.backup).isFile(), true);
+      assert.equal(readFileSync(m.backup, 'utf8'), STATE);
+      assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json', STATE_BACKUP]);
+    },
+  );
+
+  it(
+    'is put back without a wait where a named pipe stands under the name the state is written under: the pipe is removed and never opened',
+    LIMIT,
+    () => {
+      const m = machine();
+
+      const { result, lines, asked } = deployedElsewhere(m, {
+        up: OLD,
+        pipe: { at: `${m.stateFile}.restoring`, when: 'start' },
+        changed: CHANGED,
+      });
+
+      assert.deepEqual(result, { outcome: 'rolled_back', sha: NEW, healthy: true });
+      assert.equal(lines.at(-1), '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.');
+      assert.deepEqual(asked, ['loaded', 'stop', 'start', 'stop', 'start']);
+      assert.equal(lstatSync(m.stateFile).isFile(), true);
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE, 'the state is back');
+      assert.deepEqual(readdirSync(m.stateDir).sort(), ['health.json', 'state.json', STATE_BACKUP]);
+    },
+  );
+
+  it(
+    'is not waited for where a named pipe has taken the place of the copy by the time the state is put back: the deploy says that the state is not back, and of no copy that it is left',
+    LIMIT,
+    () => {
+      const m = machine();
+
+      const { result, lines, asked } = deployedElsewhere(m, {
+        up: OLD,
+        pipe: { at: m.backup, when: 'start' },
+        changed: CHANGED,
+      });
+
+      assert.deepEqual(result, { outcome: 'rolled_back', sha: NEW, healthy: true });
+      assert.deepEqual(lines.slice(-3), [
+        `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+        '상태 파일을 되돌리지 못했습니다 (NotRegularFileError).',
+        '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ]);
+      assert.deepEqual(asked, ['loaded', 'stop', 'start', 'stop', 'start']);
+      assert.equal(isPipe(m.backup), true, 'the pipe is neither read nor removed');
+      assert.equal(readFileSync(m.stateFile, 'utf8'), CHANGED, 'the state is what the new release left');
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+    },
+  );
+});
+
+// ----------------------------------------------------------------------------- the hold
+
+describe('deploy: the hold on what could cut it off', () => {
+  const HELD: Held = { what: 'hold', after: '새 릴리스의 doctor를 실행합니다.', service: ['loaded'] };
+
+  /** Each way out after the stop: the machine, the result, the last line, and what the service was asked. */
+  const ways: readonly (readonly [string, () => Machine, DeployResult, string, readonly string[]])[] = [
+    [
+      'the new release comes up',
+      () => installed(),
+      deployed(true),
+      '배포했습니다: 1.2.3+aaaaaaa.',
+      ['loaded', 'stop', 'start'],
+    ],
+    [
+      'the new release does not come up and the deploy goes back',
+      () => installed({ reports: onlyOldComesUp }),
+      { outcome: 'rolled_back', sha: NEW, healthy: true },
+      '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ['loaded', 'stop', 'start', 'stop', 'start'],
+    ],
+    [
+      'neither release comes up',
+      () => installed({ reports: () => undefined }),
+      { outcome: 'rolled_back', sha: NEW, healthy: false },
+      '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+      ['loaded', 'stop', 'start', 'stop', 'start'],
+    ],
+    [
+      'there is no release to go back to',
+      () => {
+        const m = machine({ reports: () => undefined });
+        m.serve();
+        return m;
+      },
+      { outcome: 'failed', reason: 'unhealthy' },
+      '배포하지 못했습니다: 이전 릴리스가 없어 서비스를 멈춘 채로 둡니다.',
+      ['loaded', 'stop', 'start', 'stop'],
+    ],
+    [
+      'the service does not stop',
+      () => installed({ fault: { at: 'service.stop', nth: 1, how: 'rejects' } }),
+      { outcome: 'rolled_back', sha: NEW, healthy: true },
+      '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ['loaded', 'stop', 'stop', 'start'],
+    ],
+    [
+      'the state cannot be copied',
+      () => {
+        const m = installed();
+        mkdirSync(join(m.backup, 'in the way'), { recursive: true });
+        return m;
+      },
+      { outcome: 'rolled_back', sha: NEW, healthy: true },
+      '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ['loaded', 'stop', 'start'],
+    ],
+    [
+      'the terminal does not take the line that begins the stop',
+      () => {
+        const m = installed();
+        const say = m.deps.say;
+        m.deps.say = (line) => {
+          if (line === '서비스를 멈춥니다.') throw new Error('the terminal is gone');
+          say(line);
+        };
+        return m;
+      },
+      { outcome: 'rolled_back', sha: NEW, healthy: true },
+      '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ['loaded', 'start'],
+    ],
+  ];
+
+  for (const [name, make, result, last, service] of ways) {
+    it(
+      `holds once, right before the stop, and lets go once, at the very end, when ${name}`,
+      LIMIT,
+      async () => {
+        const m = make();
+
+        assert.deepEqual(await m.deploy(), result);
+
+        assert.equal(m.lines.at(-1), last);
+        assert.deepEqual(m.holds, [HELD, { what: 'let go', after: last, service }]);
+      },
+    );
+  }
+
+  describe('holds nothing where nothing is stopped', () => {
+    const before = (m: Machine): Machine => {
+      m.addRelease(OLD);
+      m.pointAt(OLD);
+      m.writeState(STATE);
+      return m;
+    };
+
+    /** A deploy that comes past step 5 and stops no service, and how it ends. */
+    const table: readonly (readonly [string, () => Machine, DeployResult])[] = [
+      [
+        'a machine that knows no service manager',
+        () => before(machine({ service: 'absent' })),
+        deployed(false),
+      ],
+      ['a service that is not loaded', () => before(machine()), deployed(false)],
+      ['a first deploy', () => machine(), deployed(false)],
+      [
+        'a link that cannot be switched on a machine without a service',
+        () => {
+          const m = before(machine({ service: 'absent' }));
+          mkdirSync(join(m.installDir, 'current.next', 'in the way'), { recursive: true });
+          return m;
+        },
+        { outcome: 'rolled_back', sha: NEW, healthy: false },
+      ],
+      [
+        'a service that cannot say whether it is loaded',
+        () => installed({ fault: { at: 'service.loaded', nth: 1, how: 'rejects' } }),
+        { outcome: 'rolled_back', sha: NEW, healthy: true },
+      ],
+      [
+        'a service whose answer is neither yes nor no',
+        () => {
+          const m = installed();
+          const service = m.deps.service;
+          assert.ok(service !== undefined);
+          m.deps.service = { ...service, loaded: async () => 'yes' as unknown as boolean };
+          return m;
+        },
+        { outcome: 'rolled_back', sha: NEW, healthy: true },
+      ],
+      [
+        'a `current` that is no link',
+        () => {
+          const m = machine();
+          m.addRelease(OLD);
+          mkdirSync(join(m.current, 'src'), { recursive: true });
+          m.writeState(STATE);
+          m.serve();
+          return m;
+        },
+        { outcome: 'failed', reason: 'unhealthy' },
+      ],
+      [
+        'a session that began while the release was built',
+        () => writingMeanwhile(stateText(['running'])),
+        refused('busy'),
+      ],
+    ];
+    for (const [name, make, result] of table) {
+      it(`${name}: ${called(result)}`, LIMIT, async () => {
+        const m = make();
+
+        assert.deepEqual(await m.deploy(), result);
+
+        assert.deepEqual(m.holds, []);
+        assert.equal(m.serviceLog.includes('stop'), false, 'the service is not stopped');
+      });
+    }
+  });
+
+  /** What a deploy that could not be held leaves: the machine as it was, and the service not stopped. */
+  const notStopped = async (m: Machine, error: string): Promise<void> => {
+    const before = snapshot(m.root);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.deepEqual(m.serviceLog, ['loaded', 'start'], 'the service is not stopped');
+    assert.equal(m.running(), versionOf(OLD));
+    assert.deepEqual(withoutRelease(m, snapshot(m.root), NEW), before, 'nothing but the release is new');
+    assert.deepEqual(m.lines.slice(-3), [
+      '새 릴리스의 doctor를 실행합니다.',
+      `오류가 나서 되돌립니다 (${error}).`,
+      '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+    ]);
+  };
+
+  it('does not stop the service when the hold cannot be got', LIMIT, async () => {
+    const m = installed({ fault: { at: 'hold', nth: 1, how: 'throws' } });
+
+    await notStopped(m, 'Error');
+
+    assert.deepEqual(m.holds, [HELD], 'it is asked for once, and there is nothing to let go of');
+  });
+
+  describe('takes only a function for what lets go of the hold', () => {
+    /** What `hold` returns in place of a function. */
+    const answers: readonly (readonly [string, unknown])[] = [
+      ['nothing', undefined],
+      ['null', null],
+      ['true', true],
+      ['a number', 1],
+      ['a text', 'held'],
+      ['an object', { letGo: () => {} }],
+      ['a promise of a function', Promise.resolve(() => {})],
+    ];
+    for (const [name, answer] of answers) {
+      it(`${name}: the service is not stopped`, LIMIT, async () => {
+        const m = installed();
+        let asked = 0;
+        m.deps.hold = () => {
+          asked += 1;
+          return answer as () => void;
+        };
+
+        await notStopped(m, 'TypeError');
+
+        assert.equal(asked, 1);
+      });
+    }
+
+    it('a caller that has no hold to give: the service is not stopped', LIMIT, async () => {
+      const m = installed();
+      Reflect.deleteProperty(m.deps, 'hold');
+
+      await notStopped(m, 'TypeError');
+    });
+  });
+
+  it('keeps its result when what lets go of the hold throws, and does not call it again', LIMIT, async () => {
+    const ends: readonly (readonly [Options, DeployResult])[] = [
+      [{}, deployed(true)],
+      [{ reports: onlyOldComesUp }, { outcome: 'rolled_back', sha: NEW, healthy: true }],
+    ];
+    for (const [options, result] of ends) {
+      const m = installed({ ...options, fault: { at: 'letGo', nth: 1, how: 'throws' } });
+
+      assert.deepEqual(await m.deploy(), result);
+
+      assert.deepEqual(
+        m.holds.map(({ what }) => what),
+        ['hold', 'let go'],
+      );
+    }
+  });
+
+  it(
+    'holds while the old release is waited for on the way back, not only until it is asked to start',
+    LIMIT,
+    async () => {
+      const m: Machine = machine({
+        // The new release never connects, and the old one needs three looks' time to connect again.
+        reports: (version) =>
+          version === versionOf(NEW) ? undefined : m.naps.length < NAPS + 3 ? { state: 'starting' } : {},
+      });
+      m.addRelease(OLD);
+      m.pointAt(OLD);
+      m.writeState(STATE);
+      m.serve();
+      const napsWhenLetGo: number[] = [];
+      const hold = m.deps.hold;
+      m.deps.hold = () => {
+        const letGo = hold();
+        return () => {
+          napsWhenLetGo.push(m.naps.length);
+          letGo();
+        };
+      };
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+      assert.deepEqual(napsWhenLetGo, [NAPS + 3], 'every look at the health file came before');
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- failing dependencies
@@ -2338,6 +3608,16 @@ describe('deploy: a dependency that fails from step 6 on', () => {
           }
           if (result.outcome === 'failed')
             assert.deepEqual(result, { outcome: 'failed', reason: 'unhealthy' });
+
+          // A hold that was got is let go of once, whatever threw, when all else is done.
+          const asked = m.holds.map(({ what }) => what);
+          const got = asked.length === 0 ? [] : fault.at === 'hold' ? ['hold'] : ['hold', 'let go'];
+          assert.deepEqual(asked, got);
+          if (m.serviceLog.includes('stop')) assert.deepEqual(asked, ['hold', 'let go']);
+          if (asked.includes('let go')) {
+            assert.deepEqual(m.holds.at(-1)?.service, m.serviceLog, 'the service is asked nothing after it');
+            assert.equal(m.holds.at(-1)?.after, m.lines.at(-1), 'and nothing is said after it');
+          }
           rmSync(m.root, { recursive: true, force: true });
         });
       }
@@ -2595,6 +3875,32 @@ describe('deploy: tidying after a deploy', () => {
   });
 
   it(
+    'takes the age of a release from its RELEASE file, not from its directory or its name',
+    LIMIT,
+    async () => {
+      const m = machine();
+      // The later a directory was made and changed, the earlier the day its RELEASE file names.
+      const made: readonly (readonly [string, number])[] = [
+        [R2, 3],
+        [R1, 2],
+        [R3, 1],
+      ];
+      for (const [index, [sha, madeOn]] of made.entries()) {
+        const changed = new Date(Date.UTC(2020, 0, index + 1));
+        utimesSync(m.addRelease(sha, day(madeOn)), changed, changed);
+      }
+      m.addRelease(OLD, day(9));
+      m.pointAt(OLD);
+      m.serve();
+
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      // By its directory R2 is the oldest, and by its name the first; its RELEASE file makes it the newest.
+      assert.deepEqual(readdirSync(m.releases).sort(), [R2, OLD, NEW].sort());
+    },
+  );
+
+  it(
     'removes what builds and removals that did not finish left, and nothing it does not know',
     LIMIT,
     async () => {
@@ -2788,18 +4094,27 @@ describe('deploy: with the launchd service of the bridge', () => {
     assert.equal(readlinkSync(m.current), `releases/${OLD}`);
   });
 
-  it('asks nothing of a service that is not loaded, installed or not', LIMIT, async () => {
-    for (const defined of [false, true]) {
-      const m = machine();
-      const asked = throughLaunchd(m, defined);
+  it(
+    'asks nothing of a service that is not loaded, and names service start: a service it is handed is an installed one',
+    LIMIT,
+    async () => {
+      // The deploy reads no definition itself. The command line hands it a service only where one
+      // is installed, so the two homes here are the same machine to it.
+      for (const defined of [false, true]) {
+        const m = machine();
+        const asked = throughLaunchd(m, defined);
 
-      assert.deepEqual(await m.deploy(), deployed(false));
+        assert.deepEqual(await m.deploy(), deployed(false));
 
-      assert.deepEqual(asked, []);
-      assert.equal(m.isLoaded(), false);
-      assert.equal(m.lines.at(-1), 'service install 명령으로 서비스를 설치해 주세요.');
-    }
-  });
+        assert.deepEqual(asked, []);
+        assert.equal(m.isLoaded(), false);
+        assert.deepEqual(m.lines.slice(-2), [
+          '서비스가 멈춰 있어 데몬은 시작하지 않았습니다.',
+          'service start 명령으로 서비스를 시작해 주세요.',
+        ]);
+      }
+    },
+  );
 
   it('goes back when the service that was stopped has lost its definition', LIMIT, async () => {
     const m = installed();
@@ -2811,12 +4126,222 @@ describe('deploy: with the launchd service of the bridge', () => {
     assert.equal(readlinkSync(m.current), `releases/${OLD}`);
     assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
     assert.deepEqual(m.lines.slice(-4), [
-      '서비스가 시작되지 않아 되돌립니다 (Error).',
-      '서비스를 시작하지 못했습니다 (Error).',
-      '서비스를 시작하지 못했습니다 (Error).',
+      '서비스가 시작되지 않아 되돌립니다 (LaunchdError).',
+      '서비스를 시작하지 못했습니다 (LaunchdError).',
+      '서비스를 시작하지 못했습니다 (LaunchdError).',
       '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
     ]);
   });
+
+  it(
+    'says what service start says when launchd keeps the service loaded without running it: nothing was started on the way back',
+    LIMIT,
+    async () => {
+      const m = installed({ reports: onlyOldComesUp });
+      const scripted = m.deps.service;
+      assert.ok(scripted !== undefined);
+      const asked: string[] = [];
+      /** From the moment the new release is loaded, launchd keeps the service and runs nothing. */
+      let stuck = false;
+      const launchd = createLaunchdService({
+        uid: 501,
+        home: m.home,
+        sleep: async () => {},
+        run: async (_command, args) => {
+          if (args[0] === 'print') {
+            if (stuck) {
+              return { code: 0, stdout: '\tstate = spawn scheduled\n\tlast exit code = 78\n', stderr: '' };
+            }
+            const loaded = await scripted.loaded();
+            return { code: loaded ? 0 : 113, stdout: loaded ? '\tstate = running\n' : '', stderr: '' };
+          }
+          asked.push(args[0] ?? '');
+          if (args[0] === 'bootout' && !stuck) await scripted.stop();
+          if (args[0] === 'bootstrap') stuck = true;
+          return { code: 0, stdout: '', stderr: '' };
+        },
+      });
+      const plist = plistPath(m.home, DEFAULT_SERVICE_LABEL);
+      mkdirSync(dirname(plist), { recursive: true });
+      writeFileSync(plist, '<plist version="1.0"><dict/></plist>\n');
+      /** The words of the command line for the one failure only a start reports. */
+      const ownWords = [
+        '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
+        'doctor로 원인을 확인해 주세요.',
+      ];
+      m.deps.service = {
+        loaded: async () => (await launchd.status(DEFAULT_SERVICE_LABEL)).loaded,
+        stop: () => launchd.stop(DEFAULT_SERVICE_LABEL),
+        start: () => launchd.start(DEFAULT_SERVICE_LABEL),
+        startFailure: (error) =>
+          error instanceof LaunchdError && error.verb === 'print' && error.code === 0 ? ownWords : undefined,
+      };
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+      assert.deepEqual(
+        asked,
+        ['bootout', 'bootstrap', 'bootout', 'bootout'],
+        'launchd is asked to load nothing while it keeps the service',
+      );
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+      assert.deepEqual(m.lines.slice(-8), [
+        `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+        '서비스를 멈추지 못했습니다 (LaunchdError).',
+        '서비스를 멈추지 못했습니다 (LaunchdError).',
+        ...ownWords,
+        ...ownWords,
+        '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+      ]);
+    },
+  );
+
+  /** How many more looks a daemon that was asked to stop is still there for. */
+  const LOOKS = 3;
+
+  /**
+   * The launchd adapter over a launchd that lets go of a service as the real one does (measured,
+   * docs/probes.md): `bootout` answers at once while the daemon is still stopping, the service
+   * stays loaded until the daemon is gone, and loading it meanwhile is refused. The daemon says
+   * at once that it is stopping. It is gone after `LOOKS` more looks, or as soon as time passes.
+   * The definition of the service is in its place.
+   * @param failing The `bootout`s, counted from 1, after which the next `print` fails by itself.
+   * @returns What was asked of `launchctl`, apart from its status.
+   */
+  const throughSlowLaunchd = (m: Machine, failing: readonly number[]): string[] => {
+    const scripted = m.deps.service;
+    assert.ok(scripted !== undefined);
+    const asked: string[] = [];
+    const answer = (code: number, stdout = ''): CommandResult => ({ code, stdout, stderr: '' });
+    /** The looks the daemon is still there for; 0 when no stop is under way. */
+    let going = 0;
+    let bootouts = 0;
+    let failNext = false;
+    const gone = async (): Promise<void> => {
+      going = 0;
+      await scripted.stop();
+    };
+    const launchd = createLaunchdService({
+      uid: 501,
+      home: m.home,
+      sleep: async () => {},
+      run: async (_command, args) => {
+        if (args[0] === 'print') {
+          if (failNext) {
+            failNext = false;
+            return answer(1);
+          }
+          if (going > 0) {
+            going -= 1;
+            if (going > 0) return answer(0, '\tstate = SIGTERMed\n');
+            await gone();
+          }
+          return m.isLoaded() ? answer(0, '\tstate = running\n') : answer(113);
+        }
+        asked.push(args[0] ?? '');
+        if (args[0] === 'bootout') {
+          if (!m.isLoaded()) return answer(3);
+          bootouts += 1;
+          failNext = failing.includes(bootouts);
+          if (going === 0) {
+            going = LOOKS;
+            try {
+              const said = JSON.parse(readFileSync(m.health, 'utf8')) as Health;
+              writeHealth(m.health, { ...said, state: 'stopping' });
+            } catch {
+              // A daemon that wrote no health file has nothing to say.
+            }
+          }
+          return answer(0);
+        }
+        if (args[0] === 'bootstrap') {
+          if (m.isLoaded()) return answer(5);
+          await scripted.start();
+        }
+        return answer(0);
+      },
+    });
+    const sleep = m.deps.sleep;
+    m.deps.sleep = async (ms) => {
+      // Time passes, and a daemon that was asked to stop is gone by then.
+      if (going > 0) await gone();
+      await sleep(ms);
+    };
+    const plist = plistPath(m.home, DEFAULT_SERVICE_LABEL);
+    mkdirSync(dirname(plist), { recursive: true });
+    writeFileSync(plist, '<plist version="1.0"><dict/></plist>\n');
+    m.deps.service = {
+      loaded: async () => (await launchd.status(DEFAULT_SERVICE_LABEL)).loaded,
+      stop: () => launchd.stop(DEFAULT_SERVICE_LABEL),
+      start: () => launchd.start(DEFAULT_SERVICE_LABEL),
+    };
+    return asked;
+  };
+
+  it('deploys through a launchd that takes its time to let go of the service', LIMIT, async () => {
+    const m = installed();
+    const asked = throughSlowLaunchd(m, []);
+
+    assert.deepEqual(await m.deploy(), deployed(true));
+
+    assert.deepEqual(asked, ['bootout', 'bootstrap']);
+    assert.equal(m.running(), versionOf(NEW));
+  });
+
+  it(
+    'starts the old release again when the stop failed while launchd was still letting go of the service',
+    LIMIT,
+    async () => {
+      const m = installed();
+      // The look that fails comes right after launchd was asked to unload the service.
+      const asked = throughSlowLaunchd(m, [1]);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+      assert.deepEqual(
+        asked,
+        ['bootout', 'bootout', 'bootstrap'],
+        'the stop is waited out before the service is loaded again',
+      );
+      assert.equal(m.isLoaded(), true);
+      assert.equal(m.running(), versionOf(OLD));
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+      assert.deepEqual(m.lines.slice(-2), [
+        '오류가 나서 되돌립니다 (LaunchdError).',
+        '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ]);
+    },
+  );
+
+  it(
+    'starts the old release again when the stop of the new one failed while launchd was still letting go of it',
+    LIMIT,
+    async () => {
+      const m: Machine = installed({
+        reports: onlyOldComesUp,
+        onStart: (version) => {
+          if (version === versionOf(NEW)) m.writeState(CHANGED);
+        },
+      });
+      // The second time launchd is asked to unload the service is the first stop of the way back.
+      const asked = throughSlowLaunchd(m, [2]);
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+      assert.deepEqual(asked, ['bootout', 'bootstrap', 'bootout', 'bootout', 'bootstrap']);
+      assert.equal(m.isLoaded(), true);
+      assert.equal(m.running(), versionOf(OLD));
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+      assert.deepEqual(m.lines.slice(-3), [
+        `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+        '서비스를 멈추지 못했습니다 (LaunchdError).',
+        '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+      ]);
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- the real git and tar

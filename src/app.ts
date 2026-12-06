@@ -6,14 +6,23 @@
  * configured, builds every port from it, hands them to `createRuntime` (`runtime.ts`), which
  * puts the core together, and starts and stops everything in the right order:
  *
- * start: what the previous run left is settled before the first event is taken; events that
- * arrive while that is under way wait.
+ * start: the log is opened first, and a log that cannot be written ends the start with nothing
+ * else done. What the previous run left is settled before the first event is taken; events that
+ * arrive while that is under way wait. The health file says `connected` only once the bridge
+ * takes events. Nothing is sent to Slack before the connection has said
+ * that the tokens belong to the workspace the configuration names (`createRuntime` holds it
+ * back): a start that fails there has said nothing with them, and what the previous run left to
+ * say is still in the store for a start that can work. From the moment the health file exists, a start that
+ * fails says so in it and writes the reason into the log, whether it fails while the bridge is
+ * put together (`startApp` rejects) or on its way to the connection (`ready` rejects).
  *
  * stop: no more events are taken, the connection is closed, every agent is stopped (and killed
  * after a deadline), what is still to be sent gets a moment to leave, the log is closed, and the
  * health file is removed (a daemon whose start failed leaves it, saying so). A stop that comes
  * before the start is through ends the start as well: no connection is opened and no event is
- * taken after it, and `ready` rejects.
+ * taken after it, and `ready` rejects. Such a stop is not over before what the previous run left
+ * running is killed (`createRuntime` waits for the settling that is under way): a daemon that is
+ * stopped while it starts does not leave that to the next one.
  *
  * Nothing of the process's own environment is read here except through `options.base`, which the
  * caller builds from the few variables the service definition names.
@@ -33,9 +42,9 @@ import { probeSandbox, type SandboxCheck } from './adapters/sandbox-probe.ts';
 import { createSlackAdapter, type SlackIdentity } from './adapters/slack.ts';
 import { createStore } from './adapters/store-file.ts';
 import { randomIds, systemClock } from './adapters/system.ts';
-import { bridgePaths, type Config, loadSecrets, readConfigFile } from './config.ts';
+import { bridgePaths, type Config, loadSecrets, readConfigFile, secretValues } from './config.ts';
 import type { Bridge } from './core/bridge.ts';
-import { canonicalize, isProtected } from './core/paths.ts';
+import { canonicalize, inPlace, isProtected } from './core/paths.ts';
 import type { AgentKind, Inbound } from './core/types.ts';
 import { type Health, type HealthState, healthFile, removeHealth, writeHealth } from './health.ts';
 import type { AgentDriver } from './ports.ts';
@@ -58,12 +67,14 @@ export type AppOptions = {
    * - `agentEnvironment`: the environment of agent processes, to point them at a fake model.
    * - `sandbox`: the result of the sandbox check, to skip the real one.
    * - `drivers`: agent drivers to use instead of the real ones.
+   * - `writeHealth`: writes the health file in place of `writeHealth`, to see every state.
    */
   overrides?: {
     slackApiUrl?: string;
     agentEnvironment?: typeof agentEnvironment;
     sandbox?: SandboxCheck;
     drivers?: Partial<Record<AgentKind, AgentDriver>>;
+    writeHealth?: typeof writeHealth;
   };
 };
 
@@ -92,8 +103,11 @@ function required(secrets: Readonly<Record<string, string>>, name: string, file:
 /**
  * Start the bridge of this machine.
  *
- * Rejects when the configuration or a secrets file cannot be used; such a bridge has taken no
- * event and written nothing but its log directory. Everything later is reported through `ready`.
+ * Rejects when the bridge cannot be put together; such a bridge has taken no event and opened no
+ * connection. A configuration or a secrets file that cannot be used is found before anything is
+ * written. What fails once the health file is written (a state file the bridge cannot start
+ * from) is said there: the file then says `failed`, the log holds the reason, and the log is
+ * closed. Everything later is reported through `ready`.
  */
 export async function startApp(options: AppOptions): Promise<App> {
   const { home, base, version } = options;
@@ -108,9 +122,13 @@ export async function startApp(options: AppOptions): Promise<App> {
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   const logger: FileLogger = createFileLogger({
     file: join(paths.stateDir, 'logs', 'bridge.log'),
-    secrets: [...Object.values(slackSecrets), ...Object.values(agentSecrets)],
+    // What the secrets files hold that is no secret (a region, a model id) stays readable.
+    secrets: [...secretValues(slackSecrets), ...secretValues(agentSecrets)],
     ...(options.mirror === undefined ? {} : { mirror: options.mirror }),
   });
+  // A daemon without a log would connect, take events and leave nothing to read when something
+  // goes wrong. Opened now, a log that cannot be written ends the start, before anything else.
+  logger.open();
 
   const clock = systemClock();
   const ids = randomIds();
@@ -127,132 +145,159 @@ export async function startApp(options: AppOptions): Promise<App> {
     };
     if (sandboxProblem !== undefined) body.sandbox = sandboxProblem;
     try {
-      writeHealth(healthPath, body);
+      (options.overrides?.writeHealth ?? writeHealth)(healthPath, body);
     } catch {
       logger.warn('the health file could not be written');
     }
   };
-  health('starting');
 
-  const store = createStore({ file: join(paths.stateDir, 'state.json'), clock });
-  const io = createPathIo({ home });
-
-  // Asked before anything is built: whether an agent can be started at all depends on it.
-  const sandbox: SandboxCheck = options.overrides?.sandbox ?? (await probeSandbox({ path: base.path }));
-  if (!sandbox.ok) {
-    sandboxProblem = sandbox.reason;
-    health('starting');
-  }
-
-  const drivers: Partial<Record<AgentKind, AgentDriver>> = options.overrides?.drivers ?? {
-    claude: createClaudeDriver({
-      isProtected: (path, fence) => isProtected(path, fence, io),
-      canonicalize: (path) => canonicalize(path, io),
-      logger,
-      claudeConfigDir: join(paths.stateDir, 'claude-home'),
-    }),
-  };
-
-  let announceBridge: (value: Bridge) => void = () => {};
-  let refuseBridge: (reason: unknown) => void = () => {};
-  const bridgeReady = new Promise<Bridge>((resolveBridge, rejectBridge) => {
-    announceBridge = resolveBridge;
-    refuseBridge = rejectBridge;
-  });
-  // An event that arrives before the bridge exists waits for it; one that arrives when the start
-  // failed is left unacknowledged.
-  bridgeReady.catch(() => {});
-
-  const adapter = createSlackAdapter({
-    botToken,
-    appToken,
-    logger,
-    ...(options.overrides?.slackApiUrl === undefined ? {} : { slackApiUrl: options.overrides.slackApiUrl }),
-    onInbound: async (inbound: Inbound) => (await bridgeReady).handle(inbound),
-    onConnection: (state) => {
-      logger.info('slack connection changed', { state });
-      health(state);
-    },
-  });
-
-  const awake = createAwakePort({ logger });
-  const runtime = createRuntime({
-    config,
-    home,
-    version,
-    totalMemoryBytes: options.totalMemoryBytes,
-    base,
-    agentSecrets,
-    sandbox,
-    io,
-    chat: adapter.chat,
-    store,
-    clock,
-    ids,
-    logger,
-    drivers,
-    processes: createProcessPort(),
-    ...(awake === undefined ? {} : { awake }),
-    ...(options.overrides?.agentEnvironment === undefined
-      ? {}
-      : { agentEnvironment: options.overrides.agentEnvironment }),
-  });
-
-  let stopping: Promise<number> | undefined;
-  /** The start failed: the health file keeps saying so, also after the stop. */
-  let failed = false;
-
-  const ready = (async (): Promise<SlackIdentity> => {
-    await runtime.recover();
-    // The start does not go on behind a stop. A stop that came meanwhile found no connection to
-    // close: the adapter does nothing before its start, and would connect now, with nothing left
-    // to close it. (A stop that comes while it connects makes its start reject by itself.)
-    if (stopping !== undefined) throw new Error('the bridge was stopped before it had started');
-    const identity = await adapter.start();
-    announceBridge(runtime.open(identity));
-    logger.info('the bridge is ready', { version });
-    return identity;
-  })();
-
-  ready.catch((error: unknown) => {
-    refuseBridge(error);
-    if (stopping !== undefined) return;
-    // The daemon points at this log for the reason, so the reason is written, in the log that
-    // strikes the secrets of this machine out of every line.
+  /**
+   * The start failed. The reason goes into the log, where the daemon points for it and where the
+   * secrets of this machine are struck out of every line, and the health file says that the start
+   * failed where it said that one was under way.
+   */
+  const startFailed = (error: unknown): void => {
     logger.error('the bridge could not start', {
       error: error instanceof Error ? error.name : 'error',
       message: error instanceof Error ? error.message : '',
     });
-    failed = true;
     health('failed');
-  });
-
-  const stop = (): Promise<number> => {
-    stopping ??= (async () => {
-      if (!failed) health('stopping');
-      logger.info('the bridge is stopping');
-      runtime.close();
-      await adapter.stop().catch(() => {});
-      const killed = await runtime.stop();
-      logger.info('the bridge has stopped', { killed });
-      logger.close();
-      // A daemon that stopped in order leaves no health file behind: what it says would be about
-      // a process that is gone. One whose start failed leaves the file, which says so.
-      if (!failed) removeHealth(healthPath);
-      return killed;
-    })();
-    return stopping;
   };
 
-  const report = (what: string, error: unknown): void => {
-    try {
-      const name = error instanceof Error ? error.name : typeof error;
-      const message = error instanceof Error ? error.message : '';
-      logger.error(what, { error: name, message });
-    } catch {
-      // The log is gone or the error cannot be read: there is nowhere left to say so.
+  health('starting');
+
+  // From here on a health file says that a start is under way: whatever fails is said in it.
+  try {
+    const store = createStore({ file: join(paths.stateDir, 'state.json'), clock });
+    const io = createPathIo({ home });
+
+    // Asked before anything is built: whether an agent can be started at all depends on it.
+    const sandbox: SandboxCheck = options.overrides?.sandbox ?? (await probeSandbox({ path: base.path }));
+    if (!sandbox.ok) {
+      sandboxProblem = sandbox.reason;
+      health('starting');
     }
-  };
 
-  return { ready, stop, report };
+    const drivers: Partial<Record<AgentKind, AgentDriver>> = options.overrides?.drivers ?? {
+      claude: createClaudeDriver({
+        isProtected: (path, fence) => isProtected(path, fence, io),
+        canonicalize: (path) => canonicalize(path, io),
+        // The same view of the file system the bridge judges every request with (`createJudge`).
+        inPlace: (fence) => inPlace(fence, io),
+        logger,
+        claudeConfigDir: join(paths.stateDir, 'claude-home'),
+      }),
+    };
+
+    // The health file says what the connection says only once the bridge takes events: a start
+    // whose tokens belong to another workspace is connected for a moment, and whoever waits for
+    // the file to say `connected` (the deploy) must not take that moment for a bridge that works.
+    let connection: 'connected' | 'disconnected' = 'disconnected';
+    let takesEvents = false;
+
+    let announceBridge: (value: Bridge) => void = () => {};
+    let refuseBridge: (reason: unknown) => void = () => {};
+    const bridgeReady = new Promise<Bridge>((resolveBridge, rejectBridge) => {
+      announceBridge = resolveBridge;
+      refuseBridge = rejectBridge;
+    });
+    // An event that arrives before the bridge exists waits for it; one that arrives when the start
+    // failed is left unacknowledged.
+    bridgeReady.catch(() => {});
+
+    const adapter = createSlackAdapter({
+      botToken,
+      appToken,
+      logger,
+      ...(options.overrides?.slackApiUrl === undefined ? {} : { slackApiUrl: options.overrides.slackApiUrl }),
+      onInbound: async (inbound: Inbound) => (await bridgeReady).handle(inbound),
+      onConnection: (state) => {
+        logger.info('slack connection changed', { state });
+        connection = state;
+        if (takesEvents) health(state);
+      },
+    });
+
+    const awake = createAwakePort({ logger });
+    const runtime = createRuntime({
+      config,
+      home,
+      version,
+      totalMemoryBytes: options.totalMemoryBytes,
+      base,
+      agentSecrets,
+      sandbox,
+      io,
+      chat: adapter.chat,
+      store,
+      clock,
+      ids,
+      logger,
+      drivers,
+      processes: createProcessPort(),
+      ...(awake === undefined ? {} : { awake }),
+      ...(options.overrides?.agentEnvironment === undefined
+        ? {}
+        : { agentEnvironment: options.overrides.agentEnvironment }),
+    });
+
+    let stopping: Promise<number> | undefined;
+    /** The start failed: the health file keeps saying so, also after the stop. */
+    let failed = false;
+
+    const ready = (async (): Promise<SlackIdentity> => {
+      await runtime.recover();
+      // The start does not go on behind a stop. A stop that came meanwhile found no connection to
+      // close: the adapter does nothing before its start, and would connect now, with nothing left
+      // to close it. (A stop that comes while it connects makes its start reject by itself.)
+      if (stopping !== undefined) throw new Error('the bridge was stopped before it had started');
+      const identity = await adapter.start();
+      announceBridge(runtime.open(identity));
+      takesEvents = true;
+      health(connection);
+      logger.info('the bridge is ready', { version });
+      return identity;
+    })();
+
+    ready.catch((error: unknown) => {
+      refuseBridge(error);
+      if (stopping !== undefined) return;
+      failed = true;
+      startFailed(error);
+    });
+
+    const stop = (): Promise<number> => {
+      stopping ??= (async () => {
+        if (!failed) health('stopping');
+        logger.info('the bridge is stopping');
+        runtime.close();
+        await adapter.stop().catch(() => {});
+        const killed = await runtime.stop();
+        logger.info('the bridge has stopped', { killed });
+        logger.close();
+        // A daemon that stopped in order leaves no health file behind: what it says would be about
+        // a process that is gone. One whose start failed leaves the file, which says so.
+        if (!failed) removeHealth(healthPath);
+        return killed;
+      })();
+      return stopping;
+    };
+
+    const report = (what: string, error: unknown): void => {
+      try {
+        const name = error instanceof Error ? error.name : typeof error;
+        const message = error instanceof Error ? error.message : '';
+        logger.error(what, { error: name, message });
+      } catch {
+        // The log is gone or the error cannot be read: there is nowhere left to say so.
+      }
+    };
+
+    return { ready, stop, report };
+  } catch (error) {
+    // Nobody gets an app to stop: what this start opened is closed here.
+    startFailed(error);
+    logger.close();
+    throw error;
+  }
 }

@@ -176,9 +176,11 @@ export type Projects = {
   /** The project a direct message without a directive runs in. */
   readonly defaultAlias: string;
   /**
-   * The working directory of a project: absolute, symbolic links resolved, an existing directory
-   * that is neither the home directory nor inside a protected path.
-   * @throws with a message fit for the owner when the directory cannot be used.
+   * The working directory of a project: the place the configuration names, an existing directory
+   * with no symbolic link in its path, that is neither the home directory nor inside a
+   * protected path.
+   * @throws with a message fit for the owner when the directory, or an extra writable directory
+   *   of the project, cannot be used.
    */
   open(alias: string): { cwd: string };
 };

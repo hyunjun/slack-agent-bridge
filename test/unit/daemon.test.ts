@@ -22,6 +22,7 @@ import { afterEach, describe, it, mock } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import type { SlackIdentity } from '../../src/adapters/slack.ts';
+import { SCHEMA_VERSION } from '../../src/adapters/store-file.ts';
 import type { App, AppOptions } from '../../src/app.ts';
 import { bridgePaths } from '../../src/config.ts';
 import {
@@ -30,6 +31,7 @@ import {
   errorName,
   LOCK_FILE,
   runDaemon,
+  runningDaemon,
   STOP_DEADLINE_MS,
 } from '../../src/daemon.ts';
 import { ManualClock, settle } from '../fakes/clock.ts';
@@ -306,6 +308,69 @@ function assertNothingPrintedHoldsTheMarker(lines: readonly string[]): void {
   }
 }
 
+/** A lock by its name, what it holds, and the boot the machine is in; `null` when that cannot be told. */
+type LockCase = readonly [name: string, lock: unknown, boot: string | null];
+
+/** Locks that are live. The process each of them names exists. */
+const LIVE_LOCKS: readonly LockCase[] = [
+  [
+    'a lock that names this boot and a process that exists',
+    { pid: OTHER, bootId: BOOT, startedAt: WHEN },
+    BOOT,
+  ],
+  ['a lock that holds more than a lock has', { pid: OTHER, bootId: BOOT, startedAt: WHEN, more: [1] }, BOOT],
+  ['a lock that names no boot: its process decides', { pid: OTHER, bootId: null, startedAt: WHEN }, BOOT],
+  ['a lock that says nothing about its boot: its process decides', { pid: OTHER, startedAt: WHEN }, BOOT],
+  ['a lock whose boot is no text: its process decides', { pid: OTHER, bootId: 7, startedAt: WHEN }, BOOT],
+  ['a lock whose boot is empty: its process decides', { pid: OTHER, bootId: '', startedAt: WHEN }, BOOT],
+  [
+    'a lock that names another boot, while the boot of the machine cannot be told',
+    { pid: OTHER, bootId: 'boot-before', startedAt: WHEN },
+    null,
+  ],
+  [
+    'a lock that names no boot, while the boot of the machine cannot be told',
+    { pid: OTHER, bootId: null },
+    null,
+  ],
+];
+
+/**
+ * Locks that a daemon left behind. The processes OTHER and SELF exist, so that only what a case
+ * names makes its lock a left-over one.
+ */
+const LEFT_OVER_LOCKS: readonly LockCase[] = [
+  ['an empty file', '', BOOT],
+  ['text that is no JSON', 'pid=5151', BOOT],
+  ['the first half of a lock', '{"pid":5151,"boo', BOOT],
+  ['JSON that is no object', '[5151]', BOOT],
+  ['the JSON null', 'null', BOOT],
+  ['a lock without a process id', { bootId: BOOT, startedAt: WHEN }, BOOT],
+  ['a process id that is text', { pid: String(OTHER), bootId: BOOT, startedAt: WHEN }, BOOT],
+  ['a process id that is no whole number', { pid: OTHER + 0.5, bootId: BOOT, startedAt: WHEN }, BOOT],
+  ['the process id zero', { pid: 0, bootId: BOOT, startedAt: WHEN }, BOOT],
+  ['a negative process id', { pid: -OTHER, bootId: BOOT, startedAt: WHEN }, BOOT],
+  [
+    'a lock of an earlier boot, although a process has its id now',
+    { pid: OTHER, bootId: 'boot-before', startedAt: WHEN },
+    BOOT,
+  ],
+  ['a lock of this boot whose process is gone', { pid: GONE, bootId: BOOT, startedAt: WHEN }, BOOT],
+  ['a lock without a boot whose process is gone', { pid: GONE, bootId: null, startedAt: WHEN }, BOOT],
+  ['a lock that names this very process', { pid: SELF, bootId: BOOT, startedAt: WHEN }, BOOT],
+  [
+    'a lock whose process is gone, while the boot of the machine cannot be told',
+    { pid: GONE, bootId: 'boot-before', startedAt: WHEN },
+    null,
+  ],
+  [
+    'a lock that names this very process, while the boot of the machine cannot be told',
+    { pid: SELF, bootId: null, startedAt: WHEN },
+    null,
+  ],
+  ['an unreadable lock, while the boot of the machine cannot be told', '{', null],
+];
+
 describe('the lock of the daemon', { timeout: 30_000 }, () => {
   it('is a file in the state directory that only the owner can read, with the process, the boot and the start time', async () => {
     const before = Date.now();
@@ -350,34 +415,7 @@ describe('the lock of the daemon', { timeout: 30_000 }, () => {
   });
 
   describe('leaves a live lock to the daemon that holds it', () => {
-    // The process the lock names exists in every case; `null` for the boot of the machine means it cannot be told.
-    const live: readonly (readonly [string, unknown, string | null])[] = [
-      [
-        'a lock that names this boot and a process that exists',
-        { pid: OTHER, bootId: BOOT, startedAt: WHEN },
-        BOOT,
-      ],
-      [
-        'a lock that holds more than a lock has',
-        { pid: OTHER, bootId: BOOT, startedAt: WHEN, more: [1] },
-        BOOT,
-      ],
-      ['a lock that names no boot: its process decides', { pid: OTHER, bootId: null, startedAt: WHEN }, BOOT],
-      ['a lock that says nothing about its boot: its process decides', { pid: OTHER, startedAt: WHEN }, BOOT],
-      ['a lock whose boot is no text: its process decides', { pid: OTHER, bootId: 7, startedAt: WHEN }, BOOT],
-      ['a lock whose boot is empty: its process decides', { pid: OTHER, bootId: '', startedAt: WHEN }, BOOT],
-      [
-        'a lock that names another boot, while the boot of the machine cannot be told',
-        { pid: OTHER, bootId: 'boot-before', startedAt: WHEN },
-        null,
-      ],
-      [
-        'a lock that names no boot, while the boot of the machine cannot be told',
-        { pid: OTHER, bootId: null },
-        null,
-      ],
-    ];
-    for (const [name, lock, boot] of live) {
+    for (const [name, lock, boot] of LIVE_LOCKS) {
       it(name, async () => {
         const home = newHome();
         writeLock(home, lock);
@@ -393,39 +431,7 @@ describe('the lock of the daemon', { timeout: 30_000 }, () => {
   });
 
   describe('takes a lock that a daemon left behind', () => {
-    // The processes OTHER and SELF exist, so that only what a case names makes its lock a left-over one.
-    const leftOver: readonly (readonly [string, unknown, string | null])[] = [
-      ['an empty file', '', BOOT],
-      ['text that is no JSON', 'pid=5151', BOOT],
-      ['the first half of a lock', '{"pid":5151,"boo', BOOT],
-      ['JSON that is no object', '[5151]', BOOT],
-      ['the JSON null', 'null', BOOT],
-      ['a lock without a process id', { bootId: BOOT, startedAt: WHEN }, BOOT],
-      ['a process id that is text', { pid: String(OTHER), bootId: BOOT, startedAt: WHEN }, BOOT],
-      ['a process id that is no whole number', { pid: OTHER + 0.5, bootId: BOOT, startedAt: WHEN }, BOOT],
-      ['the process id zero', { pid: 0, bootId: BOOT, startedAt: WHEN }, BOOT],
-      ['a negative process id', { pid: -OTHER, bootId: BOOT, startedAt: WHEN }, BOOT],
-      [
-        'a lock of an earlier boot, although a process has its id now',
-        { pid: OTHER, bootId: 'boot-before', startedAt: WHEN },
-        BOOT,
-      ],
-      ['a lock of this boot whose process is gone', { pid: GONE, bootId: BOOT, startedAt: WHEN }, BOOT],
-      ['a lock without a boot whose process is gone', { pid: GONE, bootId: null, startedAt: WHEN }, BOOT],
-      ['a lock that names this very process', { pid: SELF, bootId: BOOT, startedAt: WHEN }, BOOT],
-      [
-        'a lock whose process is gone, while the boot of the machine cannot be told',
-        { pid: GONE, bootId: 'boot-before', startedAt: WHEN },
-        null,
-      ],
-      [
-        'a lock that names this very process, while the boot of the machine cannot be told',
-        { pid: SELF, bootId: null, startedAt: WHEN },
-        null,
-      ],
-      ['an unreadable lock, while the boot of the machine cannot be told', '{', null],
-    ];
-    for (const [name, lock, boot] of leftOver) {
+    for (const [name, lock, boot] of LEFT_OVER_LOCKS) {
       it(name, async () => {
         const home = newHome();
         writeLock(home, lock);
@@ -588,6 +594,56 @@ describe('the lock of the daemon', { timeout: 30_000 }, () => {
 
     assert.equal(await ended(run), EXIT.ok);
     assert.deepEqual(run.lines, []);
+  });
+
+  describe('is read as a lock up to the size of a lock, 4096 bytes, and not beyond', () => {
+    /** A lock of exactly that many bytes: what it names, and room that says nothing. */
+    const sized = (lock: object, bytes: number): string => {
+      const bare = `${JSON.stringify({ ...lock, room: '' })}\n`;
+      const text = `${JSON.stringify({ ...lock, room: 'x'.repeat(bytes - bare.length) })}\n`;
+      assert.equal(Buffer.byteLength(text), bytes);
+      return text;
+    };
+
+    it('a left-over lock of that size is taken', async () => {
+      const home = newHome();
+      writeLock(home, sized({ pid: GONE, bootId: BOOT, startedAt: WHEN }, 4096));
+      const run = launch({ home });
+      await settle();
+
+      assert.equal(run.starts.length, 1);
+      assert.deepEqual(run.lines, []);
+      assert.equal(lockOf(run.lockFile).pid, SELF);
+    });
+
+    it('a live lock of that size is left to the daemon that holds it', async () => {
+      const home = newHome();
+      const text = sized({ pid: OTHER, bootId: BOOT, startedAt: WHEN }, 4096);
+      const file = writeLock(home, text);
+      const run = launch({ home, alive: [OTHER] });
+
+      assert.equal(await ended(run), EXIT.alreadyRunning);
+      assert.deepEqual(run.lines, [`another daemon is running (pid ${OTHER})`]);
+      assert.equal(readFileSync(file, 'utf8'), text);
+    });
+
+    for (const [name, pid] of [
+      ['a process that is gone', GONE],
+      ['a process that exists', OTHER],
+    ] as const) {
+      it(`one byte more was written by no daemon and is not judged, although it names ${name}: the lock cannot be taken`, async () => {
+        const home = newHome();
+        const text = sized({ pid, bootId: BOOT, startedAt: WHEN }, 4097);
+        const file = writeLock(home, text);
+        const run = launch({ home, alive: [OTHER] });
+
+        assert.equal(await ended(run), EXIT.failed);
+        assert.deepEqual(run.lines, ['the daemon could not take its lock (EFBIG)']);
+        assert.equal(run.starts.length, 0);
+        assert.equal(readFileSync(file, 'utf8'), text, 'what no daemon left is not removed');
+        assert.deepEqual(readdirSync(run.stateDir), [LOCK_FILE]);
+      });
+    }
   });
 
   describe('cannot be taken for another reason: one line says so and the daemon fails', () => {
@@ -1003,6 +1059,339 @@ describe('two daemons on one state directory', { timeout: 30_000 }, () => {
   });
 });
 
+describe('runningDaemon', { timeout: 30_000 }, () => {
+  /** The guard as daemons make it: a directory a daemon is inside of while it takes or replaces the lock. */
+  const guardOf = (home: string): string => join(bridgePaths(home).stateDir, `${LOCK_FILE}.guard`);
+
+  /** Puts a daemon inside the guard of a home: an entry that names its process and its boot. */
+  const enterGuard = (home: string, pid: number, boot: string = BOOT): void => {
+    mkdirSync(guardOf(home), { recursive: true });
+    writeFileSync(
+      join(guardOf(home), `${pid}.0123456789abcdef`),
+      JSON.stringify({ pid, bootId: boot, startedAt: WHEN }),
+    );
+  };
+
+  /** What a command asks with: a process of its own that is no daemon. */
+  const asking = (fields: HostFields = {}): DaemonHost => fakeHost({ alive: [OTHER, SELF], ...fields }).host;
+
+  describe('names the process of a live lock, and touches nothing', () => {
+    for (const [name, lock, boot] of LIVE_LOCKS) {
+      it(name, async () => {
+        const home = newHome();
+        writeLock(home, lock);
+        const before = snapshot(home);
+
+        assert.equal(await runningDaemon(home, asking({ boot })), OTHER);
+        assert.deepEqual(snapshot(home), before, 'nothing below the home directory was touched');
+      });
+    }
+  });
+
+  describe('finds no daemon behind a lock that was left behind, and leaves that lock where it is', () => {
+    for (const [name, lock, boot] of LEFT_OVER_LOCKS) {
+      it(name, async () => {
+        const home = newHome();
+        writeLock(home, lock);
+        const before = snapshot(home);
+
+        assert.equal(await runningDaemon(home, asking({ boot })), undefined);
+        assert.deepEqual(snapshot(home), before, 'removing it is for the daemon that takes the lock');
+      });
+    }
+
+    it('a link that leads nowhere', async () => {
+      const home = newHome();
+      mkdirSync(bridgePaths(home).stateDir, { recursive: true });
+      symlinkSync(join(home, 'nowhere'), join(bridgePaths(home).stateDir, LOCK_FILE));
+      const before = snapshot(home);
+
+      assert.equal(await runningDaemon(home, asking()), undefined);
+      assert.deepEqual(snapshot(home), before);
+    });
+
+    it('a link to a file that is no lock', async () => {
+      const home = newHome();
+      mkdirSync(bridgePaths(home).stateDir, { recursive: true });
+      writeFileSync(join(home, 'elsewhere'), 'not a lock');
+      symlinkSync(join(home, 'elsewhere'), join(bridgePaths(home).stateDir, LOCK_FILE));
+      const before = snapshot(home);
+
+      assert.equal(await runningDaemon(home, asking()), undefined);
+      assert.deepEqual(snapshot(home), before);
+    });
+  });
+
+  it('finds no daemon where there is no lock, and makes no state directory to look for one', async () => {
+    const bare = newHome();
+    assert.equal(await runningDaemon(bare, asking()), undefined);
+    assert.deepEqual(readdirSync(bare), [], 'nothing was made');
+
+    const home = newHome();
+    mkdirSync(bridgePaths(home).stateDir, { recursive: true, mode: 0o700 });
+    const before = snapshot(home);
+    assert.equal(await runningDaemon(home, asking()), undefined);
+    assert.deepEqual(snapshot(home), before);
+  });
+
+  it('takes a lock with the id of the process that asks for left over: a command is no daemon', async () => {
+    const home = newHome();
+    writeLock(home, { pid: SELF, bootId: BOOT, startedAt: WHEN });
+    assert.equal(await runningDaemon(home, asking()), undefined);
+    assert.equal(await runningDaemon(home, asking({ pid: OTHER })), SELF, 'to another process it is live');
+  });
+
+  describe('judges by the boot the host tells, and by the process alone when it tells none a lock can hold', () => {
+    const told: readonly (readonly [string, unknown, number | undefined])[] = [
+      ['the boot of the lock', 'boot-before', OTHER],
+      ['another boot', BOOT, undefined],
+      ['a text far longer than the name of a boot', 'b'.repeat(5000), OTHER],
+      ['an empty text', '', OTHER],
+      ['a number', 7, OTHER],
+      ['nothing', undefined, OTHER],
+    ];
+    for (const [name, boot, found] of told) {
+      it(name, async () => {
+        const home = newHome();
+        writeLock(home, { pid: OTHER, bootId: 'boot-before', startedAt: WHEN });
+        const host = asking();
+        host.bootId = async () => boot as string;
+        assert.equal(await runningDaemon(home, host), found);
+      });
+    }
+
+    it('a host that cannot tell its boot at all', async () => {
+      const home = newHome();
+      writeLock(home, { pid: OTHER, bootId: 'boot-before', startedAt: WHEN });
+      assert.equal(await runningDaemon(home, asking({ boot: null })), OTHER);
+    });
+  });
+
+  describe('counts a daemon that is inside the guard as one that runs', () => {
+    it('while it replaces a left-over lock', async () => {
+      const home = newHome();
+      writeLock(home, { pid: GONE, bootId: BOOT, startedAt: WHEN });
+      enterGuard(home, OTHER);
+      const before = snapshot(home);
+
+      assert.equal(await runningDaemon(home, asking()), OTHER);
+      assert.deepEqual(snapshot(home), before, 'nothing was added or removed');
+    });
+
+    it('while it takes a lock where there was none', async () => {
+      const home = newHome();
+      enterGuard(home, OTHER);
+      const before = snapshot(home);
+
+      assert.equal(await runningDaemon(home, asking()), OTHER);
+      assert.deepEqual(snapshot(home), before);
+    });
+
+    it('and names the daemon of the lock first where both are there', async () => {
+      const home = newHome();
+      writeLock(home, { pid: OTHER, bootId: BOOT, startedAt: WHEN });
+      enterGuard(home, 7171);
+      assert.equal(await runningDaemon(home, asking({ alive: [OTHER, 7171] })), OTHER);
+    });
+
+    describe('but not one that died there: what it left is not removed', () => {
+      const remains: readonly (readonly [string, (home: string) => void])[] = [
+        ['its entry names a process that is gone', (home) => enterGuard(home, GONE)],
+        ['its entry is of an earlier boot', (home) => enterGuard(home, OTHER, 'boot-before')],
+        [
+          'its entry cannot be read as a lock',
+          (home) => {
+            mkdirSync(guardOf(home), { recursive: true });
+            writeFileSync(join(guardOf(home), `${OTHER}.0123456789abcdef`), '');
+          },
+        ],
+        ['it left the directory empty', (home) => mkdirSync(guardOf(home), { recursive: true })],
+      ];
+      for (const [name, arrange] of remains) {
+        it(name, async () => {
+          const home = newHome();
+          writeLock(home, { pid: GONE, bootId: BOOT, startedAt: WHEN });
+          arrange(home);
+          const before = snapshot(home);
+
+          assert.equal(await runningDaemon(home, asking()), undefined);
+          assert.deepEqual(snapshot(home), before);
+        });
+      }
+    });
+  });
+
+  describe('cannot tell where what it finds says nothing about a daemon: it rejects with the reason and touches nothing', () => {
+    const untold: readonly (readonly [string, (home: string) => void, string])[] = [
+      [
+        'the system will not let the lock be read',
+        (home) => chmodSync(writeLock(home, { pid: OTHER, bootId: BOOT, startedAt: WHEN }), 0o000),
+        'EACCES',
+      ],
+      [
+        'a directory is under the name of the lock',
+        (home) => mkdirSync(join(bridgePaths(home).stateDir, LOCK_FILE), { recursive: true }),
+        'EISDIR',
+      ],
+      [
+        'a file far larger than a lock is under its name, whatever it says',
+        (home) => writeLock(home, { pid: OTHER, bootId: BOOT, startedAt: WHEN, more: 'x'.repeat(8192) }),
+        'EFBIG',
+      ],
+      [
+        'a file is under the name of the guard',
+        (home) => {
+          mkdirSync(bridgePaths(home).stateDir, { recursive: true });
+          writeFileSync(guardOf(home), 'not a guard');
+        },
+        'ENOTDIR',
+      ],
+      [
+        'a directory lies inside the guard',
+        (home) => mkdirSync(join(guardOf(home), `${OTHER}.0123456789abcdef`), { recursive: true }),
+        'EISDIR',
+      ],
+      [
+        'a file is where a directory above the state directory should be',
+        (home) => writeFileSync(join(home, '.local'), ''),
+        'ENOTDIR',
+      ],
+    ];
+    for (const [name, arrange, code] of untold) {
+      it(name, { skip: process.getuid?.() === 0 ? 'the superuser may read anything' : false }, async () => {
+        const home = newHome();
+        arrange(home);
+        const before = snapshot(home);
+
+        await assert.rejects(
+          runningDaemon(home, asking()),
+          (error: unknown) => (error as { code?: unknown }).code === code,
+        );
+        assert.deepEqual(snapshot(home), before);
+      });
+    }
+
+    it('a home directory that is no absolute path', async () => {
+      await assert.rejects(runningDaemon('relative/home', asking()));
+    });
+  });
+
+  it('still tells in a state directory that cannot be written: it only reads', async (t) => {
+    if (process.getuid?.() === 0) return t.skip('the superuser may write anywhere');
+    const home = newHome();
+    writeLock(home, { pid: OTHER, bootId: BOOT, startedAt: WHEN });
+    chmodSync(bridgePaths(home).stateDir, 0o500);
+    assert.equal(await runningDaemon(home, asking()), OTHER);
+
+    const empty = newHome();
+    mkdirSync(bridgePaths(empty).stateDir, { recursive: true });
+    chmodSync(bridgePaths(empty).stateDir, 0o500);
+    assert.equal(await runningDaemon(empty, asking()), undefined);
+  });
+
+  describe('judges a state directory as a daemon that starts in it does', () => {
+    /** What a daemon that starts in a home finds: nobody, another daemon, or no way to tell. */
+    const daemonFinds = async (home: string, boot: string | null): Promise<string> => {
+      const run = launch({ home, alive: [OTHER, SELF], boot });
+      await settle();
+      if (run.code() === undefined) return 'no daemon runs';
+      return run.lines.join(' / ');
+    };
+
+    /** The same finding of a command that only asks, in the words of the daemon. */
+    const commandFinds = async (home: string, boot: string | null): Promise<string> => {
+      try {
+        const pid = await runningDaemon(home, asking({ boot }));
+        return pid === undefined ? 'no daemon runs' : `another daemon is running (pid ${pid})`;
+      } catch (error) {
+        const { code, name } = error as { code?: string; name?: string };
+        return `the daemon could not take its lock (${code ?? name})`;
+      }
+    };
+
+    const arrangements: readonly (readonly [string, (home: string) => void, string | null])[] = [
+      ['nothing at all', () => {}, BOOT],
+      ...[...LIVE_LOCKS, ...LEFT_OVER_LOCKS].map(
+        ([name, lock, boot]) => [name, (home: string) => void writeLock(home, lock), boot] as const,
+      ),
+      [
+        'a daemon inside the guard beside a left-over lock',
+        (home) => {
+          writeLock(home, { pid: GONE, bootId: BOOT, startedAt: WHEN });
+          enterGuard(home, OTHER);
+        },
+        BOOT,
+      ],
+      ['a daemon inside the guard and no lock', (home) => enterGuard(home, OTHER), BOOT],
+      ['a daemon that died inside the guard', (home) => enterGuard(home, GONE), BOOT],
+      [
+        'a daemon of an earlier boot inside the guard, while the boot of the machine cannot be told',
+        (home) => enterGuard(home, OTHER, 'boot-before'),
+        null,
+      ],
+      [
+        'a lock the system will not let be read',
+        (home) => chmodSync(writeLock(home, { pid: OTHER, bootId: BOOT, startedAt: WHEN }), 0o000),
+        BOOT,
+      ],
+      [
+        'a directory under the name of the lock',
+        (home) => mkdirSync(join(bridgePaths(home).stateDir, LOCK_FILE), { recursive: true }),
+        BOOT,
+      ],
+      [
+        'a file far larger than a lock under its name',
+        (home) => writeLock(home, { pid: OTHER, bootId: BOOT, startedAt: WHEN, more: 'x'.repeat(8192) }),
+        BOOT,
+      ],
+      [
+        'a file under the name of the guard',
+        (home) => {
+          mkdirSync(bridgePaths(home).stateDir, { recursive: true });
+          writeFileSync(guardOf(home), 'not a guard');
+        },
+        BOOT,
+      ],
+      [
+        'a directory inside the guard',
+        (home) => mkdirSync(join(guardOf(home), `${OTHER}.0123456789abcdef`), { recursive: true }),
+        BOOT,
+      ],
+      [
+        'a file where a directory above the state directory should be',
+        (home) => writeFileSync(join(home, '.local'), ''),
+        BOOT,
+      ],
+    ];
+    for (const [name, arrange, boot] of arrangements) {
+      it(name, { skip: process.getuid?.() === 0 ? 'the superuser may read anything' : false }, async () => {
+        const asked = newHome();
+        arrange(asked);
+        const started = newHome();
+        arrange(started);
+
+        // The command is asked first: what the daemon does to its own home is no part of the question.
+        const command = await commandFinds(asked, boot);
+        assert.equal(command, await daemonFinds(started, boot));
+      });
+    }
+
+    it('covers what a daemon can find: nobody, another daemon, and no way to tell', async () => {
+      const found = new Set<string>();
+      for (const [, arrange, boot] of arrangements) {
+        const home = newHome();
+        arrange(home);
+        found.add((await commandFinds(home, boot)).replace(/\(.*\)$/, '(...)'));
+      }
+      assert.deepEqual([...found].sort(), [
+        'another daemon is running (...)',
+        'no daemon runs',
+        'the daemon could not take its lock (...)',
+      ]);
+    });
+  });
+});
+
 describe('daemons in processes of their own', { timeout: 180_000 }, () => {
   /**
    * A daemon in a process of its own. It prints `ready`, waits until the gate file appears so
@@ -1213,6 +1602,52 @@ describe('daemons in processes of their own', { timeout: 180_000 }, () => {
   });
 
   /**
+   * A command in a process of its own that asks whether a daemon runs in a home, prints what it
+   * was told and exits with 0. Nothing of this process's environment reaches it.
+   */
+  const ASKER = `
+    import { runningDaemon } from ${JSON.stringify(pathToFileURL(join(import.meta.dirname, '../../src/daemon.ts')).href)};
+
+    const [home] = process.argv.slice(2);
+    const host = { pid: process.pid, isAlive: () => true, bootId: async () => 'boot-now' };
+    try {
+      process.stdout.write('found: ' + (await runningDaemon(home, host)) + '\\n');
+    } catch (error) {
+      process.stdout.write('cannot tell: ' + error.code + '\\n');
+    }
+  `;
+
+  describe('a command that asks whether a daemon runs does not read for ever what is under the name of the lock and is no file', () => {
+    const things: readonly (readonly [string, (lockFile: string) => void, (lockFile: string) => boolean])[] =
+      [
+        ['a named pipe', makePipe, (lockFile) => lstatSync(lockFile).isFIFO()],
+        [
+          'a link to a device that never ends',
+          (lockFile) => symlinkSync('/dev/zero', lockFile),
+          (lockFile) => lstatSync(lockFile).isSymbolicLink(),
+        ],
+      ];
+    for (const [name, put, isStillThere] of things) {
+      it(name, async () => {
+        const scratch = newHome();
+        const script = join(scratch, 'asker.mjs');
+        writeFileSync(script, ASKER);
+        const home = newHome();
+        const stateDir = bridgePaths(home).stateDir;
+        mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        const lockFile = join(stateDir, LOCK_FILE);
+        put(lockFile);
+        const one = contender(script, home);
+
+        assert.equal(await endsWithin(one, 30_000), 0, one.printed());
+        assert.equal(one.printed(), 'cannot tell: ENOTSUP\n');
+        assert.deepEqual(readdirSync(stateDir), [LOCK_FILE], 'nothing was left beside it');
+        assert.equal(isStillThere(lockFile), true, 'and it is left as it was');
+      });
+    }
+  });
+
+  /**
    * A process that reads the lock as fast as it can until the stop file appears, and then says
    * how often it found a lock and how often what it found was not a whole lock.
    */
@@ -1287,6 +1722,150 @@ describe('the bridge the daemon starts by default', { timeout: 120_000 }, () => 
       '  (file): cannot be read (ENOENT)',
     ]);
     assert.equal(existsSync(join(bridgePaths(home).stateDir, LOCK_FILE)), false);
+  });
+
+  describe('cannot be started over one of its files: the daemon prints the message of the start line by line, and no line repeats a value of the file', () => {
+    /** A configuration the bridge starts from. */
+    const CONFIG = {
+      machine: { name: 'test' },
+      slack: { teamId: 'T0000000001', ownerUserId: 'U0000000001', logChannelId: null },
+      defaults: { agent: 'claude', project: 'scratch' },
+      projects: { scratch: { path: '~/agent-scratch' } },
+      agents: { claude: { model: 'a-model', region: 'us-east-1' } },
+    };
+
+    /**
+     * The lines a daemon prints in a home directory that is set up, with the files the test
+     * names in the place of the ones the bridge starts from. The bridge is the real one: it
+     * fails over the file before it comes near the network.
+     */
+    const printedIn = async (files: { config?: unknown; slackEnv?: string; state?: unknown }) => {
+      const home = newHome();
+      const { configDir, stateDir } = bridgePaths(home);
+      mkdirSync(configDir, { recursive: true, mode: 0o700 });
+      mkdirSync(join(home, 'agent-scratch'));
+      writeFileSync(join(configDir, 'config.json'), JSON.stringify(files.config ?? CONFIG));
+      writeFileSync(
+        join(configDir, 'slack.env'),
+        files.slackEnv ?? 'SLACK_BOT_TOKEN=not-a-token\nSLACK_APP_TOKEN=not-a-token\n',
+        { mode: 0o600 },
+      );
+      writeFileSync(join(configDir, 'agent.env'), 'AWS_BEARER_TOKEN_BEDROCK=not-a-key\n', { mode: 0o600 });
+      if (files.state !== undefined) {
+        mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        writeFileSync(join(stateDir, 'state.json'), JSON.stringify(files.state), { mode: 0o600 });
+      }
+      const fake = fakeHost();
+      const code = await runDaemon({ app: appOptions(home), host: fake.host });
+      assert.equal(code, EXIT.failed);
+      assertNothingPrintedHoldsTheMarker(fake.lines);
+      assert.equal(existsSync(join(stateDir, LOCK_FILE)), false);
+      return { lines: fake.lines, home, configDir, stateDir };
+    };
+
+    it('a configuration that cannot be used: a line that names the file, and below it one indented line for each key with a problem', async () => {
+      // Every value is a mistake and carries the marker, on one line or on two.
+      const { lines, configDir } = await printedIn({
+        config: {
+          machine: { name: `${MARKER}\nsecond line` },
+          slack: { teamId: MARKER, ownerUserId: 7, logChannelId: MARKER },
+          defaults: { agent: MARKER, project: MARKER },
+          projects: { scratch: { path: '~/agent-scratch', instructions: MARKER } },
+          agents: { claude: { model: `${MARKER} with a space`, region: MARKER } },
+          limits: { dailyTokenCap: MARKER },
+          misspelled: MARKER,
+        },
+      });
+
+      assert.equal(lines[0], `invalid configuration in ${join(configDir, 'config.json')}:`);
+      const problems = lines.slice(1).map((line) => /^ {2}([A-Za-z.]+): \S.*$/.exec(line)?.[1]);
+      assert.deepEqual(
+        [...problems].sort(),
+        [
+          'agents.claude.model',
+          'agents.claude.region',
+          'defaults.agent',
+          'limits.dailyTokenCap',
+          'machine.name',
+          'misspelled',
+          'projects.scratch.instructions',
+          'slack.logChannelId',
+          'slack.ownerUserId',
+          'slack.teamId',
+        ],
+        'each key with a problem has its line, and no line is anything else',
+      );
+    });
+
+    it('a configuration that gives a project a directory in a protected path, or one around a protected path: the line names the protected path, as the list of the bridge has it', async () => {
+      const { lines, home, configDir } = await printedIn({
+        config: {
+          ...CONFIG,
+          projects: {
+            scratch: {
+              path: `~/.ssh/${MARKER}`,
+              allowWrite: ['~/Library/Application Support/Google'],
+            },
+          },
+        },
+      });
+
+      assert.equal(lines.length, 3, lines.join('\n'));
+      assert.equal(lines[0], `invalid configuration in ${join(configDir, 'config.json')}:`);
+      // The only paths a daemon prints that lie outside the directories of the bridge.
+      const named: readonly (readonly [key: string, path: string])[] = [
+        ['projects.scratch.path', join(home, '.ssh')],
+        ['projects.scratch.allowWrite[0]', join(home, 'Library', 'Application Support', 'Google', 'Chrome')],
+      ];
+      for (const [index, [key, path]] of named.entries()) {
+        const line = lines[index + 1] ?? '';
+        assert.equal(line.startsWith(`  ${key}: `), true, line);
+        assert.equal(line.endsWith(` the protected path ${path}`), true, line);
+      }
+    });
+
+    it('a secrets file with a line that cannot be read: one line, with the file and the number of the line', async () => {
+      const { lines, configDir } = await printedIn({
+        slackEnv: `SLACK_BOT_TOKEN=${MARKER}\n${MARKER} is no assignment\n`,
+      });
+      assert.deepEqual(lines, [`secrets file ${join(configDir, 'slack.env')} line 2: expected KEY=VALUE`]);
+    });
+
+    it('a state file that is no snapshot of this version: a line for each problem, and below it a line that says where', async () => {
+      const { lines, stateDir } = await printedIn({
+        state: {
+          schemaVersion: SCHEMA_VERSION,
+          claims: [],
+          sessions: [{ id: MARKER, title: 5, added: MARKER }],
+          approvals: [],
+          pendingPosts: [],
+          values: [{ key: MARKER, value: MARKER, added: MARKER }],
+        },
+      });
+
+      const begins = `state file ${join(stateDir, 'state.json')} does not match schema ${SCHEMA_VERSION}: `;
+      assert.equal(lines[0]?.startsWith(begins), true, lines[0]);
+      assert.ok(lines.length > 2, 'more than one problem is said, each on lines of its own');
+      const where = lines.filter((line) => /^ {2}→ at (?:sessions|values)\[0\]/.test(line));
+      assert.ok(where.length >= 2, 'a problem is followed by the place it was found in');
+      assert.ok(
+        lines.some((line) => line.includes('"added"')),
+        'a key this version does not know is named',
+      );
+    });
+
+    it('a state file of a newer version: one line, which names the number of its layout', async () => {
+      const { lines, stateDir } = await printedIn({
+        state: { schemaVersion: SCHEMA_VERSION + 6, written: MARKER },
+      });
+      assert.equal(lines.length, 1);
+      assert.equal(
+        lines[0]?.startsWith(`state file ${join(stateDir, 'state.json')} was written by a newer version`),
+        true,
+        lines[0],
+      );
+      assert.match(lines[0] ?? '', new RegExp(`\\(schema ${SCHEMA_VERSION + 6}; `));
+    });
   });
 
   it('cannot be loaded: one line says so with the code of the failure, whose message names files of the installation', async () => {
@@ -1702,6 +2281,108 @@ describe('running the bridge', { timeout: 30_000 }, () => {
     assert.equal(await ended(run), EXIT.ok);
     assert.deepEqual(run.lines, []);
     assert.equal(run.bridge.stops(), 1);
+  });
+
+  describe('lets a bridge that fails to become ready after a stop has begun change neither the result nor what is printed', () => {
+    const begun: readonly (readonly [string, (run: Run) => void, number])[] = [
+      ['a signal began the stop', (run) => run.signal(), EXIT.ok],
+      ['an error nothing caught began the stop', (run) => run.uncaught(new Error(MARKER)), EXIT.failed],
+    ];
+    for (const [name, begin, code] of begun) {
+      it(name, async () => {
+        const run = launch();
+        await settle();
+        run.starting.resolve(run.bridge.app);
+        await settle();
+        begin(run);
+        await settle();
+        const reports = run.bridge.reports.length;
+        run.bridge.ready.reject(new Error(`not ready ${MARKER}`));
+        await settle();
+
+        assert.equal(run.code(), undefined, 'the stop is still waited for');
+        assert.equal(run.bridge.stops(), 1);
+        run.bridge.stopped.resolve(0);
+        assert.equal(await ended(run), code, 'what began the stop has decided the result');
+        assert.deepEqual(run.lines, [], 'no line says that the bridge could not start');
+        assert.equal(run.bridge.reports.length, reports);
+      });
+    }
+
+    it('also when it fails only after the daemon has given up on the stop and ended', async () => {
+      const run = launch();
+      await settle();
+      run.starting.resolve(run.bridge.app);
+      await settle();
+      run.signal();
+      await settle();
+      run.clock.advance(STOP_DEADLINE_MS);
+      assert.equal(await ended(run), EXIT.failed);
+      const lines = [...run.lines];
+
+      run.bridge.ready.reject(new Error(`not ready ${MARKER}`));
+      await settle();
+      assert.deepEqual(run.lines, lines, 'nothing more is said');
+      assert.equal(run.code(), EXIT.failed);
+      assert.equal(run.bridge.stops(), 1);
+    });
+  });
+
+  describe('counts the errors nothing caught over the whole run', () => {
+    const SECOND = 'a second error was not caught while the bridge was stopping';
+
+    it('one before there was a bridge and one while the bridge stops: the second ends the wait at once', async () => {
+      const run = launch();
+      await settle();
+      run.uncaught(new Error(`first ${MARKER}`));
+      run.starting.resolve(run.bridge.app);
+      await settle();
+      assert.equal(run.bridge.stops(), 1, 'the first one is why the bridge is stopped');
+      assert.equal(run.code(), undefined, 'and the stop is waited for');
+
+      run.uncaught(new Error(`second ${MARKER}`));
+      assert.equal(await ended(run), EXIT.failed);
+      assert.deepEqual(run.lines, ['an error was not caught (Error)', SECOND]);
+      assert.equal(run.clock.pending(), 0);
+      assert.equal(existsSync(run.lockFile), false);
+    });
+
+    it('one that began the stop and one while the bridge stops: the second ends the wait at once', async () => {
+      const run = await running();
+      run.uncaught(new Error(`first ${MARKER}`));
+      await settle();
+      assert.equal(run.code(), undefined);
+      run.uncaught(new Error(`second ${MARKER}`));
+      assert.equal(await ended(run), EXIT.failed);
+      assert.deepEqual(run.lines, [SECOND]);
+    });
+
+    it('a signal began the stop: the first error while the bridge stops is waited out, the second ends the wait', async () => {
+      const run = await running();
+      run.signal();
+      await settle();
+      run.uncaught(new Error(`first ${MARKER}`));
+      await settle();
+      assert.equal(run.code(), undefined, 'the first error of the run does not end the wait');
+      run.uncaught(new Error(`second ${MARKER}`));
+      assert.equal(await ended(run), EXIT.failed);
+      assert.deepEqual(run.lines, [SECOND]);
+    });
+
+    it('two before there was a bridge and none while it stops: the stop is waited for', async () => {
+      const run = launch();
+      await settle();
+      run.uncaught(new Error(`first ${MARKER}`));
+      run.uncaught(new Error(`second ${MARKER}`));
+      run.starting.resolve(run.bridge.app);
+      await settle();
+      assert.equal(run.bridge.stops(), 1);
+      assert.equal(run.code(), undefined, 'only an error that arrives while the bridge stops ends the wait');
+
+      run.bridge.stopped.resolve(0);
+      assert.equal(await ended(run), EXIT.failed);
+      assert.deepEqual(run.lines, ['an error was not caught (Error)', 'an error was not caught (Error)']);
+    });
   });
 
   it('changes nothing once it has ended', async () => {

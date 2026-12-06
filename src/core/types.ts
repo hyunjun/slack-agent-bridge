@@ -83,7 +83,7 @@ export type InboundAction = {
 
 export type Inbound = InboundMessage | InboundAction;
 
-/** A message from the owner on its way to an agent. */
+/** A message on its way to an agent: one of the owner, or the one the continue button makes. */
 export type OwnerMessage = {
   /** Unique within its session: the chat timestamp of the message, or a generated id. */
   id: string;
@@ -96,6 +96,15 @@ export type OwnerMessage = {
    * not undefined marks it). Never shown, never sent to an agent.
    */
   directives?: string;
+  /**
+   * Only on the message the bridge makes for the continue button, and then `true`: its text is
+   * the bridge's and carries nothing the owner asked for. It goes on with a conversation and
+   * means nothing without one, so it waits only in a record that knows an agent session id and
+   * is dropped where that conversation is forgotten or lost. It is not a message of the owner:
+   * no number that tells the owner of messages (kept, not carried out, taken back, possibly
+   * unread) counts it. Never shown.
+   */
+  continuation?: true;
 };
 
 // ----------------------------------------------------------------------------- outbound
@@ -244,7 +253,8 @@ export type PermissionDecision =
 export type Fence = {
   /**
    * Absolute working directory. Whoever starts a session canonicalises it (symbolic links resolved)
-   * and checks it against the home directory and the protected paths before use.
+   * and checks it against the home directory and the protected paths before use. The spelling
+   * counts: a driver may end a session whose process does not start in exactly this directory.
    */
   cwd: string;
   /** Extra directories commands may write to, such as package caches. */
@@ -326,9 +336,11 @@ export type AgentEvent =
       more?: boolean;
     }
   /**
-   * The agent process died or the protocol broke. No event follows and the stream ends. When
-   * `resumable`, a new session object can continue the conversation: its id is known (the agent
-   * announced it, or the session was opened to resume it and the agent did not refuse that).
+   * The agent process died, the protocol broke, or the driver ended the process because it must
+   * not go on (it started outside what it was opened with). No event follows and the stream
+   * ends. When `resumable`, a new session object can continue the conversation: its id is known
+   * (the agent announced it, or the session was opened to resume it and the agent did not refuse
+   * that).
    */
   | { type: 'fatal'; message: string; resumable: boolean };
 
@@ -348,8 +360,9 @@ export type SessionRecord = {
   /** First line of the first prompt, cut short, for lists. */
   title: string;
   /**
-   * Messages of the owner that were accepted and not yet handed to an agent, oldest first. They
-   * are kept so that a restart does not lose what the owner was given a receipt for.
+   * The messages that wait to be handed to an agent, oldest first: the owner's, accepted and
+   * not carried out yet, and in front of them the one the continue button made, where it made
+   * one. They are kept so that a restart does not lose what the owner was given a receipt for.
    */
   waiting: OwnerMessage[];
   /** Message with the session header and controls. */
@@ -358,9 +371,10 @@ export type SessionRecord = {
   activityTs?: string;
   /**
    * True from the moment a turn of this session begins until the owner has been told how it
-   * ended: with the answer, with the notice of an error, of a stop, or of the agent's death.
-   * Absent otherwise. A record that a run leaves behind with it set had a turn cut that nobody
-   * was told about, whatever its phase says: the next run says so.
+   * ended (with the answer, with the notice of an error, of a stop, or of the agent's death), or
+   * the session has come to rest where nothing is said (its thread is gone). Absent otherwise.
+   * A record that a run leaves behind with it set had a turn cut that nobody was told about,
+   * whatever its phase says: the next run says so.
    */
   turnOpen?: boolean;
   createdAt: number;
@@ -392,7 +406,11 @@ export type ApprovalState =
   | 'superseded'
   /** Nobody decided in time. */
   | 'expired'
-  /** The request no longer exists: the turn was stopped, the session ended or the bridge restarted. */
+  /**
+   * The request no longer exists and nobody decided it: the turn was stopped or ended, the agent
+   * took the request back, the session ended, the bridge restarted, or the card could not be
+   * shown.
+   */
   | 'cancelled';
 
 /** What the owner can choose on an approval card. */

@@ -12,8 +12,74 @@
  *  - Protected paths are also `permissions.deny` rules (the CLI enforces them for file tools,
  *    search and commands that name the path) and sandbox `denyRead` entries (the OS enforces
  *    them for commands that do not).
+ *  - A sandboxed command cannot change what runs code later or steers later sessions directly
+ *    in the working directory, except in the git directory outside its hooks and its
+ *    configuration. The sandbox of the CLI closes some of that to commands by itself
+ *    (measured: the hooks and the configuration of the git directory, `.mcp.json`, `.vscode`,
+ *    and of `.claude` its settings, commands, agents, skills and hooks). What it leaves open
+ *    (measured: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.envrc`, `.husky`, `.codex`,
+ *    `.github/workflows`, and the rest of `.claude`, such as its rules) the driver closes with
+ *    `sandbox.filesystem.denyWrite`: the paths `closedToCommands` of core/paths.ts names for the
+ *    working directory of the fence, each one place and no pattern. Measured for such an entry,
+ *    whether it exists or not: a command cannot write it, remove it, move it away, move or link
+ *    another file into its place, or move a directory above it away; it holds under every
+ *    spelling that the volume takes for the same name (another case, and letters the volume
+ *    folds to the same); where the entry is a symbolic link, the place it leads to is closed as
+ *    well; and a directory above an entry that does not exist yet cannot be made by a command
+ *    (`.github`). All of that is macOS: on Linux the driver closes none of these entries
+ *    yet (`closesEntries`), and a command there can change what the CLI leaves open. The file
+ *    tools are not bound by it: an edit of such a file is put to the
+ *    bridge, which always asks. The rest of the git directory stays open, because git commands
+ *    write there; that includes the hooks and the configuration of the repositories of
+ *    submodules below `.git/modules`, which the CLI does not close (measured).
  *  - Chat text is delivered verbatim: the CLI neither expands "@path" nor runs "/commands".
  *  - The init message of every turn is checked against the profile; a deviation ends the session.
+ *  - A session whose process does not start in its working directory is ended before the
+ *    process does anything. The bridge opens no session for a working directory whose path goes
+ *    through a symbolic link, but the directory can be replaced by a link after that was
+ *    checked, and a process that starts then works where the link leads: its commands run there
+ *    and the sandbox lets them write there (measured). The process says nothing until it is
+ *    handed a message. Then it names the directory it stands in to the hook on its first
+ *    prompt, and waits for the answer before it does anything with the prompt; the init message
+ *    of its first turn names the directory again, after that answer and some tens of
+ *    milliseconds before the first model request (all measured). The driver compares both, in
+ *    the bridge's canonical spelling, with the working directory of the fence, which whoever
+ *    opens a session hands over canonical. That directory is taken as it was handed over and
+ *    not resolved again: resolved at that moment, a link that stands in its place would pass
+ *    for it. A session that is opened with a path through a link therefore ends the same way.
+ *    Where the process names another place, or one that cannot be resolved, or none, the driver
+ *    kills the process on the spot, and the session ends with a `fatal` event that names no
+ *    path: nothing is sent to the process any more and both gates deny. A process that is
+ *    caught at the hook has asked no model. One that is caught only by its init message,
+ *    because it put no prompt to the hook, is killed on its way to the model (measured: before
+ *    its request left; nothing makes it wait). The event is resumable exactly when the session
+ *    was opened to continue a conversation: that conversation is as its earlier run left it,
+ *    and is not given up for one start that was refused. A session that was opened afresh has
+ *    none, and the id its process announced is not passed on. Only the start is compared: with
+ *    a later prompt, and in the init message of a later turn, the process names where its
+ *    shell stands, which `cd` moves (measured).
+ *  - A session whose directories are no longer the places it was opened for does nothing
+ *    more. A link can take the place of the working directory of a warm session, between two
+ *    turns or between two calls of one turn. The process then names the place the link leads
+ *    to with its next prompt and with every tool call, and reads there with Read, Grep and
+ *    commands; the bridge is asked about none of that, because the process takes it for a read
+ *    inside its working directory (all measured). So the two places of the driver that see
+ *    everything ask every time whether the directories of the fence are still in their places:
+ *    the hook on a prompt, with every prompt, and gate 1, with every tool call. The judgement
+ *    is `inPlace` of core/paths.ts, the one the bridge asks for every request it decides
+ *    (`createJudge`, adapters/launch.ts). Where it says no, or fails, the prompt is blocked or
+ *    the call denied, the process is killed on the spot, and the session ends with a `fatal`
+ *    event that names no path. That event is resumable when the session holds a conversation:
+ *    once the first turn of its process has begun, and before that exactly when the session
+ *    was opened to continue one.
+ *  - Where the process cannot be started, the owner reads one of two fixed sentences: that the
+ *    working directory of the session is not there any more, when it is no directory at that
+ *    moment, and otherwise that the process could not be started. What the SDK and the system
+ *    say about a failed start names paths of this machine and can give a wrong reason
+ *    (measured: with the working directory gone, the SDK says that the binary does not match
+ *    the C library of the system), so it goes to the log and into no event and no rejection.
+ *    A start that fails at once, as it does where a file stands in the place of the working
+ *    directory (measured), ends the session the same way as one that fails a moment later.
  *  - An interrupt is a stop the owner asked for. A process that does not end its turn in time is
  *    killed and the session ends with a resumable `fatal` event, instead of waiting for ever.
  *    With nothing running there is nothing to stop, and the process is not even asked.
@@ -28,6 +94,19 @@
  *    for the background, should a process ever hand one over. What a command has detached from
  *    itself into a process group of its own is not stopped with it (measured on macOS), and not
  *    found by the driver either: see `ProcessTracker`.
+ *  - No command names network hosts for itself. With the sandbox on, the Bash tool of the process
+ *    takes a list of hosts with a call (`allowed_domains`), which the owner would never see. In a
+ *    session of this profile the process does nothing with the list: a host the command reaches
+ *    for is asked about all the same (measured). Nothing is left to that: both gates refuse a
+ *    call that carries the list, whatever it holds, and tell the model to run the command
+ *    without it.
+ *  - A Bash call counts as a command only when the driver reads every field it carries. Where
+ *    the process asks about a call with any other field, the call is put to the bridge whole, as
+ *    a request of no known kind, which the owner is always asked about. (Measured: the process
+ *    refuses a field that its tool does not declare before either gate sees the call.) A call
+ *    whose command the process runs without asking reaches gate 1 alone, which refuses by name
+ *    only: the tests of the driver fail when the tool of the process takes a parameter that the
+ *    driver neither reads nor refuses.
  *  - The driver does not count on the process for the rest. A turn that the process starts on
  *    its own is reported like every other turn. The process withdraws the request of a tool
  *    call when it stops the turn of that call, but never the request of a command for a host:
@@ -42,8 +121,9 @@
  *    so that the owner is not asked for something that cannot happen.
  */
 
-import { execFile, spawn } from 'node:child_process';
+import { type ChildProcess, type ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID, type UUID } from 'node:crypto';
+import { statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 
 import type {
@@ -61,7 +141,7 @@ import type {
 import { query } from '@anthropic-ai/claude-agent-sdk';
 
 import type { PathIo } from '../core/paths.ts';
-import { canonicalize } from '../core/paths.ts';
+import { canonicalize, closedToCommands, inPlace } from '../core/paths.ts';
 import type { AgentEvent, ErrorClass, Fence, PermissionRequest } from '../core/types.ts';
 import type { AgentDriver, AgentSession, DriverHost, Logger, SessionSpec } from '../ports.ts';
 import { createPathIo } from './path-io.ts';
@@ -139,6 +219,12 @@ export type ClaudeDriverDeps = {
    * Default: `canonicalize` of the core over the file system of this machine.
    */
   canonicalize?(absolutePath: string): string;
+  /**
+   * Whether the directories of a session are still the places the session was opened for,
+   * asked with every prompt and every tool call. A session ends when this says no or throws.
+   * Default: `inPlace` of the core over the file system of this machine.
+   */
+  inPlace?(fence: Fence): boolean;
 };
 
 /** What the driver uses of the SDK's `Query`: the messages of the process, an interrupt and a close. */
@@ -345,12 +431,31 @@ export function buildDenyRules(fence: Pick<Fence, 'protectedPaths' | 'secretName
   return targets.flatMap((target) => [`Read(${target})`, `Edit(${target})`]);
 }
 
-function buildSandbox(fence: Fence): NonNullable<Options['sandbox']> {
+/**
+ * Whether the driver closes the entries of `closedToCommands` to the commands of a session. Not
+ * on Linux: the sandbox of the CLI there puts an empty file where a path it closes does not
+ * exist (measured for other paths, docs/probes.md). For these entries that would leave files
+ * named `.claude`, `.husky` or `.github` in a project, where directories belong, and an empty
+ * `CLAUDE.md` in front of an `AGENTS.md`; what else it does with them was not measured.
+ */
+function closesEntries(platform: NodeJS.Platform): boolean {
+  return platform !== 'linux';
+}
+
+function buildSandbox(fence: Fence, platform: NodeJS.Platform): NonNullable<Options['sandbox']> {
+  // Asked on every platform: a working directory that names no place is refused everywhere.
+  const closed = closedToCommands(fence.cwd);
   return {
     enabled: true,
     autoAllowBashIfSandboxed: false,
     failIfUnavailable: true,
-    filesystem: { allowWrite: [...fence.allowWrite], denyRead: [...fence.protectedPaths] },
+    filesystem: {
+      allowWrite: [...fence.allowWrite],
+      // What runs code later or steers later sessions directly in the working directory, as far
+      // as the sandbox of the CLI leaves it open to a command (see the top of this file).
+      denyWrite: closesEntries(platform) ? closed : [],
+      denyRead: [...fence.protectedPaths],
+    },
     network: { allowedDomains: [...fence.allowedDomains] },
   };
 }
@@ -457,9 +562,32 @@ function searchDetail(toolName: string, fields: Record<string, unknown>, paths: 
   return `${toolName} ${JSON.stringify(text(fields.pattern))} in ${paths.join(', ')}${filter}`;
 }
 
+/** A refusal of the driver's own: what the model is told, and what the log says about the call. */
+type Refusal = { reason: string; logged: string };
+
 /** What the model is told when a call asks to leave its command running in the background. */
 const NO_BACKGROUND =
   'This session runs no command in the background. Run the command in the foreground and give it the timeout it needs: it is stopped when that time is up.';
+
+/**
+ * What a gate logs when it refuses a call that asks for the background. The process was expected
+ * to refuse that call first, so a line of this kind says that the profile no longer holds what
+ * was measured.
+ */
+const PROFILE_BREACH =
+  'claude process handed over a call that the profile switches off; the driver refused it';
+
+/** What the model is told when a call names network hosts for its command. */
+const NO_HOST_LIST =
+  'This session takes no network hosts with a command. Run the command without allowed_domains: the owner is asked about a host when the command reaches for it.';
+
+/**
+ * What a gate logs when it refuses a call that names network hosts for its command. With the
+ * sandbox on, the tool of the process takes such a list, so a model can send one at any time: a
+ * line of this kind says that one did, not that the profile is broken.
+ */
+const HOSTS_NAMED =
+  'claude process handed over a command that names network hosts of its own; the driver refused it';
 
 /**
  * Why the driver refuses a tool call by itself, whoever might approve it; undefined when it has
@@ -471,19 +599,25 @@ const NO_BACKGROUND =
  * unexpected parameter `run_in_background` was provided", measured). Both gates ask here all
  * the same, so that a process which hands one over does not get it run, approved or not. A flag
  * that does not plainly say no counts as asking.
+ *
+ * A Bash call that names network hosts for its command (`allowed_domains`) is refused, whatever
+ * the field holds, an empty list too: which hosts a command reaches is the owner's to say, host
+ * by host, and the owner would never see the list. With the sandbox on, the tool of the process
+ * takes the field and hands a call that carries a list of hosts, or an empty one, to both gates
+ * as the model wrote it; a call whose command the process runs without asking reaches the hook
+ * alone (all measured). In a session of this profile the process does nothing with the list: a
+ * host the project does not allow is asked about all the same when that command reaches for it,
+ * and a later command meets what it would have met without the list (measured). The gates
+ * refuse the call regardless, so that nothing rests on that.
  */
-function refusalOf(toolName: string, input: unknown): string | undefined {
+function refusalOf(toolName: string, input: unknown): Refusal | undefined {
   if (toolName !== 'Bash' || typeof input !== 'object' || input === null) return undefined;
   const background = (input as Record<string, unknown>).run_in_background;
-  return background === undefined || background === false ? undefined : NO_BACKGROUND;
+  if (background !== undefined && background !== false) {
+    return { reason: NO_BACKGROUND, logged: PROFILE_BREACH };
+  }
+  return 'allowed_domains' in input ? { reason: NO_HOST_LIST, logged: HOSTS_NAMED } : undefined;
 }
-
-/**
- * What a gate logs when it refuses a call by itself. The process was expected to refuse that
- * call first, so a line of this kind says that the profile no longer holds what was measured.
- */
-const PROFILE_BREACH =
-  'claude process handed over a call that the profile switches off; the driver refused it';
 
 /**
  * What a Bash call says about how its command is run besides the command itself: the timeout it
@@ -520,8 +654,25 @@ function commandNotes(fields: Record<string, unknown>, timeouts: CommandTimeouts
 }
 
 /**
+ * The fields of a Bash call that the driver reads: the command, how long it may run, whether it
+ * stays in the foreground and whether it leaves the sandbox, and what the model says the command
+ * is for, which is not what runs and is shown to nobody. What the process makes of any other
+ * field the driver does not know, so a call that carries one is no command to judge by its text.
+ * (`allowed_domains` is none of them: the gates refuse a call that carries it, see `refusalOf`.)
+ */
+const COMMAND_FIELDS: ReadonlySet<string> = new Set([
+  'command',
+  'timeout',
+  'description',
+  'run_in_background',
+  'dangerouslyDisableSandbox',
+]);
+
+/**
  * Classify a `canUseTool` call for the bridge's policy. Anything that cannot be classified with
- * certainty becomes kind "other", which the policy always asks about.
+ * certainty becomes kind "other", which the policy always asks about and whose detail is the
+ * whole call. A Bash call is a command only when every field it carries is one of
+ * `COMMAND_FIELDS` and holds a value the driver can read.
  *
  * The directory of a command is reported as `context.cwd` spells it; gate 2 makes it canonical.
  */
@@ -546,9 +697,11 @@ export function describePermission(
     const leaves = input.dangerouslyDisableSandbox;
     const plain = leaves === undefined || typeof leaves === 'boolean';
     const notes = commandNotes(input, context.timeouts ?? COMMAND_TIMEOUTS);
-    if (typeof input.command !== 'string' || notes === undefined || !plain) {
-      // A call that cannot be read is handed back as it is, and what the CLI makes of it is not
-      // known: it asks to leave the sandbox unless its flag plainly says that it does not.
+    const known = Object.keys(input).every((field) => COMMAND_FIELDS.has(field));
+    if (typeof input.command !== 'string' || notes === undefined || !plain || !known) {
+      // A call that cannot be read, or that carries a field the driver does not read, is handed
+      // back as it is, and what the CLI makes of it is not known: it asks to leave the sandbox
+      // unless its flag plainly says that it does not.
       return { ...other, escalation: leaves !== undefined && leaves !== false };
     }
     const escalation = leaves === true;
@@ -644,10 +797,22 @@ function hookDeny(reason: string): HookJSONOutput {
 type HookCall = { hook_event_name?: unknown; tool_name?: unknown; tool_input?: unknown; cwd?: unknown };
 
 /**
+ * What the `fatal` event says when a directory of a running session is no longer the directory
+ * the session was opened for, and what a prompt or a tool call of such a session is answered
+ * with. It names no path: the text reaches the owner.
+ */
+const NO_LONGER_IN_PLACE =
+  'A directory of the session is no longer the directory the session was opened for: the working directory, or a directory its commands may write to, was moved, removed or replaced. The bridge ended the session at once.';
+
+/**
  * Gate 1: the PreToolUse hook. Sees every tool call, including the ones the CLI allows by itself
  * (reads and searches inside the working directory, and commands that only read). Denies
  * protected paths and what the driver refuses by itself (`refusalOf`); has no opinion on anything
  * else, so gate 2 still runs. Any exception or unexpected input is a denial.
+ *
+ * Before anything else it asks `keepsPlace`, with every call: whether the directories of the
+ * session are still the places the session was opened for. It denies the call of a session for
+ * which they are not, whatever the call is; `keepsPlace` has ended that session when it says no.
  *
  * @param place Shared with gate 2. This gate records in it where the CLI says its shell stands
  *   with each call, so both gates resolve relative paths where the CLI will.
@@ -657,9 +822,11 @@ export function createPathGate(
   isProtected: (absolutePath: string) => boolean,
   logger: Logger,
   isOpen: () => boolean = () => true,
+  keepsPlace: () => boolean = () => true,
 ): HookCallback {
   const judge = (input: unknown): HookJSONOutput => {
     if (!isOpen()) return hookDeny('The session has ended.');
+    if (keepsPlace() !== true) return hookDeny(NO_LONGER_IN_PLACE);
     const call = input as HookCall | null;
     if (call?.hook_event_name !== 'PreToolUse' || typeof call.tool_name !== 'string') {
       return hookDeny('The bridge could not read this tool call, so it was denied.');
@@ -667,8 +834,8 @@ export function createPathGate(
     place.cwd = typeof call.cwd === 'string' && isAbsolute(call.cwd) ? call.cwd : undefined;
     const refusal = refusalOf(call.tool_name, call.tool_input);
     if (refusal !== undefined) {
-      safeLog(logger, 'warn', PROFILE_BREACH, { tool: call.tool_name });
-      return hookDeny(refusal);
+      safeLog(logger, 'warn', refusal.logged, { tool: call.tool_name });
+      return hookDeny(refusal.reason);
     }
     const paths = touchedPaths(call.tool_name, call.tool_input, place);
     if (paths === undefined)
@@ -695,16 +862,26 @@ function untilAborted(signal: AbortSignal): Promise<never> {
 }
 
 /**
+ * The file system of this machine as the path judgement of the core sees it. It is first looked
+ * at when it is asked for, and the same one is handed out from then on.
+ * @param home What `~` stands for. No path the driver asks about begins with it.
+ */
+function pathIoOnDisk(home: string | undefined): () => PathIo {
+  let io: PathIo | undefined;
+  return () => {
+    io ??= createPathIo({ home: home ?? '/' });
+    return io;
+  };
+}
+
+/**
  * The core's `canonicalize` over the file system of this machine: the spelling the bridge gives
- * the working directory of a session. The file system is first looked at when a path is asked for.
+ * the working directory of a session.
  * @param home What `~` stands for. No path the driver asks about begins with it.
  */
 function canonicalizeOnDisk(home: string | undefined): (absolutePath: string) => string {
-  let io: PathIo | undefined;
-  return (path) => {
-    io ??= createPathIo({ home: home ?? '/' });
-    return canonicalize(path, io);
-  };
+  const disk = pathIoOnDisk(home);
+  return (path) => canonicalize(path, disk());
 }
 
 /** What gate 2 knows of the session besides where its shell stands. */
@@ -726,11 +903,11 @@ export type GateSession = {
  * The directory a command runs in is reported in the bridge's canonical spelling, the one the
  * working directory of the session has, so that the two can be compared as text. The CLI names
  * the directory its shell stands in with symbolic links resolved (measured: after `cd` through a
- * link, and when the working directory itself was given through one), but as it was when the
- * command before ended. The next command follows a link that has taken the place of that name
- * since (measured: it then runs where the link leads, while the CLI still names the old place),
- * so the directory is resolved here, at the moment of the request. One that cannot be resolved
- * is reported as the CLI spelled it: the policy resolves it again, fails likewise and denies.
+ * link), but as it was when the command before ended. The next command follows a link that has
+ * taken the place of that name since (measured: it then runs where the link leads, while the CLI
+ * still names the old place), so the directory is resolved here, at the moment of the request.
+ * One that cannot be resolved is reported as the CLI spelled it: the policy resolves it again,
+ * fails likewise and denies.
  *
  * @param place Where relative paths resolve at the moment of each call; gate 1 keeps it current.
  */
@@ -764,8 +941,8 @@ export function createPermissionGate(
       }
       const refusal = refusalOf(toolName, input);
       if (refusal !== undefined) {
-        safeLog(logger, 'warn', PROFILE_BREACH, { tool: toolName });
-        return { behavior: 'deny', message: refusal };
+        safeLog(logger, 'warn', refusal.logged, { tool: toolName });
+        return { behavior: 'deny', message: refusal.reason };
       }
       const id = typeof toolUseID === 'string' && toolUseID !== '' ? toolUseID : randomUUID();
       const request = describePermission(toolName, input, { ...place, id, blockedPath, timeouts });
@@ -789,6 +966,108 @@ export function createPermissionGate(
       }
       return { behavior: 'deny', message: 'The bridge could not decide this request, so it was denied.' };
     }
+  };
+}
+
+// ----------------------------------------------------------------------------- the start
+
+/**
+ * What the `fatal` event says when the process of a session did not start in the working
+ * directory of the session. It names no path: the text reaches the owner.
+ */
+const STARTED_ELSEWHERE =
+  'The working directory of the session is not where the session was opened for: the agent process started somewhere else, and the bridge ended it at once.';
+
+/**
+ * Whether a process that says it stands in `reported` stands in `cwd`, the working directory of
+ * its session. The two are compared as text, in the bridge's canonical spelling, which `cwd`
+ * has already. What is no absolute path, or cannot be resolved, is taken for another place: a
+ * process of which nobody knows where it stands is not left running.
+ */
+function standsIn(reported: unknown, cwd: string, canonical: (absolutePath: string) => string): boolean {
+  if (typeof reported !== 'string' || !isAbsolute(reported)) return false;
+  try {
+    return canonical(reported) === cwd;
+  } catch {
+    return false;
+  }
+}
+
+/** What the hook on a prompt answers to keep the process from taking the prompt up. */
+function promptBlock(reason: string): HookJSONOutput {
+  return { decision: 'block', reason };
+}
+
+/**
+ * The hook on a prompt (`UserPromptSubmit`): where the process first says where it stands. The
+ * process puts every prompt to it and waits for the answer before it does anything with the
+ * prompt: the init message of the turn and the model request come after the answer, and a
+ * prompt that is blocked reaches no model (measured). With the call the process names the
+ * directory its shell stands in, which no command has moved before the first prompt.
+ *
+ * `holdsPlace` is asked about that directory. It says whether the session goes on, and has
+ * ended the session when it says no. Then `keepsPlace` is asked, with every prompt: whether the
+ * directories of the session are still the places the session was opened for; it too has ended
+ * the session when it says no. The hook has no opinion on the prompt of a session that goes on,
+ * and blocks the prompt of one that does not; any exception blocks the prompt.
+ */
+export function createStartGate(
+  holdsPlace: (directory: unknown) => boolean,
+  logger: Logger,
+  isOpen: () => boolean = () => true,
+  keepsPlace: () => boolean = () => true,
+): HookCallback {
+  return async (input) => {
+    try {
+      if (!isOpen()) return promptBlock('The session has ended.');
+      const directory = (input as { cwd?: unknown } | null)?.cwd;
+      if (!holdsPlace(directory)) return promptBlock(STARTED_ELSEWHERE);
+      return keepsPlace() === true ? {} : promptBlock(NO_LONGER_IN_PLACE);
+    } catch (error) {
+      safeLog(logger, 'error', 'claude start gate failed; blocking the prompt', { error: errorText(error) });
+      return promptBlock('The bridge failed to check where this session runs, so the prompt was blocked.');
+    }
+  };
+}
+
+/** The directory an SDK message names when it is the init message of a turn. */
+function initDirectory(message: SDKMessage): { cwd: unknown } | undefined {
+  const raw = message as unknown as Record<string, unknown>;
+  return raw.type === 'system' && raw.subtype === 'init' ? { cwd: raw.cwd } : undefined;
+}
+
+/**
+ * What the `fatal` event says when the process could not be started and no directory stands
+ * where the working directory of the session is at that moment. It names no path: the text
+ * reaches the owner.
+ */
+const NO_WORKING_DIRECTORY =
+  'The working directory of the session is not there any more, so the Claude process could not be started.';
+
+/**
+ * What the `fatal` event says when the process could not be started for any other reason. What
+ * the SDK and the system say about it names paths of this machine, and is in the log only.
+ */
+const NOT_STARTED = 'The Claude process could not be started; the log of the bridge says why.';
+
+/** Whether a directory stands at a path at this moment. A symbolic link counts as what it leads to. */
+function isDirectoryNow(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The query of a process that could not even be handed to the system: there is nothing to
+ * interrupt or to close, and its messages fail with what was thrown at the start.
+ */
+function failedQuery(thrown: unknown): ClaudeQuery {
+  return {
+    [Symbol.asyncIterator]: () => ({ next: () => Promise.reject(thrown) }),
+    interrupt: async () => {},
+    close: () => {},
   };
 }
 
@@ -1582,8 +1861,11 @@ const EXIT_GRACE_MS = 5_000;
 /** How long `interrupt` waits for the turn to end, unless the driver was created with another value. */
 const INTERRUPT_GRACE_MS = 10_000;
 
-/** The two gates of a session, as the SDK takes them. */
-export type ClaudeGates = { hook: HookCallback; canUseTool: CanUseTool };
+/**
+ * The two gates of a session, as the SDK takes them, and the hook on its prompts, which is
+ * where the driver first hears where the process stands (`createStartGate`).
+ */
+export type ClaudeGates = { hook: HookCallback; canUseTool: CanUseTool; prompt: HookCallback };
 
 /**
  * The SDK options of a bridge session: the isolation profile. Exported so that tests can assert
@@ -1594,6 +1876,7 @@ export function buildClaudeOptions(
   spec: SessionSpec,
   gates: ClaudeGates,
   spawnProcess: (options: SpawnOptions) => SpawnedProcess,
+  platform: NodeJS.Platform = process.platform,
 ): Options {
   const effort = effortOf(spec);
   const timeouts = commandTimeoutsOf(deps.commandTimeoutMs);
@@ -1614,10 +1897,14 @@ export function buildClaudeOptions(
     verbatimPrompts: true,
     env: buildEnv(spec, deps.claudeConfigDir, timeouts),
     settings: { permissions: { deny: buildDenyRules(spec.fence) }, skipWebFetchPreflight: true },
-    ...(deps.sandbox === false ? {} : { sandbox: buildSandbox(spec.fence) }),
-    // The hook itself never throws. "block" is the second layer: should it ever fail, or answer
-    // something invalid, the CLI refuses the call instead of running it (measured).
-    hooks: { PreToolUse: [{ hooks: [gates.hook], onFailure: 'block' }] },
+    ...(deps.sandbox === false ? {} : { sandbox: buildSandbox(spec.fence, platform) }),
+    // Neither hook ever throws. "block" is the second layer: should one ever fail, or answer
+    // something invalid, the CLI refuses the call instead of running it, and drops the prompt
+    // instead of taking it up (measured).
+    hooks: {
+      PreToolUse: [{ hooks: [gates.hook], onFailure: 'block' }],
+      UserPromptSubmit: [{ hooks: [gates.prompt], onFailure: 'block' }],
+    },
     canUseTool: gates.canUseTool,
     spawnClaudeCodeProcess: spawnProcess,
   };
@@ -1664,20 +1951,37 @@ function openSession(
   });
   let exited: Promise<void> = Promise.resolve();
   let stderrTail = '';
+  /** The agent process, once it was started. */
+  let agent: ChildProcess | undefined;
+  /**
+   * What kept the process from starting, when it could not be started: what the start threw, or
+   * what the system said of a process that never got a process id.
+   */
+  let unstarted: { reason: unknown } | undefined;
+  /** The first turn of the process has begun, in the working directory of the session. */
+  let started = false;
 
   const isOpen = (): boolean => !dead && closing === undefined;
 
   const spawnProcess = (options: SpawnOptions): SpawnedProcess => {
     const env: Record<string, string> = {};
     for (const [key, value] of Object.entries(options.env)) if (value !== undefined) env[key] = value;
-    // Detached: the process leads its own group, so the whole group can be signalled.
-    const child = spawn(options.command, options.args, {
-      cwd: options.cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      signal: options.signal,
-      detached: true,
-    });
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      // Detached: the process leads its own group, so the whole group can be signalled.
+      child = spawn(options.command, options.args, {
+        cwd: options.cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        signal: options.signal,
+        detached: true,
+      });
+    } catch (error) {
+      // The system refused the start at once (measured: a file in the place of the working
+      // directory, a binary that is no program).
+      unstarted ??= { reason: error };
+      throw error;
+    }
     // Nobody else reads stderr; an unread pipe would block the process once it fills.
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', (chunk: string) => {
@@ -1685,8 +1989,14 @@ function openSession(
     });
     exited = new Promise((resolveExit) => {
       child.once('exit', () => resolveExit());
-      child.once('error', () => resolveExit());
+      child.once('error', (error) => {
+        // An error of a process that has no process id says that it never started (measured:
+        // a working directory that is gone, a binary that is not there or may not be run).
+        if (child.pid === undefined) unstarted ??= { reason: error };
+        resolveExit();
+      });
     });
+    agent = child;
     if (child.pid !== undefined) tracker.setRoot(child.pid);
     deps.onSpawn?.({ pid: child.pid, command: options.command, args: [...options.args], env });
     return child;
@@ -1696,12 +2006,29 @@ function openSession(
   const voidRequests = (): void => {
     for (const request of [...openRequests]) request.abort();
   };
+  const disk = pathIoOnDisk(spec.env.HOME);
+  /** The bridge's spelling of a path: the one the working directory of the session is handed over in. */
+  const canonical = deps.canonicalize ?? ((path: string): string => canonicalize(path, disk()));
+  /** Whether the directories of a fence are still the places they were when the session was opened. */
+  const stillInPlace = deps.inPlace ?? ((fence: Fence): boolean => inPlace(fence, disk()));
   const askBridge = createPermissionGate(place, host, logger, isOpen, {
     timeouts: commandTimeoutsOf(deps.commandTimeoutMs),
-    canonicalize: deps.canonicalize ?? canonicalizeOnDisk(spec.env.HOME),
+    canonicalize: canonical,
   });
   const gates: ClaudeGates = {
-    hook: createPathGate(place, (path) => deps.isProtected(path, spec.fence), logger, isOpen),
+    hook: createPathGate(
+      place,
+      (path) => deps.isProtected(path, spec.fence),
+      logger,
+      isOpen,
+      () => keepsPlace('a tool call'),
+    ),
+    prompt: createStartGate(
+      (directory) => holdsPlace('prompt', directory),
+      logger,
+      isOpen,
+      () => keepsPlace('a prompt'),
+    ),
     // The signal the SDK hands over fires when the process drops a request and when the SDK winds
     // up. The bridge is given one that also fires when the driver itself voids the request.
     canUseTool: async (toolName, input, options) => {
@@ -1716,10 +2043,16 @@ function openSession(
       }
     },
   };
-  const stream: ClaudeQuery = (runtime.startQuery ?? query)({
-    prompt: inbox.stream,
-    options: buildClaudeOptions(deps, spec, gates, spawnProcess),
-  });
+  // A spec that cannot be run is refused here, before anything is started.
+  const options = buildClaudeOptions(deps, spec, gates, spawnProcess, runtime.platform ?? process.platform);
+  let stream: ClaudeQuery;
+  try {
+    stream = (runtime.startQuery ?? query)({ prompt: inbox.stream, options });
+  } catch (error) {
+    // The session ends as it does when the start fails a moment later: with a `fatal` event.
+    unstarted ??= { reason: error };
+    stream = failedQuery(error);
+  }
 
   const publish = (produced: readonly AgentEvent[]): void => {
     for (const event of produced) {
@@ -1782,10 +2115,108 @@ function openSession(
     void shutdown(exitGraceMs);
   };
 
+  /**
+   * Kill the agent process, and what shares its group, without waiting for anything. A process
+   * that has exited is left alone: its number can be somebody else's by now.
+   */
+  const killAgent = (): void => {
+    if (agent?.pid === undefined || agent.exitCode !== null || agent.signalCode !== null) return;
+    killGroup(agent.pid);
+  };
+
+  /**
+   * End the session because it is not, or no longer, in the directories it was opened for. The
+   * process is killed first, here and now: it is not left to take up the prompt it holds or to
+   * run the call it asked about. The event is resumable when the agent session id is known, as
+   * for every session that fails.
+   * @param message What the `fatal` event says; it names no path.
+   * @param logged What the log says, with `fields`, for whoever runs the bridge.
+   */
+  const leave = (message: string, logged: string, fields: Record<string, unknown>): void => {
+    if (!isOpen()) return;
+    killAgent();
+    safeLog(logger, 'warn', logged, fields);
+    fail(message, 0);
+  };
+
+  /**
+   * End the session because its process did not start in its working directory. The process
+   * holds the first message, and once it has said in its init message where it stands it asks
+   * the model some tens of milliseconds later (measured). The agent session id is not known to
+   * the session at this point unless it was opened with one, so the event is resumable exactly
+   * then.
+   */
+  const refuseStart = (reported: unknown): void => {
+    leave(STARTED_ELSEWHERE, 'claude process did not start in the working directory of its session', {
+      reported: typeof reported === 'string' ? reported : `(${typeof reported})`,
+    });
+  };
+
+  /**
+   * Whether the session goes on in the directories it was opened for, asked with every prompt
+   * and every tool call of the process (`inPlace` of core/paths.ts, see the top of this file).
+   * The session is ended here when they are no longer the places they were, and when that
+   * cannot be told: a session of which nobody knows where it works does nothing more.
+   * @param noticed What the process asked about when it was found out, for the log.
+   */
+  const keepsPlace = (noticed: 'a prompt' | 'a tool call'): boolean => {
+    if (!isOpen()) return false;
+    let kept = false;
+    try {
+      kept = stillInPlace(spec.fence) === true;
+    } catch (error) {
+      safeLog(logger, 'error', 'claude driver cannot tell whether its session is in place', {
+        error: errorText(error),
+      });
+    }
+    if (!kept) {
+      leave(NO_LONGER_IN_PLACE, 'a directory of a claude session is no longer the place it was opened for', {
+        noticed,
+      });
+    }
+    return kept;
+  };
+
+  /**
+   * End the session because its process could not be started. The owner reads one of two fixed
+   * sentences. What the system and the SDK said goes to the log, with the secrets of the agent
+   * environment struck out, and nowhere else: it names paths of this machine.
+   * @param said What the messages of the process failed with: the words of the SDK.
+   */
+  const failToStart = (said: unknown): void => {
+    if (!isOpen()) return;
+    const reason = unstarted?.reason;
+    safeLog(logger, 'error', 'claude process could not be started', {
+      reason: scrubSecrets(errorText(reason), spec.env),
+      ...(said === reason ? {} : { said: scrubSecrets(errorText(said), spec.env) }),
+    });
+    fail(isDirectoryNow(spec.fence.cwd) ? NOT_STARTED : NO_WORKING_DIRECTORY);
+  };
+
+  /**
+   * Whether the session goes on after the process has said where it stands. Until its first
+   * turn has begun no command of the process has run, so its shell has not moved: a process
+   * that stands in the working directory of the session names it, with the prompt it puts to
+   * the hook and then in the init message of that turn. Each is compared with that directory,
+   * and the session is ended here when one names another place. Once the first turn has begun
+   * nothing is compared any more: from then on the process names where its shell stands.
+   */
+  const holdsPlace = (report: 'prompt' | 'init', directory: unknown): boolean => {
+    if (started) return true;
+    if (!standsIn(directory, spec.fence.cwd, canonical)) {
+      refuseStart(directory);
+      return false;
+    }
+    if (report === 'init') started = true;
+    return true;
+  };
+
   const pumped = (async () => {
     try {
       for await (const message of stream) {
         if (!isOpen()) continue;
+        const init = initDirectory(message);
+        if (init !== undefined && !holdsPlace('init', init.cwd)) continue;
         normalizer.setInterrupting(ledger.stopping);
         const produced = normalizer.accept(message);
         const end = produced.find((event) => event.type === 'turn_end');
@@ -1797,9 +2228,11 @@ function openSession(
         publish(produced);
         if (dead) void close();
       }
-      fail('The Claude process ended unexpectedly.');
+      if (unstarted === undefined) fail('The Claude process ended unexpectedly.');
+      else failToStart(unstarted.reason);
     } catch (error) {
-      fail(`The Claude process failed: ${errorText(error)}`);
+      if (unstarted === undefined) fail(`The Claude process failed: ${errorText(error)}`);
+      else failToStart(error);
     }
   })();
 

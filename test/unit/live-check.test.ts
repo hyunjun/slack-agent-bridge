@@ -5,13 +5,14 @@ import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
 import type { BaseEnv } from '../../src/adapters/env.ts';
-import { LaunchError } from '../../src/adapters/launch.ts';
+import { agentEnvironment, LaunchError } from '../../src/adapters/launch.ts';
 import type { Config } from '../../src/config.ts';
 import { parseConfig } from '../../src/config.ts';
 import type { AgentEvent, AgentKind, ErrorClass, TurnOutcome } from '../../src/core/types.ts';
 import {
   LIVE_ANSWER_KEPT,
   LIVE_CLOSE_MS,
+  LIVE_MAX_RETRIES,
   LIVE_PROMPT,
   LIVE_TIMEOUT_MS,
   type LiveCheckDeps,
@@ -210,7 +211,7 @@ describe('liveTurn', () => {
   });
 
   it(
-    'opens the agent as the daemon would: default project, fence, model, effort, instructions, environment, ask mode',
+    'opens the agent as the daemon would: default project, fence, model, effort, instructions, ask mode, and its environment but for the retries',
     QUICK,
     async () => {
       const run = machine();
@@ -240,8 +241,37 @@ describe('liveTurn', () => {
         AWS_BEARER_TOKEN_BEDROCK: SECRET,
         CLAUDE_CODE_USE_BEDROCK: '1',
         AWS_REGION: 'us-east-1',
+        CLAUDE_CODE_MAX_RETRIES: '1',
       });
       assertTidy(run);
+    },
+  );
+
+  it(
+    'lets the agent ask the model service again once, whatever agent.env says: the one difference to the daemon',
+    QUICK,
+    async () => {
+      assert.equal(LIVE_MAX_RETRIES, 1);
+      const files: readonly Record<string, string>[] = [
+        { AWS_BEARER_TOKEN_BEDROCK: SECRET },
+        { AWS_BEARER_TOKEN_BEDROCK: SECRET, CLAUDE_CODE_MAX_RETRIES: '10' },
+        { AWS_BEARER_TOKEN_BEDROCK: SECRET, CLAUDE_CODE_MAX_RETRIES: '0', API_TIMEOUT_MS: '600000' },
+        { CLAUDE_CODE_MAX_RETRIES: 'many', AWS_BEARER_TOKEN_BEDROCK: SECRET },
+      ];
+      for (const agentSecrets of files) {
+        const run = machine();
+        run.driver.script(plainAnswer('OK'));
+        run.deps.agentSecrets = { ...agentSecrets };
+
+        await liveTurn('claude', run.config, run.deps);
+
+        // What the daemon gives its agents, with that one variable in place of whatever stood there.
+        const daemon = agentEnvironment(run.deps.base, 'claude', 'us-east-1', agentSecrets);
+        assert.equal(daemon.CLAUDE_CODE_MAX_RETRIES, agentSecrets.CLAUDE_CODE_MAX_RETRIES);
+        assert.deepEqual(run.driver.opened[0]?.env, { ...daemon, CLAUDE_CODE_MAX_RETRIES: '1' });
+        assert.deepEqual(run.deps.agentSecrets, agentSecrets, 'what it was handed is left as it was');
+        assertTidy(run);
+      }
     },
   );
 
@@ -264,9 +294,27 @@ describe('liveTurn', () => {
       PATH: '/usr/bin:/bin',
       HOME: run.home,
       ANTHROPIC_BASE_URL: 'http://127.0.0.1:9',
+      CLAUDE_CODE_MAX_RETRIES: '1',
     });
     assertTidy(run);
   });
+
+  it(
+    'sets the retries in the environment of that builder too, and leaves what it built as it was',
+    QUICK,
+    async () => {
+      const run = machine();
+      run.driver.script(plainAnswer('OK'));
+      const built = { PATH: '/usr/bin:/bin', CLAUDE_CODE_MAX_RETRIES: '10' };
+      run.deps.overrides = { driver: run.driver, agentEnvironment: () => built };
+
+      await liveTurn('claude', run.config, run.deps);
+
+      assert.deepEqual(run.driver.opened[0]?.env, { PATH: '/usr/bin:/bin', CLAUDE_CODE_MAX_RETRIES: '1' });
+      assert.deepEqual(built, { PATH: '/usr/bin:/bin', CLAUDE_CODE_MAX_RETRIES: '10' });
+      assertTidy(run);
+    },
+  );
 
   it('denies every permission request: the turn needs no tool', QUICK, async () => {
     const run = machine();
@@ -897,7 +945,9 @@ describe('a live turn that does not succeed', () => {
     const run = machine();
     run.driver.script(ignoresInterrupt());
     run.deps.timeoutMs = 40;
-    seen('timeout', await rejection(run));
+    // It says what happened and guesses no reason: a model service that rejects a credential or
+    // cannot be reached ends the turn as failed, with a sentence of its own.
+    assert.equal(seen('timeout', await rejection(run)), '정해진 시간 안에 턴이 끝나지 않았습니다.');
     const [session] = run.driver.sessions;
     assert.equal(session?.closed, true);
     assert.deepEqual(

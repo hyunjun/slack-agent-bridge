@@ -24,7 +24,8 @@ import {
 
 // The live check with the real Claude Code binary against a local fake model. Nothing here
 // reaches a real provider: the agent process gets an allowlisted environment that points at the
-// fake, and every test asserts that the fake received the model traffic.
+// fake, or at a port of this machine where nothing listens, and every test asserts what the
+// fake received of the model traffic.
 
 /** A value of `agent.env`. The fake model needs none, and nothing may repeat it. Assembled at run time. */
 const SECRET = ['planted', 'bedrock', 'key', 'marker'].join('-');
@@ -215,14 +216,18 @@ describe('liveTurn against the real CLI and a fake model', () => {
   );
 
   it(
-    'rejects with the kind of failure, and nothing of what the model service said, when the turn fails',
+    'rejects with the kind of failure, and nothing of what the model service said, when the model service rejects the credential',
     REAL,
     async () => {
       const fake = await bench.fake(() =>
         fail(401, 'authentication_error', 'invalid x-api-key PLANTED-SERVICE-TEXT'),
       );
-      // Without this the CLI retries ten times, for minutes (measured).
-      const run = machine(fake, { CLAUDE_CODE_MAX_RETRIES: '0' });
+      // What an `agent.env` can ask for, and what the CLI does by itself: ten retries, which take
+      // minutes for a credential that is rejected (measured). The check lets the agent retry once.
+      const run = machine(fake, { CLAUDE_CODE_MAX_RETRIES: '10' });
+      // Far less than ten retries take, and far more than one: a turn that is still retrying
+      // when this is over is reported as one that did not end in time.
+      run.deps.timeoutMs = 30_000;
       const before = entriesBelow(run.dirs.root);
 
       await assert.rejects(liveTurn('claude', run.config, run.deps), (error: unknown) => {
@@ -233,6 +238,8 @@ describe('liveTurn against the real CLI and a fake model', () => {
       });
 
       fake.assertReceivedModelRequest();
+      // Measured: the request, and the one retry the check allows.
+      assert.equal(fake.modelRequests().length, 2);
       assertNothingLeft(run, before);
       assert.deepEqual(
         run.log
@@ -243,6 +250,34 @@ describe('liveTurn against the real CLI and a fake model', () => {
       // What the check itself logs names the failure and never quotes it.
       const own = run.log.filter((entry) => entry.message.includes('live check'));
       assert.equal(/PLANTED|api[ -]?key/i.test(JSON.stringify(own)), false);
+    },
+  );
+
+  it(
+    'rejects with the kind of failure, and not as a turn that did not end in time, when the model service cannot be reached',
+    REAL,
+    async () => {
+      const fake = await bench.fake(() => say('never asked'));
+      // Port 0 of this machine: nothing listens there, and nothing leaves the machine.
+      const run = machine(fake, { ANTHROPIC_BASE_URL: 'http://127.0.0.1:0' });
+      // With the retries the CLI makes by itself the agent is still trying when this is over (measured).
+      run.deps.timeoutMs = 30_000;
+      const before = entriesBelow(run.dirs.root);
+
+      await assert.rejects(liveTurn('claude', run.config, run.deps), (error: unknown) => {
+        assert.ok(error instanceof LiveCheckError);
+        assert.match(error.message, /연결하지 못해/);
+        return true;
+      });
+
+      assert.equal(fake.requests.length, 0, 'the agent was pointed away from the fake, and asked it nothing');
+      assertNothingLeft(run, before);
+      assert.deepEqual(
+        run.log
+          .filter((entry) => entry.message === 'the live check did not succeed')
+          .map((entry) => entry.fields),
+        [{ reason: 'failed:network' }],
+      );
     },
   );
 });

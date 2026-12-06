@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 
 import type { OpenApproval } from '../../src/core/approvals.ts';
 import { approvalSubject, denyMessage } from '../../src/core/approvals.ts';
@@ -7,7 +8,15 @@ import type { Delivery, Outbox, PostOptions, UpdateOptions, UploadOptions } from
 import type { ChatEffect, Outbound, PresentContext } from '../../src/core/present.ts';
 import { interruptedActivity, restartNotice } from '../../src/core/present.ts';
 import type { OpenRefusal } from '../../src/core/render.ts';
-import { agentFailures, approvalResolved, cardMessage, notices } from '../../src/core/render.ts';
+import {
+  ACTIONS,
+  agentFailures,
+  approvalResolved,
+  cardMessage,
+  notices,
+  stoppedCard,
+  withMention,
+} from '../../src/core/render.ts';
 import type {
   SessionContext,
   SessionEffect,
@@ -590,10 +599,18 @@ function shown(effect: ChatEffect, state: SessionState): Outbound[] {
     case 'redraw_control': {
       const { controlTs, thread } = state.record;
       if (controlTs === undefined) return [];
-      return [{ op: 'update', ref: { channel: thread.channel, ts: controlTs }, message: cardOf('control') }];
+      const ref = { channel: thread.channel, ts: controlTs };
+      // Kept across a restart, as `present.ts` keeps the control card that is drawn again.
+      return [{ op: 'update', ref, message: cardOf('control'), durable: true }];
     }
     case 'approval_outcome':
-      return effect.refs.map((ref) => ({ op: 'update', ref, message: cardOf(`approval ${effect.state}`) }));
+      // Kept across a restart, as `present.ts` keeps the line that replaces the card of a decided approval.
+      return effect.refs.map((ref) => ({
+        op: 'update',
+        ref,
+        message: cardOf(`approval ${effect.state}`),
+        durable: true,
+      }));
     case 'activity':
       return [{ op: 'activity', card: card(`activity ${state.stage}`) }];
     case 'activity_done':
@@ -984,6 +1001,25 @@ function written(store: MemoryStore, from = 0): string[][] {
 /** What a session hears when the runner itself did not open its agent: the line `render.ts` has for the reason. */
 function refused(reason: OpenRefusal): SessionInput {
   return { type: 'open_failed', message: agentFailures.open(reason) };
+}
+
+/** What a driver throws when it cannot start its agent: words for a log, with a path of the machine. */
+const DRIVER_WORDS = 'spawn /opt/agents/bin/claude ENOENT: the binary is not where the driver looks for it';
+
+/** An error of a kind of its own, as a driver may throw one. */
+class SpawnError extends Error {
+  override name = 'SpawnError';
+}
+
+/** The words of `DRIVER_WORDS` that `value` holds, wherever they stand in it. */
+function driverWordsIn(value: unknown): string[] {
+  const text = JSON.stringify(value);
+  return DRIVER_WORDS.split(' ').filter((word) => word.length > 4 && text.includes(word));
+}
+
+/** A driver that opens no agent: a call of its `open` runs the function given here. */
+function refusing(open: () => Promise<AgentSession>): AgentDriver {
+  return { agent: 'claude', unsandboxed: true, open };
 }
 
 function approvalRecord(overrides: Partial<ApprovalRecord> = {}): ApprovalRecord {
@@ -1950,8 +1986,8 @@ describe('sessions: memory and the store', SUITE, () => {
       `kill ${GROUP}+${OTHER_GROUP}`,
       'outbox post restart cut=true undelivered=1',
       'outbox update activity interrupted',
-      'put s-1 dormant',
       `outbox update ${textOf(cardMessage(approvalResolved('cancelled', 'Write notes.txt')))}`,
+      'put s-1 dormant',
       's-1 message:m-2',
       'put s-1 dormant',
     ]);
@@ -1962,8 +1998,14 @@ describe('sessions: memory and the store', SUITE, () => {
     });
     assert.deepEqual(
       written(h.store, writes)[0],
-      ['putPendingPost kept-1', 'putPendingPost kept-2', 'putSession s-1', 'putApproval apr-7'],
-      'the notice, the last state of the activity message, the record and the approval are one write',
+      [
+        'putPendingPost kept-1',
+        'putPendingPost kept-2',
+        'putPendingPost kept-3',
+        'putSession s-1',
+        'putApproval apr-7',
+      ],
+      'the notice, the last state of the activity message, the line that replaces the card of the approval, the record and the approval are one write',
     );
     const { activityTs: _gone, turnOpen: _told, ...rest } = record;
     assert.deepEqual(h.store.getSession('s-1'), {
@@ -1989,10 +2031,20 @@ describe('sessions: memory and the store', SUITE, () => {
       'and so is the last state of the activity message',
     );
     assert.deepEqual(
-      approvalOutcome?.op === 'update' && [approvalOutcome.ref, approvalOutcome.options],
-      [approvalCard, {}],
-      'the card of a cancelled approval is not',
+      approvalOutcome?.op === 'update' && [
+        approvalOutcome.ref,
+        approvalOutcome.thread,
+        approvalOutcome.options,
+      ],
+      [approvalCard, { channel: CHANNEL, threadTs: record.thread.threadTs }, { durable: true }],
+      'and so is the line that replaces the card of a cancelled approval, in the thread of the session',
     );
+    assert.deepEqual(
+      h.chat.content(approvalCard),
+      cardMessage(approvalResolved('cancelled', 'Write notes.txt')),
+      'the card shows that line',
+    );
+    assert.deepEqual(h.store.listPendingPosts(), [], 'what was sent is not kept');
   });
 
   it('settles a record whose activity message is still open before it applies an input to it, whatever its phase says', async () => {
@@ -2381,7 +2433,7 @@ describe('sessions: effects that go to chat', SUITE, () => {
     assert.deepEqual(h.inputs('s-1').slice(3), ['message:m-3', 'thread_gone']);
   });
 
-  it('replaces messages through the outbox, in the thread of the session', async () => {
+  it('replaces messages through the outbox, in the thread of the session, each as durable as the presentation says', async () => {
     const h = harness();
     const cards = [
       await h.chat.post({ channel: CHANNEL }, cardOf('may I')),
@@ -2402,17 +2454,220 @@ describe('sessions: effects that go to chat', SUITE, () => {
     h.message('s-1', 'm-2');
 
     const thread = { channel: CHANNEL, threadTs: record.thread.threadTs };
-    // A card that is redrawn is not kept across a restart: no option asks for it.
+    // The control card that is drawn again is kept across a restart, and so is the line that
+    // replaces the card of a decided approval, at each place of the card.
     assert.deepEqual(h.outbox.calls.slice(1), [
-      { op: 'update', ref: control, message: cardOf('control'), thread, options: {} },
-      { op: 'update', ref: cards[0], message: cardOf('approval denied'), thread, options: {} },
-      { op: 'update', ref: cards[1], message: cardOf('approval denied'), thread, options: {} },
+      { op: 'update', ref: control, message: cardOf('control'), thread, options: { durable: true } },
+      { op: 'update', ref: cards[0], message: cardOf('approval denied'), thread, options: { durable: true } },
+      { op: 'update', ref: cards[1], message: cardOf('approval denied'), thread, options: { durable: true } },
     ]);
     await h.quiet();
     assert.deepEqual(
       [control, ...cards].map((ref) => textOf(h.chat.content(ref))),
       ['control', 'approval denied', 'approval denied'],
     );
+    assert.deepEqual(h.store.listPendingPosts(), [], 'what was sent is not kept');
+  });
+
+  it('hands a replacement to the outbox with what the presentation says of keeping it, whatever effect it stands for', async () => {
+    const h = harness();
+    const shownCards = {
+      redraw_control: await h.chat.post({ channel: CHANNEL }, cardOf('a card')),
+      approval_outcome: await h.chat.post({ channel: CHANNEL }, cardOf('another card')),
+    };
+    // A presentation of the test's own: the control card is the one it keeps, the outcome the one it does not.
+    h.present = (effect) =>
+      effect.type === 'redraw_control' || effect.type === 'approval_outcome'
+        ? [
+            {
+              op: 'update',
+              ref: shownCards[effect.type],
+              message: cardOf(effect.type),
+              durable: effect.type === 'redraw_control',
+            },
+          ]
+        : undefined;
+    h.script.begin = () => ({ stage: 'queued' });
+    h.script.message = () => ({
+      effects: [
+        { type: 'redraw_control' },
+        { type: 'approval_outcome', refs: [], state: 'denied', summary: 'Write notes.txt' },
+      ],
+    });
+    h.begin('s-1');
+    h.outbox.hold();
+
+    h.message('s-1', 'm-2');
+
+    assert.deepEqual(
+      h.outbox.calls.map((call) => call.op === 'update' && [textOf(call.message), call.options]),
+      [
+        ['redraw_control', { durable: true }],
+        ['approval_outcome', { durable: false }],
+      ],
+    );
+    assert.deepEqual(
+      h.store.listPendingPosts().map((post) => [post.item, post.replaces]),
+      [[cardOf('redraw_control'), shownCards.redraw_control]],
+      'only the replacement that is to be kept is in the store',
+    );
+    h.outbox.release();
+    await h.quiet();
+    assert.deepEqual(h.store.listPendingPosts(), [], 'what was sent is not kept');
+  });
+
+  it('stores the line that replaces the card of a decided approval in the write that stores the decided record', async () => {
+    const h = harness();
+    const asked = await h.chat.post({ channel: CHANNEL }, cardOf('may I'));
+    const decided = approvalRecord({ state: 'denied', resolvedAt: CLOCK_EPOCH_MS, message: asked });
+    h.script.begin = () => ({ stage: 'queued' });
+    h.script.message = () => ({
+      effects: [
+        { type: 'put_approval', record: decided },
+        { type: 'approval_outcome', refs: [asked], state: 'denied', summary: decided.summary },
+      ],
+    });
+    const record = h.begin('s-1');
+    const writes = h.store.writes.length;
+    // The chat service takes nothing meanwhile: what was stored to be sent stays in the store.
+    h.outbox.hold();
+
+    h.message('s-1', 'm-2');
+
+    assert.deepEqual(
+      written(h.store, writes),
+      [['putApproval apr-1', 'putPendingPost kept-1']],
+      'the decided record and the line for its card are one write',
+    );
+    // Stored with the place of the card it replaces: a later run can still apply it.
+    assert.deepEqual(h.store.listPendingPosts(), [
+      {
+        id: 'kept-1',
+        to: { channel: CHANNEL, threadTs: record.thread.threadTs },
+        item: cardOf('approval denied'),
+        replaces: asked,
+        createdAt: CLOCK_EPOCH_MS,
+      },
+    ]);
+    assert.equal(textOf(h.chat.content(asked)), 'may I', 'nothing has left yet');
+
+    h.outbox.release();
+    await h.quiet();
+    assert.equal(textOf(h.chat.content(asked)), 'approval denied');
+    assert.equal(h.chat.updateCount(asked), 1);
+    assert.deepEqual(h.store.listPendingPosts(), [], 'what was sent is not kept');
+  });
+
+  it('stores the control card that is drawn again in the write that stores the record with its mode', async () => {
+    const h = harness();
+    h.script.begin = () => ({ stage: 'queued', effects: [fx.say('control', { slot: 'control' })] });
+    h.script.posted = (input) => ({ record: { controlTs: input.ref.ts } });
+    h.script.set_mode = (input) => ({ record: { mode: input.mode }, effects: [{ type: 'redraw_control' }] });
+    const record = h.begin('s-1');
+    await h.quiet();
+    const control = { channel: CHANNEL, ts: h.sessions.get('s-1')?.controlTs as string };
+    const writes = h.store.writes.length;
+    // The chat service takes nothing meanwhile: what was stored to be sent stays in the store.
+    h.outbox.hold();
+
+    assert.equal(h.sessions.deliver('s-1', { type: 'set_mode', mode: 'auto', announce: false }), true);
+
+    assert.deepEqual(
+      written(h.store, writes),
+      [['putSession s-1', 'putPendingPost kept-1']],
+      'the record with the mode and the card that shows it are one write',
+    );
+    assert.equal(h.store.getSession('s-1')?.mode, 'auto');
+    // Stored with the place of the card it replaces: a later run can still apply it.
+    assert.deepEqual(h.store.listPendingPosts(), [
+      {
+        id: 'kept-1',
+        to: { channel: CHANNEL, threadTs: record.thread.threadTs },
+        item: cardOf('control'),
+        replaces: control,
+        createdAt: CLOCK_EPOCH_MS,
+      },
+    ]);
+    assert.equal(textOf(h.chat.content(control)), 'say control', 'nothing has left yet');
+
+    h.outbox.release();
+    await h.quiet();
+    assert.equal(textOf(h.chat.content(control)), 'control');
+    assert.equal(h.chat.updateCount(control), 1);
+    assert.deepEqual(h.store.listPendingPosts(), [], 'what was sent is not kept');
+  });
+
+  it('keeps the redraw of a control card for the next run when the process goes away before it has left: with the rules of session.ts and present.ts it is stored in the write that stores the mode, and the run that finds the record sends it', async () => {
+    // The run before, with the rules of `session.ts`: a task whose turn is over, in approval mode.
+    const first = harness({ scripted: false });
+    first.driver.script(eachSend((agent) => answerTurn(agent, 'The notes are written.')));
+    first.begin('s-1');
+    await first.quiet();
+    const controlTs = first.store.getSession('s-1')?.controlTs;
+    assert.ok(controlTs !== undefined, 'the control card is posted, and the record names its place');
+    const control = { channel: CHANNEL, ts: controlTs };
+    const offered = (h: Harness): string[] => h.chat.buttons(control).map((button) => button.actionId);
+    const redraws = (h: Harness): PendingPost[] =>
+      h.store.listPendingPosts().filter((post) => post.replaces?.ts === controlTs);
+    assert.deepEqual(offered(first), [ACTIONS.setAuto], 'the card offers the switch to automatic mode');
+
+    // The owner presses that button while the chat service takes nothing.
+    first.outbox.hold();
+    const writes = first.store.writes.length;
+    assert.equal(first.sessions.deliver('s-1', { type: 'set_mode', mode: 'auto', announce: false }), true);
+    const kept = redraws(first);
+    assert.equal(kept.length, 1, 'the redraw of the card is in the store');
+    assert.deepEqual(
+      written(first.store, writes),
+      [['putSession s-1', `putPendingPost ${kept[0]?.id}`]],
+      'and came there in the write that stores the record with the mode',
+    );
+    assert.equal(first.store.getSession('s-1')?.mode, 'auto');
+    assert.deepEqual(offered(first), [ACTIONS.setAuto], 'nothing has left: the card shows the mode before');
+
+    // The process goes away. The next run finds the record in automatic mode: it draws no card
+    // by itself, and sends what the store holds.
+    const second = harness({ scripted: false, after: first });
+    second.outbox.recover();
+    await second.sessions.recover();
+    await second.quiet();
+
+    assert.equal(second.store.getSession('s-1')?.mode, 'auto');
+    assert.deepEqual(
+      offered(second),
+      [ACTIONS.setAsk],
+      'the card shows automatic mode and offers the way back',
+    );
+    assert.equal(second.chat.updateCount(control), 1);
+    assert.deepEqual(redraws(second), [], 'what was sent is not kept');
+    assert.deepEqual(
+      second.outbox.calls.filter((call) => call.op === 'update' && call.ref.ts === controlTs),
+      [],
+      'the run that found the record queued no redraw of its own',
+    );
+  });
+
+  it('still replaces the card of a decided approval, once, when the write of its input fails', async () => {
+    const h = harness();
+    const asked = await h.chat.post({ channel: CHANNEL }, cardOf('may I'));
+    const decided = approvalRecord({ state: 'denied', resolvedAt: CLOCK_EPOCH_MS, message: asked });
+    h.script.begin = () => ({ stage: 'queued' });
+    h.script.message = () => ({
+      effects: [
+        { type: 'put_approval', record: decided },
+        { type: 'approval_outcome', refs: [asked], state: 'denied', summary: decided.summary },
+      ],
+    });
+    h.begin('s-1');
+    h.store.failNext('batch');
+
+    h.message('s-1', 'm-2');
+    await h.quiet();
+
+    assert.equal(h.store.getApproval('apr-1'), undefined, 'nothing of the input was written');
+    assert.equal(textOf(h.chat.content(asked)), 'approval denied');
+    assert.equal(h.chat.updateCount(asked), 1);
+    assert.deepEqual(h.store.listPendingPosts(), []);
   });
 
   it('shows the activity of a session as one message of its own, and answers the first call for it with its place', async () => {
@@ -2857,31 +3112,63 @@ describe('sessions: opening an agent', SUITE, () => {
     assert.deepEqual(h.applied.at(-1)?.input, refused('unknown'));
   });
 
-  it('answers open_failed with the reason of the driver when the open rejects', async () => {
-    const h = harness();
-    h.script = lifecycle();
-    h.driver.failNextOpen(new Error('the agent binary is missing'));
+  // What a driver throws from `open` was written for a log and can name a path of the machine.
+  // Whatever it is, the session hears the one line that says the reason is in the log, and the
+  // log gets the kind of the error and its text: the message of an error, or a text that was
+  // thrown in place of one.
+  const REFUSED: readonly [what: string, thrown: unknown, kind: string, text: string][] = [
+    ['an error with words', new Error(DRIVER_WORDS), 'Error', DRIVER_WORDS],
+    ['an error of a kind of its own', new SpawnError(DRIVER_WORDS), 'SpawnError', DRIVER_WORDS],
+    ['an error whose words are blank', new Error('  '), 'Error', '  '],
+    ['an error with more words than the log keeps', new Error('x'.repeat(50_000)), 'Error', 'x'.repeat(1000)],
+    ['a text in place of an error', DRIVER_WORDS, 'string', DRIVER_WORDS],
+    ['nothing at all', undefined, 'undefined', ''],
+  ];
 
-    h.begin('s-1');
-    await h.quiet();
+  for (const [what, thrown, kind, text] of REFUSED) {
+    it(`answers open_failed with the line for a refusal of the driver when the driver rejects the open with ${what}, and logs the kind and the text of it`, async () => {
+      const h = harness({ drivers: { claude: refusing(() => Promise.reject(thrown)) } });
+      h.script = lifecycle();
 
-    assert.deepEqual(h.inputs('s-1'), ['begin:s-1-m1', 'slot:granted', 'open_failed']);
-    assert.deepEqual(h.applied.at(-1)?.input, {
-      type: 'open_failed',
-      message: 'the agent binary is missing',
+      h.begin('s-1');
+      await h.quiet();
+
+      assert.deepEqual(h.inputs('s-1'), ['begin:s-1-m1', 'slot:granted', 'open_failed']);
+      assert.deepEqual(h.applied.at(-1)?.input, refused('driver'));
+      assert.deepEqual(driverWordsIn(h.applied), [], 'no input of the session holds a word of the driver');
+      assert.deepEqual(h.logs, [
+        {
+          level: 'warn',
+          message: 'a driver could not open an agent',
+          fields: { sessionId: 's-1', error: kind, message: text },
+        },
+      ]);
+      assert.equal(h.sessions.get('s-1')?.phase, 'dormant');
     });
-  });
+  }
 
-  it('answers open_failed with the line for a reason nobody knows when what the driver rejects with carries no words', async () => {
-    const h = harness();
-    h.script = lifecycle();
-    h.driver.failNextOpen(new Error('  '));
+  it('shows the owner the line of render.ts for a refusal of the driver, and no word of the driver, when the rules of session.ts hear that the driver refused the open', async () => {
+    const h = harness({ scripted: false });
+    h.driver.failNextOpen(new Error(DRIVER_WORDS));
 
-    h.begin('s-1');
+    const record = h.begin('s-1');
     await h.quiet();
 
-    assert.deepEqual(h.inputs('s-1'), ['begin:s-1-m1', 'slot:granted', 'open_failed']);
-    assert.deepEqual(h.applied.at(-1)?.input, refused('unknown'));
+    const said = h.chat.thread(record.thread).filter((message) => message.author === 'bridge');
+    const failure = said.at(-1)?.content;
+    assert.ok(failure?.kind === 'card', 'the thread ends on a card');
+    assert.equal(
+      failure.card.code,
+      agentFailures.open('driver'),
+      'which gives the line of render.ts as the reason',
+    );
+    assert.deepEqual(
+      driverWordsIn(h.outbox.calls),
+      [],
+      'nothing the outbox was handed holds a word of the driver',
+    );
+    assert.deepEqual(driverWordsIn(h.chat.calls()), [], 'and nothing that was sent to chat');
+    assert.equal(h.store.getSession('s-1')?.phase, 'dormant');
   });
 
   it('answers open_failed with the line for a reason nobody knows when opening fails in a way nobody foresaw, and logs the kind of the error', async () => {
@@ -2906,22 +3193,23 @@ describe('sessions: opening an agent', SUITE, () => {
     });
   });
 
-  it('answers open_failed when the driver throws instead of rejecting', async () => {
-    const hand = handAgent();
-    hand.driver = {
-      agent: 'claude',
-      unsandboxed: true,
-      open: () => {
-        throw new TypeError('thrown at once');
+  it('answers open_failed with the line for a refusal of the driver, and logs the kind and the text of the error, when the driver throws from open instead of rejecting', async () => {
+    const h = harness({
+      drivers: {
+        claude: refusing(() => {
+          throw new TypeError(DRIVER_WORDS);
+        }),
       },
-    };
-    const h = harness({ drivers: { claude: hand.driver } });
+    });
     h.script = lifecycle();
 
     h.begin('s-1');
     await h.quiet();
 
-    assert.deepEqual(h.applied.at(-1)?.input, { type: 'open_failed', message: 'thrown at once' });
+    assert.deepEqual(h.inputs('s-1'), ['begin:s-1-m1', 'slot:granted', 'open_failed']);
+    assert.deepEqual(h.applied.at(-1)?.input, refused('driver'));
+    assert.deepEqual(driverWordsIn(h.applied), []);
+    assert.deepEqual(only(h.logs).fields, { sessionId: 's-1', error: 'TypeError', message: DRIVER_WORDS });
   });
 
   it('answers open_failed when the machine has no driver for the agent of the session', async () => {
@@ -3046,6 +3334,28 @@ describe('sessions: opening an agent', SUITE, () => {
     await h.quiet();
 
     assert.deepEqual(h.inputs('s-1').slice(3), ['message:m-2', 'slot:granted', 'opened']);
+  });
+
+  it('logs the kind and the text of what the driver rejects an open with after the open has timed out, and tells the session nothing more', async () => {
+    const h = harness();
+    h.script = lifecycle();
+    const release = h.driver.holdNextOpen();
+    h.driver.failNextOpen(new SpawnError(DRIVER_WORDS));
+    h.begin('s-1');
+    await settle();
+    await h.clock.advanceAndSettle(LIMITS.openTimeoutMs);
+    assert.deepEqual(h.applied.at(-1)?.input, refused('timeout'));
+
+    release();
+    await h.quiet();
+
+    assert.deepEqual(h.inputs('s-1'), ['begin:s-1-m1', 'slot:granted', 'open_failed']);
+    assert.deepEqual(driverWordsIn(h.applied), [], 'no input of the session holds a word of the driver');
+    assert.deepEqual(h.logs.at(-1), {
+      level: 'warn',
+      message: 'a driver could not open an agent',
+      fields: { sessionId: 's-1', error: 'SpawnError', message: DRIVER_WORDS },
+    });
   });
 
   it('does not let an open that is answered in time time out afterwards', async () => {
@@ -3381,6 +3691,56 @@ describe('sessions: calls on an open agent', SUITE, () => {
         ['warn', { sessionId: 's-1' }],
       ],
     );
+  });
+
+  it('hands the session no word of what a driver threw, whichever call it threw from: a send, a mode, an interrupt, a close or a read of its events', async () => {
+    const hand = handAgent();
+    const h = harness({ drivers: { claude: hand.driver } });
+    h.script = lifecycle();
+    h.script.set_mode = (input) => ({ effects: [{ type: 'agent_set_mode', mode: input.mode }] });
+    h.begin('s-1');
+    await h.quiet();
+    const fail = (): Promise<never> => Promise.reject(new SpawnError(DRIVER_WORDS));
+    hand.send = fail;
+    hand.setMode = fail;
+    hand.interrupt = fail;
+    hand.close = fail;
+
+    h.message('s-1', 'm-2');
+    h.sessions.deliver('s-1', { type: 'set_mode', mode: 'auto', announce: false });
+    await h.quiet();
+    h.sessions.deliver('s-1', { type: 'stop', reason: 'owner' });
+    await h.quiet();
+    hand.fail(new SpawnError(DRIVER_WORDS));
+    await h.quiet();
+
+    assert.deepEqual(hand.calls.slice(2), ['send m-2', 'setMode auto', 'interrupt', 'close']);
+    assert.deepEqual(h.inputs('s-1').slice(3), [
+      'message:m-2',
+      'set_mode:auto',
+      'send_failed:m-2',
+      'stop:owner',
+      'agent:fatal',
+      'agent_ended',
+    ]);
+    // A send that failed is told as that, and a read that failed with the kind of its error.
+    assert.deepEqual(h.applied.at(-2)?.input, {
+      type: 'agent',
+      event: { type: 'fatal', message: agentFailures.brokenStream('SpawnError'), resumable: true },
+    });
+    assert.deepEqual(driverWordsIn(h.applied), [], 'no input of the session holds a word of the driver');
+    // The log names the kind of each error, and holds its text for none of these calls.
+    assert.deepEqual(
+      h.logs.map((entry) => [entry.message, entry.fields.error]),
+      [
+        ['an agent did not take a message', 'SpawnError'],
+        ['an agent did not take a mode', 'SpawnError'],
+        ['a call on an agent failed', 'SpawnError'],
+        ['a call on an agent failed', 'SpawnError'],
+        ['the events of an agent could not be read', 'SpawnError'],
+      ],
+    );
+    assert.deepEqual(driverWordsIn(h.logs), []);
   });
 });
 
@@ -5834,6 +6194,79 @@ describe('sessions: recover', SUITE, () => {
     await settle();
   });
 
+  it('ends the activity message of a turn that was being stopped when that message was posted after the runner was over: the record names its place, and the next run replaces it once', async () => {
+    const before = harness({ limits: { closeTimeoutMs: 600_000 } });
+    before.script = turns();
+    before.driver.holdEnd = true;
+    // The chat service does not answer: the activity message of the turn has no place yet.
+    before.outbox.hold();
+    await opened(before, 's-1');
+    assert.equal(before.sessions.get('s-1')?.phase, 'running');
+
+    // The bridge shuts down, and the agent has not ended when the time is over.
+    const down = before.sessions.shutdown(1000);
+    await before.clock.advanceAndSettle(1000);
+    assert.equal(await down, 1);
+    const { thread } = leftOpen(before);
+    assert.equal(
+      before.store.getSession('s-1')?.activityTs,
+      undefined,
+      'the record names no activity message',
+    );
+
+    // The outbox goes on sending while the bridge goes down: the activity message is posted now.
+    before.outbox.release();
+    await settle();
+    const shown = only(before.chat.thread(thread));
+    assert.equal(textOf(shown.content), 'activity running');
+    assert.equal(before.inputs('s-1').at(-1), 'posted:activity');
+    assert.equal(before.store.getSession('s-1')?.activityTs, shown.ref.ts, 'the record names its place');
+
+    // The next run ends it: a message that nobody ended would go on showing a turn in progress.
+    await restartedTwice(before, ['activity interrupted', 'restart cut=true undelivered=0']);
+    assert.equal(before.chat.updateCount(shown.ref), 1, 'the activity message was replaced once');
+    before.agent('s-1').releaseEnd();
+    await settle();
+  });
+
+  it('counts in the notice the messages of the owner that wait and leaves the continue message out, and queues the notice also where the continue message is all that waits', async () => {
+    const continues: OwnerMessage = { id: 'msg-1', text: 'go on from where it stopped', continuation: true };
+    const replies: OwnerMessage[] = [
+      { id: 'm-1', text: 'waiting' },
+      { id: 'm-2', text: 'waiting' },
+    ];
+    // A record that a previous run left at work, what waits in it, and the notice of this run.
+    const rows: [phase: SessionPhase, waiting: OwnerMessage[], notice: string, undelivered: number][] = [
+      ['queued', [continues], 'restart cut=false undelivered=0', 0],
+      ['queued', [continues, ...replies], 'restart cut=false undelivered=2', 2],
+      ['starting', [continues], 'restart cut=false undelivered=0', 0],
+      ['idle', [continues], 'restart cut=false undelivered=0', 0],
+      ['running', [continues, ...replies], 'restart cut=true undelivered=2', 2],
+    ];
+    for (const [phase, waiting, notice, undelivered] of rows) {
+      const h = harness();
+      const record = left(h, 's-1', { phase, agentSessionId: 'agent-session-1', waiting });
+
+      await h.sessions.recover();
+
+      const label = `${phase}, ${waiting.length} waiting`;
+      assert.deepEqual(h.outbox.posts(), [notice], label);
+      // The continue message stays in the record, for the continue button or the next message.
+      assert.deepEqual(h.store.getSession('s-1'), { ...record, phase: 'dormant' }, label);
+      const settling = only(h.logs.filter((entry) => entry.message.includes('was settled')));
+      assert.equal(settling.fields.undelivered, undelivered, label);
+      await h.quiet();
+    }
+
+    // A record at rest was not at work: the continue message that waits in it brings no notice.
+    const resting = harness();
+    const atRest = resting.record('s-1', { agentSessionId: 'agent-session-1', waiting: [continues] });
+    resting.store.putSession(atRest);
+    await resting.sessions.recover();
+    assert.deepEqual(resting.outbox.calls, []);
+    assert.deepEqual(resting.store.getSession('s-1'), atRest);
+  });
+
   it('tells the owner of a turn that a shutdown had ended when its agent was killed at the deadline, before anybody said that it was stopped', async () => {
     const before = harness({ limits: { closeTimeoutMs: 600_000 } });
     before.script = turns();
@@ -5859,6 +6292,211 @@ describe('sessions: recover', SUITE, () => {
     await restartedTwice(before, ['activity done', 'restart cut=true undelivered=0']);
     before.agent('s-1').releaseEnd();
     await settle();
+  });
+
+  // An agent that has not ended when the time of a shutdown is over is killed, and counts as
+  // killed. What its session hears of it depends on the stream of its events. One that ends before
+  // the shutdown resolves reaches the session as `agent_ended`: the session says that it was
+  // stopped and comes to rest. One that has not ended by then tells the session nothing: the
+  // record stays as it is, for the next run to settle. Either way the owner hears of the turn once.
+
+  /**
+   * A run whose shutdown has to kill the agent of `s-1` in the middle of a turn: the agent runs a
+   * command, does not end its turn for the interrupt, and has not ended when the time is over.
+   * The system takes a moment to remove what the agent ran, and the shutdown resolves after it.
+   * @param stream What the stream of its events does once the agent is closed and killed: it
+   *   ends at once, which is while its groups are being killed, or it never ends.
+   * @param chat Whether the chat service takes what is said while the bridge goes down.
+   */
+  async function killedAtTheDeadline(
+    stream: 'ends at once' | 'never ends',
+    chat: 'takes everything' | 'takes nothing' = 'takes everything',
+  ): Promise<Harness> {
+    const before = harness({ limits: { closeTimeoutMs: 600_000 } });
+    before.script = turns();
+    before.driver.script(eachSend((agent) => stuckTurn(agent)));
+    before.driver.processGroups = { groups: [GROUP], readAt: CLOCK_EPOCH_MS };
+    before.driver.holdEnd = stream === 'never ends';
+    await opened(before, 's-1');
+    assert.equal(before.sessions.get('s-1')?.phase, 'running');
+    assert.ok(
+      before.sessions.get('s-1')?.activityTs !== undefined,
+      'the activity message of the turn is shown',
+    );
+    if (chat === 'takes nothing') before.outbox.hold();
+    const removed = Promise.withResolvers<void>();
+    before.processes.gate = removed.promise;
+
+    const down = before.sessions.shutdown(1000);
+    const shutdown = watch(down);
+    await before.clock.advanceAndSettle(999);
+    assert.ok(!before.journal.includes(`kill ${GROUP}`), 'the time is not over');
+    assert.ok(!before.inputs('s-1').includes('agent_ended'), 'and the agent has not ended');
+    await before.clock.advanceAndSettle(1);
+
+    // The groups of the agent are being killed, and its driver was told that the session is over.
+    assert.ok(before.journal.includes(`kill ${GROUP}`));
+    assert.equal(before.agent('s-1').closed, true);
+    assert.equal(shutdown.state, 'pending', 'the shutdown has not resolved');
+    assert.equal(
+      before.inputs('s-1').includes('agent_ended'),
+      stream === 'ends at once',
+      'the session hears of an end that comes meanwhile, and of no other',
+    );
+    removed.resolve();
+    assert.equal(await down, 1, 'the agent counts as killed');
+    assert.deepEqual(before.processes.killed(), [GROUP]);
+    return before;
+  }
+
+  /** The run that follows `before`: it sends what the store holds and settles what was left at work. */
+  async function nextRun(before: Harness): Promise<Harness> {
+    const after = harness({ after: before });
+    after.outbox.recover();
+    await after.sessions.recover();
+    await after.quiet();
+    return after;
+  }
+
+  /** What the thread of `s-1` shows, oldest first. */
+  function shownIn(h: Harness): string[] {
+    const { thread } = h.store.getSession('s-1') as SessionRecord;
+    return h.chat.thread(thread).map((message) => textOf(message.content));
+  }
+
+  it('hands the end of an agent that a shutdown killed at its deadline to the session when the stream of the agent ends at once: the session says that it was stopped, and the next run finds it at rest and says nothing', async () => {
+    const before = await killedAtTheDeadline('ends at once');
+
+    assert.equal(before.inputs('s-1').at(-1), 'agent_ended', 'the session heard that its agent ended');
+    assert.deepEqual(before.outbox.posts(), ['say stopped'], 'and said that it was stopped');
+    const atRest = before.store.getSession('s-1') as SessionRecord;
+    assert.equal(atRest.phase, 'dormant');
+    assert.equal(atRest.turnOpen, undefined, 'the owner is owed nothing about the turn');
+    assert.deepEqual(atRest.processGroups, []);
+    assert.deepEqual(shownIn(before), ['activity running', 'say stopped']);
+
+    const after = await nextRun(before);
+    assert.deepEqual(after.processes.kills, [], 'the record names nothing to remove');
+    assert.deepEqual(after.outbox.calls, [], 'the record is at rest: the next run says nothing');
+    assert.deepEqual(after.store.getSession('s-1'), atRest);
+    assert.deepEqual(shownIn(after), ['activity running', 'say stopped'], 'the owner was told once');
+  });
+
+  it('keeps what the session of an agent that a shutdown killed at its deadline said for the next run when the chat service took nothing during the stop: it is posted once, from the store', async () => {
+    const before = await killedAtTheDeadline('ends at once', 'takes nothing');
+
+    assert.equal(before.inputs('s-1').at(-1), 'agent_ended');
+    const atRest = before.store.getSession('s-1') as SessionRecord;
+    assert.equal(atRest.phase, 'dormant');
+    assert.equal(atRest.turnOpen, undefined);
+    // What the session said is in the store with the record at rest, and not in the thread.
+    assert.deepEqual(
+      before.store.listPendingPosts().map((post) => post.item),
+      [cardOf('say stopped')],
+    );
+    assert.deepEqual(shownIn(before), ['activity running']);
+
+    const after = await nextRun(before);
+    assert.deepEqual(after.outbox.calls, [], 'the record is at rest: the next run adds nothing of its own');
+    assert.deepEqual(shownIn(after), ['activity running', 'say stopped']);
+    assert.deepEqual(after.store.listPendingPosts(), []);
+    assert.deepEqual(after.store.getSession('s-1'), atRest);
+
+    const again = await nextRun(after);
+    assert.deepEqual(again.outbox.calls, []);
+    assert.deepEqual(shownIn(again), ['activity running', 'say stopped'], 'the owner was told once');
+  });
+
+  it('tells the session of an agent that a shutdown killed at its deadline nothing when the stream of the agent has not ended by the time the shutdown resolves: the record stays as it is, and the next run says once that a turn was interrupted', async () => {
+    const before = await killedAtTheDeadline('never ends');
+
+    assert.ok(!before.inputs('s-1').includes('agent_ended'), 'the session did not hear that its agent ended');
+    const leftBehind = leftOpen(before);
+    assert.deepEqual(leftBehind.processGroups, [GROUP], 'the record still names what the agent ran');
+    assert.deepEqual(shownIn(before), ['activity running']);
+
+    // The next run removes what the record names once more, and says what the stop did not.
+    const after = await nextRun(before);
+    assert.deepEqual(
+      after.processes.kills.map((kill) => kill.groups),
+      [[GROUP]],
+    );
+    assert.deepEqual(after.outbox.posts(), ['restart cut=true undelivered=0']);
+    const { activityTs: _ended, turnOpen: _told, processGroupsAt: _read, ...rest } = leftBehind;
+    assert.deepEqual(after.store.getSession('s-1'), { ...rest, phase: 'dormant', processGroups: [] });
+    assert.deepEqual(shownIn(after), ['activity interrupted', 'restart cut=true undelivered=0']);
+
+    const again = await nextRun(after);
+    assert.deepEqual(again.outbox.calls, []);
+    assert.deepEqual(
+      shownIn(again),
+      ['activity interrupted', 'restart cut=true undelivered=0'],
+      'the owner was told once',
+    );
+
+    // The stream of the killed agent ends at last: nobody is left to hear of it.
+    const inputs = before.applied.length;
+    before.agent('s-1').releaseEnd();
+    await settle();
+    assert.equal(before.applied.length, inputs);
+    assert.deepEqual(shownIn(again), ['activity interrupted', 'restart cut=true undelivered=0']);
+  });
+
+  it('lets the rules of session.ts say that the shutdown stopped the task when the agent it killed at its deadline is gone at once: the record is at rest, and the next run has nothing to add', async () => {
+    const before = harness({ scripted: false, limits: { closeTimeoutMs: 600_000 } });
+    before.driver.script(eachSend((agent) => stuckTurn(agent)));
+    // The agent runs a command: its stream ends while the shutdown is removing what it ran.
+    before.driver.processGroups = { groups: [GROUP], readAt: CLOCK_EPOCH_MS };
+    const record = before.begin('s-1');
+    await before.quiet();
+    assert.equal(before.sessions.get('s-1')?.phase, 'running');
+    assert.deepEqual(before.sessions.get('s-1')?.processGroups, [GROUP]);
+    const calls = before.outbox.calls.length;
+    const removed = Promise.withResolvers<void>();
+    before.processes.gate = removed.promise;
+
+    const down = before.sessions.shutdown(1000);
+    const shutdown = watch(down);
+    await before.clock.advanceAndSettle(1000);
+    assert.equal(before.agent('s-1').streamEnded, true, 'the agent is gone the moment it is closed');
+    assert.equal(shutdown.state, 'pending', 'the shutdown has not resolved');
+    removed.resolve();
+    assert.equal(await down, 1, 'the agent counts as killed');
+    assert.deepEqual(before.processes.killed(), [GROUP]);
+    await before.outbox.idle();
+
+    // The session heard that its agent ended: the turn is finished, and the thread says what stopped it.
+    const stopped = cardMessage(withMention(stoppedCard('shutdown', 's-1', 0), OWNER));
+    assert.deepEqual(
+      before.outbox.calls.slice(calls).flatMap((call) => (call.op === 'post' ? [call] : [])),
+      [
+        {
+          op: 'post',
+          to: { channel: CHANNEL, threadTs: record.thread.threadTs },
+          message: stopped,
+          options: { durable: true, alternatives: [], sessionId: 's-1' },
+        },
+      ],
+    );
+    const atRest = before.store.getSession('s-1') as SessionRecord;
+    assert.equal(atRest.phase, 'dormant');
+    assert.equal(atRest.activityTs, undefined);
+    assert.equal(atRest.turnOpen, undefined);
+    assert.deepEqual(atRest.processGroups, []);
+    const told = (): number =>
+      before.chat.thread(record.thread).filter((message) => isDeepStrictEqual(message.content, stopped))
+        .length;
+    assert.equal(told(), 1);
+
+    const after = harness({ scripted: false, after: before });
+    after.outbox.recover();
+    await after.sessions.recover();
+    await after.quiet();
+
+    assert.deepEqual(after.processes.kills, [], 'the record names nothing to remove');
+    assert.deepEqual(after.outbox.calls, [], 'the record is at rest: the next run says nothing');
+    assert.deepEqual(after.store.getSession('s-1'), atRest);
+    assert.equal(told(), 1, 'the owner was told once');
   });
 
   it('tells the owner of a turn that a stop of the owner had ended when the bridge went away before its agent had ended', async () => {
@@ -6268,14 +6906,402 @@ describe('sessions: recover', SUITE, () => {
       cardMessage(approvalResolved('cancelled', 'Write notes.txt')),
     );
     assert.deepEqual(textOf(h.chat.content(cards.decided)), 'decided long ago');
-    const threads = h.outbox.calls.flatMap((call) =>
-      call.op === 'update' ? [[call.ref.ts, call.thread?.threadTs]] : [],
+    // Every replacement is kept across another restart: no later run would queue it again.
+    const replaced = h.outbox.calls.flatMap((call) =>
+      call.op === 'update' ? [[call.ref.ts, call.thread?.threadTs, call.options]] : [],
     );
-    assert.deepEqual(threads, [
-      [cards.busy.ts, busy.thread.threadTs],
-      [cards.resting.ts, resting.thread.threadTs],
-      [cards.orphan.ts, undefined],
+    assert.deepEqual(replaced, [
+      [cards.busy.ts, busy.thread.threadTs, { durable: true }],
+      [cards.resting.ts, resting.thread.threadTs, { durable: true }],
+      [cards.orphan.ts, undefined, { durable: true }],
     ]);
+    assert.deepEqual(h.store.listPendingPosts(), [], 'what was sent is not kept');
+  });
+
+  it('queues the line that replaces the card of an approval it cancels in the write that stores the approval as cancelled', async () => {
+    const h = harness();
+    const busy = left(h, 's-busy');
+    const resting = h.record('s-resting');
+    h.store.putSession(resting);
+    const cards = {
+      busy: await h.chat.post({ channel: CHANNEL }, cardOf('may I: busy')),
+      resting: await h.chat.post({ channel: CHANNEL }, cardOf('may I: resting')),
+      orphan: await h.chat.post({ channel: CHANNEL }, cardOf('may I: orphan')),
+    };
+    h.store.putApproval(approvalRecord({ id: 'apr-busy', sessionId: 's-busy', message: cards.busy }));
+    h.store.putApproval(approvalRecord({ id: 'apr-unposted', sessionId: 's-busy' }));
+    h.store.putApproval(
+      approvalRecord({ id: 'apr-resting', sessionId: 's-resting', message: cards.resting }),
+    );
+    h.store.putApproval(approvalRecord({ id: 'apr-orphan', sessionId: 's-gone', message: cards.orphan }));
+    const writes = h.store.writes.length;
+    // The chat service takes nothing meanwhile: what was stored to be sent stays in the store.
+    h.outbox.hold();
+
+    await h.sessions.recover();
+
+    assert.deepEqual(written(h.store, writes), [
+      ['setValue boot'],
+      // The session that was at work: its notice, the line for the card, its record, its approvals.
+      [
+        'putPendingPost kept-1',
+        'putPendingPost kept-2',
+        'putSession s-busy',
+        'putApproval apr-busy',
+        'putApproval apr-unposted',
+      ],
+      // The approvals no session settled: the lines for their cards, and the approvals.
+      ['putPendingPost kept-3', 'putPendingPost kept-4', 'putApproval apr-resting', 'putApproval apr-orphan'],
+    ]);
+    // Each is stored with the place of the card it replaces: a later run can still apply it.
+    const line = cardMessage(approvalResolved('cancelled', 'Write notes.txt'));
+    assert.deepEqual(
+      h.store.listPendingPosts().filter((post) => post.replaces !== undefined),
+      [
+        {
+          id: 'kept-2',
+          to: { channel: CHANNEL, threadTs: busy.thread.threadTs },
+          item: line,
+          replaces: cards.busy,
+          createdAt: CLOCK_EPOCH_MS,
+        },
+        {
+          id: 'kept-3',
+          to: { channel: CHANNEL, threadTs: resting.thread.threadTs },
+          item: line,
+          replaces: cards.resting,
+          createdAt: CLOCK_EPOCH_MS,
+        },
+        {
+          id: 'kept-4',
+          to: { channel: CHANNEL },
+          item: line,
+          replaces: cards.orphan,
+          createdAt: CLOCK_EPOCH_MS,
+        },
+      ],
+    );
+    // The approval whose card was never posted is cancelled with nothing to replace, and nothing failed over it.
+    assert.deepEqual(
+      h.logs.filter((entry) => entry.level !== 'info'),
+      [],
+    );
+    h.outbox.release();
+    await h.quiet();
+  });
+
+  it('still replaces the card of every approval it cancelled, once, when the bridge goes away again before a replacement was sent', async () => {
+    const first = harness();
+    // A session that was at work, one at rest and one that is gone, each with a request that waits.
+    left(first, 's-busy');
+    first.store.putSession(first.record('s-resting'));
+    const cards: MessageRef[] = [];
+    for (const [index, sessionId] of ['s-busy', 's-resting', 's-gone'].entries()) {
+      const id = `apr-${index}`;
+      const asking: Card = {
+        ...card(`may I: ${sessionId}`),
+        buttons: [{ actionId: 'approval.approve', value: id, label: 'Approve' }],
+      };
+      const message = await first.chat.post({ channel: CHANNEL }, { kind: 'card', card: asking });
+      first.store.putApproval(approvalRecord({ id, sessionId, message }));
+      cards.push(message);
+    }
+    // The chat service takes nothing: the run cancels the approvals and goes away before anything has left.
+    first.outbox.hold();
+    await first.sessions.recover();
+    await settle();
+    assert.deepEqual(
+      first.store.listApprovals().map((approval) => approval.state),
+      ['cancelled', 'cancelled', 'cancelled'],
+    );
+    assert.deepEqual(
+      cards.map((shown) => first.chat.buttons(shown).length),
+      [1, 1, 1],
+      'every card still offers its button',
+    );
+
+    // The next run finds no approval pending: it sends what the store holds and queues nothing of its own.
+    const second = harness({ after: first });
+    second.outbox.recover();
+    await second.sessions.recover();
+    await second.quiet();
+
+    assert.deepEqual(second.outbox.calls, [], 'no approval is pending: nothing is queued a second time');
+    for (const shown of cards) {
+      assert.deepEqual(
+        first.chat.content(shown),
+        cardMessage(approvalResolved('cancelled', 'Write notes.txt')),
+      );
+      assert.deepEqual(first.chat.buttons(shown), [], 'the card offers no button');
+      assert.equal(first.chat.updateCount(shown), 1);
+    }
+    assert.deepEqual(second.store.listPendingPosts(), []);
+  });
+
+  it('replaces the card of a request that the run before decided, once, when that run went away before the replacement was sent: with the rules of session.ts and present.ts the line is in the store with the decided record', async () => {
+    // The run before, with the rules of `session.ts`: a turn asks, and the card of its request is in the thread.
+    const first = harness({ scripted: false });
+    first.begin('s-1');
+    await first.quiet();
+    const agent = first.agent('s-1');
+    agent.emit({ type: 'turn_start' });
+    void agent.decide(permissionRequest());
+    await first.quiet();
+    const asked = only(first.store.listApprovals());
+    const card = asked.message;
+    assert.ok(card !== undefined, 'the card of the request is posted');
+    assert.ok(first.chat.buttons(card).length > 0, 'and offers its buttons');
+
+    // The owner denies. The chat service takes nothing from here on, and the run goes away.
+    first.outbox.hold();
+    const writes = first.store.writes.length;
+    assert.equal(
+      first.sessions.deliver('s-1', {
+        type: 'approval_click',
+        approvalId: asked.id,
+        choice: 'deny',
+        on: card,
+      }),
+      true,
+    );
+    await settle();
+    assert.equal(first.store.getApproval(asked.id)?.state, 'denied');
+    const line = cardMessage(approvalResolved('denied', asked.summary));
+    const kept = first.store.listPendingPosts().filter((post) => post.replaces !== undefined);
+    assert.deepEqual(
+      kept.map((post) => [post.item, post.replaces]),
+      [[line, card]],
+      'the line that replaces the card is in the store',
+    );
+    const deciding = written(first.store, writes).filter((write) =>
+      write.includes(`putApproval ${asked.id}`),
+    );
+    assert.deepEqual(
+      deciding.map((write) => write.includes(`putPendingPost ${kept[0]?.id}`)),
+      [true],
+      'and came there in the write that stores the denied record',
+    );
+    assert.ok(first.chat.buttons(card).length > 0, 'the card still offers its buttons');
+
+    // The next run finds the approval decided: it queues nothing for it, and sends what the store holds.
+    const second = harness({ scripted: false, after: first });
+    second.outbox.recover();
+    await second.sessions.recover();
+    await second.quiet();
+
+    assert.deepEqual(first.chat.content(card), line);
+    assert.deepEqual(first.chat.buttons(card), [], 'the card offers no button');
+    assert.equal(first.chat.updateCount(card), 1);
+    assert.deepEqual(
+      second.outbox.calls.filter((call) => call.op === 'update' && call.ref.ts === card.ts),
+      [],
+      'the approval is decided: the next run queues no replacement of its own',
+    );
+    assert.equal(second.store.getApproval(asked.id)?.state, 'denied');
+    assert.deepEqual(second.store.listPendingPosts(), []);
+  });
+
+  it('replaces a card that arrives after its request was decided, once, when the run goes away before the replacement was sent: with the rules of session.ts and present.ts the line is in the store with the record that names the place of the card', async () => {
+    // The run before, with the rules of `session.ts`. The chat service takes nothing while a turn
+    // asks, so the card of its request is on its way when the owner answers in the thread instead.
+    const first = harness({ scripted: false });
+    first.begin('s-1');
+    await first.quiet();
+    const agent = first.agent('s-1');
+    first.outbox.hold();
+    agent.emit({ type: 'turn_start' });
+    void agent.decide(permissionRequest());
+    await settle();
+    assert.equal(first.message('s-1', 'm-2'), true);
+    await settle();
+    const decided = only(first.store.listApprovals());
+    assert.equal(decided.state, 'superseded');
+    assert.equal(decided.message, undefined, 'the card of the request has no place yet');
+    const line = cardMessage(approvalResolved('superseded', decided.summary));
+    const replacing = (h: Harness): PendingPost[] =>
+      h.store.listPendingPosts().filter((post) => isDeepStrictEqual(post.item, line));
+    assert.deepEqual(replacing(first), [], 'and nothing can replace it yet');
+
+    // The chat service takes the card, and nothing from the line that replaces it on. The run goes away.
+    first.outbox.onCall = (call) => {
+      if (call.op === 'update' && isDeepStrictEqual(call.message, line)) first.outbox.hold();
+    };
+    const writes = first.store.writes.length;
+    first.outbox.release();
+    await settle();
+    const card = first.store.getApproval(decided.id)?.message;
+    assert.ok(card !== undefined, 'the card of the request is posted, and the record names its place');
+    assert.ok(first.chat.buttons(card).length > 0, 'the card offers its buttons');
+    const kept = replacing(first);
+    assert.deepEqual(
+      kept.map((post) => post.replaces),
+      [card],
+      'the line that replaces the card is in the store',
+    );
+    const placing = written(first.store, writes).filter((write) =>
+      write.includes(`putApproval ${decided.id}`),
+    );
+    assert.deepEqual(
+      placing.map((write) => write.includes(`putPendingPost ${kept[0]?.id}`)),
+      [true],
+      'and came there in the write that stores the place of the card with the decided record',
+    );
+
+    // The next run finds the approval decided: it queues nothing for it, and sends what the store holds.
+    const second = harness({ scripted: false, after: first });
+    second.outbox.recover();
+    await second.sessions.recover();
+    await second.quiet();
+
+    assert.deepEqual(first.chat.content(card), line);
+    assert.deepEqual(first.chat.buttons(card), [], 'the card offers no button');
+    assert.equal(first.chat.updateCount(card), 1);
+    assert.deepEqual(
+      second.outbox.calls.filter((call) => call.op === 'update' && call.ref.ts === card.ts),
+      [],
+      'the approval is decided: the next run queues no replacement of its own',
+    );
+    assert.equal(second.store.getApproval(decided.id)?.state, 'superseded');
+    assert.deepEqual(replacing(second), []);
+  });
+
+  /** A store whose `batch` throws before it calls the function it was handed, while `gate.refuse` holds. */
+  function refusingBatches(gate: { refuse: boolean }): (watched: WatchedStore) => Store {
+    return (watched) =>
+      new Proxy(watched, {
+        get(target, key) {
+          if (key === 'batch') {
+            return <T>(fn: () => T): T => {
+              if (gate.refuse) throw new Error('the store is closed');
+              return target.batch(fn);
+            };
+          }
+          const value: unknown = Reflect.get(target, key, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+  }
+
+  // A write that cancels approvals fails: when it is made, or before it has run anything.
+  for (const refusal of ['fails', 'is refused before it has run anything'] as const) {
+    it(`still replaces the card of an approval of a session it settles, once, when the write that settles the session ${refusal}`, async () => {
+      const gate = { refuse: false };
+      const h = harness({ store: refusingBatches(gate) });
+      h.script.message = () => ({});
+      left(h, 's-1');
+      const asked = await h.chat.post({ channel: CHANNEL }, cardOf('may I'));
+      h.store.putApproval(approvalRecord({ message: asked }));
+      if (refusal === 'fails') h.store.failNext('batch');
+      else gate.refuse = true;
+
+      // The record is read for an input, and settled before the input is applied.
+      assert.equal(h.message('s-1', 'm-1'), true);
+      await h.quiet();
+
+      assert.deepEqual(
+        h.outbox.calls.flatMap((call) => (call.op === 'update' ? [[call.ref, call.options]] : [])),
+        [[asked, { durable: true }]],
+      );
+      assert.deepEqual(h.chat.content(asked), cardMessage(approvalResolved('cancelled', 'Write notes.txt')));
+      assert.equal(h.chat.updateCount(asked), 1);
+      assert.equal(h.sessions.get('s-1')?.phase, 'dormant', 'memory has the session settled');
+      assert.equal(
+        h.store.getApproval('apr-1')?.state,
+        'pending',
+        'the store still holds what the last run left',
+      );
+    });
+
+    it(`still replaces the cards of the approvals no session settled, once each, when the write that cancels them ${refusal}`, async () => {
+      const gate = { refuse: false };
+      const h = harness({ store: refusingBatches(gate) });
+      const first = await h.chat.post({ channel: CHANNEL }, cardOf('may I: first'));
+      const second = await h.chat.post({ channel: CHANNEL }, cardOf('may I: second'));
+      h.store.putApproval(approvalRecord({ id: 'apr-1', sessionId: 's-gone', message: first }));
+      h.store.putApproval(approvalRecord({ id: 'apr-2', sessionId: 's-gone', message: second }));
+      h.store.setValue(BOOT_KEY, 'boot-1');
+      if (refusal === 'fails') h.store.failNext('batch');
+      else gate.refuse = true;
+
+      await h.sessions.recover();
+      await h.quiet();
+
+      assert.deepEqual(
+        h.outbox.calls.map((call) => call.op === 'update' && [call.ref, call.options]),
+        [
+          [first, { durable: true }],
+          [second, { durable: true }],
+        ],
+      );
+      for (const shown of [first, second]) {
+        assert.deepEqual(
+          h.chat.content(shown),
+          cardMessage(approvalResolved('cancelled', 'Write notes.txt')),
+        );
+        assert.equal(h.chat.updateCount(shown), 1);
+      }
+      assert.deepEqual(
+        h.store.listApprovals().map((approval) => approval.state),
+        ['pending', 'pending'],
+        'the store still holds what the last run left',
+      );
+      assert.deepEqual(
+        h.logs
+          .filter((entry) => entry.message === 'the store could not be written')
+          .map((entry) => entry.fields),
+        [{ what: 'approvals', error: 'Error' }],
+      );
+    });
+  }
+
+  it('cancels the approval of a session whose settling could not be written in the write that cancels the approvals of the sessions at rest, and queues the replacement of its card once more: that replacement is the one the store holds, and the next run applies it', async () => {
+    const first = harness();
+    const record = left(first, 's-1');
+    const asking: Card = {
+      ...card('may I'),
+      buttons: [{ actionId: 'approval.approve', value: 'apr-1', label: 'Approve' }],
+    };
+    const asked = await first.chat.post({ channel: CHANNEL }, { kind: 'card', card: asking });
+    first.store.putApproval(approvalRecord({ message: asked }));
+    first.store.setValue(BOOT_KEY, 'boot-1');
+    const writes = first.store.writes.length;
+    // The write that settles the session fails, and the chat service takes nothing meanwhile.
+    first.store.failNext('batch');
+    first.outbox.hold();
+
+    await first.sessions.recover();
+    await settle();
+
+    // The replacement that the failed write queued is not in the store. The one that is came with the cancelled approval.
+    assert.deepEqual(written(first.store, writes), [['putPendingPost kept-3', 'putApproval apr-1']]);
+    assert.deepEqual(
+      first.store.listPendingPosts().map((post) => [post.id, post.to, post.replaces]),
+      [['kept-3', { channel: CHANNEL, threadTs: record.thread.threadTs }, asked]],
+    );
+    assert.equal(first.store.getApproval('apr-1')?.state, 'cancelled');
+    assert.equal(first.store.getSession('s-1')?.phase, 'running', 'the record is as the run before left it');
+    assert.equal(first.chat.buttons(asked).length, 1, 'the card still offers its button');
+
+    // The run goes away before anything has left. The next one sends what the store holds and settles the session.
+    const second = harness({ after: first });
+    second.outbox.recover();
+    await second.sessions.recover();
+    await second.quiet();
+
+    assert.deepEqual(
+      first.chat.content(asked),
+      cardMessage(approvalResolved('cancelled', 'Write notes.txt')),
+    );
+    assert.deepEqual(first.chat.buttons(asked), [], 'the card offers no button');
+    assert.equal(first.chat.updateCount(asked), 1);
+    assert.deepEqual(
+      second.outbox.calls.map((call) => call.op),
+      ['post'],
+      'no approval is pending: the next run queues the notice of the session and no replacement',
+    );
+    assert.deepEqual(second.outbox.posts(), ['restart cut=true undelivered=0']);
+    assert.equal(second.store.getSession('s-1')?.phase, 'dormant');
+    assert.deepEqual(second.store.listPendingPosts(), []);
   });
 
   it('leaves an approval alone that a session in memory has open', async () => {
@@ -6604,11 +7630,20 @@ describe('sessions: shutdown', SUITE, () => {
     assert.equal(h.driver.openSessions().length, 0);
   });
 
-  it('kills the process groups of every agent that has not ended when the time is over, leaves its record as it is, and says how many that were', async () => {
-    const h = harness({ limits: { maxRunningTurns: 3, closeTimeoutMs: 600_000 } });
+  it('kills the process groups of every agent that has not ended when the time is over and says how many that were: a session whose agent is gone at once hears that it ended, and the record of one whose agent has still not ended stays as it is', async () => {
+    const h = harness({ limits: { maxRunningTurns: 4, closeTimeoutMs: 600_000 } });
     h.script = lifecycle();
     h.driver.processGroups = { groups: [GROUP], readAt: CLOCK_EPOCH_MS };
     const ends = await opened(h, 's-ends');
+    // An agent that starts a turn and ignores every interrupt. Its stream ends the moment it is closed.
+    h.driver.scriptNext(async (session) => {
+      await session.nextSend();
+      session.emit({ type: 'turn_start' });
+      await session.untilEnded();
+    });
+    h.driver.processGroups = { groups: [OTHER_GROUP + 3], readAt: CLOCK_EPOCH_MS };
+    const gone = await opened(h, 's-gone');
+    // Agents whose driver does not get done with them.
     h.driver.holdEnd = true;
     h.driver.processGroups = { groups: [OTHER_GROUP], readAt: CLOCK_EPOCH_MS };
     const stuck = await opened(h, 's-stuck');
@@ -6621,21 +7656,33 @@ describe('sessions: shutdown', SUITE, () => {
     await h.clock.advanceAndSettle(29_499);
     assert.equal(waiting.state, 'pending');
     assert.equal(ends.streamEnded, true);
+    assert.equal(gone.interrupting, true, 'one agent does not end its turn for the interrupt');
     assert.equal(h.processes.kills.length, 0);
     // One agent has started something since its groups were last read.
     alsoStuck.processGroups = { groups: [OTHER_GROUP + 2], readAt: h.clock.now() };
+    // The system takes a moment to remove what the agents ran, and the shutdown resolves after it.
+    const removed = Promise.withResolvers<void>();
+    h.processes.gate = removed.promise;
     await h.clock.advanceAndSettle(1);
+    assert.equal(waiting.state, 'pending');
+    assert.equal(h.inputs('s-gone').at(-1), 'agent_ended', 'an end that comes meanwhile is heard');
+    removed.resolve();
 
-    assert.equal(await done, 2);
+    assert.equal(await done, 3, 'every agent that had not ended counts, whatever became of it then');
     assert.deepEqual(
       h.processes.kills.map((kill) => [kill.groups, kill.startedBefore - CLOCK_EPOCH_MS]),
       [
+        [[OTHER_GROUP + 3], 29_500],
         [[OTHER_GROUP], 29_500],
         // What the record names and what the agent runs now.
         [[OTHER_GROUP + 1, OTHER_GROUP + 2], 29_500],
       ],
     );
     assert.equal(h.store.getSession('s-ends')?.phase, 'dormant');
+    // The agent that was gone the moment it was killed: its session heard of the end like any other.
+    assert.equal(gone.streamEnded, true);
+    assert.equal(h.inputs('s-gone').at(-1), 'agent_ended');
+    assert.equal(h.store.getSession('s-gone')?.phase, 'dormant');
     for (const id of ['s-stuck', 's-also-stuck']) {
       assert.equal(h.store.getSession(id)?.phase, 'idle', 'the next recover settles it');
       assert.ok(!h.inputs(id).includes('agent_ended'));
@@ -6804,6 +7851,275 @@ describe('sessions: shutdown', SUITE, () => {
     assert.equal(await done, 1);
     h.agent('s-1').releaseEnd();
     await settle();
+  });
+});
+
+// ----------------------------------------------------------------------------- once the runner is over
+
+describe('sessions: once the runner is over', SUITE, () => {
+  /**
+   * A runner whose session `s-1` said its control card while the chat service took nothing, and
+   * that was shut down with the card still on its way. The session came to rest with the stop.
+   */
+  async function overWithACardOnItsWay(): Promise<{ h: Harness; record: SessionRecord }> {
+    const h = harness();
+    h.script.begin = () => ({ stage: 'queued', effects: [fx.say('control', { slot: 'control' })] });
+    h.script.stop = () => ({ stage: 'dormant' });
+    h.outbox.hold();
+    const record = h.begin('s-1');
+    assert.equal(await h.sessions.shutdown(1000), 0);
+    assert.deepEqual(h.inputs('s-1'), ['begin:s-1-m1', 'stop:shutdown']);
+    assert.equal(h.store.getSession('s-1')?.phase, 'dormant');
+    return { h, record };
+  }
+
+  it('still applies posted: the rules are asked, and the place of a message that the outbox sent after the shutdown is written with the record', async () => {
+    const { h, record } = await overWithACardOnItsWay();
+    h.script.posted = (input) => ({ record: { controlTs: input.ref.ts } });
+    const writes = h.store.writes.length;
+
+    // The outbox goes on sending what is left while the bridge goes down: the card is posted now.
+    h.outbox.release();
+    await settle();
+
+    const card = only(h.chat.thread(record.thread));
+    assert.deepEqual(h.inputs('s-1'), ['begin:s-1-m1', 'stop:shutdown', 'posted:control']);
+    assert.deepEqual(h.applied.at(-1)?.input, { type: 'posted', slot: 'control', ref: card.ref });
+    assert.equal(h.applied.at(-1)?.stage, 'dormant', 'the rules were asked with the state the stop left');
+    assert.equal(h.store.getSession('s-1')?.controlTs, card.ref.ts);
+    assert.equal(h.sessions.get('s-1')?.controlTs, card.ref.ts);
+    assert.deepEqual(written(h.store, writes), [['putSession s-1']]);
+  });
+
+  it('carries out of what the rules answer only the writes to the store and the requests to the outbox, as one write: no timer, nothing on an agent, no line of the rules in the log', async () => {
+    const { h, record } = await overWithACardOnItsWay();
+    const asked = await h.chat.post({ channel: CHANNEL }, cardOf('may I'));
+    const decided = approvalRecord({ state: 'cancelled', resolvedAt: CLOCK_EPOCH_MS, message: asked });
+    // Rules that answer the place of the card with one effect of every kind.
+    h.script.posted = (input) => ({
+      record: { controlTs: input.ref.ts },
+      effects: [
+        fx.timer('idle', 1000),
+        fx.slotRequest,
+        fx.open,
+        { type: 'agent_send', message: { id: 'm-late', text: 'too late for any agent' } },
+        { type: 'agent_set_mode', mode: 'auto' },
+        fx.stop,
+        fx.close,
+        fx.permit('call-none', { allow: true }),
+        fx.slotRelease,
+        { type: 'log', level: 'warn', message: 'a line of the rules', fields: {} },
+        { type: 'put_approval', record: decided },
+        { type: 'approval_outcome', refs: [asked], state: 'cancelled', summary: decided.summary },
+        { type: 'redraw_control' },
+        { type: 'usage', tokens: 5 },
+        fx.say('stopped', { durable: true }),
+      ],
+    });
+    const before = { writes: h.store.writes.length, calls: h.outbox.calls.length, logs: h.logs.length };
+    // The chat service takes the card and nothing after it: what is handed in then stays in the store.
+    h.outbox.onCall = () => h.outbox.hold();
+
+    h.outbox.release();
+    await settle();
+
+    // The rules were asked once, and what they answered for the store and for chat is one write.
+    assert.deepEqual(h.inputs('s-1'), ['begin:s-1-m1', 'stop:shutdown', 'posted:control']);
+    const control = only(h.chat.thread(record.thread)).ref;
+    const thread = { channel: CHANNEL, threadTs: record.thread.threadTs };
+    assert.deepEqual(h.outbox.calls.slice(before.calls), [
+      { op: 'update', ref: asked, message: cardOf('approval cancelled'), thread, options: { durable: true } },
+      { op: 'update', ref: control, message: cardOf('control'), thread, options: { durable: true } },
+      {
+        op: 'post',
+        to: thread,
+        message: cardOf('say stopped'),
+        options: { durable: true, alternatives: [], sessionId: 's-1' },
+      },
+    ]);
+    assert.deepEqual(written(h.store, before.writes), [
+      [
+        'putSession s-1',
+        'putApproval apr-1',
+        'putPendingPost kept-1',
+        'putPendingPost kept-2',
+        `setValue ${USAGE_KEY}`,
+        'putPendingPost kept-3',
+      ],
+    ]);
+    assert.equal(h.store.getSession('s-1')?.controlTs, control.ts);
+    assert.deepEqual(h.store.getApproval('apr-1'), decided);
+    assert.deepEqual(
+      h.store.listPendingPosts().map((post) => [post.item, post.replaces]),
+      [
+        [cardOf('approval cancelled'), asked],
+        [cardOf('control'), control],
+        [cardOf('say stopped'), undefined],
+      ],
+      'what is to be kept is in the store, for the next run to send',
+    );
+    // Nothing else was carried out: no timer runs, nothing was done on an agent or said in the log.
+    assert.equal(h.clock.pending(), 0, 'no timer was started');
+    assert.equal(h.driver.opened.length, 0, 'no agent was opened');
+    assert.deepEqual(h.logs.slice(before.logs), [], 'nothing was logged');
+  });
+
+  it('drops every other input: word that a message could not be posted, and that its thread is gone', async () => {
+    const h = harness();
+    h.script.begin = () => ({ stage: 'queued', effects: [fx.say('control', { slot: 'control' })] });
+    h.script.stop = () => ({ stage: 'dormant' });
+    h.script.posted = (input) => ({ record: { controlTs: input.ref.ts } });
+    h.outbox.hold();
+    h.begin('s-refused');
+    const gone = h.begin('s-gone');
+    h.begin('s-posted');
+    assert.equal(await h.sessions.shutdown(1000), 0);
+    // The chat service refuses the first card, and the thread of the second is gone.
+    h.chat.failNext('post', new ChatError('rejected', 'too long'));
+    h.chat.deleteMessage({ channel: CHANNEL, ts: gone.thread.threadTs });
+    const writes = h.store.writes.length;
+
+    h.outbox.release();
+    await settle();
+
+    assert.deepEqual(
+      h.chat.calls('post').map((call) => call.error?.code),
+      ['rejected', 'gone', undefined],
+      'the outbox made the three posts',
+    );
+    assert.deepEqual(h.inputs('s-refused'), ['begin:s-refused-m1', 'stop:shutdown']);
+    assert.deepEqual(h.inputs('s-gone'), ['begin:s-gone-m1', 'stop:shutdown']);
+    assert.deepEqual(h.inputs('s-posted'), ['begin:s-posted-m1', 'stop:shutdown', 'posted:control']);
+    assert.deepEqual(written(h.store, writes), [['putSession s-posted']]);
+    assert.equal(h.chat.pendingFailures(), 0);
+  });
+
+  it('replaces the card of a request that the shutdown cancelled when the card is posted after the runner is over, once: with the rules of session.ts and present.ts the line is stored in the write that stores the place of the card with the cancelled record, and the next run sends it', async () => {
+    // The run before, with the rules of `session.ts`. The chat service takes nothing while a
+    // turn asks, so the card of its request is on its way when the runner is shut down.
+    const first = harness({ scripted: false });
+    first.driver.script(
+      eachSend(async (agent) => {
+        await approvalTurn(agent, permissionRequest());
+      }),
+    );
+    first.outbox.hold();
+    first.begin('s-1');
+    await settle();
+    const asked = only(first.store.listApprovals());
+    assert.equal(asked.state, 'pending');
+    assert.equal(asked.message, undefined, 'the card of the request has no place yet');
+
+    // The shutdown cancels the request, and the session comes to rest when its agent has ended.
+    assert.equal(await first.sessions.shutdown(1000), 0);
+    assert.equal(first.store.getApproval(asked.id)?.state, 'cancelled');
+    assert.equal(first.store.getApproval(asked.id)?.message, undefined);
+    assert.equal(first.store.getSession('s-1')?.phase, 'dormant');
+    const line = cardMessage(approvalResolved('cancelled', asked.summary));
+    const replacing = (h: Harness): PendingPost[] =>
+      h.store.listPendingPosts().filter((post) => isDeepStrictEqual(post.item, line));
+    assert.deepEqual(replacing(first), [], 'nothing can replace the card yet');
+
+    // The outbox goes on sending while the bridge goes down. The chat service takes the card,
+    // and nothing from the line that replaces it on.
+    first.outbox.onCall = (call) => {
+      if (call.op === 'update' && isDeepStrictEqual(call.message, line)) first.outbox.hold();
+    };
+    const writes = first.store.writes.length;
+    first.outbox.release();
+    await settle();
+    const card = first.store.getApproval(asked.id)?.message;
+    assert.ok(card !== undefined, 'the card of the request is posted, and the record names its place');
+    assert.equal(first.store.getApproval(asked.id)?.state, 'cancelled');
+    assert.ok(first.chat.buttons(card).length > 0, 'the card offers its buttons');
+    const kept = replacing(first);
+    assert.deepEqual(
+      kept.map((post) => post.replaces),
+      [card],
+      'the line that replaces the card is in the store',
+    );
+    const placing = written(first.store, writes).filter((write) => write.includes(`putApproval ${asked.id}`));
+    assert.deepEqual(
+      placing.map((write) => write.includes(`putPendingPost ${kept[0]?.id}`)),
+      [true],
+      'and came there in the write that stores the place of the card with the cancelled record',
+    );
+
+    // The next run finds the approval decided: it queues nothing for it, and sends what the store holds.
+    const second = harness({ scripted: false, after: first });
+    second.outbox.recover();
+    await second.sessions.recover();
+    await second.quiet();
+
+    assert.deepEqual(first.chat.content(card), line);
+    assert.deepEqual(first.chat.buttons(card), [], 'the card offers no button');
+    assert.equal(first.chat.updateCount(card), 1);
+    assert.deepEqual(
+      second.outbox.calls.filter((call) => call.op === 'update' && call.ref.ts === card.ts),
+      [],
+      'the approval is decided: the next run queues no replacement of its own',
+    );
+    assert.equal(second.store.getApproval(asked.id)?.state, 'cancelled');
+    assert.deepEqual(replacing(second), []);
+  });
+
+  it('draws a control card again that is posted after the runner is over, where the mode was switched while the card was on its way: with the rules of session.ts and present.ts the redraw is stored in the write that stores the place of the card, and the next run sends it', async () => {
+    // The run before, with the rules of `session.ts`. The chat service takes nothing while a
+    // task begins, so its control card is on its way when the owner switches the mode.
+    const first = harness({ scripted: false });
+    first.driver.script(eachSend((agent) => answerTurn(agent, 'The notes are written.')));
+    first.outbox.hold();
+    first.begin('s-1');
+    await settle();
+    assert.equal(first.store.getSession('s-1')?.controlTs, undefined, 'the control card has no place yet');
+    assert.equal(first.sessions.deliver('s-1', { type: 'set_mode', mode: 'auto', announce: false }), true);
+    assert.equal(first.store.getSession('s-1')?.mode, 'auto');
+    assert.deepEqual(
+      first.store.listPendingPosts().filter((post) => post.replaces !== undefined),
+      [],
+      'no card stands that could be drawn again',
+    );
+
+    // The session comes to rest with the shutdown, and the outbox goes on sending while the
+    // bridge goes down. The chat service takes the card, and nothing from its redraw on.
+    assert.equal(await first.sessions.shutdown(1000), 0);
+    assert.equal(first.store.getSession('s-1')?.phase, 'dormant');
+    first.outbox.onCall = (call) => {
+      if (call.op === 'update') first.outbox.hold();
+    };
+    const writes = first.store.writes.length;
+    first.outbox.release();
+    await settle();
+    const controlTs = first.store.getSession('s-1')?.controlTs;
+    assert.ok(controlTs !== undefined, 'the control card is posted, and the record names its place');
+    const control = { channel: CHANNEL, ts: controlTs };
+    const offered = (h: Harness): string[] => h.chat.buttons(control).map((button) => button.actionId);
+    const redraws = (h: Harness): PendingPost[] =>
+      h.store.listPendingPosts().filter((post) => post.replaces?.ts === controlTs);
+    assert.deepEqual(offered(first), [ACTIONS.setAuto], 'the card shows the mode it was said with');
+    const kept = redraws(first);
+    assert.equal(kept.length, 1, 'the redraw of the card is in the store');
+    const placing = written(first.store, writes).filter((write) => write.includes('putSession s-1'));
+    assert.deepEqual(
+      placing.map((write) => write.includes(`putPendingPost ${kept[0]?.id}`)),
+      [true],
+      'and came there in the write that stores the place of the card',
+    );
+
+    // The next run finds the record in automatic mode and at rest: it sends what the store holds.
+    const second = harness({ scripted: false, after: first });
+    second.outbox.recover();
+    await second.sessions.recover();
+    await second.quiet();
+
+    assert.equal(second.store.getSession('s-1')?.mode, 'auto');
+    assert.deepEqual(
+      offered(second),
+      [ACTIONS.setAsk],
+      'the card shows automatic mode and offers the way back',
+    );
+    assert.equal(second.chat.updateCount(control), 1);
+    assert.deepEqual(redraws(second), []);
   });
 });
 
@@ -7139,7 +8455,9 @@ describe('sessions: the identity of an agent', SUITE, () => {
 // ----------------------------------------------------------------------------- logs
 
 describe('sessions: what is logged', SUITE, () => {
-  it('names things and never quotes them, whatever fails', async () => {
+  it('names things and never quotes them, whatever fails: the one text it holds is what a driver threw from open', async () => {
+    /** What the driver of one session rejects its open with: a sentence, with a path of the machine. */
+    const REASON_OF_THE_DRIVER = `REASON-OF-THE-DRIVER: ${DRIVER_WORDS}`;
     const SECRETS = {
       message: 'TEXT-OF-A-MESSAGE',
       command: 'COMMAND-OF-A-REQUEST',
@@ -7154,7 +8472,6 @@ describe('sessions: what is logged', SUITE, () => {
       env: 'VALUE-OF-THE-ENVIRONMENT',
       instructions: 'INSTRUCTIONS-OF-A-PROJECT',
       launch: 'WORDS-OF-THE-LAUNCH',
-      open: 'REASON-OF-THE-DRIVER',
       send: 'ERROR-OF-A-SEND',
       mode: 'ERROR-OF-A-MODE',
       interrupt: 'ERROR-OF-AN-INTERRUPT',
@@ -7169,7 +8486,7 @@ describe('sessions: what is logged', SUITE, () => {
     const failing: AgentDriver = {
       agent: 'codex',
       unsandboxed: true,
-      open: () => Promise.reject(new Error(SECRETS.open)),
+      open: () => Promise.reject(new Error(REASON_OF_THE_DRIVER)),
     };
     const h = harness({
       drivers: { claude: hand.driver, codex: failing },
@@ -7248,6 +8565,15 @@ describe('sessions: what is logged', SUITE, () => {
     for (const [what, secret] of Object.entries(SECRETS)) {
       assert.ok(!logged.includes(secret), `the log quotes the ${what}`);
     }
+    // The text of what the driver threw from `open` is in one field of one line, and nowhere else.
+    const quoting = h.logs.filter((entry) => JSON.stringify(entry).includes(REASON_OF_THE_DRIVER));
+    assert.deepEqual(quoting, [
+      {
+        level: 'warn',
+        message: 'a driver could not open an agent',
+        fields: { sessionId: 's-open', error: 'Error', message: REASON_OF_THE_DRIVER },
+      },
+    ]);
     // Every failure above left a line, and a line holds names, numbers and lists of numbers.
     const messages = new Set(h.logs.map((entry) => entry.message));
     for (const message of [
@@ -7266,6 +8592,7 @@ describe('sessions: what is logged', SUITE, () => {
     }
     for (const entry of h.logs) {
       for (const [name, value] of Object.entries(entry.fields)) {
+        if (quoting.includes(entry) && name === 'message') continue;
         const plain =
           typeof value === 'number' ||
           typeof value === 'boolean' ||

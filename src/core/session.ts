@@ -28,28 +28,69 @@
  * | failed           | none      | none    | no    | none           | any           | not shown        |
  *
  * `record.phase` follows the stage: `opening` is stored as `starting`, `closing` as `idle`, the
- * others under their own name. `record.waiting` holds the messages that were accepted and not yet
- * handed to an agent, each as it was handed in; it is part of the record, so they survive a
- * restart.
+ * others under their own name. `record.waiting` holds the messages that wait to be handed to an
+ * agent: the messages of the owner that were accepted, each as it was handed in, and in front of
+ * them the continue message where a `resume` made one (see `resume`). It is part of the record,
+ * so they survive a restart.
  *
  * A turn begins where the bridge hands the agent a message, not when the agent reports that it
  * started: from that moment the session is `running`, so a second message, a stop or an eviction
  * that comes before the agent's first event finds a turn. "Hand over" below means: `agent_send`
  * for every waiting message in order, `waiting` empty, a new turn (`startTurn`), stage `running`,
  * the activity message shown, the `turn` timer started with the turn limit and the `tick` timer
- * started.
+ * started. The first of the messages begins the turn; the others reach the agent while that turn
+ * runs, and the turn counts them so (see "A turn that is cut").
+ *
+ * `record.turnOpen` is true exactly while the owner is owed the end of a turn, and absent
+ * otherwise: it is never false. The `reduce` that begins a turn sets it: a hand-over, and a turn
+ * the agent begins by itself. The `reduce` that tells the owner how the turn ended removes it:
+ * with `answer` or `no_answer`, with `turn_failed`, with `stopped` or with `agent_died`. Where a
+ * turn ends and the next one begins at once (`turn_end` with `more`), the first is told like any
+ * turn and the mark is that of the next. The record and the effects are one answer of `reduce`,
+ * so `sessions.ts` writes the mark with what begins the turn, and its removal with the durable
+ * message that ends it. While a session is `closing` after a turn was cut, the mark stays until
+ * such a word is said: the answer of a turn that completes all the same, and otherwise `stopped`
+ * or `agent_died` when the agent has ended, however long the turn itself has been over by then.
+ * A record that is stored as `idle` with `turnOpen` is a session that was closing with a word
+ * still owed. A session at rest (`dormant`, `failed`) owes nothing: where it comes to rest
+ * without one of these words, the mark goes with everything else the agent left behind. That is
+ * so in a thread that is gone, where nobody can be told, and nowhere else. So a turn in progress
+ * always has the mark, and a stage that has no turn (`queued`, `opening`, `idle`, `dormant`,
+ * `failed`) never has it: `invariantProblem` checks both. `sessions.ts` relies on that: a record
+ * with the mark that it reads from the store was left by a previous run with a turn cut, whatever
+ * its phase says.
  *
  * ## What is said, and how
  *
  * Every message is a `say` effect. Durable (kept across a restart until it is posted): what a
  * completed turn says (`answer`, or `no_answer` when the turn wrote nothing), `turn_failed`,
- * `stopped`, `agent_died`, `open_failed`, and `daily_cap` for a queued task that did not start
- * (`opened`). Not durable: the control card, approval cards and reminders (void after a restart),
- * and the short answers to something the owner just did. A message mentions the owner when it
- * asks for a decision or reports that work ended without being asked to, or did not start:
- * approval cards and reminders, `turn_failed`, `agent_died`, `open_failed`, `stopped` for every
- * reason but `owner`, `daily_cap` at `opened`, and what a completed turn says when its wall time
- * was at least `limits.mentionAfterMs` (an answer on its first message).
+ * `stopped`, `cancelled_before_start`, `agent_died`, `open_failed` and `waiting_dropped`; and
+ * every word that tells the owner of messages the session keeps for later, wherever it counts at
+ * least one (`undelivered`, and `kept` of `daily_cap`): such a message has its receipt, and the
+ * word is all that tells the owner that it waits and how to go on with it. `cannot_continue` and
+ * `daily_cap` are durable for that alone. Not durable: the control card, approval cards and
+ * reminders (void after a restart), and the other short answers to something the owner just did.
+ * A message mentions the owner when it asks for a decision or reports that work ended without
+ * being asked to, or did not start: approval cards and reminders, `turn_failed`, `agent_died`,
+ * `open_failed`, `stopped` for every reason but `owner`, `daily_cap` at `opened`, and what a
+ * completed turn says when its wall time was at least `limits.mentionAfterMs` (an answer on its
+ * first message).
+ *
+ * The control card is said by `begin`. "Redraw the control card" means `redraw_control` where
+ * the record knows the place of the card (`record.controlTs`); a card whose place is not known
+ * yet is put right by `posted`, which redraws it where it was said with another mode than the
+ * session has by then. Unlike the post of the card, a redraw is kept across a restart until it
+ * is applied. It is one answer of `reduce` with the record that holds the mode, so `sessions.ts`
+ * stores the two in one write, and whichever run comes next sends what did not leave: a redraw
+ * that went with the process would leave the card showing a mode the session does not have, and
+ * offering the switch to the one it has.
+ *
+ * A number of messages in a word counts messages of the owner. The continue message is none
+ * (see `resume`): `undelivered`, `kept`, `dropped` and `count` leave it out, where it waits and
+ * where it goes, and `unread` never holds it, because a hand-over that holds it begins its turn
+ * with it. Whether a word is said at all, where that depends on something waiting, goes by every
+ * waiting message, the continue message included: the owner asked to continue, and that has not
+ * happened.
  *
  * "Finish the activity message" means `activity_done`, the `tick` timer stopped and
  * `record.activityTs` removed. It happens whenever a turn ends (the effect then carries the
@@ -60,12 +101,50 @@
  *
  * "Say `stopped`" means what a stop says once it is done, wherever it ends (`stop` in `queued`,
  * `open_failed`, `agent_ended`): nothing for the reason `thread_gone`, and nothing for `shutdown`
- * when no turn was cut and nothing is waiting. Otherwise `stopped` with the reason and the number
- * of waiting messages that stay behind until the owner acts; where the session goes on with them
- * by itself, the number is zero.
+ * when no turn was cut, nothing is waiting and no stop of the owner took a message of the owner
+ * back. Otherwise `stopped` with the reason and three numbers. `undelivered`: the waiting
+ * messages of the owner that stay behind until the owner acts; where the session goes on with
+ * what waits by itself, the number is zero. `dropped`: the waiting messages of the owner that
+ * the owner took back, with this stop or with one that came while it was under way. `unread`:
+ * the messages the agent may not have read, where the stop cut a turn (see "A turn that is
+ * cut"). So a stop of the owner that meets a shutdown is answered where it took a message back:
+ * the word has the reason that ended things, the shutdown, and names what the owner took back,
+ * and no message that had its receipt goes without a word.
+ *
+ * One stop says something else. A stop of the owner that leaves nothing to continue has
+ * cancelled a task that had not begun, and says `cancelled_before_start` in place of `stopped`.
+ * Nothing is left to continue when the stop cut no turn, no message stays behind, and the
+ * session has no conversation: its record knows no agent session id, so an agent that is opened
+ * for it knows nothing of what the owner asked for. The word carries the number of waiting
+ * messages of the owner the stop took back besides the first (`dropped`), and offers nothing to
+ * continue: a `resume` would find nothing to continue either (see `resume`).
  *
  * `record.activeAt` is set to `ctx.now` by every input that comes from the owner and by every
  * `turn_end`; nothing else changes it.
+ *
+ * ## A turn that is cut
+ *
+ * A message the owner sends while a turn runs is handed to the agent at once, and the agent
+ * takes it in where one of its steps ends. So it is with every message of a hand-over but the
+ * first: the first begins the turn, and the others reach the agent while that turn runs. A turn
+ * that nothing stops and that ends by itself (it completed, failed or reached a limit of the
+ * agent) took what it was handed, or leaves it to a turn of its own that its `turn_end`
+ * announces with `more`: nothing is said of such messages. A turn that is cut may have ended
+ * before the agent took them, and then they are gone although each has its receipt
+ * (`AgentSession.interrupt` in `ports.ts`). The session cannot know which, so it counts: a turn
+ * counts the messages that were handed to the agent while it ran, after the one that began it
+ * (`turn.ts`), and the word about a turn that was cut names that count as `unread`. A turn the
+ * agent begins by itself counts from zero: the input the agent was holding, which a `turn_end`
+ * announced with `more`, is taken for what that turn begins with, all of it.
+ *
+ * A turn is cut by a stop that finds it in progress, for whatever reason (the owner, a shutdown,
+ * the turn limit, an approval that expired), and by the death of its agent. `stopped` and
+ * `agent_died` carry the count; nothing is said in a thread that is gone. A turn that is being
+ * stopped can still end by itself before the interrupt reaches it, and it was cut all the same:
+ * the interrupt drops what the agent was handed and had not taken in, and the `turn_end` does
+ * not tell whether there was any. Without `more` it is what a turn reports that took everything,
+ * and equally what is left once the input was dropped; with `more` it announces a turn that
+ * never comes. The count stays however the turn ended.
  *
  * ## Deciding an approval
  *
@@ -75,6 +154,11 @@
  * `expire:` timers of the approval stopped; `approval_outcome` to replace its card (while the
  * card is on its way, the outcome and the decided record are kept in `decidedEarly`, and `posted`
  * replaces the card and stores the record again with its place).
+ *
+ * The replacement of the card is kept across a restart until it is applied. It is one answer of
+ * `reduce` with the `put_approval` of the decided record, so `sessions.ts` stores the two in one
+ * write: a run that finds a record decided replaces no card for it, and a replacement that went
+ * with the process would leave the card offering its buttons until somebody pressed one.
  *
  * Where the policy decides and not the owner (an approval the owner approves and the policy,
  * asked again, refuses; a request that a switch to automatic mode allows or denies), the decided
@@ -94,27 +178,32 @@
  * `opened`) and `ctx.tokensToday` has reached `limits.dailyTokenCap`, no turn starts and the
  * owner is told (`daily_cap`). No message of the owner is dropped for it: the message that would
  * have started the turn is kept in `waiting`, behind the ones that wait there, and `daily_cap`
- * names how many wait once the input is applied (`kept`), that message included, so that the
- * owner is told to continue with them and not to send them again. What was kept is handed over,
- * in the order it came and once, by whatever starts the next turn when the cap is no longer used
- * up: the continue button, or a later reply. A `resume` that is kept from starting a turn brings
- * no message of the owner: it adds nothing to what waits, and its `kept` is zero where nothing
- * waits. A message that joins a running turn or answers a request is not affected. Neither is
- * what only joins the messages that wait for an agent: a message in `queued` and `opening`, and
- * a message or the continue message of a `resume` in `closing` for any other reason than the
- * cap. The cap is looked at when the agent they wait for has opened. A turn is never stopped for
- * tokens: only the turn timer ends a turn.
+ * names how many messages of the owner wait once the input is applied (`kept`), that message
+ * included, so that the owner is told to continue with them and not to send them again. What was
+ * kept is handed over, in the order it came and once, by whatever starts the next turn when the
+ * cap is no longer used up: the continue button, or a later reply. A `resume` that is kept from
+ * starting a turn brings no message of the owner: it adds nothing to what waits, and its `kept`
+ * is zero where no message of the owner waits. A `resume` that has nothing to continue would
+ * start no turn on any day, and says that in place of the cap (see `resume`). A message that
+ * joins a running turn or answers a request is not affected. Neither is what only joins the
+ * messages that wait for an agent: a message in `queued` and `opening`, and a message or the
+ * continue message of a `resume` in `closing` for any other reason than the cap. The cap is
+ * looked at when the agent they wait for has opened. A turn is never stopped for tokens: only
+ * the turn timer ends a turn.
  *
  * No agent stays open for messages it is not handed. At `opened`, and in `idle` where a message
  * was kept, the agent is closed, and the waiting messages stay behind when it has ended, as
  * after a shutdown: asking for a slot again would open the agent only to close it, for the rest
  * of the day. While that agent closes, a `message` and a `resume` are taken as in `dormant` on
- * such a day: the message is kept, the `resume` adds nothing, and each is answered with
- * `daily_cap`. One that arrives when the cap is no longer used up is taken as in `closing` at any
- * other time, and the session then goes on by itself when the agent has ended.
+ * such a day: the message is kept and answered with `daily_cap`, and a `resume` that has
+ * something to continue adds nothing and is answered with it as well. One that arrives when the
+ * cap is no longer used up is taken as in `closing` at any other time, and the session then goes
+ * on by itself when the agent has ended.
  *
- * `daily_cap` is durable and mentions the owner at `opened`, and nowhere else: there the owner
- * did nothing just now, and the task may have waited in the queue for long.
+ * `daily_cap` mentions the owner at `opened`, and nowhere else: there the owner did nothing just
+ * now, and the task may have waited in the queue for long. Whether it is kept across a restart
+ * follows from the messages it counts, as for every word that names messages the session keeps
+ * (see "What is said, and how").
  *
  * ## The rules, input by input
  *
@@ -127,8 +216,9 @@
  * `message` (a reply in the thread):
  * - `waiting_approval`: not handed to the agent. The oldest open approval is decided `superseded`
  *   with the text as the reason, the others `superseded` with the reason that the owner answered.
- * - `running`: `agent_send`. The agent takes it into the running turn or gives it a turn of its
- *   own right after (`turn_end` then says `more`).
+ * - `running`: `agent_send`, and the turn counts the message as handed to the agent while it
+ *   ran. The agent takes it into the running turn or gives it a turn of its own right after
+ *   (`turn_end` then says `more`).
  * - `idle`: hand over; the `idle` timer stopped. Cap used up: keep it in `waiting`, say
  *   `daily_cap`, `agent_close`, stage `closing`.
  * - `dormant`: keep it in `waiting`, ask for a slot, stage `queued`. Cap used up: keep it in
@@ -138,31 +228,60 @@
  *   say `daily_cap`.
  * - `failed`: keep it in `waiting` and say `cannot_continue`.
  *
- * `resume` (the continue button): in `idle` and `dormant` as a `message` whose text is
- * `CONTINUE_TEXT`; when messages are already waiting, they are what continues and nothing is
- * added. Cap used up: say `daily_cap` and nothing else; no continue message is made. In `closing`
- * with nothing waiting: the continue message waits; where the cap of the day closes the agent
- * (see above), say `daily_cap` and nothing else. In `failed`: say `cannot_continue`. Otherwise
- * nothing. The continue message has an id of its own, from `ctx.newId`; where that gives none
- * that is usable, the `resume` changes nothing and the failure is logged.
+ * `resume` (the continue button): a session has nothing to continue when its record knows no
+ * agent session id and no message is waiting in it: an agent that is handed the text of the
+ * continue button and nothing else knows nothing of what the owner asked for. In `idle`,
+ * `dormant` and `closing` such a session says `nothing_to_continue` and nothing else, on any
+ * day: no continue message is made, no slot is asked for and no agent is opened. Any other
+ * session, in `idle` and `dormant`: as a `message` that is the continue message; when messages
+ * are already waiting, they are what continues and nothing is added. Cap used up: say
+ * `daily_cap` and nothing else; no continue message is made. Any other session, in `closing`:
+ * where the agent closes after a `fatal` event that lost the conversation, say `cannot_continue`
+ * as in `failed`, and make no continue message; where the cap of the day closes the agent (see
+ * above), say `daily_cap` and nothing else; otherwise, with nothing waiting, the continue
+ * message waits. In `failed`: say `cannot_continue`, whatever the record knows. In every other
+ * stage nothing.
  *
- * `fresh` (the start-afresh button or the command):
- * - `idle`: forget the agent session id, `agent_close`, stage `closing`, say `fresh_start`.
- * - `dormant`: forget the agent session id, say `fresh_start`.
- * - `failed`: forget the agent session id; with messages waiting ask for a slot and become
- *   `queued` (they start the new conversation), otherwise become `dormant` and say `fresh_start`.
- * - `closing`: forget the agent session id, also against a `session` event that is still to come.
+ * The continue message is the bridge's own. Its text is `CONTINUE_TEXT`, and its id comes from
+ * `ctx.newId`; where that gives none that is usable, the `resume` changes nothing and the
+ * failure is logged. It carries the mark `continuation`, and nothing else does: a message that
+ * is handed in with the mark (`begin`, `message`) is taken without it. It is sent to an agent
+ * like any message. It is no message of the owner, and it means nothing without the conversation
+ * it was made for, so it goes with that conversation: where the conversation is forgotten
+ * (`fresh`) or taken for lost (`fatal`), a continue message that waits is dropped in the same
+ * answer of `reduce`, and nothing is said of it. So at most one waits; it is the first of the
+ * waiting messages; a record in which one waits knows an agent session id; and none waits in
+ * `failed`. `invariantProblem` checks the four. An agent is therefore handed the continue
+ * message only to go on with a conversation the record knows, never as all it is told of a task.
+ *
+ * `fresh` (the start-afresh button or the command) forgets the conversation: the agent session
+ * id, and with it a continue message that waits (see `resume`).
+ * - `idle`: forget the conversation, `agent_close`, stage `closing`, say `fresh_start`.
+ * - `dormant`: forget the conversation, say `fresh_start`.
+ * - `failed`: forget the conversation; with messages waiting ask for a slot and become `queued`
+ *   (they start the new conversation), otherwise become `dormant` and say `fresh_start`.
+ * - `closing`: forget the conversation, also against a `session` event that is still to come,
+ *   and say `fresh_start`. With no conversation left there is none to be lost: where a `fatal`
+ *   event had lost it, the death is told as one whose conversation is not lost.
  * - `queued`, `opening`, `running`, `waiting_approval`: say `busy`.
+ *
+ * Where an agent closes, in `closing` and from `idle`, the `fresh` is also the owner's word to
+ * go on once that agent has ended: its death then keeps no waiting message behind (see
+ * `agent_ended`), so that the messages that wait start the new conversation by themselves, as
+ * they do at once in `failed`. A shutdown, and the cap of the day where it closed the agent,
+ * keep them behind also then, and a thread that is gone drops them. With nothing waiting the
+ * session comes to rest `dormant`, and the next message starts the new conversation.
  *
  * `retract` (the owner changed or deleted a message that is still waiting): remove it from
  * `waiting` and say `retracted`. The message the session began with (the only one that carries
  * `directives`) takes the start of the task back as a whole: every other waiting message is
- * dropped with it, and `retracted` names how many (`dropped`; zero for any other message). A
- * `queued` session left with nothing waiting gives its place back, finishes the activity message
- * and becomes `dormant`. Where the start of the task was taken back, the mode then goes back to
- * `ask`, as by `set_mode` without announcement: it was chosen for that task, by its first message
- * or by a switch since. The record keeps its agent and its project, so a later reply starts a
- * conversation there, in `ask`. A message that is not waiting any more changes nothing.
+ * dropped with it, and `retracted` names how many of the owner's (`dropped`; zero for any other
+ * message). A `queued` session left with nothing waiting gives its place back, finishes the
+ * activity message and becomes `dormant`. Where the start of the task was taken back, a mode
+ * that is not `ask` then goes back to `ask`, as by `set_mode` without announcement: it was
+ * chosen for that task, by its first message or by a switch since. The record keeps its agent
+ * and its project, so a later reply starts a conversation there, in `ask`. A message that is
+ * not waiting any more changes nothing.
  *
  * `slot`: granted in `queued`: stage `opening`, `agent_open` (resuming the record's agent session
  * id), redraw the activity message. Granted in any other stage: `slot_release`. Not granted, in
@@ -176,8 +295,9 @@
  * started; with messages waiting: hand over.
  *
  * `open_failed` (in `opening`): the activity message finished, `slot_release`, stage `dormant`;
- * the waiting messages stay. Say `stopped` when a stop was requested meanwhile, otherwise
- * `open_failed`.
+ * the waiting messages stay, except in a thread that is gone (`thread_gone` was remembered),
+ * where they are dropped: nobody can read what would be said of them. Say `stopped` when a stop
+ * was requested meanwhile, otherwise `open_failed`.
  *
  * `agent` (an event of the agent; accepted in `running`, `waiting_approval`, `idle` and
  * `closing`, otherwise logged):
@@ -195,25 +315,39 @@
  *   `answer` (or `no_answer` when the turn wrote nothing), any other outcome says `turn_failed`
  *   with the error's class (without one: `interrupted` for an interrupted turn, `limit` for a
  *   limit, `unknown` otherwise); with `more` a new turn begins at once, otherwise stage `idle` and
- *   the `idle` timer. In `closing`: a completed turn still says its `answer`; nothing else is said.
- * - `fatal`: open approvals are decided `cancelled`; a turn in progress is finished as failed;
- *   what happened is remembered for `agent_ended` (unless the session is being stopped); the
- *   conversation is lost when the event is not resumable and an agent session id is known. Stage
- *   `closing`. Nothing is said yet: the buttons would not work before the agent has ended.
+ *   the `idle` timer. In `closing`: a completed turn still says its `answer`; nothing else is
+ *   said, and what the turn was handed while it ran is remembered as unread, however the turn
+ *   ended (see "A turn that is cut").
+ * - `fatal`: open approvals are decided `cancelled`; a turn in progress is finished as failed,
+ *   and what it was handed while it ran is remembered as unread. Unless the session is being
+ *   stopped, what happened is remembered for `agent_ended`: the driver's message, and whether
+ *   the conversation is lost, which it is when the event is not resumable and an agent session
+ *   id is known. A conversation that is taken for lost takes a continue message that waits with
+ *   it (see `resume`). A session that is being stopped remembers neither: it is told that it
+ *   stopped, its conversation is not taken for lost, and a continue message that waits goes on
+ *   waiting. Stage `closing`. Nothing is said yet: the buttons would not work before the agent
+ *   has ended.
  *
  * `agent_ended` (the stream of events ended; the process and what it started are gone; accepted
  * when the agent is open or closing, otherwise logged): open approvals are decided `cancelled`, a
  * turn still in progress is finished as interrupted, all timers of the session are stopped,
  * `record.processGroups` is emptied and the time they were read (`record.processGroupsAt`) goes
- * with them. At most one thing is said. In a thread that is gone
- * (`thread_gone`): nothing. After a `fatal` event that was remembered: `agent_died` with the
- * number of waiting messages, whatever stop came after it. After a stop: say `stopped`. Otherwise
- * nothing. Then: a lost conversation: `slot_release`, stage `failed`. After `shutdown`,
- * `thread_gone` (which also drops the waiting messages) or a remembered `fatal` event, and where
- * the cap of the day closed the agent (see above): `slot_release`, stage `dormant`: nothing is
- * opened again without the owner, and what still waits stays behind. With messages waiting:
- * `slot_release`, then `slot_request`, stage `queued`. Otherwise `slot_release`, stage `dormant`.
- * What a stop, a fatal event or the cap left in the state is cleared.
+ * with them. An agent that ends in the middle of a turn that nothing had stopped has died, as
+ * far as the owner is concerned, also where no `fatal` event said so: that end is taken as a
+ * death whose driver gave no reason (the message is empty) and whose conversation is not lost.
+ * At most one thing is said. In a thread that is gone (`thread_gone`): nothing. After a death (a
+ * `fatal` event that was remembered, or such an end in the middle of a turn): `agent_died` with
+ * the number of messages of the owner that stay behind (`undelivered`, as "Say `stopped`"
+ * defines it), of messages the agent may not have read (`unread`), and of waiting messages of
+ * the owner that a stop of the owner took back before the agent had ended (`dropped`), whatever
+ * stop came after the death. After a stop: say `stopped`. Otherwise nothing. Then: a lost
+ * conversation: `slot_release`, stage `failed`. After `shutdown`, `thread_gone` (which also
+ * drops the waiting messages) or a death, and where the cap of the day closed the agent (see
+ * above): `slot_release`, stage `dormant`: nothing is opened again without the owner, and what
+ * still waits stays behind. A death keeps nothing behind where a `fresh` came while that agent
+ * was closing, or closed it: `fresh` is the owner. With messages waiting: `slot_release`, then
+ * `slot_request`, stage `queued`. Otherwise `slot_release`, stage `dormant`. What a stop, a
+ * death or the cap left in the state is cleared.
  *
  * `permission` (the agent asks; `callId` names the call that waits for the answer):
  * - Denied at once: no turn is in progress (any stage but `running` and `waiting_approval`), or
@@ -240,25 +374,31 @@
  * `denied`. `approve` and `approve_auto` judge the request again under the mode of this moment:
  * the verdict `deny` decides `denied` with the policy's reason and says `policy_denied`; `allow`
  * and `ask` decide `approved`. `approve_auto` then switches the mode as `set_mode` to `auto`
- * would. The clicked message is replaced as well when it is not the recorded card.
+ * would; where the mode stays as it is, the control card is left as it is. The clicked message
+ * is replaced as well when it is not the recorded card.
  *
- * `set_mode`: `auto` where `ctx.autoAvailable` is false: say `auto_unavailable`, nothing changes.
- * The mode the session already has: with `announce` say `mode_is`, otherwise nothing. Otherwise:
- * store the mode; `agent_set_mode` when the agent is open; redraw the control card and the
- * activity message. On a switch to `auto` every open approval is judged again under `auto`:
- * `allow` decides `allowed`, `deny` decides `denied`, `ask` leaves it open. With `announce` say
- * `mode_changed`.
+ * `set_mode` (the owner asks for a mode, with a button that names it or with the command):
+ * `auto` where `ctx.autoAvailable` is false: say `auto_unavailable`. The mode the session
+ * already has: with `announce` say `mode_is`. In both the mode stays as it is and the control
+ * card is redrawn: a card that shows another mode than the session has is put right by the
+ * click on it and by the command. Otherwise: store the mode; `agent_set_mode` when the agent is
+ * open; redraw the control card and the activity message. On a switch to `auto` every open
+ * approval is judged again under `auto`: `allow` decides `allowed`, `deny` decides `denied`,
+ * `ask` leaves it open. With `announce` say `mode_changed`.
  *
  * `mode_applied`: remember when the mode takes effect; redraw the control card when that changed
  * what it shows.
  *
  * `stop`:
  * - `queued`: `slot_release`, the activity message finished, stage `dormant`. Reason `owner`: the
- *   waiting messages are dropped; say `stopped`. Reason `shutdown`: they stay; say `stopped` with
- *   their number. `thread_gone`: they are dropped and nothing is said.
+ *   waiting messages are dropped; say `stopped`, with them as what the owner took back. Reason
+ *   `shutdown`: they stay; say `stopped`, with them as what stays behind. `thread_gone`: they are
+ *   dropped and nothing is said.
  * - `opening`: remember the reason; `opened` or `open_failed` does the rest. A reason that is
  *   remembered already gives way only to `shutdown` and `thread_gone`, and `thread_gone` to
- *   nothing. Reason `owner` and `thread_gone` drop the waiting messages.
+ *   nothing. Reason `owner` and `thread_gone` drop the waiting messages; how many messages of
+ *   the owner a stop of the owner dropped is remembered with the stop, whatever its reason is
+ *   by then.
  * - `running`, `waiting_approval`: open approvals are decided `cancelled`; remember the reason
  *   and that a turn was cut; `agent_stop`; the `turn` timer stopped; stage `closing`; the activity
  *   message redrawn (it says that the task is being stopped and has no buttons).
@@ -269,9 +409,11 @@
  *   the cap of the day), the reasons `owner`, `shutdown` and `thread_gone` are remembered: a stop
  *   of the owner would otherwise get no answer and take back what waits without a word. The
  *   reason of a timer is not remembered there: no turn is left to end. Reason `owner` and
- *   `thread_gone` drop the waiting messages.
- * - `dormant`, `failed`: reason `owner`: the waiting messages are dropped; say `nothing_running`.
- *   `thread_gone`: they are dropped. Otherwise nothing.
+ *   `thread_gone` drop the waiting messages, counted as in `opening`.
+ * - `dormant`, `failed`: reason `owner`: the waiting messages are dropped; say `waiting_dropped`
+ *   with the number of messages of the owner among them, or `nothing_running` where none of the
+ *   owner waited: a word about messages that were taken back would be wrong where the owner had
+ *   none. `thread_gone`: they are dropped. Otherwise nothing.
  *
  * `evict` (another session needs the slot): in `idle`: `agent_close`, stage `closing`. Otherwise
  * nothing.
@@ -296,7 +438,10 @@
  * mode than the session has now. `activity`: remember the place while an activity message is
  * shown, otherwise nothing. An approval: when it is open, remember the place and the time,
  * `put_approval`, and start its `remind:` and `expire:` timers; when it was decided before the
- * card arrived, replace the card with the outcome and store the place with the decided record.
+ * card arrived, replace the card with the outcome and store the place with the decided record,
+ * in whatever stage the session is by then: the outcome is kept until the card arrives or
+ * cannot be posted, also past the end of the agent and at rest, and goes before that only with
+ * a thread that is gone.
  *
  * `post_failed` (a message with a slot could not be posted): an approval: decide it `cancelled`
  * with the reason that it could not be shown, and say `approval_unshowable` with a mention. The
@@ -332,6 +477,7 @@ import type { FinishedView } from './render.ts';
 import type { TurnResult, TurnState } from './turn.ts';
 import {
   addAway,
+  addHanded,
   applyStep,
   applyText,
   applyUsage,
@@ -402,8 +548,6 @@ export type SessionState = {
   approvals: OpenApproval[];
   /** Whether an activity message is shown. */
   activity: boolean;
-  /** When the session entered `queued` or `opening`, for the time shown while it waits. */
-  since?: number;
   /** The place in the queue, as last told. */
   queuePosition?: number;
   /** The mode and its timing the control card was last drawn with. */
@@ -420,11 +564,27 @@ export type SessionState = {
     rule?: PolicyRule;
     record: ApprovalRecord;
   }[];
-  /** From a stop request until the agent has ended (or the open failed). */
-  stopping?: { reason: StopReason; cutTurn: boolean };
-  /** A fatal event of the agent, kept until the agent has ended. `lost`: it cannot be resumed. */
+  /**
+   * From a stop request until the agent has ended (or the open failed). `dropped`: the waiting
+   * messages of the owner that stops of the owner took back since.
+   */
+  stopping?: { reason: StopReason; cutTurn: boolean; dropped: number };
+  /**
+   * A fatal event of the agent, kept until the agent has ended. `lost`: the conversation cannot
+   * be resumed, and the owner has not dropped it since (`fresh`).
+   */
   died?: { message: string; lost: boolean };
-  /** The agent session id was forgotten while the agent was closing. */
+  /**
+   * How many messages the agent may not have read: the ones that were handed to it while a turn
+   * ran that was then cut. Kept from the end of that turn until the agent has ended; absent when
+   * there are none.
+   */
+  unread?: number;
+  /**
+   * The owner started afresh while the agent was closing, or closed it by starting afresh. The
+   * agent session id is forgotten, also against a `session` event that is still to come, and
+   * the death of that agent keeps no waiting message behind.
+   */
   forgotten?: boolean;
   /** The owner was told to send a message again, for this agent. */
   resendTold?: boolean;
@@ -472,7 +632,10 @@ export type SessionInput =
   | { type: 'post_failed'; slot: PostSlot }
   | { type: 'thread_gone' };
 
-/** What a `say` effect says. `present.ts` has the words. */
+/**
+ * What a `say` effect says. `present.ts` has the words. A number of messages in it counts
+ * messages of the owner: the continue message is none (see `resume` at the top of this file).
+ */
 export type Saying =
   /** The session header with the mode switch. */
   | { kind: 'control' }
@@ -487,19 +650,44 @@ export type Saying =
   | { kind: 'no_answer' }
   /** A turn ended without completing. `message` is the driver's text, shown as it is. */
   | { kind: 'turn_failed'; errorClass: ErrorClass; message: string }
-  /** The session was stopped. `undelivered` messages stay behind until the owner continues. */
-  | { kind: 'stopped'; reason: StopReason; undelivered: number }
-  /** The agent process died. `lost`: the conversation cannot be continued. `undelivered` as above. */
-  | { kind: 'agent_died'; message: string; lost: boolean; undelivered: number }
+  /**
+   * The session was stopped. `undelivered` messages stay behind until the owner continues.
+   * `dropped` waiting messages were taken back by a stop of the owner. `unread` messages were
+   * handed to the agent while the turn ran that the stop cut: the agent may not have read them.
+   */
+  | { kind: 'stopped'; reason: StopReason; undelivered: number; dropped: number; unread: number }
+  /**
+   * A stop of the owner cancelled a task that had not begun, and nothing is left to continue.
+   * `dropped` other waiting messages went with the one the task would have begun with.
+   */
+  | { kind: 'cancelled_before_start'; dropped: number }
+  /**
+   * The agent process died. `lost`: the conversation cannot be continued. `undelivered` and
+   * `unread` as for `stopped`. `dropped` waiting messages were taken back by a stop of the owner
+   * that came before the agent had ended; zero when none did. `message` is the driver's text,
+   * empty when no driver said why.
+   */
+  | {
+      kind: 'agent_died';
+      message: string;
+      lost: boolean;
+      undelivered: number;
+      unread: number;
+      dropped: number;
+    }
   /** The agent could not be opened. */
   | { kind: 'open_failed'; message: string; undelivered: number }
   /** The conversation cannot be continued; offers to start afresh. `undelivered` messages wait for that. */
   | { kind: 'cannot_continue'; undelivered: number }
+  /** The owner asked to continue a session that has neither a conversation nor a waiting message. */
+  | { kind: 'nothing_to_continue' }
   /** The next message starts a new conversation. */
   | { kind: 'fresh_start' }
   /** A task is running in this thread; stop it first. */
   | { kind: 'busy' }
   | { kind: 'nothing_running' }
+  /** A stop of the owner found the session at rest and took back the `count` messages of the owner that waited in it. */
+  | { kind: 'waiting_dropped'; count: number }
   | { kind: 'mode_changed'; mode: Mode }
   | { kind: 'mode_is'; mode: Mode }
   | { kind: 'auto_unavailable' }
@@ -527,9 +715,15 @@ export type Saying =
 export type SessionEffect =
   /** Post a message into the session's thread. `slot` asks for `posted` or `post_failed`. */
   | { type: 'say'; what: Saying; durable: boolean; mention: boolean; slot?: PostSlot }
-  /** Replace the control card with one drawn from the state as it is now. */
+  /**
+   * Replace the control card with one drawn from the state as it is now. The replacement is
+   * kept across a restart until it is applied.
+   */
   | { type: 'redraw_control' }
-  /** Replace the card of a decided approval, at each of `refs`, by the line that says how it ended. */
+  /**
+   * Replace the card of a decided approval, at each of `refs`, by the line that says how it
+   * ended. The replacement is kept across a restart until it is applied.
+   */
   | {
       type: 'approval_outcome';
       refs: MessageRef[];
@@ -642,7 +836,8 @@ const STAGES: Readonly<Record<Stage, StageRow>> = {
 /**
  * The state of a session that was just created or read from the store: no agent, no slot, no turn.
  * Stage `failed` when the record says so, otherwise `dormant`, whatever phase the record holds:
- * `sessions.ts` settles a record that says it was busy before it is used.
+ * `sessions.ts` settles a record that a previous run left at work (a busy phase, an activity
+ * message that is still open, or an open turn) before it is used.
  */
 export function initialState(record: SessionRecord): SessionState {
   // The record is kept as it is. Its phase follows the stage from the first `reduce` on.
@@ -676,10 +871,29 @@ function problemOf(state: SessionState): string | undefined {
   if (shape.waiting === 'some' && record.waiting.length === 0) return `${where} no message is waiting`;
   const shown = shape.activity === 'shown' || (shape.activity === 'with the turn' && turn !== undefined);
   if (state.activity !== shown) return `${where} the activity message is ${shown ? 'not ' : ''}shown`;
+  // The owner is owed the end of every turn in progress, and of none where the stage has no turn.
+  const open = record.turnOpen;
+  if (open !== undefined && open !== true)
+    return `${where} the mark of an open turn is neither true nor absent`;
+  if (turn !== undefined && open !== true) return `${where} the record does not say that a turn is open`;
+  if (shape.turn === 'no' && open !== undefined) return `${where} the record says that a turn is open`;
+  // The continue message goes on with a conversation the record knows, in front of what the owner sent.
+  const continues = record.waiting.filter((message) => read(message, 'continuation') === true);
+  if (continues.length > 1) return `${where} more than one waiting message is the continue message`;
+  if (continues.length === 1) {
+    if (record.waiting[0] !== continues[0])
+      return `${where} the continue message is not the first of the waiting messages`;
+    if (record.agentSessionId === undefined)
+      return `${where} the continue message waits and the record knows no agent session id`;
+    if (stage === 'failed') return `${where} the continue message waits for a conversation that is lost`;
+  }
   return undefined;
 }
 
-/** The first way in which `state` breaks the table of stages, or undefined when it holds. */
+/**
+ * The first way in which `state` breaks the table of stages, the rule about `record.turnOpen` or
+ * the rules about the continue message (see `resume`), or undefined when all hold.
+ */
 export function invariantProblem(state: SessionState): string | undefined {
   try {
     return problemOf(state);
@@ -702,14 +916,37 @@ const UNJUDGED: PolicyRule = 'path-unresolvable';
 /** The rules whose denial the owner is told about although nobody was asked. */
 const TOLD_TO_OWNER: ReadonlySet<string> = new Set<PolicyRule>(['protected-path', 'escalation-unavailable']);
 
-/** What is always kept across a restart until it is posted. `daily_cap` decides case by case. */
+/**
+ * What is always kept across a restart until it is posted. Any other word is kept exactly where
+ * it names messages the session keeps (`keptBy`).
+ */
 const DURABLE: ReadonlySet<Saying['kind']> = new Set<Saying['kind']>([
   'answer',
   'no_answer',
   'turn_failed',
   'stopped',
+  'cancelled_before_start',
   'agent_died',
   'open_failed',
+  'waiting_dropped',
+]);
+
+/**
+ * How many messages a word tells the owner the session keeps for later: its `undelivered`, or
+ * the `kept` of `daily_cap`. Zero for a word that names none, and for a count that is no number.
+ */
+function keptBy(what: Saying): number {
+  const count = 'undelivered' in what ? what.undelivered : 'kept' in what ? what.kept : 0;
+  return typeof count === 'number' && count > 0 ? count : 0;
+}
+
+/** What tells the owner how a turn ended: once one of them is said, no end of a turn is owed. */
+const ENDS_A_TURN: ReadonlySet<Saying['kind']> = new Set<Saying['kind']>([
+  'answer',
+  'no_answer',
+  'turn_failed',
+  'stopped',
+  'agent_died',
 ]);
 
 /**
@@ -726,6 +963,12 @@ const MENTIONED: ReadonlySet<Saying['kind']> = new Set<Saying['kind']>([
 ]);
 
 const CANCELLED: DenyReason = { why: 'cancelled' };
+
+/**
+ * The death of an agent whose stream of events ended in the middle of a turn without a `fatal`
+ * event: no driver said why, and nothing says that the conversation cannot be continued.
+ */
+const UNEXPLAINED_DEATH: NonNullable<SessionState['died']> = { message: '', lost: false };
 
 /**
  * `holder[name]`, or undefined when `holder` is nothing a field can be read from or the read
@@ -830,7 +1073,8 @@ type Draft = { state: SessionState; effects: SessionEffect[]; readonly ctx: Sess
  *   is said, `slot_release`, and for a session that goes on `slot_request` and the activity
  *   message.
  * - `set_mode`: `agent_set_mode`, the control card, the activity message, the decisions of the
- *   approvals that were judged again, `mode_changed`.
+ *   approvals that were judged again, `mode_changed`. Where the mode stays as it is: the control
+ *   card, then what is said.
  */
 
 /*
@@ -861,15 +1105,14 @@ function note(
   d.effects.push({ type: 'log', level, message, fields });
 }
 
-function say(
-  d: Draft,
-  what: Saying,
-  how: { durable?: boolean; mention?: boolean; slot?: PostSlot } = {},
-): void {
+function say(d: Draft, what: Saying, how: { mention?: boolean; slot?: PostSlot } = {}): void {
+  // The word about the end of a turn and the record that owes none are one answer of `reduce`.
+  if (ENDS_A_TURN.has(what.kind)) delete d.state.record.turnOpen;
   d.effects.push({
     type: 'say',
     what,
-    durable: how.durable ?? DURABLE.has(what.kind),
+    // A message that has its receipt and waits is never left without the word that says so.
+    durable: DURABLE.has(what.kind) || keptBy(what) > 0,
     mention: how.mention ?? MENTIONED.has(what.kind),
     ...(how.slot === undefined ? {} : { slot: how.slot }),
   });
@@ -911,9 +1154,17 @@ function endedBy(reason: StopReason): 'cancelled' | 'interrupted' {
  */
 function handOver(d: Draft): void {
   const s = d.state;
-  for (const message of s.record.waiting) d.effects.push({ type: 'agent_send', message });
+  let turn = startTurn(d.ctx.now);
+  for (const [place, message] of s.record.waiting.entries()) {
+    d.effects.push({ type: 'agent_send', message });
+    // The first message begins the turn. Every other one reaches the agent while that turn
+    // runs, and is taken in where one of its steps ends, like a message that arrives later.
+    if (place > 0) turn = addHanded(turn);
+  }
   s.record.waiting = [];
-  s.turn = startTurn(d.ctx.now);
+  s.turn = turn;
+  // From here on the owner is owed the end of this turn.
+  s.record.turnOpen = true;
   s.stage = 'running';
   showActivity(d);
   startTimer(d, 'turn', d.ctx.limits.turnTimeoutMs);
@@ -924,6 +1175,8 @@ function handOver(d: Draft): void {
 function turnBegins(d: Draft): void {
   const s = d.state;
   s.turn = startTurn(d.ctx.now);
+  // The owner is owed the end of this turn like that of any other.
+  s.record.turnOpen = true;
   s.stage = 'running';
   startTimer(d, 'turn', d.ctx.limits.turnTimeoutMs);
   startTimer(d, 'tick', TICK_MS);
@@ -946,6 +1199,14 @@ function endTurn(d: Draft, outcome: TurnOutcome): TurnResult | undefined {
   return result;
 }
 
+/**
+ * The turn that ended as `result` was cut: what it was handed while it ran may not have been
+ * read. The count is kept for the word that is said when the agent has ended.
+ */
+function leftUnread(d: Draft, result: TurnResult | undefined): void {
+  if (result !== undefined && result.handed > 0) d.state.unread = result.handed;
+}
+
 // ----------------------------------------------------------------------------- waiting messages and the slot
 
 function keep(d: Draft, message: OwnerMessage): void {
@@ -956,29 +1217,66 @@ function dropWaiting(d: Draft): void {
   if (d.state.record.waiting.length > 0) d.state.record.waiting = [];
 }
 
+/** Whether a message is the continue message: the one a `resume` made, which is no message of the owner. */
+function isContinuation(message: OwnerMessage): boolean {
+  return message.continuation === true;
+}
+
+/**
+ * A message as it is taken from the owner: without the mark of the continue message, which only
+ * a `resume` gives.
+ */
+function ownMessage(message: OwnerMessage): OwnerMessage {
+  if (!('continuation' in message)) return message;
+  const { continuation: _mark, ...own } = message;
+  return own;
+}
+
+/** How many of the waiting messages are the owner's: every one but the continue message. */
+function ownerWaiting(s: SessionState): number {
+  return s.record.waiting.filter((message) => !isContinuation(message)).length;
+}
+
+/** The continue message goes with its conversation: one that waits is dropped, and nothing is said of it. */
+function dropContinuation(d: Draft): void {
+  const { waiting } = d.state.record;
+  if (waiting.some(isContinuation))
+    d.state.record.waiting = waiting.filter((message) => !isContinuation(message));
+}
+
+/** Forget the conversation: the agent session id, and with it a continue message that waits. */
+function forgetConversation(d: Draft): void {
+  delete d.state.record.agentSessionId;
+  dropContinuation(d);
+}
+
 /** Ask for a slot: stage `queued`, with the activity message that shows the wait. */
 function queueUp(d: Draft): void {
   const s = d.state;
   d.effects.push({ type: 'slot_request' });
   s.stage = 'queued';
   s.slot = 'requested';
-  s.since = d.ctx.now;
   delete s.queuePosition;
   showActivity(d);
 }
 
-/** The session has neither an agent nor a slot any more: what a wait, a stop or the agent left behind goes. */
+/**
+ * The session has neither an agent nor a slot any more: what a wait, a stop or the agent left
+ * behind goes. So does the mark of an open turn: a session at rest owes the end of none, also
+ * where it came to rest without a word about one.
+ */
 function rest(d: Draft, stage: 'dormant' | 'failed'): void {
   const s = d.state;
   s.stage = stage;
   s.agent = 'none';
   s.slot = 'none';
-  delete s.since;
   delete s.queuePosition;
   delete s.stopping;
   delete s.died;
+  delete s.unread;
   delete s.forgotten;
   delete s.capped;
+  delete s.record.turnOpen;
 }
 
 /** Close the agent without interrupting anything: stage `closing` until it has ended. */
@@ -987,7 +1285,6 @@ function closeAgent(d: Draft): void {
   d.effects.push({ type: 'agent_close' });
   s.stage = 'closing';
   s.agent = 'closing';
-  delete s.since;
 }
 
 // ----------------------------------------------------------------------------- the daily cap
@@ -1001,10 +1298,11 @@ function capUsedUp(ctx: SessionContext): boolean {
 }
 
 /**
- * Say that the tokens of the day are used up, and how many messages wait in the session. They
- * are counted as they wait when this is called: call it once the input has done with them.
+ * Say that the tokens of the day are used up, and how many messages of the owner wait in the
+ * session. They are counted as they wait when this is called: call it once the input has done
+ * with them.
  * @param unasked The owner did nothing just now: a task that was queued did not start. The owner
- *   may not be watching, so the word is kept across a restart and mentions the owner.
+ *   may not be watching, so the word mentions the owner.
  */
 function sayCap(d: Draft, unasked: boolean = false): void {
   say(
@@ -1013,9 +1311,9 @@ function sayCap(d: Draft, unasked: boolean = false): void {
       kind: 'daily_cap',
       usedTokens: d.ctx.tokensToday,
       capTokens: d.ctx.limits.dailyTokenCap,
-      kept: d.state.record.waiting.length,
+      kept: ownerWaiting(d.state),
     },
-    { durable: unasked, mention: unasked },
+    { mention: unasked },
   );
 }
 
@@ -1184,52 +1482,88 @@ function cancelApprovals(d: Draft): void {
 
 // ----------------------------------------------------------------------------- stop
 
+/** A stop as it is remembered while it is under way. */
+type Stopping = NonNullable<SessionState['stopping']>;
+
 /**
  * What a stop says once it is done. Nothing in a thread that is gone, and nothing for a shutdown
- * that cut no turn and leaves no message behind.
- * @param behind Whether the waiting messages stay behind until the owner acts. Their number is
- *   named only then: where the session goes on with them by itself, it is zero.
+ * that cut no turn, leaves no message behind and met no stop of the owner that took a message
+ * of the owner back. A stop of the owner that leaves nothing to continue says that it cancelled
+ * a task which had not begun.
+ * @param behind Whether the waiting messages stay behind until the owner acts. The number of the
+ *   owner's among them is named only then: where the session goes on with them by itself, it is
+ *   zero.
+ * @param unread How many messages the agent may not have read, where the stop cut a turn.
  */
-function sayStopped(d: Draft, reason: StopReason, cutTurn: boolean, behind: boolean): void {
-  const waiting = d.state.record.waiting.length;
+function sayStopped(d: Draft, stopping: Stopping, behind: boolean, unread: number = 0): void {
+  const { reason, cutTurn, dropped } = stopping;
+  const { record } = d.state;
   if (reason === 'thread_gone') return;
-  if (reason === 'shutdown' && !cutTurn && waiting === 0) return;
-  say(d, { kind: 'stopped', reason, undelivered: behind ? waiting : 0 }, { mention: reason !== 'owner' });
+  // Whether a shutdown says anything goes by every message that waits, the continue message
+  // included, and by what the owner took back: a stop of the owner that took a message back is
+  // owed its answer, and that message had its receipt.
+  if (reason === 'shutdown' && !cutTurn && record.waiting.length === 0 && dropped === 0) return;
+  const undelivered = behind ? ownerWaiting(d.state) : 0;
+  // No turn was cut, no message stays behind and no agent knows of the task: there is nothing
+  // that continuing could go on with.
+  if (reason === 'owner' && !cutTurn && undelivered === 0 && record.agentSessionId === undefined) {
+    say(d, { kind: 'cancelled_before_start', dropped: Math.max(0, dropped - 1) });
+    return;
+  }
+  say(d, { kind: 'stopped', reason, undelivered, dropped, unread }, { mention: reason !== 'owner' });
 }
 
 /**
  * The reason of a stop that is under way gives way only to a shutdown and to the thread being
- * gone. A thread that is gone stays gone: nothing can be said in it, whatever comes after.
+ * gone. A thread that is gone stays gone: nothing can be said in it, whatever comes after. What
+ * the stop cut and what the owner took back with it stay as they are.
  */
 function replaceReason(d: Draft, reason: StopReason): void {
   const s = d.state;
   if (reason !== 'shutdown' && reason !== 'thread_gone') return;
   if (s.stopping?.reason === reason || s.stopping?.reason === 'thread_gone') return;
-  s.stopping = { reason, cutTurn: s.stopping?.cutTurn ?? false };
+  s.stopping = { reason, cutTurn: s.stopping?.cutTurn ?? false, dropped: s.stopping?.dropped ?? 0 };
+}
+
+/**
+ * A stop takes back what waits: every waiting message is dropped, the continue message with
+ * those of the owner. Only the owner does that, and a thread that is gone. The messages of the
+ * owner that the owner took back are counted with the stop that is under way, to be said when
+ * it is done; in a thread that is gone nothing is said.
+ * @returns How many messages of the owner a stop of the owner took back.
+ */
+function takeBack(d: Draft, reason: StopReason): number {
+  const s = d.state;
+  if (reason !== 'owner' && reason !== 'thread_gone') return 0;
+  const taken = reason === 'owner' ? ownerWaiting(s) : 0;
+  dropWaiting(d);
+  if (taken > 0 && s.stopping !== undefined) {
+    s.stopping = { ...s.stopping, dropped: s.stopping.dropped + taken };
+  }
+  return taken;
 }
 
 /** What a stop does, stage by stage. */
 function stopByStage(d: Draft, reason: StopReason): void {
   const s = d.state;
-  // Only the owner, and a thread that is gone, take back what the owner sent.
-  const drops = reason === 'owner' || reason === 'thread_gone';
   switch (s.stage) {
-    case 'queued':
+    case 'queued': {
       d.effects.push({ type: 'slot_release' });
       finishActivity(d, { ended: endedBy(reason) });
       rest(d, 'dormant');
-      if (drops) dropWaiting(d);
-      sayStopped(d, reason, false, true);
+      const dropped = takeBack(d, reason);
+      sayStopped(d, { reason, cutTurn: false, dropped }, true);
       return;
+    }
     case 'opening':
-      if (s.stopping === undefined) s.stopping = { reason, cutTurn: false };
+      if (s.stopping === undefined) s.stopping = { reason, cutTurn: false, dropped: 0 };
       else replaceReason(d, reason);
-      if (drops) dropWaiting(d);
+      takeBack(d, reason);
       return;
     case 'running':
     case 'waiting_approval':
       cancelApprovals(d);
-      s.stopping = { reason, cutTurn: true };
+      s.stopping = { reason, cutTurn: true, dropped: 0 };
       d.effects.push({ type: 'agent_stop' });
       stopTimer(d, 'turn');
       s.stage = 'closing';
@@ -1240,7 +1574,7 @@ function stopByStage(d: Draft, reason: StopReason): void {
       if (reason === 'owner') {
         say(d, { kind: 'nothing_running' });
       } else if (reason === 'shutdown' || reason === 'thread_gone') {
-        s.stopping = { reason, cutTurn: false };
+        s.stopping = { reason, cutTurn: false, dropped: 0 };
         closeAgent(d);
       }
       return;
@@ -1249,15 +1583,22 @@ function stopByStage(d: Draft, reason: StopReason): void {
       // evicted, it died, the cap of the day) is a stop request like any other: it is remembered,
       // so that the owner is answered when the agent has ended and what it takes back is not
       // dropped without a word.
-      if (s.stopping === undefined && reason === 'owner') s.stopping = { reason, cutTurn: false };
-      else replaceReason(d, reason);
-      if (drops) dropWaiting(d);
+      if (s.stopping === undefined && reason === 'owner') {
+        s.stopping = { reason, cutTurn: false, dropped: 0 };
+      } else {
+        replaceReason(d, reason);
+      }
+      takeBack(d, reason);
       return;
     case 'dormant':
-    case 'failed':
-      if (drops) dropWaiting(d);
-      if (reason === 'owner') say(d, { kind: 'nothing_running' });
+    case 'failed': {
+      const taken = takeBack(d, reason);
+      // A stop that takes messages of the owner back says so: "nothing is running" would pass over them.
+      if (reason === 'owner') {
+        say(d, taken > 0 ? { kind: 'waiting_dropped', count: taken } : { kind: 'nothing_running' });
+      }
       return;
+    }
   }
 }
 
@@ -1324,6 +1665,18 @@ function setMode(d: Draft, mode: Mode, announce: boolean): void {
   if (announce) say(d, { kind: 'mode_changed', mode });
 }
 
+/**
+ * `set_mode`: the owner asks for a mode, with a button that names it or with the command. Where
+ * the mode stays as it is, the control card is drawn again all the same: one that shows another
+ * mode than the session has is put right by the click on it and by the command.
+ */
+function onSetMode(d: Draft, mode: Mode, announce: boolean): void {
+  if (mode !== 'ask' && mode !== 'auto') return;
+  const stays = d.state.record.mode === mode || (mode === 'auto' && d.ctx.autoAvailable !== true);
+  if (stays) redrawControl(d);
+  setMode(d, mode, announce);
+}
+
 // ----------------------------------------------------------------------------- the rules, input by input
 
 function onBegin(d: Draft, message: OwnerMessage): void {
@@ -1363,6 +1716,8 @@ function onMessage(d: Draft, message: OwnerMessage): void {
     }
     case 'running':
       d.effects.push({ type: 'agent_send', message });
+      // The agent takes it in where one of its steps ends. Whether it did, nobody is told.
+      if (s.turn !== undefined) s.turn = addHanded(s.turn);
       return;
     case 'idle':
     case 'dormant':
@@ -1385,20 +1740,30 @@ function onMessage(d: Draft, message: OwnerMessage): void {
       return;
     case 'failed':
       keep(d, message);
-      say(d, { kind: 'cannot_continue', undelivered: s.record.waiting.length });
+      say(d, { kind: 'cannot_continue', undelivered: ownerWaiting(s) });
       return;
   }
 }
 
 /**
- * What the continue button sends, as a message with an id of its own.
+ * The continue message: what the continue button sends, with an id of its own and the mark that
+ * tells it from a message of the owner.
  * @throws when `ctx.newId` gives no usable id: a message without one could not be told from
  *   another, by the agent or by a retraction. `reduce` then changes nothing and logs it.
  */
 function continueMessage(d: Draft): OwnerMessage {
   const id = d.ctx.newId(MESSAGE_ID_PREFIX);
   if (!isId(id)) throw new TypeError('the continue message got no id');
-  return { id, text: CONTINUE_TEXT };
+  return { id, text: CONTINUE_TEXT, continuation: true };
+}
+
+/**
+ * Whether a session has nothing to continue: its record knows no conversation, and no message
+ * waits in it. An agent that is handed the text of the continue button and nothing else knows
+ * nothing of what the owner asked for.
+ */
+function nothingToContinue(s: SessionState): boolean {
+  return s.record.agentSessionId === undefined && s.record.waiting.length === 0;
 }
 
 function onResume(d: Draft): void {
@@ -1406,6 +1771,11 @@ function onResume(d: Draft): void {
   switch (s.stage) {
     case 'idle':
     case 'dormant':
+      // Nothing starts for it, on a day whose cap is used up as on any other.
+      if (nothingToContinue(s)) {
+        say(d, { kind: 'nothing_to_continue' });
+        return;
+      }
       // The button brings no message of the owner: on a day whose cap is used up nothing is kept for it.
       if (capUsedUp(d.ctx)) {
         sayCap(d);
@@ -1416,11 +1786,15 @@ function onResume(d: Draft): void {
       start(d);
       return;
     case 'closing':
-      if (capStillCloses(d)) sayCap(d);
+      // The agent of a conversation that is lost is going: nothing can go on with it, as in `failed`.
+      if (s.died?.lost === true) say(d, { kind: 'cannot_continue', undelivered: ownerWaiting(s) });
+      // No continue message waits for the agent that follows: it would be all that agent is handed.
+      else if (nothingToContinue(s)) say(d, { kind: 'nothing_to_continue' });
+      else if (capStillCloses(d)) sayCap(d);
       else if (s.record.waiting.length === 0) keep(d, continueMessage(d));
       return;
     case 'failed':
-      say(d, { kind: 'cannot_continue', undelivered: s.record.waiting.length });
+      say(d, { kind: 'cannot_continue', undelivered: ownerWaiting(s) });
       return;
     case 'queued':
     case 'opening':
@@ -1434,18 +1808,19 @@ function onFresh(d: Draft): void {
   const s = d.state;
   switch (s.stage) {
     case 'idle':
-      delete s.record.agentSessionId;
-      // The agent is closing from here on: a `session` event that is still to come must not bring the id back.
+      forgetConversation(d);
+      // The agent is closing from here on: a `session` event that is still to come must not bring
+      // the id back, and its death keeps nothing behind that waits for the new conversation.
       s.forgotten = true;
       closeAgent(d);
       say(d, { kind: 'fresh_start' });
       return;
     case 'dormant':
-      delete s.record.agentSessionId;
+      forgetConversation(d);
       say(d, { kind: 'fresh_start' });
       return;
     case 'failed':
-      delete s.record.agentSessionId;
+      forgetConversation(d);
       if (s.record.waiting.length > 0) {
         queueUp(d);
       } else {
@@ -1454,8 +1829,12 @@ function onFresh(d: Draft): void {
       }
       return;
     case 'closing':
-      delete s.record.agentSessionId;
+      forgetConversation(d);
+      // As in `idle`: the death of this agent keeps nothing behind that waits for the new conversation.
       s.forgotten = true;
+      // With no conversation left there is none to be lost: the death is told without it.
+      if (s.died?.lost === true) s.died = { ...s.died, lost: false };
+      say(d, { kind: 'fresh_start' });
       return;
     case 'queued':
     case 'opening':
@@ -1476,7 +1855,9 @@ function onRetract(d: Draft, messageId: string): void {
   // waits with it was sent to go on with that task, and goes with it.
   const began = taken.some((message) => message.directives !== undefined);
   s.record.waiting = began ? [] : others;
-  say(d, { kind: 'retracted', dropped: began ? others.length : 0 });
+  // The word counts the messages of the owner that went with it.
+  const dropped = began ? others.filter((message) => !isContinuation(message)).length : 0;
+  say(d, { kind: 'retracted', dropped });
   switch (s.stage) {
     case 'queued':
       if (s.record.waiting.length > 0) break;
@@ -1505,7 +1886,6 @@ function onSlotGranted(d: Draft): void {
       s.stage = 'opening';
       s.slot = 'held';
       s.agent = 'opening';
-      s.since = d.ctx.now;
       delete s.queuePosition;
       // What the owner was told about the agent before this one says nothing about this one.
       delete s.resendTold;
@@ -1562,7 +1942,6 @@ function onOpened(d: Draft): void {
         return;
       }
       s.agent = 'open';
-      delete s.since;
       // The mode may have been switched while the agent was opening, and the agent was opened with
       // the one before. It is told the mode also where no turn follows at once: the next turn then
       // begins with a plain hand-over, which says nothing about the mode.
@@ -1598,10 +1977,13 @@ function onOpenFailed(d: Draft, message: string): void {
       finishActivity(d, { ended: stopping === undefined ? 'failed' : endedBy(stopping.reason) });
       d.effects.push({ type: 'slot_release' });
       rest(d, 'dormant');
+      // What arrived for a thread that is gone goes, as it does when an agent has ended there:
+      // nobody could be told that it waits.
+      if (stopping?.reason === 'thread_gone') dropWaiting(d);
       if (stopping === undefined) {
-        say(d, { kind: 'open_failed', message, undelivered: s.record.waiting.length });
+        say(d, { kind: 'open_failed', message, undelivered: ownerWaiting(s) });
       } else {
-        sayStopped(d, stopping.reason, stopping.cutTurn, true);
+        sayStopped(d, stopping, true);
       }
       return;
     }
@@ -1759,6 +2141,10 @@ function onTurnEnd(d: Draft, event: TurnEndEvent): void {
   if (stage === 'closing') {
     // The agent is being closed: a turn that completed all the same still says its answer.
     if (outcome === 'completed') sayAnswer(d, result, false);
+    // A stop found this turn in progress, so an interrupt is under way, and it drops what the
+    // agent was handed and had not taken in. No end of the turn says whether that was so: an end
+    // by itself that announces no other turn is also what is left when the input was dropped.
+    leftUnread(d, result);
     return;
   }
   if (outcome === 'completed') sayAnswer(d, result, true);
@@ -1781,11 +2167,13 @@ function onFatal(d: Draft, event: FatalEvent): void {
     case 'idle':
     case 'closing':
       cancelApprovals(d);
-      endTurn(d, 'failed');
+      leftUnread(d, endTurn(d, 'failed'));
       // A session that is being stopped is told that it stopped, not that the agent died of it.
       if (s.stopping === undefined && s.died === undefined) {
         const lost = read(event, 'resumable') === false && s.record.agentSessionId !== undefined;
         s.died = { message: textOf(read(event, 'message')), lost };
+        // A continue message that waits was made for the conversation that is lost, and goes with it.
+        if (lost) dropContinuation(d);
       }
       // Nothing is said yet: the buttons would not work before the agent has ended.
       s.stage = 'closing';
@@ -1875,15 +2263,28 @@ function onAgentEnded(d: Draft): void {
   if (s.record.processGroups.length > 0) s.record.processGroups = [];
   delete s.record.processGroupsAt;
 
-  const { stopping, died } = s;
+  const { stopping } = s;
+  // An agent that ends in the middle of a turn that nothing had stopped has died, whether a
+  // `fatal` event said so or not. No driver gave a reason then, and nothing says that the
+  // conversation is lost.
+  const died = s.died ?? (cut !== undefined && stopping === undefined ? UNEXPLAINED_DEATH : undefined);
+  // What a turn was handed while it ran may not have been read where the turn was cut: here,
+  // by the end of the agent, or before, by a stop or a `fatal` event.
+  const unread = cut?.handed ?? s.unread ?? 0;
   const gone = stopping?.reason === 'thread_gone';
   if (gone) dropWaiting(d);
+  // After a death nothing is opened again without the owner, and `fresh` is the owner: where the
+  // owner started afresh while this agent was closing, or closed it that way, its death keeps
+  // nothing behind.
+  const deathKeeps = died !== undefined && s.forgotten !== true;
   // Nothing is opened again without the owner after a shutdown, in a thread that is gone, after
-  // the agent died, and on a day whose cap closed the agent: the waiting messages stay behind.
-  const behind = died !== undefined || s.capped === true || gone || stopping?.reason === 'shutdown';
+  // a death that keeps them, and on a day whose cap closed the agent: the waiting messages stay
+  // behind.
+  const behind = deathKeeps || s.capped === true || gone || stopping?.reason === 'shutdown';
 
   // One thing is said. An agent that died is only remembered when no stop was under way, so it is
-  // what ended the agent whatever stop came afterwards.
+  // what ended the agent whatever stop came afterwards. A stop of the owner that came afterwards
+  // took back what waited, and the death is the only word left to say so.
   if (gone) {
     // Nobody is there to be told.
   } else if (died !== undefined) {
@@ -1891,10 +2292,13 @@ function onAgentEnded(d: Draft): void {
       kind: 'agent_died',
       message: died.message,
       lost: died.lost,
-      undelivered: s.record.waiting.length,
+      // As for a stop: where the session goes on with what waits by itself, nothing stays behind.
+      undelivered: behind ? ownerWaiting(s) : 0,
+      unread,
+      dropped: stopping?.dropped ?? 0,
     });
   } else if (stopping !== undefined) {
-    sayStopped(d, stopping.reason, stopping.cutTurn, behind);
+    sayStopped(d, stopping, behind, unread);
   }
 
   d.effects.push({ type: 'slot_release' });
@@ -2295,12 +2699,12 @@ function apply(d: Draft, input: SessionInput): void {
     case 'begin':
       if (!isMessage(input.message)) break;
       touch(d);
-      onBegin(d, input.message);
+      onBegin(d, ownMessage(input.message));
       return;
     case 'message':
       if (!isMessage(input.message)) break;
       touch(d);
-      onMessage(d, input.message);
+      onMessage(d, ownMessage(input.message));
       return;
     case 'retract':
       touch(d);
@@ -2313,7 +2717,7 @@ function apply(d: Draft, input: SessionInput): void {
       return;
     case 'set_mode':
       touch(d);
-      setMode(d, input.mode, input.announce === true);
+      onSetMode(d, input.mode, input.announce === true);
       return;
     case 'approval_click':
       touch(d);

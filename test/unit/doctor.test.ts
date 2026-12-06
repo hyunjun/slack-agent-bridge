@@ -1,20 +1,28 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
-import type { ServiceStatus } from '../../src/adapters/service-launchd.ts';
+import {
+  DEFAULT_SERVICE_LABEL,
+  launchdPlist,
+  plistPath,
+  type ServiceStatus,
+} from '../../src/adapters/service-launchd.ts';
 import type { BotTokenAnswer } from '../../src/adapters/slack-check.ts';
 import {
   type CheckResult,
@@ -27,7 +35,8 @@ import {
   MIN_NODE_MAJOR,
   runDoctor,
 } from '../../src/doctor.ts';
-import { type Health, healthFile, writeHealth } from '../../src/health.ts';
+import { type Health, healthFile, removeHealth, writeHealth } from '../../src/health.ts';
+import { writeRelease } from '../../src/release.ts';
 
 /** Planted values that no result may hold. Assembled at run time: no token-shaped literal sits in this file. */
 const BOT_TOKEN = ['xoxb', 'planted', 'bot', 'marker'].join('-');
@@ -46,6 +55,9 @@ const OTHER_APP = 'A0000000077';
 const MODEL = 'claude-test-model';
 const SCOPES: readonly string[] = ['chat:write', 'files:write', 'im:history', 'reactions:write'];
 const PID = 4242;
+
+/** The Node binary a service definition names. Nothing here looks for it on this machine. */
+const NODE = '/opt/node/bin/node';
 
 /** The ids of the checks, in the order of the table. */
 const IDS: readonly string[] = [
@@ -116,6 +128,8 @@ type FixtureOptions = {
   agentEnv?: string | null;
   /** The health record of a daemon; without it the state directory is absent. */
   daemon?: Health;
+  /** The Node binary the installed definition of the service names; without it none is installed. */
+  installed?: string;
   deps?: Partial<DoctorDeps>;
 };
 
@@ -140,6 +154,45 @@ function secretsFile(file: string, content: string, mode = 0o600): void {
   chmodSync(file, mode);
 }
 
+/** A commit a release of these machines was made from. */
+const COMMIT = '0123456789abcdef0123456789abcdef01234567';
+
+/** Where the bridge keeps its releases below a home directory, and the link to the current one. */
+const installDirOf = (home: string): string => join(home, '.local', 'share', 'slack-agent-bridge');
+
+/**
+ * Write the definition of the service into a home directory, as `service install` writes it:
+ * it runs the release link, and the release a deploy made before the install is in its place.
+ */
+function installService(home: string, node: string): void {
+  const release = join(installDirOf(home), 'current');
+  if (lstatSync(release, { throwIfNoEntry: false }) === undefined) {
+    mkdirSync(join(installDirOf(home), 'releases', COMMIT, 'src'), { recursive: true });
+    writeFileSync(join(installDirOf(home), 'releases', COMMIT, 'src', 'cli.ts'), '');
+    // A deploy says which commit a release is: an install is made from a release that says so.
+    writeRelease(join(installDirOf(home), 'releases', COMMIT), {
+      sha: COMMIT,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    symlinkSync(join('releases', COMMIT), release);
+  }
+  const file = plistPath(home, DEFAULT_SERVICE_LABEL);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(
+    file,
+    launchdPlist({
+      label: DEFAULT_SERVICE_LABEL,
+      node,
+      entry: join(release, 'src', 'cli.ts'),
+      args: ['run'],
+      workingDirectory: release,
+      home,
+      path: '/usr/bin:/bin',
+      outputDir: join(home, '.local', 'state', 'slack-agent-bridge', 'logs'),
+    }),
+  );
+}
+
 function fixture(options: FixtureOptions = {}): Fixture {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-doctor-')));
   homes.push(home);
@@ -161,6 +214,7 @@ function fixture(options: FixtureOptions = {}): Fixture {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     writeHealth(healthFile(stateDir), options.daemon);
   }
+  if (options.installed !== undefined) installService(home, options.installed);
   const asked: string[] = [];
   const deps: DoctorDeps = {
     home,
@@ -178,6 +232,10 @@ function fixture(options: FixtureOptions = {}): Fixture {
     },
     isAlive: (pid) => {
       asked.push(`alive ${pid}`);
+      return true;
+    },
+    isProgram: (path) => {
+      asked.push(`program ${path}`);
       return true;
     },
     service: {
@@ -205,8 +263,26 @@ function fixture(options: FixtureOptions = {}): Fixture {
   return { home, configDir, stateDir, asked, deps };
 }
 
-/** A machine on which everything is in place and a daemon runs. */
-const healthy = (options: FixtureOptions = {}): Fixture => fixture({ daemon: health(), ...options });
+/** A machine on which everything is in place, the service is installed and a daemon runs. */
+const healthy = (options: FixtureOptions = {}): Fixture =>
+  fixture({ daemon: health(), installed: NODE, ...options });
+
+/**
+ * The same machine as a run sees it when the home directory of the account is a symbolic link:
+ * what the run is given names the link, and the machine's own `home` stays the real directory.
+ */
+function throughLink(machine: Fixture): DoctorDeps {
+  const elsewhere = mkdtempSync(join(tmpdir(), 'bridge-doctor-link-'));
+  homes.push(elsewhere);
+  const link = join(elsewhere, 'home');
+  symlinkSync(machine.home, link);
+  return { ...machine.deps, home: link, base: { ...machine.deps.base, home: link } };
+}
+
+/** Replace the configuration of a machine. */
+function configure(machine: Fixture, config: Record<string, unknown>): void {
+  writeFileSync(join(machine.configDir, 'config.json'), JSON.stringify(config));
+}
 
 function resultOf(report: DoctorReport, id: string): CheckResult {
   const found = report.checks.filter((check) => check.id === id);
@@ -289,19 +365,29 @@ describe('runDoctor', () => {
 
   it('passes the same machine when its home directory is reached through a symbolic link', async () => {
     const machine = healthy();
-    const elsewhere = mkdtempSync(join(tmpdir(), 'bridge-doctor-link-'));
-    homes.push(elsewhere);
-    const link = join(elsewhere, 'home');
-    symlinkSync(machine.home, link);
-    const report = await runDoctor({
-      ...machine.deps,
-      home: link,
-      base: { ...machine.deps.base, home: link },
-    });
+    // The project is named by where it really is: a path through the link is no place for one.
+    configure(machine, validConfig({ projects: { scratch: { path: join(machine.home, 'scratch') } } }));
+    const deps = throughLink(machine);
+    const report = await runDoctor(deps);
     assertWellFormed(report);
     assert.equal(report.ok, true, JSON.stringify(report.checks.filter((result) => result.status === 'fail')));
-    assert.equal(everythingSaid(report).includes(link), false, 'the home directory is written with ~');
+    assert.equal(everythingSaid(report).includes(deps.home), false, 'the home directory is written with ~');
     assert.equal(resultOf(report, 'config').detail, '~/.config/slack-agent-bridge/config.json');
+    assert.ok(machine.asked.includes(`program ${NODE}`), 'the definition of the service was found');
+  });
+
+  it('fails the project of such a machine that is named through the link, and nothing else', async () => {
+    const machine = healthy();
+    const report = await runDoctor(throughLink(machine));
+    assertWellFormed(report);
+    assert.deepEqual(
+      Object.entries(statuses(report)).filter(([, status]) => status !== 'ok'),
+      [['projects', 'fail']],
+    );
+    assert.equal(
+      resultOf(report, 'projects').detail,
+      'scratch: 프로젝트 디렉터리의 경로가 심볼릭 링크를 거칩니다. 실제 경로를 적어 주세요.',
+    );
   });
 
   it('never rejects, whatever it is given', async () => {
@@ -420,6 +506,20 @@ describe('the config check', () => {
     const directory = await check(machine, 'config');
     assert.equal(directory.status, 'fail');
     assert.match(directory.detail ?? '', /EISDIR/);
+  });
+
+  it('fails for what is no regular file in the place of the file, and says to make it a file', async () => {
+    const machine = fixture({ config: null });
+    // A device that is at its end at once: nothing here can wait for it.
+    symlinkSync('/dev/null', join(machine.configDir, 'config.json'));
+    const result = await check(machine, 'config');
+    assert.deepEqual(result, {
+      id: 'config',
+      title: result.title,
+      status: 'fail',
+      detail: 'config.json 자리에 일반 파일이 아닌 것이 있습니다.',
+      hint: '~/.config/slack-agent-bridge/config.json 경로를 비우고 파일로 다시 만들어 주세요.',
+    });
   });
 
   it('fails for a file the account may not read', DENIED, async () => {
@@ -597,6 +697,45 @@ describe('the secrets.agent check', () => {
     }
   });
 
+  it('fails when a credential holds a space, a character nobody sees or a letter no key has, and names the variable, never its value', async () => {
+    const chr = (code: number): string => String.fromCodePoint(code);
+    const files: readonly (readonly [name: string, agentEnv: string])[] = [
+      ['AWS_BEARER_TOKEN_BEDROCK', `AWS_BEARER_TOKEN_BEDROCK=${BEDROCK_KEY}${chr(0x200b)}\n`],
+      ['AWS_BEARER_TOKEN_BEDROCK', `AWS_BEARER_TOKEN_BEDROCK="${BEDROCK_KEY} twice"\n`],
+      ['AWS_BEARER_TOKEN_BEDROCK', `AWS_BEARER_TOKEN_BEDROCK=${chr(0xd55c)}${chr(0xae00)}${BEDROCK_KEY}\n`],
+      [
+        'AWS_SECRET_ACCESS_KEY',
+        `AWS_ACCESS_KEY_ID=planted-id\nAWS_SECRET_ACCESS_KEY=${BEDROCK_KEY}${chr(0xfe0f)}\n`,
+      ],
+      [
+        'AWS_ACCESS_KEY_ID',
+        `AWS_ACCESS_KEY_ID=planted${chr(0x200b)}id\nAWS_SECRET_ACCESS_KEY=${BEDROCK_KEY}\n`,
+      ],
+      [
+        'AWS_SESSION_TOKEN',
+        `AWS_BEARER_TOKEN_BEDROCK=${BEDROCK_KEY}\nAWS_SESSION_TOKEN=session${chr(0x200b)}token\n`,
+      ],
+    ];
+    for (const [name, agentEnv] of files) {
+      const result = await check(fixture({ agentEnv }), 'secrets.agent');
+      const label = `${name}: ${JSON.stringify(agentEnv.replaceAll(BEDROCK_KEY, '…'))}`;
+      assert.equal(result.status, 'fail', label);
+      assert.equal(
+        result.detail,
+        `agent.env 파일의 ${name} 값에 공백이나 보이지 않는 문자, 또는 키에 쓰이지 않는 문자가 섞여 있습니다.`,
+        label,
+      );
+      assert.match(result.hint ?? '', /init --force/, label);
+      assert.equal(JSON.stringify(result).includes(BEDROCK_KEY), false, 'the value is not repeated');
+    }
+    // A variable that is no credential may hold what it likes.
+    const plain = await check(
+      fixture({ agentEnv: `${AGENT_ENV}AWS_PROFILE=${chr(0xd55c)}${chr(0xae00)}\n` }),
+      'secrets.agent',
+    );
+    assert.equal(plain.status, 'ok');
+  });
+
   it('warns when the environment is built and names no Bedrock credential', async () => {
     const files: readonly string[] = [
       '',
@@ -612,6 +751,8 @@ describe('the secrets.agent check', () => {
       assert.equal(result.status, 'warn', agentEnv.replaceAll(BEDROCK_KEY, '…'));
       assert.match(result.detail ?? '', /Bedrock 자격증명이 없습니다/);
       assert.match(result.hint ?? '', /AWS_BEARER_TOKEN_BEDROCK/);
+      // The file is named whole, also where it names a profile that is a part of that name.
+      assert.match(result.hint ?? '', /~\/\.config\/slack-agent-bridge\/agent\.env 파일에/);
     }
   });
 
@@ -801,6 +942,21 @@ describe('the state check', () => {
     assert.match(result.detail ?? '', /EISDIR/);
   });
 
+  it('fails for what is no regular file in the place of the state file, and says to clear the path', async () => {
+    const machine = fixture();
+    stateFile(machine, undefined);
+    // A device that is at its end at once: nothing here can wait for it.
+    symlinkSync('/dev/null', join(machine.stateDir, 'state.json'));
+    const result = await check(machine, 'state');
+    assert.deepEqual(result, {
+      id: 'state',
+      title: result.title,
+      status: 'fail',
+      detail: 'state.json 자리에 일반 파일이 아닌 것이 있습니다.',
+      hint: '~/.local/state/slack-agent-bridge/state.json 경로를 비워 주세요.',
+    });
+  });
+
   it('fails for a state file the account may not read', DENIED, async () => {
     const machine = fixture();
     stateFile(machine, EMPTY_STATE);
@@ -840,17 +996,20 @@ describe('the projects check', () => {
   });
 
   it('fails for a project the bridge would refuse as a working directory', async () => {
+    // A path through a link is refused as that, wherever the link leads.
+    const linked = /경로가 심볼릭 링크를 거칩니다\. 실제 경로를 적어 주세요\.$/;
     const rows: readonly (readonly [arrange: (home: string) => void, says: RegExp])[] = [
       [(home) => writeFileSync(join(home, 'work'), 'a file'), /디렉터리가 없거나 디렉터리가 아닙니다/],
-      [(home) => symlinkSync(home, join(home, 'work')), /홈 디렉터리/],
+      [(home) => symlinkSync(join(home, 'scratch'), join(home, 'work')), linked],
+      [(home) => symlinkSync(home, join(home, 'work')), linked],
       [
         (home) => {
           mkdirSync(join(home, '.ssh'));
           symlinkSync(join(home, '.ssh'), join(home, 'work'));
         },
-        /보호된 경로/,
+        linked,
       ],
-      [(home) => symlinkSync(join(home, '.config'), join(home, 'work')), /브리지의 설정·상태 디렉터리/],
+      [(home) => symlinkSync(join(home, '.config'), join(home, 'work')), linked],
     ];
     for (const [arrange, says] of rows) {
       const machine = fixture({ config: validConfig({ projects: { scratch: { path: '~/work' } } }) });
@@ -860,6 +1019,46 @@ describe('the projects check', () => {
       assert.match(result.detail ?? '', says);
       assert.match(result.detail ?? '', /^scratch: /);
     }
+  });
+
+  it('fails for a project that really is the home directory, a protected path or a directory around the bridge', async () => {
+    // Named by where they really are, on a machine whose home directory is reached through a
+    // link: the configuration compares paths as they are written, and takes all of them.
+    const rows: readonly (readonly [path: (home: string) => string, says: RegExp])[] = [
+      [(home) => home, /홈 디렉터리/],
+      [(home) => join(home, '.ssh', 'keys'), /보호된 경로/],
+      [(home) => join(home, '.config'), /브리지의 설정·상태 디렉터리/],
+    ];
+    for (const [path, says] of rows) {
+      const machine = fixture();
+      mkdirSync(join(machine.home, '.ssh', 'keys'), { recursive: true });
+      configure(machine, validConfig({ projects: { scratch: { path: path(machine.home) } } }));
+      const report = await runDoctor(throughLink(machine));
+      assert.equal(resultOf(report, 'config').status, 'ok');
+      const result = resultOf(report, 'projects');
+      assert.equal(result.status, 'fail');
+      assert.match(result.detail ?? '', says);
+      assert.match(result.detail ?? '', /^scratch: /);
+    }
+  });
+
+  it('fails for a project one of whose extra writable directories the bridge would refuse', async () => {
+    const withExtra = (allowWrite: readonly string[]): Record<string, unknown> =>
+      validConfig({ projects: { scratch: { path: '~/scratch', allowWrite } } });
+
+    const taken = fixture({ config: withExtra(['~/caches/npm', '~/caches/not-there-yet']) });
+    mkdirSync(join(taken.home, 'caches', 'npm'), { recursive: true });
+    assert.equal((await check(taken, 'projects')).status, 'ok');
+
+    const linked = fixture({ config: withExtra(['~/caches/npm', '~/caches/link']) });
+    mkdirSync(join(linked.home, 'caches', 'npm'), { recursive: true });
+    symlinkSync(join(linked.home, 'scratch'), join(linked.home, 'caches', 'link'));
+    const result = await check(linked, 'projects');
+    assert.equal(result.status, 'fail');
+    assert.equal(
+      result.detail,
+      'scratch: 프로젝트의 추가 쓰기 디렉터리의 경로가 심볼릭 링크를 거칩니다. 실제 경로를 적어 주세요.',
+    );
   });
 
   it('fails for a project whose directory cannot be listed', DENIED, async () => {
@@ -1020,7 +1219,7 @@ describe('the service check', () => {
     assert.ok(result.detail);
   });
 
-  it('passes when the service is loaded and running, warns when it is not installed, fails when it is loaded and not running', async () => {
+  it('passes when the service is loaded and running, warns when it is not loaded, fails when it is loaded and not running', async () => {
     const rows: readonly (readonly [ServiceStatus, CheckStatus, RegExp])[] = [
       [{ loaded: true, running: true, pid: PID }, 'ok', /pid 4242/],
       [{ loaded: true, running: true }, 'ok', /실행 중/],
@@ -1040,14 +1239,301 @@ describe('the service check', () => {
     }
   });
 
-  it('points to the service commands and to the logs below the state directory', async () => {
+  it('names the order of a first installation where no service is installed, and the logs where it does not run', async () => {
     const absent = await check(fixture({ deps: { service: serviceOf({ loaded: false }) } }), 'service');
-    assert.match(absent.hint ?? '', /service install/);
+    // A deploy makes the release and starts nothing; installing the service comes after it.
+    assert.match(absent.hint ?? '', /^먼저 deploy로 .+ 그다음 service install로 /);
+    assert.doesNotMatch(absent.hint ?? '', /또는|service install.+deploy|service start/);
     const stopped = await check(
       fixture({ deps: { service: serviceOf({ loaded: true, running: false }) } }),
       'service',
     );
     assert.match(stopped.hint ?? '', /~\/\.local\/state\/slack-agent-bridge\/logs/);
+    assert.match(stopped.hint ?? '', /service restart/);
+  });
+
+  it('names service start where the service is installed and not loaded: its definition is there to load it from', async () => {
+    const machine = fixture({ installed: NODE, deps: { service: serviceOf({ loaded: false }) } });
+    const installed = await check(machine, 'service');
+    assert.deepEqual(installed, {
+      id: 'service',
+      title: installed.title,
+      status: 'warn',
+      detail: '서비스가 등록되어 있지 않습니다.',
+      hint: 'service start로 서비스를 시작해 주세요.',
+    });
+    // The hint alone tells it from a machine without a service: what was found reads the same.
+    const never = await check(fixture({ deps: { service: serviceOf({ loaded: false }) } }), 'service');
+    assert.notEqual(never.hint, installed.hint);
+    assert.deepEqual({ ...never, hint: installed.hint }, installed);
+  });
+
+  /** What launchd can say of a service whose definition is installed, and what the check makes of it. */
+  const ANSWERS: readonly (readonly [ServiceStatus, CheckStatus])[] = [
+    [{ loaded: true, running: true, pid: PID }, 'ok'],
+    [{ loaded: true, running: false, lastExitCode: 78 }, 'fail'],
+    [{ loaded: false }, 'warn'],
+  ];
+
+  it('asks whether the Node binary that the installed definition names is there as a program, whatever launchd says', async () => {
+    const node = '/opt/tools/node 26 & more/bin/node';
+    for (const [status, expected] of ANSWERS) {
+      const machine = fixture({ installed: node, deps: { service: serviceOf(status) } });
+      const result = await check(machine, 'service');
+      assert.equal(result.status, expected, show(status));
+      assert.deepEqual(
+        machine.asked.filter((line) => line.startsWith('program ')),
+        [`program ${node}`],
+        show(status),
+      );
+    }
+  });
+
+  it('looks for the definition below the home directory of the account, not below the home the agents are given', async () => {
+    const asksAbout = (machine: Fixture): string[] =>
+      machine.asked.filter((line) => line.startsWith('program '));
+
+    const installed = fixture({ installed: NODE });
+    installed.deps.base = { ...installed.deps.base, home: fixture().home };
+    await check(installed, 'service');
+    assert.deepEqual(asksAbout(installed), [`program ${NODE}`]);
+
+    const bare = fixture();
+    bare.deps.base = { ...bare.deps.base, home: fixture({ installed: NODE }).home };
+    await check(bare, 'service');
+    assert.deepEqual(asksAbout(bare), []);
+  });
+
+  it('fails when that binary is gone, loaded or not, and says to install the service again', async () => {
+    for (const [status] of ANSWERS) {
+      const machine = fixture({
+        installed: NODE,
+        deps: { service: serviceOf(status), isProgram: () => false },
+      });
+      const result = await check(machine, 'service');
+      assert.deepEqual(
+        result,
+        {
+          id: 'service',
+          title: result.title,
+          status: 'fail',
+          detail: '서비스 정의에 적힌 Node 실행 파일이 없습니다.',
+          hint: 'service install을 다시 실행해 주세요.',
+        },
+        show(status),
+      );
+    }
+  });
+
+  it('takes the binary for there only when that is plainly said', async () => {
+    for (const answer of [undefined, null, 1, 'yes']) {
+      const machine = fixture({ installed: NODE, deps: { isProgram: () => answer as never } });
+      assert.equal((await check(machine, 'service')).status, 'fail', String(answer));
+    }
+  });
+
+  /** Where the definition of the service lies in a home directory. */
+  const definition = (home: string): string => plistPath(home, DEFAULT_SERVICE_LABEL);
+
+  /** Machines without an installed service: no definition, or none that names a program. */
+  const NOT_INSTALLED: readonly (readonly [name: string, arrange: (home: string) => void])[] = [
+    ['nothing is installed', () => {}],
+    [
+      'the definition is empty',
+      (home) => {
+        installService(home, NODE);
+        writeFileSync(definition(home), '');
+      },
+    ],
+    [
+      'the definition names a program by no absolute path',
+      (home) => {
+        installService(home, NODE);
+        writeFileSync(definition(home), readFileSync(definition(home), 'utf8').replace(NODE, 'node'));
+      },
+    ],
+    [
+      'a directory stands in the place of the definition',
+      (home) => mkdirSync(definition(home), { recursive: true }),
+    ],
+    [
+      'the definition is that of another service',
+      (home) => {
+        installService(home, NODE);
+        renameSync(definition(home), join(dirname(definition(home)), 'another-service.plist'));
+      },
+    ],
+  ];
+
+  it('asks about no binary where no definition is installed, or none that names a program', async () => {
+    for (const [name, arrange] of NOT_INSTALLED) {
+      for (const [status, expected] of ANSWERS) {
+        const machine = fixture({ deps: { service: serviceOf(status) } });
+        arrange(machine.home);
+        const result = await check(machine, 'service');
+        assert.equal(result.status, expected, `${name}: ${show(status)}`);
+        assert.deepEqual(
+          machine.asked.filter((line) => line.startsWith('program ')),
+          [],
+          name,
+        );
+      }
+    }
+  });
+
+  it('takes a service for not installed where no definition names a program: not loaded, its hint is that of a first installation', async () => {
+    for (const [name, arrange] of NOT_INSTALLED) {
+      const machine = fixture({ deps: { service: serviceOf({ loaded: false }) } });
+      arrange(machine.home);
+      const result = await check(machine, 'service');
+      assert.equal(result.status, 'warn', name);
+      assert.match(result.hint ?? '', /^먼저 deploy로 .+ 그다음 service install로 /, name);
+    }
+  });
+
+  /** Where the definition of these machines has the program: below the release link. */
+  const entryOf = (home: string): string => join(installDirOf(home), 'current', 'src', 'cli.ts');
+
+  /** What can have become of the release the definition runs; `gone` takes it away. */
+  const NO_RELEASE: readonly (readonly [name: string, gone: (home: string) => void])[] = [
+    ['there is no link to a current release', (home) => rmSync(join(installDirOf(home), 'current'))],
+    [
+      'the link leads to a release that was removed',
+      (home) => rmSync(join(installDirOf(home), 'releases'), { recursive: true }),
+    ],
+    ['the release holds no command line', (home) => rmSync(entryOf(home))],
+    [
+      'a directory stands in the place of the command line',
+      (home) => {
+        rmSync(entryOf(home));
+        mkdirSync(entryOf(home));
+      },
+    ],
+  ];
+
+  it('fails when the release the definition runs is not there, whatever launchd says, and says that deploy makes it', async () => {
+    for (const [name, gone] of NO_RELEASE) {
+      for (const [status] of ANSWERS) {
+        const machine = fixture({ installed: NODE, deps: { service: serviceOf(status) } });
+        gone(machine.home);
+        const result = await check(machine, 'service');
+        assert.deepEqual(
+          result,
+          {
+            id: 'service',
+            title: result.title,
+            status: 'fail',
+            detail: '서비스가 실행할 현재 릴리스가 없습니다.',
+            hint: 'deploy로 릴리스를 만들어 주세요.',
+          },
+          `${name}: ${show(status)}`,
+        );
+      }
+    }
+  });
+
+  it('names service start again once a deploy has made the release: only a service with something to run is one to start', async () => {
+    const machine = fixture({ installed: NODE, deps: { service: serviceOf({ loaded: false }) } });
+    const link = join(installDirOf(machine.home), 'current');
+    rmSync(link);
+    const without = await check(machine, 'service');
+    assert.equal(without.status, 'fail');
+    assert.doesNotMatch(without.hint ?? '', /service start/);
+
+    symlinkSync(join('releases', COMMIT), link);
+    const made = await check(machine, 'service');
+    assert.deepEqual([made.status, made.hint], ['warn', 'service start로 서비스를 시작해 주세요.']);
+  });
+
+  it('looks at the Node binary before the release, and names the way out that works: an install where a release is registered, otherwise the service has to go first', async () => {
+    // Without a registered release an install is refused, and so is a deploy while the service
+    // is installed: the command line names the same way for this machine (`service start`).
+    const registered = new Set([
+      'the release holds no command line',
+      'a directory stands in the place of the command line',
+    ]);
+    for (const [name, gone] of NO_RELEASE) {
+      for (const [status] of ANSWERS) {
+        const machine = fixture({
+          installed: NODE,
+          deps: { service: serviceOf(status), isProgram: () => false },
+        });
+        gone(machine.home);
+        const result = await check(machine, 'service');
+        assert.deepEqual(
+          [result.status, result.detail, result.hint],
+          [
+            'fail',
+            '서비스 정의에 적힌 Node 실행 파일이 없습니다.',
+            registered.has(name)
+              ? 'service install을 다시 실행해 주세요.'
+              : 'service uninstall로 서비스를 제거하고 배포한 뒤 service install을 실행해 주세요.',
+          ],
+          `${name}: ${show(status)}`,
+        );
+      }
+    }
+  });
+
+  it('fails for a definition that runs a file elsewhere which is not there, and says to install the service again: no deploy makes that file', async () => {
+    for (const [status, expected] of ANSWERS) {
+      const machine = fixture({ installed: NODE, deps: { service: serviceOf(status) } });
+      // As `service install --dev` writes it: the service runs a working copy, which has moved away.
+      const copy = join(machine.home, 'work', 'bridge');
+      writeFileSync(
+        definition(machine.home),
+        readFileSync(definition(machine.home), 'utf8').replaceAll(
+          join(installDirOf(machine.home), 'current'),
+          copy,
+        ),
+      );
+      const result = await check(machine, 'service');
+      assert.deepEqual(
+        [result.status, result.detail, result.hint],
+        ['fail', '서비스 정의에 적힌 프로그램 파일이 없습니다.', 'service install을 다시 실행해 주세요.'],
+        show(status),
+      );
+
+      mkdirSync(join(copy, 'src'), { recursive: true });
+      writeFileSync(join(copy, 'src', 'cli.ts'), '');
+      assert.equal((await check(machine, 'service')).status, expected, 'with the file in its place');
+    }
+  });
+
+  it('has no judgement of the binary of its own: what it is handed decides, whatever lies at the path', async () => {
+    const machine = fixture();
+    const node = join(machine.home, 'tools', 'bin', 'node');
+    installService(machine.home, node);
+    const found = async (answer: boolean): Promise<CheckStatus> => {
+      machine.deps.isProgram = () => answer;
+      return (await check(machine, 'service')).status;
+    };
+
+    assert.equal(await found(true), 'ok', 'nothing is there, and the run is told that a program is');
+    mkdirSync(dirname(node), { recursive: true });
+    writeFileSync(node, '');
+    chmodSync(node, 0o755);
+    assert.equal(await found(false), 'fail', 'a program is there, and the run is told that none is');
+  });
+
+  it('fails when it is handed nothing that judges the binary', async () => {
+    for (const judgement of [undefined, null, true, 'yes']) {
+      const machine = fixture({ installed: NODE, deps: { isProgram: judgement as never } });
+      const result = await check(machine, 'service');
+      assert.equal(result.status, 'fail', String(judgement));
+      assert.match(result.detail ?? '', /TypeError/, String(judgement));
+    }
+  });
+
+  it('tells the health check what launchd said also when the binary is gone', async () => {
+    const machine = fixture({
+      installed: NODE,
+      daemon: health({ state: 'failed' }),
+      deps: { isProgram: () => false },
+    });
+    const report = await runDoctor(machine.deps);
+    assert.equal(resultOf(report, 'service').status, 'fail');
+    assert.equal(resultOf(report, 'health').status, 'fail', 'the service runs, so the record counts');
   });
 
   it('fails for a status that is no status', async () => {
@@ -1121,6 +1607,44 @@ describe('the health check', () => {
     });
   }
 
+  it('says that the daemon could not start while the service runs, and that the last start failed otherwise', async () => {
+    const rows: readonly (readonly [ServiceStatus | Error | undefined, CheckStatus, string])[] = [
+      [RUNS, 'fail', '데몬이 시작하지 못했다고 기록했습니다.'],
+      [STOPPED, 'warn', '데몬의 마지막 시작이 실패했습니다.'],
+      [NOT_LOADED, 'warn', '데몬의 마지막 시작이 실패했습니다.'],
+      [undefined, 'warn', '데몬의 마지막 시작이 실패했습니다.'],
+      [new Error('launchctl is gone'), 'warn', '데몬의 마지막 시작이 실패했습니다.'],
+    ];
+    for (const [service, status, detail] of rows) {
+      for (const alive of [true, false]) {
+        const machine = fixture({
+          daemon: health({ state: 'failed' }),
+          deps: { isAlive: () => alive, service: service === undefined ? undefined : serviceOf(service) },
+        });
+        const result = await check(machine, 'health');
+        assert.deepEqual([result.status, result.detail], [status, detail]);
+        assert.match(result.hint ?? '', /~\/\.local\/state\/slack-agent-bridge\/logs/);
+      }
+    }
+  });
+
+  it('warns for a machine whose daemon stopped in order: it has removed its record', async () => {
+    for (const service of [RUNS, STOPPED, NOT_LOADED]) {
+      const machine = fixture({
+        daemon: health({ state: 'stopping' }),
+        deps: { service: serviceOf(service) },
+      });
+      removeHealth(healthFile(machine.stateDir));
+      const result = await check(machine, 'health');
+      assert.deepEqual([result.status, result.detail], ['warn', '데몬이 남긴 상태 기록이 없습니다.']);
+      assert.equal(
+        machine.asked.some((line) => line.startsWith('alive')),
+        false,
+        'no process is asked about',
+      );
+    }
+  });
+
   it('warns when there is no health file, or none that holds a health record', async () => {
     assert.equal((await check(fixture(), 'health')).status, 'warn');
     for (const content of [
@@ -1149,6 +1673,136 @@ describe('the health check', () => {
     for (const answer of [undefined, null, 1, 'yes']) {
       const machine = fixture({ daemon: health(), deps: { isAlive: () => answer as never } });
       assert.equal((await check(machine, 'health')).status, 'fail', String(answer));
+    }
+  });
+});
+
+describe('the form a deploy runs', () => {
+  /** What the two checks of the daemon that runs now say in that form. */
+  const LEFT_OUT = '배포 전 점검에서는 건너뜁니다.';
+
+  /** What a run asks about the daemon that runs now: the service, a process, the binary of the definition. */
+  const aboutDaemon = (line: string): boolean => /^(?:service|alive|program)\b/.test(line);
+
+  function assertLeftOut(report: DoctorReport): void {
+    assertWellFormed(report);
+    for (const id of ['service', 'health']) {
+      const result = resultOf(report, id);
+      assert.deepEqual(result, { id, title: result.title, status: 'skip', detail: LEFT_OUT });
+    }
+  }
+
+  it('leaves out the two checks of the daemon that runs now, says so, and asks nothing about it', async () => {
+    const machine = healthy({ deps: { fit: true } });
+    const report = await runDoctor(machine.deps);
+    assertLeftOut(report);
+    assert.deepEqual(statuses(report), {
+      ...Object.fromEntries(IDS.map((id) => [id, 'ok'])),
+      service: 'skip',
+      health: 'skip',
+    });
+    assert.equal(report.ok, true);
+    assert.deepEqual(machine.asked.filter(aboutDaemon), []);
+  });
+
+  it('runs every other check as always', async () => {
+    const plain = healthy();
+    const fit = healthy({ deps: { fit: true } });
+    const others = (report: DoctorReport): CheckResult[] =>
+      report.checks.filter((result) => result.id !== 'service' && result.id !== 'health');
+    assert.deepEqual(others(await runDoctor(fit.deps)), others(await runDoctor(plain.deps)));
+    assert.ok(plain.asked.filter(aboutDaemon).length >= 3, 'the plain form asks about the daemon');
+    assert.deepEqual(
+      fit.asked,
+      plain.asked.filter((line) => !aboutDaemon(line)),
+    );
+  });
+
+  it('passes a machine whose daemon exits at every start, which the plain form fails', async () => {
+    type Moment = readonly [name: string, ServiceStatus, alive: boolean, fails: string];
+    const moments: readonly Moment[] = [
+      ['between two starts', { loaded: true, running: false, lastExitCode: 1 }, false, 'service'],
+      ['while a start fails', { loaded: true, running: true, pid: PID }, true, 'health'],
+    ];
+    for (const [name, status, alive, fails] of moments) {
+      const crashing = (fit: boolean): Fixture =>
+        healthy({
+          daemon: health({ state: 'failed' }),
+          deps: { isAlive: () => alive, service: serviceOf(status), ...(fit ? { fit } : {}) },
+        });
+      const plain = await runDoctor(crashing(false).deps);
+      assert.equal(plain.ok, false, name);
+      assert.deepEqual(
+        Object.entries(statuses(plain)).flatMap(([id, found]) => (found === 'fail' ? [id] : [])),
+        [fails],
+        name,
+      );
+      const fit = await runDoctor(crashing(true).deps);
+      assertLeftOut(fit);
+      assert.equal(fit.ok, true, name);
+    }
+  });
+
+  it('leaves them out whatever stands behind them: no service manager, or one that cannot be asked', async () => {
+    const gone = (): never => {
+      throw new Error('gone');
+    };
+    const rows: readonly Partial<DoctorDeps>[] = [
+      { service: undefined },
+      { service: { status: () => Promise.reject(new Error('gone')) } },
+      { isAlive: gone },
+      { isProgram: gone },
+    ];
+    for (const deps of rows) {
+      const report = await runDoctor(healthy({ deps: { ...deps, fit: true } }).deps);
+      assertLeftOut(report);
+      assert.equal(report.ok, true);
+    }
+  });
+
+  it('still fails for everything else that is wrong with the machine', async () => {
+    type Wrong = readonly [id: string, FixtureOptions, arrange?: (machine: Fixture) => void];
+    const rows: readonly Wrong[] = [
+      ['node', { deps: { nodeVersion: '18.0.0' } }],
+      ['config', { config: '{' }],
+      ['secrets.slack', { slackEnv: null }],
+      ['secrets.agent', { agentEnv: `${AGENT_ENV}SLACK_BOT_TOKEN=${BOT_TOKEN}\n` }],
+      ['state', {}, (machine) => writeFileSync(join(machine.stateDir, 'state.json'), '{', { mode: 0o600 })],
+      ['projects', {}, (machine) => rmSync(join(machine.home, 'scratch'), { recursive: true })],
+      [
+        'agent.claude',
+        { deps: { agentVersion: () => ({ pinned: '1', reported: () => Promise.reject(new Error('no')) }) } },
+      ],
+      ['sandbox', { deps: { sandbox: async () => ({ ok: false, reason: 'no' }) } }],
+      ['slack.bot', { deps: { slack: slackOf({ ok: false, problem: 'refused', code: 'invalid_auth' }) } }],
+      ['slack.app', { deps: { slack: slackOf(botAnswer(), { ok: false, problem: 'refused' }) } }],
+      ['live.claude', { deps: { live: () => Promise.reject(new Error('no')) } }],
+    ];
+    for (const [id, options, arrange] of rows) {
+      const machine = healthy({ ...options, deps: { ...options.deps, fit: true } });
+      arrange?.(machine);
+      const report = await runDoctor(machine.deps);
+      assertLeftOut(report);
+      assert.equal(resultOf(report, id).status, 'fail', id);
+      assert.equal(report.ok, false, id);
+    }
+  });
+
+  it('is that form only for a plain true', async () => {
+    const stopped = (fit: unknown): Fixture =>
+      healthy({
+        daemon: health({ state: 'failed' }),
+        deps: {
+          isAlive: () => false,
+          service: serviceOf({ loaded: true, running: false }),
+          ...(fit === undefined ? {} : { fit: fit as boolean }),
+        },
+      });
+    const plain = await runDoctor(stopped(undefined).deps);
+    assert.deepEqual([resultOf(plain, 'service').status, resultOf(plain, 'health').status], ['fail', 'warn']);
+    for (const fit of [false, null, 'true', 1, {}, []]) {
+      const report = await runDoctor(stopped(fit).deps);
+      assert.deepEqual(report, plain, show(fit));
     }
   });
 });
@@ -1627,6 +2281,15 @@ describe('a dependency that throws or rejects', () => {
         },
       }),
     ],
+    [
+      'isProgram throws',
+      'service',
+      (error) => ({
+        isProgram: () => {
+          throw error;
+        },
+      }),
+    ],
     ['service.status rejects', 'service', (error) => ({ service: { status: () => Promise.reject(error) } })],
     [
       'service.status throws',
@@ -1781,7 +2444,7 @@ describe('a dependency that throws or rejects', () => {
 
 describe('what a result says', () => {
   /**
-   * What the machine holds and no result may: every value of its secrets files, the identifiers
+   * What the machine holds and no result may: every secret of its secrets files, the identifiers
    * its configuration names, and its home directory, which is written with ~.
    */
   const hiddenIn = (machine: Fixture): readonly string[] => [
@@ -1870,7 +2533,7 @@ describe('what a result says', () => {
     assertNothingHidden(machine, await runDoctor(machine.deps), 'answers that quote');
 
     // A bot token that lacks the scope named like a secret, and a real turn that answers with one.
-    const scoped = healthy({ agentEnv: `${AGENT_ENV}CLAUDE_CODE_MAX_RETRIES=3\n` });
+    const scoped = healthy({ agentEnv: `${AGENT_ENV}AWS_SESSION_TOKEN=2.1.3\n` });
     Object.assign(scoped.deps, {
       manifest: { oauth_config: { scopes: { bot: [BOT_TOKEN, `scope ${TEAM}`] } } },
       live: async () => ({ model: MODEL, answer: `the key is ${BEDROCK_KEY}` }),
@@ -1882,6 +2545,132 @@ describe('what a result says', () => {
     assert.match(resultOf(report, 'live.claude').detail ?? '', /the key is \[가림\]/);
     // A value too short to be a secret is left alone: it would turn up inside ordinary words.
     assert.equal(resultOf(report, 'agent.claude').detail, '버전 2.1.336');
+  });
+
+  /** The words that mark the key of a credential. */
+  const CREDENTIAL_WORDS: readonly string[] = ['KEY', 'TOKEN', 'SECRET', 'PASSWORD', 'BEARER', 'CREDENTIAL'];
+
+  /**
+   * Keys a credential can stand under in a secrets file: each word that marks one, in capitals,
+   * in small letters and mixed, alone and inside what marks other keys as holding no secret.
+   */
+  const CREDENTIAL_KEYS: readonly string[] = CREDENTIAL_WORDS.flatMap((word) => {
+    const small = word.toLowerCase();
+    const mixed = `${word.slice(0, 1)}${small.slice(1)}`;
+    return [
+      `PLANTED_${word}`,
+      `planted_${small}`,
+      `Planted${mixed}`,
+      `CLAUDE_CODE_${word}`,
+      `MCP_SERVER_${word}S`,
+      `BASH_${small}`,
+      `DISABLE_${word}_CHECK`,
+      `${word}_TIMEOUT_MS`,
+      `${mixed}_MAX_RETRIES`,
+      `ANTHROPIC_DEFAULT_${word}_MODEL`,
+    ];
+  });
+
+  /** Keys nobody has heard of, and known ones in another spelling: what stands under them is a secret too. */
+  const UNKNOWN_KEYS: readonly string[] = [
+    'HTTPS_PROXY',
+    'PLANTED_OTHER',
+    'aws_region',
+    'AWS_PROFILES',
+    'MODEL',
+  ];
+
+  /**
+   * Keys of the agent's own switches and numbers: what stands under them is a secret too when it
+   * is neither a switch nor a number, as the address of a proxy can hold a password.
+   */
+  const SWITCH_KEYS: readonly string[] = [
+    'CLAUDE_CODE_HTTPS_PROXY',
+    'BASH_PLANTED',
+    'MCP_PLANTED',
+    'DISABLE_PLANTED',
+    'PLANTED_TIMEOUT_MS',
+    'PLANTED_MAX_RETRIES',
+  ];
+
+  /**
+   * Keys known to hold no secret: a region, a model or a profile, and the agent's own switches
+   * with a number under them, also where the name of the switch holds the word of a credential.
+   */
+  const NO_SECRETS: Readonly<Record<string, string>> = {
+    AWS_REGION: 'eu-west-9',
+    AWS_DEFAULT_REGION: 'eu-west-8',
+    AWS_PROFILE: 'bridge',
+    ANTHROPIC_MODEL: 'planted.model-v1:0',
+    ANTHROPIC_SMALL_FAST_MODEL: 'planted.small-v1:0',
+    ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION: 'eu-west-7',
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'planted.haiku-v1:0',
+    CLAUDE_CODE_MAX_RETRIES: '123456',
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: '128000',
+    API_TIMEOUT_MS: '600000',
+    DISABLE_TELEMETRY: '1000000',
+    MCP_TIMEOUT: '1234567',
+    BASH_DEFAULT_TIMEOUT_MS: '7654321',
+  };
+
+  it('holds no value of a key that reads like a credential or that nobody has heard of, nor a word under a switch of the agent, and leaves alone what is known to be none', async () => {
+    const secrets = [...CREDENTIAL_KEYS, ...UNKNOWN_KEYS, ...SWITCH_KEYS].map(
+      (key, index) => [key, `planted-${index}-credential-marker`] as const,
+    );
+    const lines = [...secrets, ...Object.entries(NO_SECRETS)].map(([key, value]) => `${key}=${value}`);
+    const machine = healthy({ agentEnv: `${AGENT_ENV}${lines.join('\n')}\n` });
+    const hidden = secrets.map(([, value]) => value);
+    const plain = `profile ${Object.values(NO_SECRETS).join(' ')}`;
+    Object.assign(machine.deps, {
+      // Each of them where a result quotes a text whole, and all of them where one is cut.
+      manifest: { oauth_config: { scopes: { bot: [...hidden, 'chat:write'] } } },
+      sandbox: async () => ({ ok: false, reason: plain }),
+      agentVersion: () => ({ pinned: '2.1.336', reported: async () => hidden.join(' ') }),
+      live: () => Promise.reject(new Error(`${hidden.join(' ')} ${plain}`)),
+    } satisfies Partial<DoctorDeps>);
+    const report = await runDoctor(machine.deps);
+    assertNothingHidden(machine, report, 'keys of credentials');
+    assert.equal(resultOf(report, 'secrets.agent').status, 'ok');
+    assert.equal(resultOf(report, 'slack.bot').status, 'fail');
+    assert.match(
+      resultOf(report, 'slack.bot').detail ?? '',
+      new RegExp(`권한 ${hidden.length}개가 없습니다`),
+    );
+    const said = everythingSaid(report);
+    for (const [key, value] of secrets) {
+      assert.equal(said.includes(value), false, `a result holds the value of ${key}`);
+    }
+    assert.equal(/planted-\d+-credential/.test(said), false);
+    // What is no secret stands where it was quoted, and takes nothing out of the words around it.
+    assert.equal(resultOf(report, 'sandbox').detail, `샌드박스가 동작하지 않습니다: ${plain}`);
+    assert.equal(resultOf(report, 'config').detail, '~/.config/slack-agent-bridge/config.json');
+  });
+
+  it('says the same of a machine whether or not its agent.env names a region, a model or a profile', async () => {
+    // Values that stand in the words of a result as well: in every path of the bridge, and where
+    // the model is named.
+    const named = `AWS_PROFILE=bridge\nAWS_REGION=us-east-1\nANTHROPIC_MODEL=${MODEL}\n`;
+    const troubled = (agentEnv: string): Fixture => {
+      const machine = healthy({
+        agentEnv,
+        daemon: health({ state: 'failed' }),
+        deps: { isAlive: () => false, service: serviceOf({ loaded: true, running: false, lastExitCode: 1 }) },
+      });
+      chmodSync(join(machine.configDir, 'slack.env'), 0o644);
+      return machine;
+    };
+    const without = await runDoctor(troubled(AGENT_ENV).deps);
+    const withThem = await runDoctor(troubled(`${AGENT_ENV}${named}`).deps);
+    assert.deepEqual(withThem, without);
+    const said = everythingSaid(withThem);
+    assert.equal(said.includes('[가림]'), false, said);
+    for (const whole of [
+      'chmod 600 ~/.config/slack-agent-bridge/slack.env',
+      '~/.local/state/slack-agent-bridge/logs',
+      `설정한 모델(${MODEL})`,
+    ]) {
+      assert.ok(said.includes(whole), `${whole} is said whole`);
+    }
   });
 
   it('holds none of them when the configuration is refused for a value', async () => {
@@ -1955,7 +2744,8 @@ describe('what a result says', () => {
     // A value that one line makes too short to be looked for: it is struck before that.
     const tabbed = 'k1\t\t\t\tz9';
     const machine = healthy({
-      agentEnv: `AWS_BEARER_TOKEN_BEDROCK="${spaced}"\nPLANTED_OTHER="${tabbed}"\n`,
+      // Under a variable that is no credential of Bedrock: such a credential holds no space.
+      agentEnv: `${AGENT_ENV}PLANTED_SPACED="${spaced}"\nPLANTED_OTHER="${tabbed}"\n`,
       deps: {
         // The values as the file holds them, and one as a text that is already on one line holds it.
         sandbox: async () => ({ ok: false, reason: `failed with ${spaced} in its words and ${tabbed}` }),
@@ -2027,6 +2817,164 @@ describe('what a result says', () => {
   });
 });
 
+// ----------------------------------------------------------------------------- nothing is waited for
+
+describe('the files a run reads', () => {
+  /** What can stand in the place of a file and never gives its content, or never stops giving it. */
+  const ENDLESS: readonly (readonly [name: string, put: (path: string) => void])[] = [
+    [
+      'a named pipe',
+      (path) => {
+        execFileSync('mkfifo', [path], { env: { PATH: '/usr/bin:/bin' } });
+      },
+    ],
+    ['a link to a device that never ends', (path) => symlinkSync('/dev/zero', path)],
+  ];
+
+  /** The files a run reads by name, each with what the run says when it is no regular file. */
+  const READ: readonly {
+    name: string;
+    place(machine: Fixture): string;
+    id: string;
+    status: CheckStatus;
+    detail: string;
+    hint: RegExp;
+  }[] = [
+    {
+      name: 'config.json',
+      place: (machine) => join(machine.configDir, 'config.json'),
+      id: 'config',
+      status: 'fail',
+      detail: 'config.json 자리에 일반 파일이 아닌 것이 있습니다.',
+      hint: /^~\/\.config\/slack-agent-bridge\/config\.json 경로를 비우고 /,
+    },
+    {
+      name: 'slack.env',
+      place: (machine) => join(machine.configDir, 'slack.env'),
+      id: 'secrets.slack',
+      status: 'fail',
+      detail: 'slack.env 자리에 일반 파일이 아닌 것이 있습니다.',
+      hint: /^~\/\.config\/slack-agent-bridge\/slack\.env 경로를 비우고 /,
+    },
+    {
+      name: 'agent.env',
+      place: (machine) => join(machine.configDir, 'agent.env'),
+      id: 'secrets.agent',
+      status: 'fail',
+      detail: 'agent.env 자리에 일반 파일이 아닌 것이 있습니다.',
+      hint: /^~\/\.config\/slack-agent-bridge\/agent\.env 경로를 비우고 /,
+    },
+    {
+      name: 'state.json',
+      place: (machine) => join(machine.stateDir, 'state.json'),
+      id: 'state',
+      status: 'fail',
+      detail: 'state.json 자리에 일반 파일이 아닌 것이 있습니다.',
+      hint: /^~\/\.local\/state\/slack-agent-bridge\/state\.json 경로를 비워 /,
+    },
+    {
+      // It counts as not there: a machine whose daemon left no record.
+      name: 'the health file',
+      place: (machine) => healthFile(machine.stateDir),
+      id: 'health',
+      status: 'warn',
+      detail: '데몬이 남긴 상태 기록이 없습니다.',
+      hint: /^서비스를 등록하고 시작했는지 /,
+    },
+    {
+      // It counts as not there: a machine on which no service is installed.
+      name: 'the definition of the service',
+      place: (machine) => plistPath(machine.home, DEFAULT_SERVICE_LABEL),
+      id: 'service',
+      status: 'warn',
+      detail: '서비스가 등록되어 있지 않습니다.',
+      hint: /^먼저 deploy로 .+ 그다음 service install로 /,
+    },
+    {
+      // It is never opened, and only a regular file counts as there: no release for the service to run.
+      name: 'the file the service definition runs',
+      place: (machine) => join(installDirOf(machine.home), 'current', 'src', 'cli.ts'),
+      id: 'service',
+      status: 'fail',
+      detail: '서비스가 실행할 현재 릴리스가 없습니다.',
+      hint: /^deploy로 릴리스를 /,
+    },
+  ];
+
+  /**
+   * The reports of the machines in these home directories, made in a process of its own with a
+   * time limit. A run that waits for a file ends with that process, and the test fails instead
+   * of holding the suite for ever. Each machine has its service installed and not loaded.
+   */
+  function reportedElsewhere(homes: readonly string[]): DoctorReport[] {
+    const script = [
+      `import { runDoctor } from ${JSON.stringify(new URL('../../src/doctor.ts', import.meta.url).href)};`,
+      'const reports = [];',
+      'for (const home of process.argv.slice(1)) {',
+      '  reports.push(',
+      '    await runDoctor({',
+      '      home,',
+      "      base: { path: '/usr/bin:/bin', home, tmpdir: home + '/tmp' },",
+      "      platform: 'darwin',",
+      "      nodeVersion: '26.14.0',",
+      '      manifest: { oauth_config: { scopes: { bot: [] } } },',
+      '      sandbox: async () => ({ ok: true }),',
+      "      agentVersion: () => ({ pinned: '2.1.336', reported: async () => '2.1.336 (Claude Code)' }),",
+      '      isAlive: () => true,',
+      '      isProgram: () => true,',
+      '      service: { status: async () => ({ loaded: false }) },',
+      '    }),',
+      '  );',
+      '}',
+      'process.stdout.write(JSON.stringify(reports));',
+    ].join('\n');
+    const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script, ...homes], {
+      env: { PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+      timeout: 20_000,
+      killSignal: 'SIGKILL',
+    });
+    return JSON.parse(output);
+  }
+
+  for (const [name, put] of ENDLESS) {
+    it(`are not waited for where ${name} stands in the place of one: the run says what it found there`, () => {
+      const machines = READ.map(({ place }) => {
+        const machine = healthy();
+        rmSync(place(machine), { force: true });
+        put(place(machine));
+        return machine;
+      });
+
+      const reports = reportedElsewhere(machines.map((machine) => machine.home));
+
+      assert.equal(reports.length, READ.length);
+      for (const [index, { name: file, id, status, detail, hint }] of READ.entries()) {
+        const report = reports[index] as DoctorReport;
+        assertWellFormed(report);
+        const result = resultOf(report, id);
+        assert.deepEqual([result.status, result.detail], [status, detail], file);
+        assert.match(result.hint ?? '', hint, file);
+      }
+    });
+  }
+
+  it('are read in a process of its own as they are read here', () => {
+    const [report] = reportedElsewhere([healthy().home]);
+    assert.ok(report);
+    assertWellFormed(report);
+    assert.deepEqual(Object.fromEntries(READ.map(({ id }) => [id, resultOf(report, id).status])), {
+      config: 'ok',
+      'secrets.slack': 'ok',
+      'secrets.agent': 'ok',
+      state: 'ok',
+      health: 'ok',
+      service: 'warn',
+    });
+    assert.equal(resultOf(report, 'service').hint, 'service start로 서비스를 시작해 주세요.');
+  });
+});
+
 // ----------------------------------------------------------------------------- nothing is written
 
 describe('a run', () => {
@@ -2088,6 +3036,9 @@ describe('a run', () => {
             isAlive: () => {
               throw broken();
             },
+            isProgram: () => {
+              throw broken();
+            },
             service: { status: () => Promise.reject(broken()) },
             slack: {
               askBotToken: () => Promise.reject(broken()),
@@ -2101,6 +3052,29 @@ describe('a run', () => {
       'an offline run without a service',
       () => healthy({ deps: { service: undefined, slack: undefined, live: undefined } }),
     ],
+    [
+      'a machine whose service definition names a binary that is gone',
+      () =>
+        healthy({
+          deps: {
+            isProgram: () => false,
+            service: serviceOf({ loaded: true, running: false, lastExitCode: 78 }),
+          },
+        }),
+    ],
+    [
+      'a machine whose service is installed and not loaded',
+      () => healthy({ deps: { service: serviceOf({ loaded: false }) } }),
+    ],
+    [
+      'a machine whose service is installed and has no release to run',
+      () => {
+        const machine = healthy({ deps: { service: serviceOf({ loaded: false }) } });
+        rmSync(join(installDirOf(machine.home), 'current'));
+        return machine;
+      },
+    ],
+    ['the form a deploy runs', () => healthy({ deps: { fit: true } })],
   ];
 
   for (const [name, make] of STATES) {

@@ -195,7 +195,10 @@ describe('the answers of askBotToken and askAppToken', () => {
   } as const;
   type Body = keyof typeof BODIES;
 
-  /** What a body means at status 200, at a status from 400 to 499, and at 500 and above. */
+  /**
+   * What a body means at status 200, at a status from 400 to 499 other than 429, and at 500 and
+   * above, which is also what it means at 429.
+   */
   type Row = readonly [body: Body, at200: unknown, at4xx: unknown, at5xx: unknown];
 
   const SAME_FOR_BOTH: readonly Row[] = [
@@ -221,7 +224,12 @@ describe('the answers of askBotToken and askAppToken', () => {
     [200, 1],
     [400, 2],
     [401, 2],
-    [429, 2],
+    // The neighbours of 429 are refusals like every other status from 400 to 499.
+    [428, 2],
+    [430, 2],
+    [499, 2],
+    // Too many requests: Slack did not judge the token, whatever the body says.
+    [429, 3],
     [500, 3],
     [503, 3],
   ];
@@ -298,6 +306,30 @@ describe('the answers of askBotToken and askAppToken', () => {
         },
       );
 
+      it(
+        'answers unreachable for too many requests, also when the body names a reason: the token was not judged',
+        QUICK,
+        async () => {
+          const bodies: readonly string[] = [
+            ...Object.values(BODIES),
+            JSON.stringify({ ok: false, error: 'ratelimited' }),
+            JSON.stringify({ ok: false, error: 'invalid_auth', team_id: TEAM, user_id: BOT_USER }),
+          ];
+          // With and without a time to wait: the answer is the same, and nothing is waited for.
+          const headed: readonly Record<string, string>[] = [{}, { 'retry-after': '30' }];
+          for (const body of bodies) {
+            for (const headers of headed) {
+              const { calls, fetch } = fakeFetch(() => reply(body, 429, headers));
+              assert.deepEqual(await ask(token, { fetch }), UNREACHABLE, body);
+              assert.equal(calls.length, 1, 'the request is not sent again');
+            }
+          }
+          // The same words under a status that judges the token are a refusal.
+          const judged = fakeFetch(() => reply(JSON.stringify({ ok: false, error: 'ratelimited' })));
+          assert.deepEqual(await ask(token, { fetch: judged.fetch }), { ...REFUSED, code: 'ratelimited' });
+        },
+      );
+
       it('judges every other status below 400 by its body', QUICK, async () => {
         const { fetch } = fakeFetch(() => reply(COMPLETE, 201));
         assert.equal((await ask(token, { fetch })).ok, true);
@@ -342,7 +374,7 @@ describe('the answers of askBotToken and askAppToken', () => {
           team_id: TEAM,
           user_id: BOT_USER,
         });
-        for (const status of [400, 401, 429]) {
+        for (const status of [400, 401, 403]) {
           const { fetch } = fakeFetch(() => reply(contradicting, status));
           assert.deepEqual(await ask(token, { fetch }), REFUSED, String(status));
         }
@@ -528,6 +560,92 @@ describe('the token', () => {
     assert.deepEqual(answer, { ok: false, problem: 'refused', code: 'invalid_auth' });
     assert.equal(new Headers(calls[0]?.init.headers).get('authorization'), 'Bearer not-a-token');
   });
+});
+
+describe('a token that no request can carry', () => {
+  const REFUSED_UNSENT = { ok: false, problem: 'refused' };
+
+  /** What turns a token into one that cannot stand in a header, each by the character it adds. */
+  const SPOILED: readonly (readonly [name: string, spoil: (token: string) => string])[] = [
+    ['a zero-width space left by a paste', (token) => `${token}\u200b`],
+    ['a zero-width space in front', (token) => `\u200b${token}`],
+    ['a byte order mark in front', (token) => `\ufeff${token}`],
+    ['a Korean letter', (token) => `${token}가`],
+    ['a full-width digit', (token) => `${token}\uff11`],
+    ['a NUL', (token) => `${token}\u0000`],
+    ['a NUL in the middle', (token) => `${token.slice(0, 6)}\u0000${token.slice(6)}`],
+    ['a line feed in the middle', (token) => `${token.slice(0, 6)}\n${token.slice(6)}`],
+    ['a line feed at its end', (token) => `${token}\n`],
+    ['a carriage return at its end', (token) => `${token}\r`],
+    ['a header of its own', (token) => `${token}\r\nx-injected: 1`],
+    ['a control character', (token) => `${token}\u0001`],
+    ['an escape sequence', (token) => `\u001b[31m${token}`],
+    ['the delete character', (token) => `${token}\u007f`],
+    ['the first character above the bytes', (token) => `${token}\u0100`],
+    ['an emoji', (token) => `${token}👍`],
+    ['half of a pair', (token) => `${token}\ud83d`],
+  ];
+
+  for (const { name, token, ask } of QUESTIONS) {
+    it(`${name} answers refused without a code, and sends nothing`, QUICK, async () => {
+      for (const [what, spoil] of SPOILED) {
+        // Whatever would be answered: nothing is asked.
+        const { calls, fetch } = fakeFetch(() => reply(COMPLETE));
+        const answer = await ask(spoil(token), { fetch });
+        assert.deepEqual(answer, REFUSED_UNSENT, what);
+        assert.equal(calls.length, 0, `a token with ${what} was sent`);
+      }
+    });
+
+    it(`${name} answers so for what is no text at all, and does not reject`, QUICK, async () => {
+      for (const value of [undefined, null, 42, {}, [token], Symbol('a token')]) {
+        const { calls, fetch } = fakeFetch(() => reply(COMPLETE));
+        assert.deepEqual(await ask(value as unknown as string, { fetch }), REFUSED_UNSENT, typeof value);
+        assert.equal(calls.length, 0);
+      }
+    });
+
+    it(
+      `${name} still rejects for a URL that must not be used, without the token in the error`,
+      QUICK,
+      async () => {
+        const { calls, fetch } = fakeFetch(() => reply(COMPLETE));
+        const spoiled = `${token}\u200b`;
+        await assert.rejects(
+          ask(spoiled, { slackApiUrl: 'http://slack.example.com/api/', fetch }),
+          (error: unknown) => {
+            assert.ok(error instanceof TypeError && /slackApiUrl/.test(error.message));
+            assert.equal(`${error.message}\n${error.stack}`.includes(token), false);
+            return true;
+          },
+        );
+        assert.equal(calls.length, 0);
+      },
+    );
+
+    it(
+      `${name} sends a token of characters a header value may hold as it is: Slack is the judge`,
+      QUICK,
+      async () => {
+        const printable = Array.from({ length: 0x7e - 0x20 + 1 }, (_, at) => String.fromCharCode(0x20 + at));
+        const carried: readonly string[] = [
+          `${token}\tand a tab`,
+          `${token} and a space`,
+          `${token}${printable.join('')}x`,
+          `${token}\u00e9`,
+          `${token}\u0080\u00a0\u00ffx`,
+        ];
+        for (const sent of carried) {
+          const { calls, fetch } = fakeFetch(() =>
+            reply(JSON.stringify({ ok: false, error: 'invalid_auth' })),
+          );
+          assert.deepEqual(await ask(sent, { fetch }), { ...REFUSED_UNSENT, code: 'invalid_auth' });
+          assert.equal(calls.length, 1);
+          assert.equal(new Headers(calls[0]?.init.headers).get('authorization'), `Bearer ${sent}`);
+        }
+      },
+    );
+  }
 });
 
 describe('the address of the Web API', () => {
@@ -916,10 +1034,48 @@ describe('against a real HTTP server on this machine', () => {
     assert.ok(clockSkewMs !== undefined && clockSkewMs > -1000 && clockSkewMs < 10_000, String(clockSkewMs));
   });
 
-  it('sends nothing for a token that cannot stand in a header, and answers unreachable', QUICK, async () => {
-    seen.length = 0;
-    const answer = await askBotToken(`${BOT_TOKEN}\r\nx-injected: 1`, { slackApiUrl: `${base}/api/` });
-    assert.deepEqual(answer, { ok: false, problem: 'unreachable' });
-    assert.equal(seen.length, 0);
-  });
+  it(
+    'sends nothing for a token that cannot stand in a header, and answers refused without a code',
+    QUICK,
+    async () => {
+      seen.length = 0;
+      const answer = await askBotToken(`${BOT_TOKEN}\r\nx-injected: 1`, { slackApiUrl: `${base}/api/` });
+      assert.deepEqual(answer, { ok: false, problem: 'refused' });
+      assert.equal(seen.length, 0);
+    },
+  );
+
+  it(
+    'takes for a token no request can carry exactly what the fetch of this machine cannot send',
+    QUICK,
+    async () => {
+      // Every character of one byte, and some of the many above: in the middle of a token.
+      const units = [
+        ...Array.from({ length: 0x100 }, (_, unit) => unit),
+        ...[0x100, 0x17f, 0x200b, 0x3000, 0xac00, 0xd83d, 0xfeff, 0xffff],
+      ];
+      const refused: number[] = [];
+      for (const unit of units) {
+        const token = `xoxb-planted${String.fromCharCode(unit)}marker`;
+        seen.length = 0;
+        const answer = await askBotToken(token, { slackApiUrl: `${base}/api/` });
+        if (answer.ok) {
+          // It arrived as it was sent: nothing was dropped or put in its place on the way.
+          assert.deepEqual(
+            seen.map((request) => request.headers.authorization),
+            [`Bearer ${token}`],
+            `U+${unit.toString(16)}`,
+          );
+        } else {
+          // Never "unreachable": a token the fetch cannot send was not handed to it.
+          assert.deepEqual(answer, { ok: false, problem: 'refused' }, `U+${unit.toString(16)}`);
+          assert.equal(seen.length, 0, `U+${unit.toString(16)}`);
+          refused.push(unit);
+        }
+      }
+      // What a header value may not hold: the control characters but the tab, and all above a byte.
+      const expected = units.filter((unit) => (unit < 0x20 && unit !== 0x09) || unit === 0x7f || unit > 0xff);
+      assert.deepEqual(refused, expected);
+    },
+  );
 });

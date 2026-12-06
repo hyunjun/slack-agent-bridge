@@ -9,8 +9,12 @@ Linux(서버)에서 브리지를 돌리기 전에 필요한 것입니다. 아래
 sudo apt-get install -y bubblewrap socat
 ```
 
-Claude Code는 Linux에서 **모든 셸 명령을 bubblewrap 안에서** 실행합니다. 둘 중 하나라도 없으면 에이전트는 명령을 하나도
+Claude Code는 Linux에서 **모든 셸 명령을 bubblewrap 안에서** 실행합니다. 둘 중 하나라도 없으면 Claude Code는 명령을 하나도
 실행하지 않고 "Sandbox is required but failed to initialize"로 거부합니다.
+
+브리지는 시작할 때 샌드박스를 직접 점검하고, 동작하지 않으면 에이전트를 아예 시작하지 않습니다. 그 머신의 봇은 모든 작업
+요청에 "이 머신에서 샌드박스가 동작하지 않아 에이전트를 시작할 수 없습니다"라고 답하고, `node src/cli.ts doctor`의 샌드박스
+항목이 실패로 나옵니다. 아래 2번의 문제도 같은 모습으로 드러납니다.
 
 ## 2. Ubuntu: AppArmor 프로파일 교체
 
@@ -42,7 +46,14 @@ PROFILE
 sudo apparmor_parser -r /etc/apparmor.d/bwrap
 ```
 
-`kernel.apparmor_restrict_unprivileged_userns`가 1인 머신에서는 위 프로파일이 bubblewrap에 필요한 권한을 줍니다.
+확인한 절차(이 저장소의 CI)는 프로파일을 바꾸기 전에 다음 설정도 함께 내립니다. 이 값을 1로 둔 채 프로파일만으로 충분한지는
+확인하지 않았습니다.
+
+```bash
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+```
+
+이 명령의 효과는 재부팅하면 사라집니다. 유지하려면 `/etc/sysctl.d/` 아래 파일에 같은 값을 적습니다.
 
 ## 3. 확인
 
@@ -56,8 +67,18 @@ bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-dr
 
 ## 알아 둘 제한
 
+- **서비스 등록은 아직 없습니다.** `service` 명령은 macOS(launchd)에서만 동작합니다. Linux에서는 `node src/cli.ts run`으로
+  직접 실행하고(예: `tmux` 안에서), `deploy`는 릴리스만 만들고 데몬을 시작하지 않습니다. systemd 등록은 다음 단계입니다.
 - **명령은 샌드박스를 벗어날 수 없습니다.** macOS에서는 샌드박스 밖 실행을 Slack에서 승인할 수 있지만, Linux에서는 승인해도
-  명령이 샌드박스 안에서 실행됩니다. `docker`처럼 샌드박스 밖이 꼭 필요한 작업은 그 서버에서 직접 하거나 Mac에서 시켜야 합니다.
+  명령이 샌드박스를 벗어나지 못하므로 브리지가 그런 요청을 묻지 않고 거부합니다. 스레드에는 정책이 거부했다는 안내가 올라오고,
+  에이전트에는 샌드박스 안에서 하라고 알립니다. `docker`처럼 샌드박스 밖이 꼭 필요한 작업은 그 서버에서 직접 하거나 Mac에서
+  시켜야 합니다.
+- **실행 관련 파일을 명령으로부터 닫지 않습니다.** macOS에서는 작업 디렉터리 최상위의 `CLAUDE.md`, `AGENTS.md`, `.claude`,
+  `.husky`, `.github/workflows` 같은 파일을 샌드박스 안의 명령이 고칠 수 없게 막지만, Linux에서는 아직 막지 않습니다. Linux
+  샌드박스는 닫을 경로가 없으면 그 자리에 빈 파일을 만들기 때문에(아래 항목), 그대로 적용하면 `.claude`나 `.github`가
+  디렉터리가 아닌 빈 파일로 프로젝트에 남을 것으로 보입니다(다른 경로에서 실측한 동작이고, 이 항목들로는 아직 재지
+  않았습니다). 편집 도구로 이 파일들을 고칠 때는 Linux에서도 항상 묻습니다. 자동
+  모드의 명령은 이 파일들을 묻지 않고 고칠 수 있으니, 그것이 문제가 되는 서버에서는 승인 모드를 쓰세요.
 - **에이전트의 명령은 호스트의 다른 프로세스를 보지 못합니다.** `ps`, `pgrep`, `kill`은 그 명령 자신의 프로세스만 다룹니다.
 - **프로젝트 디렉터리에 빈 파일이 생길 수 있습니다.** Linux 샌드박스는 막아야 하는 경로가 없으면 그 자리에 0바이트 파일을 만들고
   세션이 끝나도 지우지 않습니다(실측). 프로젝트 최상위에 `.env`, `.env.local` 같은 이름과 `package.json`, `package-lock.json`,

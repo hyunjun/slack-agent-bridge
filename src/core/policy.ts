@@ -91,7 +91,19 @@ export type DecideInput = {
  *    inside the working directory, whose arguments resolve inside the working directory and to
  *    nothing protected, and whose request carries no path outside the working directory
  *    (`command-read-only`), in both modes; then ask in mode `ask` (`command`) and allow in mode
- *    `auto` (`command-auto`)
+ *    `auto` (`command-auto`).
+ *    Only the text of a command is judged here, not what the command does. A command that runs
+ *    inside the sandbox, whether a rule allowed it or the owner did, is bounded by the OS sandbox
+ *    of the agent and by nothing else: the sandbox keeps what the command writes inside the
+ *    working directory, the extra write directories and the scratch directory of the agent, and
+ *    it closes the execution-relevant entries directly in the working directory to the command
+ *    (`closedToCommands` in paths.ts, and what the sandbox of the agent closes by itself), of
+ *    the git directory only the hooks and the configuration. Changing a closed one takes an
+ *    edit (`edit-execution-path`) or a command that leaves the sandbox (rules 2 and 3), and
+ *    neither is allowed in any mode without the owner. What `closedToCommands` names is closed
+ *    in that one place: a command can write a file of the same name in a subdirectory or in an
+ *    extra write directory, though an edit of it asks. What a command reads is not bounded that
+ *    way: it can read whatever is not protected, also outside the working directory.
  *
  * The directory a command runs in is `request.cwd` when the driver reports it and the working
  * directory of the fence otherwise. Arguments are resolved against that directory. A command whose

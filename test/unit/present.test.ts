@@ -18,6 +18,7 @@ import {
   answerCutNote,
   approvalCard,
   approvalResolved,
+  cancelledBeforeStart,
   cardMessage,
   controlCard,
   diedCard,
@@ -471,7 +472,12 @@ function shapeOf(outbound: Outbound): Shape {
         fallback: outbound.fallback.length,
       };
     case 'update':
-      return { op: 'update', message: outbound.message.kind, mention: carriesMention(outbound.message) };
+      return {
+        op: 'update',
+        message: outbound.message.kind,
+        durable: outbound.durable,
+        mention: carriesMention(outbound.message),
+      };
     case 'activity':
     case 'activity_done':
       return { op: outbound.op, message: 'card', mention: carriesMention(cardMessage(outbound.card)) };
@@ -761,12 +767,25 @@ const EVERY_SAYING: { readonly [Kind in Saying['kind']]: Example<Kind> } = {
     message: cardMessage(errorCard('server', 'HTTP 529 overloaded', SESSION)),
   },
   stopped: {
-    what: { kind: 'stopped', reason: 'timeout', undelivered: 2 },
-    message: cardMessage(stoppedCard('timeout', SESSION, 2)),
+    what: { kind: 'stopped', reason: 'timeout', undelivered: 2, dropped: 3, unread: 1 },
+    message: cardMessage(stoppedCard('timeout', SESSION, 2, { dropped: 3, unread: 1 })),
+  },
+  cancelled_before_start: {
+    what: { kind: 'cancelled_before_start', dropped: 2 },
+    message: cardMessage(cancelledBeforeStart(2)),
   },
   agent_died: {
-    what: { kind: 'agent_died', message: 'exit code 137', lost: false, undelivered: 1 },
-    message: cardMessage(diedCard('exit code 137', SESSION, { lost: false, undelivered: 1 })),
+    what: {
+      kind: 'agent_died',
+      message: 'exit code 137',
+      lost: false,
+      undelivered: 1,
+      unread: 2,
+      dropped: 3,
+    },
+    message: cardMessage(
+      diedCard('exit code 137', SESSION, { lost: false, undelivered: 1, unread: 2, dropped: 3 }),
+    ),
   },
   open_failed: {
     what: { kind: 'open_failed', message: 'spawn failed', undelivered: 1 },
@@ -776,9 +795,17 @@ const EVERY_SAYING: { readonly [Kind in Saying['kind']]: Example<Kind> } = {
     what: { kind: 'cannot_continue', undelivered: 3 },
     message: cardMessage(notices.cannotContinue(SESSION, 3)),
   },
+  nothing_to_continue: {
+    what: { kind: 'nothing_to_continue' },
+    message: cardMessage(notices.nothingToContinue()),
+  },
   fresh_start: { what: { kind: 'fresh_start' }, message: cardMessage(notices.freshStart()) },
   busy: { what: { kind: 'busy' }, message: cardMessage(notices.busy()) },
   nothing_running: { what: { kind: 'nothing_running' }, message: cardMessage(notices.nothingRunning()) },
+  waiting_dropped: {
+    what: { kind: 'waiting_dropped', count: 2 },
+    message: cardMessage(notices.waitingDropped(2)),
+  },
   mode_changed: {
     what: { kind: 'mode_changed', mode: 'auto' },
     message: cardMessage(notices.modeChanged('auto')),
@@ -995,7 +1022,7 @@ describe('present: what a session says', SUITE, () => {
   for (const [reason, told] of Object.entries(STOPS) as [StopReason, boolean][]) {
     it(`${told ? 'says' : 'says nothing of'} a stop for the reason \`${reason}\``, () => {
       const outbounds = present(
-        say({ kind: 'stopped', reason, undelivered: 2 }, { durable: true }),
+        say({ kind: 'stopped', reason, undelivered: 2, dropped: 0, unread: 0 }, { durable: true }),
         WAITING,
         CTX,
       );
@@ -1007,21 +1034,162 @@ describe('present: what a session says', SUITE, () => {
     });
   }
 
-  it('says of an agent that died whether the conversation is lost and how many messages wait', () => {
-    for (const lost of [true, false]) {
+  it('says of a stop what it took with it: the waiting messages it dropped, and the messages the agent may not have read', () => {
+    const stopped = (dropped: number, unread: number): Card =>
+      cardOf(
+        asPost(
+          only(
+            present(say({ kind: 'stopped', reason: 'owner', undelivered: 0, dropped, unread }), WAITING, CTX),
+          ),
+        ).message,
+      );
+    const plain = ['⏹️ 요청에 따라 작업을 중지했습니다.', '이 스레드에 답글을 달면 이어서 진행합니다.'];
+    const droppedTwo = '중지할 때 대기 중이던 메시지 2개는 취소했습니다.';
+    const unreadOne =
+      '에이전트에 넘긴 메시지 1개는 읽히기 전에 턴이 끝났을 수 있습니다. 필요하면 다시 보내 주세요.';
+    assert.deepEqual(stopped(0, 0).lines, plain);
+    assert.deepEqual(stopped(2, 0).lines, [plain[0], droppedTwo, plain[1]]);
+    assert.deepEqual(stopped(0, 1).lines, [plain[0], unreadOne, plain[1]]);
+    assert.deepEqual(stopped(2, 1).lines, [plain[0], droppedTwo, unreadOne, plain[1]]);
+    // Each number is the saying's own: the card of another count reads differently.
+    assert.deepEqual(stopped(2, 1), stoppedCard('owner', SESSION, 0, { dropped: 2, unread: 1 }));
+    assert.notDeepEqual(stopped(2, 1), stopped(3, 1));
+    assert.notDeepEqual(stopped(2, 1), stopped(2, 2));
+    // What the stop took with it changes nothing about the ways on.
+    for (const card of [stopped(0, 0), stopped(2, 1)]) {
+      assert.deepEqual(actionIds(card), [ACTIONS.resume, ACTIONS.startFresh]);
+    }
+  });
+
+  it('passes what a stop took with it on for every reason, beside the messages that stay behind', () => {
+    for (const reason of ['owner', 'shutdown', 'timeout', 'approval_expired'] as const) {
       assert.deepEqual(
-        present(say({ kind: 'agent_died', message: 'killed', lost, undelivered: 4 }), WAITING, CTX),
-        [posted(cardMessage(diedCard('killed', SESSION, { lost, undelivered: 4 })))],
+        present(say({ kind: 'stopped', reason, undelivered: 4, dropped: 2, unread: 3 }), WAITING, CTX),
+        [posted(cardMessage(stoppedCard(reason, SESSION, 4, { dropped: 2, unread: 3 })))],
+        reason,
       );
     }
-    const card = cardOf(
-      asPost(
-        only(
-          present(say({ kind: 'agent_died', message: 'killed', lost: true, undelivered: 4 }), WAITING, CTX),
-        ),
-      ).message,
+  });
+
+  /**
+   * What a `cancelled_before_start` can hold as the number of other waiting messages that went
+   * with the task, and the sentence the card has for it. There is none where the number,
+   * rounded, is not at least one, and where it is no number.
+   */
+  const WENT_WITH_IT: readonly (readonly [dropped: unknown, sentence: string | undefined])[] = [
+    [1, '함께 대기하던 메시지 1개도 취소했습니다.'],
+    [2, '함께 대기하던 메시지 2개도 취소했습니다.'],
+    [1234, '함께 대기하던 메시지 1,234개도 취소했습니다.'],
+    [0.5, '함께 대기하던 메시지 1개도 취소했습니다.'],
+    [0, undefined],
+    [0.4, undefined],
+    [-3, undefined],
+    [Number.NaN, undefined],
+    [undefined, undefined],
+    ['2', undefined],
+  ];
+
+  for (const [dropped, sentence] of WENT_WITH_IT) {
+    it(`says of a task that was cancelled before it began, with ${written(dropped)} other messages dropped with it: ${sentence ?? 'nothing of others'}`, () => {
+      const what = untyped<Saying>({ kind: 'cancelled_before_start', dropped });
+      const card = cardOf(asPost(only(present(say(what, { durable: true }), WAITING, CTX))).message);
+      const alone = [
+        '⏹️ 아직 시작하지 않은 작업을 취소했습니다.',
+        '아직 필요하면 새 메시지로 다시 보내 주세요.',
+      ];
+      assert.deepEqual(card.lines, sentence === undefined ? alone : [alone[0], sentence, alone[1]]);
+      assert.deepEqual(card, cancelledBeforeStart(untyped<number>(dropped)));
+      // Nothing of the task reached an agent: no button offers to continue it.
+      assert.equal(card.buttons, undefined);
+    });
+  }
+
+  it('says of a task that was cancelled before it began something else than of a task that was stopped', () => {
+    const cancelled = present(say({ kind: 'cancelled_before_start', dropped: 0 }), WAITING, CTX);
+    const stopped = present(
+      say({ kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 0, unread: 0 }),
+      WAITING,
+      CTX,
     );
+    assert.notDeepEqual(cancelled, stopped);
+    assert.deepEqual(actionIds(cardOf(asPost(only(cancelled)).message)), []);
+  });
+
+  it('says of an agent that died whether the conversation is lost, how many messages wait, how many it may not have read and how many a stop of the owner took back', () => {
+    const died = (lost: boolean, unread: number, dropped: number = 0): Saying => ({
+      kind: 'agent_died',
+      message: 'killed',
+      lost,
+      undelivered: 4,
+      unread,
+      dropped,
+    });
+    for (const lost of [true, false]) {
+      for (const unread of [0, 2]) {
+        for (const dropped of [0, 3]) {
+          assert.deepEqual(present(say(died(lost, unread, dropped)), WAITING, CTX), [
+            posted(cardMessage(diedCard('killed', SESSION, { lost, undelivered: 4, unread, dropped }))),
+          ]);
+        }
+      }
+    }
+    const card = cardOf(asPost(only(present(say(died(true, 0)), WAITING, CTX))).message);
     assert.deepEqual(actionIds(card), [ACTIONS.startFresh]);
+    // The messages the agent may not have read have a line of their own, and only where there are some.
+    const line =
+      '에이전트에 넘긴 메시지 2개는 읽히기 전에 턴이 끝났을 수 있습니다. 필요하면 다시 보내 주세요.';
+    const lines = (unread: number, dropped: number = 0): string[] =>
+      cardOf(asPost(only(present(say(died(false, unread, dropped)), WAITING, CTX))).message).lines;
+    assert.equal(lines(2).includes(line), true);
+    assert.deepEqual(
+      lines(0),
+      lines(2).filter((each) => each !== line),
+    );
+    // So have the waiting messages that a stop of the owner took back before the agent had ended.
+    const taken = '중지할 때 대기 중이던 메시지 3개는 취소했습니다.';
+    assert.equal(lines(0, 3).includes(taken), true);
+    assert.deepEqual(
+      lines(0),
+      lines(0, 3).filter((each) => each !== taken),
+    );
+    // Each number is the saying's own: the card of another count reads differently.
+    assert.notDeepEqual(lines(2, 3), lines(2, 4));
+    assert.equal(
+      lines(2, 3).indexOf(taken) + 1,
+      lines(2, 3).indexOf(line),
+      'what was taken back, then what may be unread',
+    );
+  });
+
+  it('says of an agent whose driver gave no reason that it died, with the way to continue', () => {
+    const what: Saying = {
+      kind: 'agent_died',
+      message: '',
+      lost: false,
+      undelivered: 0,
+      unread: 0,
+      dropped: 0,
+    };
+    const card = cardOf(
+      asPost(only(present(say(what, { durable: true, mention: true }), WAITING, CTX))).message,
+    );
+    assert.deepEqual(
+      card,
+      withMention(diedCard('', SESSION, { lost: false, undelivered: 0, unread: 0 }), OWNER),
+    );
+    assert.deepEqual(actionIds(card), [ACTIONS.resume]);
+    assert.equal(card.buttons?.[0]?.value, SESSION);
+  });
+
+  it('says to a continue that has nothing to continue that there is nothing, and offers no button that would start something', () => {
+    const outbounds = present(say({ kind: 'nothing_to_continue' }), WAITING, CTX);
+    assert.deepEqual(outbounds, [posted(cardMessage(notices.nothingToContinue()))]);
+    const card = cardOf(asPost(only(outbounds)).message);
+    assert.equal(card.buttons, undefined);
+    // It is none of the other short answers: not that a task is running, and not that none is.
+    for (const other of [{ kind: 'nothing_running' }, { kind: 'busy' }, { kind: 'fresh_start' }] as const) {
+      assert.notDeepEqual(present(say(other), WAITING, CTX), outbounds, other.kind);
+    }
   });
 
   it('says a mode change with the timing the state holds for that mode, and with none for another mode', () => {
@@ -1187,6 +1355,52 @@ describe('present: what a session says', SUITE, () => {
     const what = untyped<Saying>({ kind: 'retracted' });
     assert.deepEqual(present(say(what), WAITING, CTX), [posted(cardMessage(notices.retracted()))]);
   });
+
+  /**
+   * What a `waiting_dropped` can hold as the number of waiting messages that a stop took back,
+   * and the first line the notice has for it. The number is left out where, rounded, it is not
+   * at least one, and where it is no number: the notice still says that messages were taken back.
+   */
+  const TAKEN_BACK: readonly (readonly [count: unknown, line: string])[] = [
+    [1, '받아 둔 메시지 1개를 취소했습니다.'],
+    [2, '받아 둔 메시지 2개를 취소했습니다.'],
+    [1234, '받아 둔 메시지 1,234개를 취소했습니다.'],
+    [2.4, '받아 둔 메시지 2개를 취소했습니다.'],
+    [0.5, '받아 둔 메시지 1개를 취소했습니다.'],
+    [0, '받아 둔 메시지를 취소했습니다.'],
+    [0.4, '받아 둔 메시지를 취소했습니다.'],
+    [-3, '받아 둔 메시지를 취소했습니다.'],
+    [Number.NaN, '받아 둔 메시지를 취소했습니다.'],
+    [Number.POSITIVE_INFINITY, '받아 둔 메시지를 취소했습니다.'],
+    [undefined, '받아 둔 메시지를 취소했습니다.'],
+    [null, '받아 둔 메시지를 취소했습니다.'],
+    ['2', '받아 둔 메시지를 취소했습니다.'],
+    [true, '받아 둔 메시지를 취소했습니다.'],
+    [{}, '받아 둔 메시지를 취소했습니다.'],
+    [[2], '받아 둔 메시지를 취소했습니다.'],
+  ];
+
+  for (const [count, line] of TAKEN_BACK) {
+    it(`says of a stop that took back what waited, with ${written(count)} messages counted: ${line}`, () => {
+      const what = untyped<Saying>({ kind: 'waiting_dropped', count });
+      const card = cardOf(asPost(only(present(say(what), WAITING, CTX))).message);
+      // The stop found nothing running, and the notice says that as well: after what it took back.
+      assert.deepEqual(card.lines, [line, '이 스레드에는 실행 중인 작업이 없습니다.']);
+      assert.deepEqual(card, notices.waitingDropped(untyped<number>(count)));
+      assert.equal(card.buttons, undefined, 'no button brings back what was taken back');
+    });
+  }
+
+  it('says of a stop that took back what waited that messages were taken back, also when the saying counts none at all', () => {
+    const what = untyped<Saying>({ kind: 'waiting_dropped' });
+    assert.deepEqual(present(say(what), WAITING, CTX), [
+      posted(cardMessage(notices.waitingDropped(untyped<number>(undefined)))),
+    ]);
+    assert.notDeepEqual(
+      present(say(what), WAITING, CTX),
+      present(say({ kind: 'nothing_running' }), WAITING, CTX),
+    );
+  });
 });
 
 // ----------------------------------------------------------------------------- the mention
@@ -1294,7 +1508,7 @@ describe('present: who is mentioned', SUITE, () => {
       say({ kind: 'approval_unshowable', summary: hostile }),
       say({ kind: 'answer', text: hostile, dropped: 3 }),
       say({ kind: 'turn_failed', errorClass: 'unknown', message: hostile }),
-      say({ kind: 'agent_died', message: hostile, lost: false, undelivered: 1 }),
+      say({ kind: 'agent_died', message: hostile, lost: false, undelivered: 1, unread: 1, dropped: 1 }),
       say({ kind: 'open_failed', message: hostile, undelivered: 1 }),
       say({ kind: 'policy_denied', rule: untyped(hostile), tool: hostile }),
       { type: 'redraw_control' },
@@ -1969,16 +2183,51 @@ describe('present: redraw_control', SUITE, () => {
             autoAvailable: true,
           }),
         ),
+        durable: true,
       },
     ]);
     const card = cardOf(asUpdate(outbounds[0]).message);
     assert.equal(
       card.lines[1],
-      '모드: *자동* (다음 턴부터 적용) · 작업 디렉터리 안에서는 묻지 않고 진행하고, 경계를 넘는 요청만 승인을 요청합니다',
+      '모드: *자동* (다음 턴부터 적용) · 작업 디렉터리 안의 수정과 샌드박스 안 명령은 묻지 않고 진행하고, 경계를 넘는 요청과 실행 관련 파일 수정은 승인을 요청합니다',
     );
     assert.deepEqual(actionIds(card), [ACTIONS.setAsk]);
-    assert.deepEqual(outbounds.map(shapeOf), [{ op: 'update', message: 'card', mention: false }]);
+    assert.deepEqual(outbounds.map(shapeOf), [
+      { op: 'update', message: 'card', durable: true, mention: false },
+    ]);
     await assertCleanInChat(outbounds);
+  });
+
+  it('keeps every redraw of the control card across a restart: whatever the mode, whether it changed, and wherever the session stands', () => {
+    // The session redraws the card with the record that holds the mode, and no run that finds
+    // that record draws the card again: a redraw that got lost would leave the card showing
+    // another mode than the session has.
+    const sessions: readonly SessionState[] = [
+      WAITING,
+      state(),
+      state({ record: record({ mode: 'auto' }), modeApplies: 'next_turn' }),
+      // The card as it was last drawn already shows the mode: the owner asked for the mode the session has.
+      state({ record: record({ mode: 'auto' }), controlDrawn: { mode: 'auto' } }),
+      state({ record: record({ mode: 'ask' }), controlDrawn: { mode: 'auto' } }),
+      state({ record: record({ phase: 'dormant' }), stage: 'dormant', agent: 'none', slot: 'none' }),
+      state({
+        record: record({ phase: 'failed', mode: 'auto' }),
+        stage: 'failed',
+        agent: 'none',
+        slot: 'none',
+      }),
+    ];
+    for (const session of sessions) {
+      const update = asUpdate(only(present({ type: 'redraw_control' }, session, CTX)));
+      assert.equal(update.durable, true, `${session.stage}, ${session.record.mode}`);
+      // What is kept is the card of the record's mode, with the button that leaves that mode.
+      const offered = session.record.mode === 'auto' ? [ACTIONS.setAsk] : [ACTIONS.setAuto];
+      assert.deepEqual(
+        actionIds(cardOf(update.message)),
+        offered,
+        `${session.stage}, ${session.record.mode}`,
+      );
+    }
   });
 
   it('does nothing when the record does not know the place of the control card', () => {
@@ -2029,11 +2278,12 @@ describe('present: approval_outcome', SUITE, () => {
           op: 'update',
           ref,
           message: cardMessage(approvalResolved(outcome, 'npm test <!here>')),
+          durable: true,
         })),
       );
       assert.deepEqual(outbounds.map(shapeOf), [
-        { op: 'update', message: 'card', mention: false },
-        { op: 'update', message: 'card', mention: false },
+        { op: 'update', message: 'card', durable: true, mention: false },
+        { op: 'update', message: 'card', durable: true, mention: false },
       ]);
       for (const outbound of outbounds) {
         const card = cardOf(asUpdate(outbound).message);
@@ -2043,6 +2293,33 @@ describe('present: approval_outcome', SUITE, () => {
     });
   }
 
+  it('keeps every replacement of an approval card across a restart: however the approval ended, whoever decided it, and at each place of the card', () => {
+    const rules: readonly (PolicyRule | undefined)[] = [undefined, 'protected-path', 'command-auto'];
+    const sessions: readonly SessionState[] = [
+      WAITING,
+      // The session has come to rest since: the card of what was decided is replaced all the same.
+      state({ record: record({ phase: 'dormant' }), stage: 'dormant', agent: 'none', slot: 'none' }),
+    ];
+    for (const outcome of OUTCOMES) {
+      for (const rule of rules) {
+        for (const session of sessions) {
+          const effect: ChatEffect = {
+            type: 'approval_outcome',
+            refs: REFS,
+            state: outcome,
+            summary: 'npm test',
+            ...(rule === undefined ? {} : { rule }),
+          };
+          const outbounds = present(effect, session, CTX);
+          assert.equal(outbounds.length, REFS.length, `${outcome}, ${rule}`);
+          for (const outbound of outbounds) {
+            assert.equal(asUpdate(outbound).durable, true, `${outcome}, ${rule}, in ${session.stage}`);
+          }
+        }
+      }
+    }
+  });
+
   it('says that the policy decided when the effect names the rule', () => {
     const rule: PolicyRule = 'protected-path';
     const outbounds = present(
@@ -2051,7 +2328,12 @@ describe('present: approval_outcome', SUITE, () => {
       CTX,
     );
     assert.deepEqual(outbounds, [
-      { op: 'update', ref: REFS[0], message: cardMessage(approvalResolved('denied', 'cat .env', rule)) },
+      {
+        op: 'update',
+        ref: REFS[0],
+        message: cardMessage(approvalResolved('denied', 'cat .env', rule)),
+        durable: true,
+      },
     ]);
     const line = cardOf(asUpdate(outbounds[0]).message).lines[0];
     assert.equal(line, '🚫 브리지 정책이 거부함 (보호 경로) · cat .env');
@@ -2074,7 +2356,12 @@ describe('present: approval_outcome', SUITE, () => {
       REFS[1],
     ];
     assert.deepEqual(present(outcome(mixed), WAITING, CTX), [
-      { op: 'update', ref: REFS[1], message: cardMessage(approvalResolved('approved', 'npm test')) },
+      {
+        op: 'update',
+        ref: REFS[1],
+        message: cardMessage(approvalResolved('approved', 'npm test')),
+        durable: true,
+      },
     ]);
   });
 });
@@ -2119,40 +2406,33 @@ describe('present: activity', SUITE, () => {
 
   const CASES: readonly Case[] = [
     {
-      name: 'a queued session: its place in the queue and the time it has waited',
-      session: {
-        stage: 'queued',
-        agent: 'none',
-        slot: 'requested',
-        activity: true,
-        since: NOW - 30_000,
-        queuePosition: 2,
-      },
-      shows: view({ phase: 'queued', elapsedMs: 30_000, queuedPosition: 2 }),
-      line: '🕒 *대기 중* · 대기열 2번째 · 30초 경과',
+      name: 'a queued session: its place in the queue, and no time',
+      session: { stage: 'queued', agent: 'none', slot: 'requested', activity: true, queuePosition: 2 },
+      shows: view({ phase: 'queued', queuedPosition: 2 }),
+      line: '🕒 *대기 중* · 대기열 2번째',
       buttons: [ACTIONS.stop, ACTIONS.setAuto],
     },
     {
-      name: 'a queued session that was not told its place yet',
-      session: { stage: 'queued', agent: 'none', slot: 'requested', activity: true, since: NOW - 1000 },
-      shows: view({ phase: 'queued', elapsedMs: 1000 }),
-      line: '🕒 *대기 중* · 1초 경과',
+      name: 'a queued session that was not told its place yet: that it waits, and nothing else',
+      session: { stage: 'queued', agent: 'none', slot: 'requested', activity: true },
+      shows: view({ phase: 'queued' }),
+      line: '🕒 *대기 중*',
     },
     {
-      name: 'a session whose agent is being opened: the time since it began to wait',
-      session: { stage: 'opening', agent: 'opening', activity: true, since: NOW - 125_000, queuePosition: 1 },
-      shows: view({ phase: 'starting', elapsedMs: 125_000, queuedPosition: 1 }),
-      line: '🚀 *시작하는 중* · 2분 5초 경과',
+      name: 'a session whose agent is being opened: that it starts, and no time',
+      session: { stage: 'opening', agent: 'opening', activity: true, queuePosition: 1 },
+      shows: view({ phase: 'starting', queuedPosition: 1 }),
+      line: '🚀 *시작하는 중*',
     },
     {
-      name: 'a session that waits and does not know since when',
+      name: 'a session whose agent is being opened and that never waited in the queue: the same',
       session: { stage: 'opening', agent: 'opening', activity: true },
-      shows: view({ phase: 'starting', elapsedMs: 0 }),
-      line: '🚀 *시작하는 중* · 0초 경과',
+      shows: view({ phase: 'starting' }),
+      line: '🚀 *시작하는 중*',
     },
     {
       name: 'a running turn: its steps, its totals, its note and the time since it began',
-      session: { stage: 'running', turn: runningTurn(), activity: true, since: NOW - 500_000 },
+      session: { stage: 'running', turn: runningTurn(), activity: true },
       shows: view({ ...TURN_VIEW }),
       line: '⏳ *작업 중* · 1분 5초 경과 · 단계 2개 (실패 1개)',
       buttons: [ACTIONS.stop, ACTIONS.setAuto],
@@ -2168,7 +2448,7 @@ describe('present: activity', SUITE, () => {
       line: '⏳ *작업 중* · 1분 5초 경과 · 단계 8개 (실패 3개)',
     },
     {
-      name: 'a turn that waits for the owner: the wait is part of its time',
+      name: 'a turn that waits for the owner: its steps and its note, and no time',
       session: {
         stage: 'waiting_approval',
         turn: beginWait(runningTurn(), NOW - 20_000),
@@ -2176,7 +2456,7 @@ describe('present: activity', SUITE, () => {
         activity: true,
       },
       shows: view({ ...TURN_VIEW, phase: 'waiting_approval' }),
-      line: '✋ *승인 대기 중* · 1분 5초 경과 · 단계 2개 (실패 1개)',
+      line: '✋ *승인 대기 중* · 단계 2개 (실패 1개)',
     },
     {
       name: 'a turn in automatic mode: the way back to ask',
@@ -2192,16 +2472,16 @@ describe('present: activity', SUITE, () => {
       buttons: [ACTIONS.stop],
     },
     {
-      name: 'a turn that is being stopped: it says so and has no buttons',
+      name: 'a turn that is being stopped: it says so, and has no time and no buttons',
       session: {
         stage: 'closing',
         agent: 'closing',
         turn: runningTurn(),
         activity: true,
-        stopping: { reason: 'owner', cutTurn: true },
+        stopping: { reason: 'owner', cutTurn: true, dropped: 0 },
       },
       shows: view({ ...TURN_VIEW, stopping: true }),
-      line: '⏹️ *중지하는 중* · 1분 5초 경과 · 단계 2개 (실패 1개)',
+      line: '⏹️ *중지하는 중* · 단계 2개 (실패 1개)',
       buttons: [],
     },
     {
@@ -2211,31 +2491,29 @@ describe('present: activity', SUITE, () => {
       buttons: [],
     },
     {
-      name: 'a session that is stopped while its agent is being opened: being stopped, without buttons',
+      name: 'a session that is stopped while its agent is being opened: being stopped, without a time or buttons',
       session: {
         stage: 'opening',
         agent: 'opening',
         activity: true,
-        since: NOW - 4000,
-        stopping: { reason: 'shutdown', cutTurn: false },
+        stopping: { reason: 'shutdown', cutTurn: false, dropped: 0 },
       },
-      shows: view({ phase: 'starting', elapsedMs: 4000, stopping: true }),
-      line: '⏹️ *중지하는 중* · 4초 경과',
+      shows: view({ phase: 'starting', stopping: true }),
+      line: '⏹️ *중지하는 중*',
       buttons: [],
     },
     {
-      name: 'a queued session that is being stopped: no place in the queue any more',
+      name: 'a queued session that is being stopped: no place in the queue any more, and no time',
       session: {
         stage: 'queued',
         agent: 'none',
         slot: 'requested',
         activity: true,
-        since: NOW - 4000,
         queuePosition: 3,
-        stopping: { reason: 'owner', cutTurn: false },
+        stopping: { reason: 'owner', cutTurn: false, dropped: 0 },
       },
-      shows: view({ phase: 'queued', elapsedMs: 4000, queuedPosition: 3, stopping: true }),
-      line: '⏹️ *중지하는 중* · 4초 경과',
+      shows: view({ phase: 'queued', queuedPosition: 3, stopping: true }),
+      line: '⏹️ *중지하는 중*',
       buttons: [],
     },
     ...(['idle', 'dormant', 'failed'] as const).map(
@@ -2248,7 +2526,7 @@ describe('present: activity', SUITE, () => {
     ...(['queued', 'opening', 'running', 'waiting_approval', 'closing'] as const).map(
       (stage): Case => ({
         name: `nothing for a session in the stage ${stage} whose state shows no activity message`,
-        session: { stage, activity: false, turn: runningTurn(), since: NOW - 1000 },
+        session: { stage, activity: false, turn: runningTurn() },
         shows: undefined,
       }),
     ),
@@ -2295,7 +2573,7 @@ describe('present: activity', SUITE, () => {
     ]);
   });
 
-  it('takes the time from the clock of the context, never below zero', () => {
+  it('takes the time of a running turn from the clock of the context, never below zero', () => {
     const session = state({ stage: 'running', turn: runningTurn(), activity: true });
     for (const [now, elapsed] of [
       [NOW + 60_000, '2분 5초'],
@@ -2306,9 +2584,55 @@ describe('present: activity', SUITE, () => {
       const card = activityOf(only(present(SHOW, session, context({ now }))));
       assert.ok(card.lines[0]?.includes(`${elapsed} 경과`), `${now}: ${card.lines[0]}`);
     }
-    const queued = state({ stage: 'queued', activity: true, since: NOW + 5000 });
-    const card = activityOf(only(present(SHOW, queued, CTX)));
-    assert.equal(card.lines[0], '🕒 *대기 중* · 0초 경과');
+  });
+
+  it('shows a time on the card of a running turn and on no other, whatever the clock says', () => {
+    /** Every state that shows an activity message, and whether a turn runs in it. */
+    const shown: readonly (readonly [name: string, session: Partial<SessionState>, runs: boolean])[] = [
+      ['queued', { stage: 'queued', agent: 'none', slot: 'requested', queuePosition: 2 }, false],
+      ['opening', { stage: 'opening', agent: 'opening' }, false],
+      ['running', { stage: 'running', turn: runningTurn() }, true],
+      [
+        'waiting for the owner',
+        {
+          stage: 'waiting_approval',
+          turn: beginWait(runningTurn(), NOW - 20_000),
+          approvals: [approval()],
+        },
+        false,
+      ],
+      [
+        'being stopped in the middle of a turn',
+        {
+          stage: 'closing',
+          agent: 'closing',
+          turn: runningTurn(),
+          stopping: { reason: 'timeout', cutTurn: true, dropped: 0 },
+        },
+        false,
+      ],
+      [
+        'being stopped while its agent opens',
+        { stage: 'opening', agent: 'opening', stopping: { reason: 'owner', cutTurn: false, dropped: 0 } },
+        false,
+      ],
+    ];
+    for (const [name, session, runs] of shown) {
+      const cardAt = (now: number): Card =>
+        activityOf(only(present(SHOW, state({ ...session, activity: true }), context({ now }))));
+      const first = cardAt(NOW);
+      const later = [cardAt(NOW + 60_000), cardAt(NOW + 86_400_000)];
+      for (const card of [first, ...later]) {
+        const told = [card.fallback, ...card.lines].some((line) => line.includes('경과'));
+        assert.equal(told, runs, `${name}: ${card.lines[0]}`);
+      }
+      // A card without a time reads the same however long the session has waited, and the card
+      // of a running turn reads differently a minute later.
+      for (const card of later) {
+        if (runs) assert.notDeepEqual(card, first, name);
+        else assert.deepEqual(card, first, name);
+      }
+    }
   });
 
   it('counts the time of a turn the way turn.ts does: a turn that began at no time has run for none', () => {
@@ -2408,7 +2732,10 @@ describe('present: what reaches chat, effect by effect', SUITE, () => {
 
   const answer = (text: string, dropped = 0): Saying => ({ kind: 'answer', text, dropped });
   const upload = (fallback: number): Shape => ({ op: 'upload', durable: true, mention: false, fallback });
-  const update: Shape = { op: 'update', message: 'card', mention: false };
+  /** The control card, redrawn where it stands, which is kept across a restart. */
+  const redrawn: Shape = { op: 'update', message: 'card', durable: true, mention: false };
+  /** The line in place of the card of a decided approval, which is kept as well. */
+  const decided: Shape = { op: 'update', message: 'card', durable: true, mention: false };
   /** How the session flags what must arrive and what the owner did not ask for: durable, with a mention. */
   const URGENT = { durable: true, mention: true };
 
@@ -2510,25 +2837,55 @@ describe('present: what reaches chat, effect by effect', SUITE, () => {
     ],
     [
       'a stop the owner asked for',
-      say({ kind: 'stopped', reason: 'owner', undelivered: 0 }, { durable: true }),
+      say({ kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 0, unread: 0 }, { durable: true }),
+      WAITING,
+      [cardShape({ durable: true })],
+    ],
+    [
+      'a stop the owner asked for that dropped messages and cut a turn which had been handed some',
+      say({ kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 2, unread: 1 }, { durable: true }),
+      WAITING,
+      [cardShape({ durable: true })],
+    ],
+    [
+      'a stop of the owner that cancelled a task which had not begun',
+      say({ kind: 'cancelled_before_start', dropped: 1 }, { durable: true }),
       WAITING,
       [cardShape({ durable: true })],
     ],
     [
       'a stop of a turn that ran too long',
-      say({ kind: 'stopped', reason: 'timeout', undelivered: 1 }, URGENT),
+      say({ kind: 'stopped', reason: 'timeout', undelivered: 1, dropped: 0, unread: 2 }, URGENT),
       WAITING,
       [cardShape(URGENT)],
     ],
     [
       'a stop whose thread is gone',
-      say({ kind: 'stopped', reason: 'thread_gone', undelivered: 0 }, URGENT),
+      say({ kind: 'stopped', reason: 'thread_gone', undelivered: 0, dropped: 0, unread: 0 }, URGENT),
       WAITING,
       [],
     ],
     [
       'an agent that died',
-      say({ kind: 'agent_died', message: 'exit code 137', lost: false, undelivered: 0 }, URGENT),
+      say(
+        { kind: 'agent_died', message: 'exit code 137', lost: false, undelivered: 0, unread: 1, dropped: 0 },
+        URGENT,
+      ),
+      WAITING,
+      [cardShape(URGENT)],
+    ],
+    [
+      'an agent that died, and a stop of the owner that took back what waited before it had ended',
+      say(
+        { kind: 'agent_died', message: 'exit code 137', lost: false, undelivered: 0, unread: 0, dropped: 2 },
+        URGENT,
+      ),
+      WAITING,
+      [cardShape(URGENT)],
+    ],
+    [
+      'an agent whose stream of events ended in the middle of a turn',
+      say({ kind: 'agent_died', message: '', lost: false, undelivered: 0, unread: 0, dropped: 0 }, URGENT),
       WAITING,
       [cardShape(URGENT)],
     ],
@@ -2547,7 +2904,8 @@ describe('present: what reaches chat, effect by effect', SUITE, () => {
     // ---- short answers to something the owner just did
     ...(
       [
-        { kind: 'cannot_continue', undelivered: 1 },
+        { kind: 'cannot_continue', undelivered: 0 },
+        { kind: 'nothing_to_continue' },
         { kind: 'fresh_start' },
         { kind: 'busy' },
         { kind: 'nothing_running' },
@@ -2561,11 +2919,24 @@ describe('present: what reaches chat, effect by effect', SUITE, () => {
         { kind: 'policy_denied', rule: 'protected-path', tool: 'Read' },
       ] as const
     ).map((what): Row => [`the short answer \`${what.kind}\``, say(what), WAITING, [cardShape()]]),
+    // ---- answers to something the owner just did that say what became of messages that were accepted
     [
       'the daily cap with messages that stay waiting',
-      say({ kind: 'daily_cap', usedTokens: 2, capTokens: 1, kept: 2 }),
+      say({ kind: 'daily_cap', usedTokens: 2, capTokens: 1, kept: 2 }, { durable: true }),
       WAITING,
-      [cardShape()],
+      [cardShape({ durable: true })],
+    ],
+    [
+      'a stop that took back the messages that waited',
+      say({ kind: 'waiting_dropped', count: 2 }, { durable: true }),
+      WAITING,
+      [cardShape({ durable: true })],
+    ],
+    [
+      'a message for a conversation that is lost, which is kept for a new one',
+      say({ kind: 'cannot_continue', undelivered: 1 }, { durable: true }),
+      WAITING,
+      [cardShape({ durable: true })],
     ],
     [
       'a first message that was taken back with the messages behind it',
@@ -2574,7 +2945,7 @@ describe('present: what reaches chat, effect by effect', SUITE, () => {
       [cardShape()],
     ],
     // ---- the effects that are no saying
-    ['the control card, drawn again', { type: 'redraw_control' }, WAITING, [update]],
+    ['the control card, drawn again', { type: 'redraw_control' }, WAITING, [redrawn]],
     ['the control card, drawn again before its place is known', { type: 'redraw_control' }, NO_PLACE, []],
     [
       'the outcome of an approval whose card stands in two places',
@@ -2588,7 +2959,7 @@ describe('present: what reaches chat, effect by effect', SUITE, () => {
         summary: 'npm test',
       },
       WAITING,
-      [update, update],
+      [decided, decided],
     ],
     [
       'the outcome of an approval whose card was never posted',
@@ -3021,6 +3392,7 @@ function generatedTurn(next: Dice): TurnState {
     answer: [generatedText(next)],
     dropped: draw(next, NUMBERS),
     told: [],
+    handed: draw(next, NUMBERS),
     inputTokens: draw(next, NUMBERS),
     cachedInputTokens: 0,
     outputTokens: draw(next, NUMBERS),
@@ -3086,14 +3458,20 @@ function generatedState(next: Dice): SessionState {
     ...(chance(next, 0.6) ? { turn: generatedTurn(next) } : {}),
     approvals,
     activity: chance(next, 0.85),
-    ...(chance(next, 0.6) ? { since: draw(next, NUMBERS) } : {}),
     ...(chance(next, 0.5) ? { queuePosition: draw(next, NUMBERS) } : {}),
     ...(chance(next, 0.5) ? { modeApplies: draw(next, ['now', 'next_turn'] as const) } : {}),
     decidedEarly: [],
     ...(chance(next, 0.3)
-      ? { stopping: { reason: draw(next, STOP_REASONS), cutTurn: chance(next, 0.5) } }
+      ? {
+          stopping: {
+            reason: draw(next, STOP_REASONS),
+            cutTurn: chance(next, 0.5),
+            dropped: draw(next, NUMBERS),
+          },
+        }
       : {}),
     ...(chance(next, 0.2) ? { died: { message: generatedText(next), lost: chance(next, 0.5) } } : {}),
+    ...(chance(next, 0.2) ? { unread: draw(next, NUMBERS) } : {}),
   };
 }
 
@@ -3143,12 +3521,17 @@ const SAYINGS: {
     kind: 'stopped',
     reason: draw(next, STOP_REASONS),
     undelivered: draw(next, NUMBERS),
+    dropped: draw(next, NUMBERS),
+    unread: draw(next, NUMBERS),
   }),
+  cancelled_before_start: (next) => ({ kind: 'cancelled_before_start', dropped: draw(next, NUMBERS) }),
   agent_died: (next) => ({
     kind: 'agent_died',
     message: generatedText(next),
     lost: chance(next, 0.5),
     undelivered: draw(next, NUMBERS),
+    unread: draw(next, NUMBERS),
+    dropped: draw(next, NUMBERS),
   }),
   open_failed: (next) => ({
     kind: 'open_failed',
@@ -3156,9 +3539,11 @@ const SAYINGS: {
     undelivered: draw(next, NUMBERS),
   }),
   cannot_continue: (next) => ({ kind: 'cannot_continue', undelivered: draw(next, NUMBERS) }),
+  nothing_to_continue: () => ({ kind: 'nothing_to_continue' }),
   fresh_start: () => ({ kind: 'fresh_start' }),
   busy: () => ({ kind: 'busy' }),
   nothing_running: () => ({ kind: 'nothing_running' }),
+  waiting_dropped: (next) => ({ kind: 'waiting_dropped', count: draw(next, NUMBERS) }),
   mode_changed: (next) => ({ kind: 'mode_changed', mode: draw(next, MODES) }),
   mode_is: (next) => ({ kind: 'mode_is', mode: draw(next, MODES) }),
   auto_unavailable: () => ({ kind: 'auto_unavailable' }),
@@ -3486,7 +3871,12 @@ describe('present: guarantees over generated states and effects', SUITE, () => {
       durable: true,
     });
     assert.throws(() => assertGuarantees([withFile], OWNER, false, 'x'), /a post with a file is durable/);
-    const update: Outbound = { op: 'update', ref: { channel: CHANNEL, ts: '' }, message: cardMessage(card) };
+    const update: Outbound = {
+      op: 'update',
+      ref: { channel: CHANNEL, ts: '' },
+      message: cardMessage(card),
+      durable: false,
+    };
     assert.throws(() => assertGuarantees([update], OWNER, false, 'x'), /a place that is not known/);
   });
 });
@@ -3564,6 +3954,9 @@ function generatedInput(next: Dice, session: SessionState, mint: Mint): SessionI
     name: draw(next, ['idle', 'turn', 'tick', `remind:${approvalId}`, `expire:${approvalId}`] as const),
   });
   const agent = (): SessionInput => ({ type: 'agent', event: generatedEvent(next) });
+  const ends = (): SessionInput => ({ type: 'agent_ended' });
+  const writes = (): SessionInput => ({ type: 'message', message: message() });
+  const stops = (): SessionInput => ({ type: 'stop', reason: 'owner' });
   if (chance(next, 0.4)) {
     switch (session.stage) {
       case 'queued':
@@ -3577,7 +3970,8 @@ function generatedInput(next: Dice, session: SessionState, mint: Mint): SessionI
       case 'waiting_approval':
         return draw(next, [clicks, fires, asks])();
       case 'closing':
-        return { type: 'agent_ended' };
+        // Mostly the agent ends. Now and then the owner writes or stops first, while it is going.
+        return draw(next, [ends, ends, ends, writes, stops])();
       case 'dormant':
         return { type: 'message', message: message() };
       case 'failed':
@@ -3616,7 +4010,8 @@ function generatedInput(next: Dice, session: SessionState, mint: Mint): SessionI
  * What `present` owes the session for one of its effects: nothing the session says is lost. A
  * saying is posted, with the flags of its effect; the activity message is shown whenever the
  * state shows one, and ended whenever the session ends it; the control card is drawn again where
- * it is; the card of a decided approval is replaced at every place the effect names.
+ * it is, and that redraw is kept across a restart; the card of a decided approval is replaced at
+ * every place the effect names, and each of those replacements is kept across a restart.
  */
 function assertNothingLost(
   effect: ChatEffect,
@@ -3660,6 +4055,7 @@ function assertNothingLost(
       const { thread, controlTs } = session.record;
       assert.deepEqual(operations, ['update'], `${label}: the session knows the place of its control card`);
       assert.deepEqual(asUpdate(outbounds[0]).ref, { channel: thread.channel, ts: controlTs }, label);
+      assert.equal(asUpdate(outbounds[0]).durable, true, `${label}: a card that is redrawn is not kept`);
       return;
     }
     case 'approval_outcome':
@@ -3668,6 +4064,9 @@ function assertNothingLost(
         effect.refs,
         label,
       );
+      for (const outbound of outbounds) {
+        assert.equal(asUpdate(outbound).durable, true, `${label}: the outcome of an approval is not kept`);
+      }
       return;
   }
 }
@@ -3712,6 +4111,68 @@ function assertRetractionTold(
   assert.deepEqual(actionIds(card), [], `${label}: no button`);
 }
 
+/**
+ * What `present` owes the owner when a stop took back the messages that waited in a session at
+ * rest: the notice says that they were taken back and how many, and that nothing is running.
+ */
+function assertDropTold(
+  what: Extract<Saying, { kind: 'waiting_dropped' }>,
+  outbounds: readonly Outbound[],
+  label: string,
+): void {
+  const card = cardOf(asPost(only(outbounds)).message);
+  assert.deepEqual(
+    card.lines,
+    [`받아 둔 메시지 ${what.count}개를 취소했습니다.`, '이 스레드에는 실행 중인 작업이 없습니다.'],
+    `${label}: the messages that were taken back`,
+  );
+  assert.deepEqual(actionIds(card), [], `${label}: no button`);
+}
+
+/**
+ * The line of a card about waiting messages that a stop dropped, as `render.ts` words it for
+ * `count` of them: one wording on the card of a stop, another on the card of a task that was
+ * cancelled before it began.
+ */
+function droppedLine(count: number, beforeStart: boolean): string {
+  return beforeStart
+    ? `함께 대기하던 메시지 ${count}개도 취소했습니다.`
+    : `중지할 때 대기 중이던 메시지 ${count}개는 취소했습니다.`;
+}
+
+/** The line of a card about messages the agent may not have read, as `render.ts` words it for `count` of them. */
+function unreadLine(count: number): string {
+  return `에이전트에 넘긴 메시지 ${count}개는 읽히기 전에 턴이 끝났을 수 있습니다. 필요하면 다시 보내 주세요.`;
+}
+
+/**
+ * What `present` owes the owner when work stopped: the card names the waiting messages that
+ * went with the stop, and the messages the agent may not have read, exactly when the saying
+ * counts some, and how many. So does the card of a death, for the waiting messages that a stop
+ * of the owner took back before the agent had ended. A task that was cancelled before it began
+ * has nothing to continue, and its card no button; any other stop, and a death, offers a way on.
+ */
+function assertTakenTold(
+  what: Extract<Saying, { kind: 'stopped' | 'cancelled_before_start' | 'agent_died' }>,
+  outbounds: readonly Outbound[],
+  label: string,
+): void {
+  const card = cardOf(asPost(only(outbounds)).message);
+  const { dropped } = what;
+  const unread = what.kind === 'cancelled_before_start' ? 0 : what.unread;
+  assert.deepEqual(
+    card.lines.filter((line) => /메시지 [\d,]+개[는도] 취소했습니다/.test(line)),
+    dropped >= 1 ? [droppedLine(dropped, what.kind === 'cancelled_before_start')] : [],
+    `${label}: the messages that were dropped`,
+  );
+  assert.deepEqual(
+    card.lines.filter((line) => line.includes('읽히기 전에')),
+    unread >= 1 ? [unreadLine(unread)] : [],
+    `${label}: the messages the agent may not have read`,
+  );
+  assert.equal(actionIds(card).length > 0, what.kind !== 'cancelled_before_start', `${label}: the ways on`);
+}
+
 describe('present: what the session itself says', SUITE, () => {
   it('presents every effect of 60 seeded sessions of the real state machine, and loses none', async () => {
     const said = new Map<string, number>();
@@ -3719,6 +4180,11 @@ describe('present: what the session itself says', SUITE, () => {
     const shown = new Set<string>();
     /** How often a first message was taken back together with messages that waited behind it. */
     let withOthers = 0;
+    /**
+     * How often a stop said that it dropped waiting messages, how often a death said so of a stop
+     * that came before the agent had ended, and how often a turn was cut that had been handed some.
+     */
+    const taken = { dropped: 0, afterDeath: 0, unread: 0 };
     for (let seed = 1; seed <= 60; seed += 1) {
       const next = random(seed * 15_485_863);
       let minted = 0;
@@ -3782,6 +4248,20 @@ describe('present: what the session itself says', SUITE, () => {
             assertRetractionTold(effect.what, outbounds, label);
             if (effect.what.dropped >= 1) withOthers += 1;
           }
+          if (effect.type === 'say' && effect.what.kind === 'waiting_dropped') {
+            assertDropTold(effect.what, outbounds, label);
+          }
+          if (
+            effect.type === 'say' &&
+            (effect.what.kind === 'stopped' ||
+              effect.what.kind === 'cancelled_before_start' ||
+              effect.what.kind === 'agent_died')
+          ) {
+            assertTakenTold(effect.what, outbounds, label);
+            if (effect.what.kind !== 'agent_died' && effect.what.dropped >= 1) taken.dropped += 1;
+            if (effect.what.kind === 'agent_died' && effect.what.dropped >= 1) taken.afterDeath += 1;
+            if (effect.what.kind !== 'cancelled_before_start' && effect.what.unread >= 1) taken.unread += 1;
+          }
           assertGuarantees(outbounds, OWNER, effect.type === 'say' && effect.mention, label);
           await assertCleanInChat(outbounds, OWNER, label);
 
@@ -3802,10 +4282,24 @@ describe('present: what the session itself says', SUITE, () => {
     }
     // The walk means little unless the sessions said the things that matter, in every stage that shows activity.
     const sayings = ['control', 'approval', 'answer', 'no_answer', 'turn_failed', 'stopped', 'agent_died'];
-    for (const kind of [...sayings, 'open_failed', 'daily_cap', 'retracted']) {
+    const answers = [
+      'cancelled_before_start',
+      'open_failed',
+      'daily_cap',
+      'retracted',
+      'waiting_dropped',
+      'nothing_to_continue',
+    ];
+    for (const kind of [...sayings, ...answers]) {
       assert.ok((said.get(`say ${kind}`) ?? 0) >= 5, `say ${kind}: ${said.get(`say ${kind}`) ?? 0} times`);
     }
     assert.ok(withOthers >= 3, `only ${withOthers} first messages were taken back with messages behind them`);
+    assert.ok(taken.dropped >= 5, `only ${taken.dropped} stops said that they dropped waiting messages`);
+    assert.ok(
+      taken.afterDeath >= 3,
+      `only ${taken.afterDeath} deaths said that a stop of the owner had taken waiting messages back`,
+    );
+    assert.ok(taken.unread >= 10, `only ${taken.unread} turns were cut that had been handed a message`);
     for (const type of ['redraw_control', 'approval_outcome', 'activity', 'activity_done']) {
       assert.ok((said.get(type) ?? 0) >= 20, `${type}: ${said.get(type) ?? 0} times`);
     }

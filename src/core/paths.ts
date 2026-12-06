@@ -30,10 +30,10 @@ export type PathIo = {
 /**
  * Files and directories that later run code or steer later agent sessions, relative to a working
  * directory, as they are spelled on disk. The whole git directory (hooks, configuration, and the
- * repositories of submodules below `modules`), agent configuration and instructions, tool auto-run
- * files.
+ * repositories of submodules below `modules`), agent configuration, the instruction files agents
+ * read for a project (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`), tool auto-run files.
  */
-const EXECUTION_RELEVANT: readonly (readonly string[])[] = [
+export const EXECUTION_RELEVANT: readonly (readonly string[])[] = [
   ['.git'],
   ['.claude'],
   ['.codex'],
@@ -43,6 +43,7 @@ const EXECUTION_RELEVANT: readonly (readonly string[])[] = [
   ['.github', 'workflows'],
   ['.vscode', 'tasks.json'],
   ['CLAUDE.md'],
+  ['CLAUDE.local.md'],
   ['AGENTS.md'],
 ];
 
@@ -50,6 +51,56 @@ const EXECUTION_RELEVANT: readonly (readonly string[])[] = [
 const EXECUTION_RELEVANT_NAMES: readonly (readonly string[])[] = EXECUTION_RELEVANT.map((entry) =>
   entry.map(fold),
 );
+
+/**
+ * The entries of `EXECUTION_RELEVANT` that a driver closes to the commands of a session, in every
+ * mode: the ones the sandbox of the agent leaves open to a command by itself, wholly or in part
+ * (measured for Claude Code 2.1.336; the real-binary tests fail when a later version closes less).
+ *
+ * Not on the list:
+ * - The git directory. Git commands write there, so it cannot be closed as a whole, and the agent's
+ *   sandbox closes its hooks and its configuration by itself. (Measured: it does not close the
+ *   hooks and the configuration that the repository of a submodule keeps below `.git/modules`.)
+ * - `.mcp.json` and `.vscode/tasks.json`, which the agent's sandbox closes by itself.
+ */
+const CLOSED_TO_COMMANDS: readonly (readonly string[])[] = [
+  ['.claude'],
+  ['.codex'],
+  ['.envrc'],
+  ['.husky'],
+  ['.github', 'workflows'],
+  ['CLAUDE.md'],
+  ['CLAUDE.local.md'],
+  ['AGENTS.md'],
+];
+
+/**
+ * The absolute paths a driver closes to the commands of a session whose working directory is
+ * `cwd`: every entry of `CLOSED_TO_COMMANDS` directly in `cwd`, a directory with everything below
+ * it. A command can then neither write, make, move nor remove one of them, whatever the mode;
+ * changing one takes the edit tool (`edit-execution-path`) or a command that the owner approves to
+ * run outside the sandbox, and both ask the owner.
+ *
+ * Only directly in `cwd`, not at every depth. What takes effect for the sessions of the bridge is
+ * the root: the bridge reads the instruction file of `cwd`, and a repository host reads the
+ * workflows at the root of a repository. A name closed at every depth would make a package
+ * manager fail for every package that ships an `AGENTS.md` or a `.github` directory. So the same
+ * names in a subdirectory stay writable by a command; the edit tool still asks about them
+ * (`isExecutionRelevant`).
+ *
+ * Each path names one place, not a pattern, and is spelled as `cwd` is.
+ *
+ * @throws when `cwd` is relative or still contains a `.` or `..` segment: the paths would name
+ *   another place than the one that is meant.
+ */
+export function closedToCommands(cwd: string): string[] {
+  if (!cwd.startsWith('/')) throw new Error(`cannot close entries of a relative path: ${cwd}`);
+  const root = splitSegments(cwd);
+  if (root.some((segment) => segment === '.' || segment === '..')) {
+    throw new Error(`cannot close entries of a path that is not canonical: ${cwd}`);
+  }
+  return CLOSED_TO_COMMANDS.map((entry) => joinSegments([...root, ...entry]));
+}
 
 /**
  * Replace a leading `~` with the home directory.
@@ -116,6 +167,44 @@ export function isInside(child: string, parent: string, caseInsensitive: boolean
   const parentSegments = comparableSegments(parent, caseInsensitive);
   // A parent longer than the child fails here too: the child has no segment to compare with.
   return parentSegments.every((segment, index) => segment === childSegments[index]);
+}
+
+/**
+ * Whether two canonical paths are one place: the same names, compared in NFC, and without regard
+ * to case where the volume ignores case.
+ *
+ * @throws as `isInside` does.
+ */
+export function samePlace(one: string, other: string, caseInsensitive: boolean): boolean {
+  return isInside(one, other, caseInsensitive) && isInside(other, one, caseInsensitive);
+}
+
+/**
+ * Whether the directories a session was opened with are still the places they were then: the one
+ * judgement of that question, for whoever decides something for a running session.
+ *
+ * Every directory of a fence was canonical when the fence was made, so it resolves to itself for
+ * as long as it is in its place; names that differ only in case are one place where the volume
+ * takes them for one. True when the working directory and every extra write directory resolve
+ * to themselves and something is there under the name of the working directory. An extra write
+ * directory need not exist: one that is made later is in its place.
+ *
+ * False when a symbolic link stands where one of them was, or in a directory above it (the
+ * policy, which resolves every path anew, would take the place the link leads to for the inside
+ * of the session), when the working directory is gone, and when any of this cannot be told.
+ * Whether what stands under the name of the working directory is a directory is not looked at.
+ *
+ * Never throws.
+ */
+export function inPlace(fence: Fence, io: PathIo): boolean {
+  try {
+    const resolveToThemselves = [fence.cwd, ...fence.allowWrite].every((directory) =>
+      samePlace(canonicalize(directory, io), directory, io.caseInsensitive),
+    );
+    return resolveToThemselves && io.realpath(fence.cwd) !== undefined;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -187,7 +276,7 @@ export function isProtected(path: string, fence: Fence, io: PathIo): boolean {
  *
  * True when the path, relative to `cwd`, is or lies under one of: `.git`, `.claude`, `.codex`,
  * `.mcp.json`, `.envrc`, `.husky`, `.github/workflows`, `.vscode/tasks.json`, `CLAUDE.md`,
- * `AGENTS.md`.
+ * `CLAUDE.local.md`, `AGENTS.md`.
  *
  * Decisions where the list alone does not say:
  * - Everything at or below a `.git` counts, not only its hooks and configuration: `.git/HEAD`,

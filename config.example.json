@@ -1,6 +1,6 @@
 {
   "machine": { "name": "mbp" },
-  "slack": { "teamId": "T0000000001", "ownerUserId": "U0000000001", "logChannelId": null },
+  "slack": { "teamId": "T0000000001", "ownerUserId": "U0000000001" },
   "defaults": { "agent": "claude", "project": "scratch" },
   "projects": {
     "scratch": { "path": "~/agent-scratch" },
@@ -13,8 +13,7 @@
     }
   },
   "agents": {
-    "claude": { "model": "<bedrock-inference-profile-id>", "effort": "medium", "region": "us-east-1" },
-    "codex": { "model": "<bedrock-model-id>", "effort": "medium", "region": "us-east-1" }
+    "claude": { "model": "<bedrock-inference-profile-id>", "effort": "medium", "region": "us-east-1" }
   },
   "limits": {
     "maxRunningTurns": 3,

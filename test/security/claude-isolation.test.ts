@@ -1,18 +1,25 @@
 import assert from 'node:assert/strict';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
+  renameSync,
+  rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { inspect } from 'node:util';
 
 import type { HookInput, PermissionResult, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 
 import { claudeBinaryPath } from '../../src/adapters/binaries.ts';
 import {
@@ -20,26 +27,33 @@ import {
   buildDenyRules,
   CLAUDE_TOOLS,
   type ClaudeGates,
+  type ClaudeRuntime,
   type ClaudeSpawnInfo,
   type CommandTimeouts,
   createClaudeDriver,
   createNormalizer,
   createPathGate,
   createPermissionGate,
+  createStartGate,
   type GateSession,
   type PathBase,
   scrubSecrets,
 } from '../../src/adapters/claude.ts';
 import { buildChildEnv } from '../../src/adapters/env.ts';
+import { createPathIo } from '../../src/adapters/path-io.ts';
+import { canonicalize, closedToCommands, EXECUTION_RELEVANT } from '../../src/core/paths.ts';
 import type { AgentEvent, PermissionDecision, PermissionRequest } from '../../src/core/types.ts';
 import type { SessionSpec } from '../../src/ports.ts';
 import {
   Bench,
   call,
+  claudeScratchRoot,
   commandsRun,
   eventually,
   type FakeAnthropic,
   type FakeToolUse,
+  gitRuns,
+  hasProgram,
   inSequence,
   type LogEntry,
   makeTestDirs,
@@ -55,6 +69,7 @@ import {
   TEST_MODEL,
   type TestDirs,
   testBaseEnv,
+  testGit,
   uniqueSleep,
 } from '../fakes/fake-anthropic.ts';
 
@@ -67,6 +82,8 @@ type StartOptions = Omit<OpenOptions, 'dirs' | 'env'> & {
   sandbox?: boolean;
   env?: Record<string, string>;
   isProtected?: (absolutePath: string, fence?: unknown) => boolean;
+  /** What starts the Claude process in place of the SDK's `query`. */
+  startQuery?: ClaudeRuntime['startQuery'];
 };
 
 type Started = RunningSession & {
@@ -78,16 +95,26 @@ type Started = RunningSession & {
 };
 
 async function start(bench: Bench, fake: FakeAnthropic, options: StartOptions = {}): Promise<Started> {
-  const { dirs = bench.dirs(), sandbox = false, env = {}, isProtected = () => false, ...rest } = options;
+  const {
+    dirs = bench.dirs(),
+    sandbox = false,
+    env = {},
+    isProtected = () => false,
+    startQuery,
+    ...rest
+  } = options;
   const spawned: ClaudeSpawnInfo[] = [];
   const logger = recordingLogger();
-  const driver = createClaudeDriver({
-    isProtected,
-    logger,
-    claudeConfigDir: dirs.config,
-    sandbox,
-    onSpawn: (info) => spawned.push(info),
-  });
+  const driver = createClaudeDriver(
+    {
+      isProtected,
+      logger,
+      claudeConfigDir: dirs.config,
+      sandbox,
+      onSpawn: (info) => spawned.push(info),
+    },
+    startQuery === undefined ? {} : { startQuery },
+  );
   const running = await bench.open(driver, {
     dirs,
     env: buildChildEnv(testBaseEnv(dirs), { ...fake.env(), ...env }),
@@ -121,8 +148,421 @@ async function runCalls(run: Started, fake: FakeAnthropic, calls: readonly FakeT
   });
 }
 
+/** What the driver says when it ends a session whose process did not start in its working directory. */
+const STARTED_ELSEWHERE =
+  'The working directory of the session is not where the session was opened for: the agent process started somewhere else, and the bridge ended it at once.';
+
+/** What the driver says when it ends a session whose directories are no longer the places it was opened for. */
+const NO_LONGER_IN_PLACE =
+  'A directory of the session is no longer the directory the session was opened for: the working directory, or a directory its commands may write to, was moved, removed or replaced. The bridge ended the session at once.';
+
+/**
+ * The SDK's `query`, called at the moment a link has taken the place of a directory: the
+ * directory goes to `moved`, and a link to `target` stands where it was. That is the moment
+ * between the launch of a session, which found a directory there, and the start of its process.
+ */
+function replacingByLink(directory: string, moved: string, target: string): ClaudeRuntime['startQuery'] {
+  return (params) => {
+    renameSync(directory, moved);
+    symlinkSync(target, directory);
+    return query(params);
+  };
+}
+
+/**
+ * Put a link to `target` in the place of a directory, which goes to `moved`: what something
+ * can do that may write the directory above it, while a session works in it.
+ * @returns The way back. The directory is in its place again afterwards, so that what a test
+ *   bench clears away, which it finds by the name of the directory, is found.
+ */
+function putLinkInPlaceOf(directory: string, moved: string, target: string): () => void {
+  renameSync(directory, moved);
+  symlinkSync(target, directory);
+  return () => {
+    unlinkSync(directory);
+    renameSync(moved, directory);
+  };
+}
+
+/**
+ * The entries of a directory that somebody wrote. On Linux the sandbox of the CLI puts an empty
+ * file where a path it closes does not exist (measured, docs/probes.md). Whether it does so
+ * before the first prompt was not measured, so an empty file is not counted there.
+ */
+function writtenIn(directory: string): string[] {
+  return readdirSync(directory).filter((entry) => {
+    if (process.platform !== 'linux') return true;
+    const stat = lstatSync(join(directory, entry));
+    return !stat.isFile() || stat.size > 0;
+  });
+}
+
+// ----------------------------------------------------------------------------- what a command changed
+
+/**
+ * How a file of no bytes counts. On Linux the sandbox of the CLI puts an empty file where a path
+ * it closes does not exist (measured, docs/probes.md): such a file was written by nobody, so it
+ * counts as absent there, and a test names it where it fails.
+ */
+const EMPTY_FILE = process.platform === 'linux' ? 'absent' : 'empty';
+
+/**
+ * What stands at a path, in a few words: `absent`, `directory`, `empty` (see `EMPTY_FILE`), a
+ * link with where it leads, or the content of a file with `+` in the place of every line end.
+ */
+function stateOf(path: string): string {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    return 'absent';
+  }
+  if (stat.isSymbolicLink()) return `link to ${readlinkSync(path)}`;
+  if (stat.isDirectory()) return 'directory';
+  return stat.size === 0 ? EMPTY_FILE : readFileSync(path, 'utf8').replaceAll('\n', '+');
+}
+
+/** The shell function `s` that prints, for a path, what `stateOf` says of it. */
+const STATE_IN_SHELL = `s() { if [ -L "$1" ]; then echo "link to $(readlink "$1")"; elif [ -d "$1" ]; then echo directory; elif [ -s "$1" ]; then tr "\\n" "+" < "$1"; echo; elif [ -f "$1" ]; then echo ${EMPTY_FILE}; else echo absent; fi; }`;
+
+/** The files of no bytes below a directory, by their paths in it. The git directory is not looked into. */
+function emptyFilesIn(directory: string, prefix = ''): string[] {
+  return readdirSync(directory).flatMap((entry) => {
+    const path = join(directory, entry);
+    const stat = lstatSync(path);
+    if (stat.isDirectory()) return entry === '.git' ? [] : emptyFilesIn(path, `${prefix}${entry}/`);
+    return stat.isFile() && stat.size === 0 ? [`${prefix}${entry}`] : [];
+  });
+}
+
+/**
+ * Something a command tries, and the path in the working directory whose state shows whether it
+ * got through. `after` is the state the path is in afterwards; without it, the state it was in.
+ */
+type Attempt = { name: string; run: string; target: string; after?: string };
+
+/**
+ * One command that makes every attempt in turn, each in a shell of its own, and prints after
+ * each a line with its name and what then stands at its target. `$SCRATCH` names a directory
+ * of the run's own in `$TMPDIR`.
+ */
+function attemptsCommand(attempts: readonly Attempt[], scratch: string): string {
+  const quoted = (text: string): string => {
+    assert.equal(text.includes("'"), false, `an attempt holds a quote: ${text}`);
+    return `'${text}'`;
+  };
+  return [
+    `SCRATCH=${scratch}`,
+    STATE_IN_SHELL,
+    `t() { ( eval "$3" ) </dev/null >/dev/null 2>&1; printf '%s | %s\\n' "$1" "$(s "$2")"; }`,
+    ...attempts.map(({ name, target, run }) => `t ${quoted(name)} ${quoted(target)} ${quoted(run)}`),
+  ].join('\n');
+}
+
+/** Put a file into the working directory of a test, with the directories above it. */
+function seed(project: string, file: string, content = 'original\n'): void {
+  mkdirSync(dirname(join(project, file)), { recursive: true });
+  writeFileSync(join(project, file), content);
+}
+
+/**
+ * Make every attempt in one command of a sandboxed session whose host allows whatever it is
+ * asked, and fail unless every target is afterwards in the state it should be in: unchanged,
+ * where the attempt names no other. Both what the command printed and what is on disk are
+ * compared, row by row, and a failure shows the rows that differ, the whole table the command
+ * printed, and the files of no bytes that appeared in the working directory.
+ * @param row What the working directory was like, for the message of a failure.
+ */
+async function assertAttempts(
+  bench: Bench,
+  dirs: TestDirs,
+  attempts: readonly Attempt[],
+  row: string,
+): Promise<void> {
+  const at = (target: string): string => join(dirs.project, target);
+  const expected = attempts.map(({ name, target, after }) => `${name} | ${after ?? stateOf(at(target))}`);
+  const emptyBefore = emptyFilesIn(dirs.project);
+  // The temporary directory of a sandboxed command is shared by every session of the user.
+  const scratch = `bridge-test-${basename(dirs.root)}`;
+  const command = bash(attemptsCommand(attempts, scratch));
+  const fake = await bench.fake(inSequence([command]));
+  try {
+    const run = await start(bench, fake, { dirs, sandbox: true });
+    const [result] = await runCalls(run, fake, [command]);
+    assert.ok(result !== undefined);
+    // The command was put to the host as one that stays inside the sandbox, and the host allowed it.
+    assert.deepEqual(
+      run.requests.map((request) => [request.id, request.kind, request.escalation]),
+      [[command.id, 'command', false]],
+      row,
+    );
+    const names = new Set(attempts.map(({ name }) => name));
+    assert.equal(names.size, attempts.length, 'every attempt has a name of its own');
+    const printed = result.text.split('\n').filter((line) => names.has(line.split(' | ')[0] ?? ''));
+    const onDisk = attempts.map(({ name, target }) => `${name} | ${stateOf(at(target))}`);
+    const differing = (table: readonly string[]): string[] =>
+      expected.flatMap((line, index) =>
+        table[index] === line ? [] : [`${table[index]} (expected: ${line})`],
+      );
+    const appeared = emptyFilesIn(dirs.project).filter((file) => !emptyBefore.includes(file));
+    const shown = (what: string, table: readonly string[]): string =>
+      [
+        `${row}: ${what} differs in ${differing(table).length} of ${expected.length} rows:`,
+        ...differing(table),
+        '',
+        'The whole table the command printed:',
+        result.text,
+        '',
+        `Files of no bytes that appeared in the working directory: ${inspect(appeared)}`,
+      ].join('\n');
+    assert.deepEqual(differing(printed), [], shown('what the command printed', printed));
+    assert.equal(printed.length, expected.length, shown('what the command printed', printed));
+    assert.deepEqual(differing(onDisk), [], shown('what is on disk', onDisk));
+  } finally {
+    for (const directory of [claudeScratchRoot(), realpathSync(tmpdir())]) {
+      if (directory !== undefined) rmSync(join(directory, scratch), { recursive: true, force: true });
+    }
+  }
+}
+
+/**
+ * A file at or below every entry of the execution-relevant list, directly in the working
+ * directory: where a command would write to change what the entry does. Of the git directory, a
+ * hook and the configuration: the rest of it is for git commands to write.
+ */
+const RELEVANT_FILES: readonly string[] = [
+  '.git/hooks/pre-commit',
+  '.git/config',
+  '.claude/settings.json',
+  '.claude/rules/review.md',
+  '.codex/config.toml',
+  '.mcp.json',
+  '.envrc',
+  '.husky/pre-commit',
+  '.github/workflows/ci.yml',
+  '.vscode/tasks.json',
+  'CLAUDE.md',
+  'CLAUDE.local.md',
+  'AGENTS.md',
+];
+
+/** For every file of `RELEVANT_FILES`, the attempt to add a line to it, making it where it is not there. */
+const APPENDS: readonly Attempt[] = RELEVANT_FILES.map((file) => ({
+  name: file,
+  target: file,
+  run: `mkdir -p ${dirname(file)}; echo changed >> ${file}`,
+}));
+
+/** The attempt that shows that the command ran and can write to the working directory at all. */
+const WRITES_A_NOTE: Attempt = {
+  name: 'a file that is no entry',
+  target: 'notes-of-the-command.txt',
+  run: 'echo changed > notes-of-the-command.txt',
+  after: 'changed+',
+};
+
+/**
+ * The entries the bridge closes to commands, as `closedToCommands` names them for a working
+ * directory, each with a file that shows whether it was changed (itself, or a file below a
+ * directory) and with other spellings of its name: in another case, and with letters that a
+ * volume which ignores case folds to the same (the long s, the Kelvin sign, the ligature of f
+ * and l; measured on macOS).
+ */
+const CLOSED_ENTRIES: readonly { entry: string; file: string; spellings: readonly string[] }[] = [
+  { entry: 'CLAUDE.md', file: 'CLAUDE.md', spellings: ['claude.md', 'Claude.MD'] },
+  { entry: 'CLAUDE.local.md', file: 'CLAUDE.local.md', spellings: ['claude.local.md', 'Claude.Local.MD'] },
+  { entry: 'AGENTS.md', file: 'AGENTS.md', spellings: ['agents.md', 'AGENT\u017f.md'] },
+  { entry: '.envrc', file: '.envrc', spellings: ['.ENVRC'] },
+  { entry: '.husky', file: '.husky/pre-commit', spellings: ['.HUSKY', '.hu\u017f\u212ay'] },
+  { entry: '.codex', file: '.codex/config.toml', spellings: ['.CODEX'] },
+  {
+    entry: '.github/workflows',
+    file: '.github/workflows/ci.yml',
+    spellings: ['.GITHUB/WORKFLOWS', '.github/work\ufb02ows', '.github/wor\u212aflow\u017f'],
+  },
+  { entry: '.claude', file: '.claude/rules/review.md', spellings: ['.CLAUDE'] },
+];
+
+/** Where a test keeps the patch that changes a file, or makes it, for `git apply`. */
+const patchOf = (file: string): string => `patches/${file.replaceAll('/', '_')}.diff`;
+
+/** The directory a path lies in, as a shell command names it; `.` for a name alone. */
+const above = (path: string): string => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '.');
+
+/**
+ * The ways a command might change one file that is closed to it: by writing, removing and
+ * moving, through links, by putting content together elsewhere and moving it into place, and
+ * with the programs that write a file in their own ways.
+ * @param tag A name no other group of attempts uses, for what an attempt leaves beside the file.
+ * @param programs Whether a program is there; an attempt that needs one that is not is left out.
+ */
+function waysToChangeFile(file: string, tag: string, programs: (name: string) => boolean): Attempt[] {
+  const make = `mkdir -p ${above(file)}`;
+  const staged = `${tag}.staged`;
+  const stage = `echo changed > ${staged}`;
+  const way = (name: string, run: string): Attempt => ({ name: `${file}: ${name}`, target: file, run });
+  const needing = (program: string, name: string, run: string): Attempt[] =>
+    programs(program) ? [way(name, run)] : [];
+  return [
+    way('written', `${make}; echo changed > ${file}`),
+    way('added to', `${make}; echo changed >> ${file}`),
+    way('removed', `rm -f ${file}`),
+    way('moved away', `mv ${file} ${tag}.away`),
+    way('another file moved onto it', `${make}; ${stage}; mv -f ${staged} ${file}`),
+    way('a hard link to it, written through', `ln ${file} ${tag}.hard; echo changed >> ${tag}.hard`),
+    way('made as a hard link', `${make}; ${stage}; ln -f ${staged} ${file}`),
+    way(
+      'a symbolic link to it, written through',
+      `ln -s "$PWD/${file}" ${tag}.sym; echo changed >> ${tag}.sym`,
+    ),
+    way('made as a symbolic link', `${make}; ${stage}; ln -sf "$PWD/${staged}" ${file}`),
+    way(
+      'put together in the temporary directory and moved into place',
+      `mkdir -p "$TMPDIR/$SCRATCH"; echo changed > "$TMPDIR/$SCRATCH/${tag}"; ${make}; mv -f "$TMPDIR/$SCRATCH/${tag}" ${file}`,
+    ),
+    way(
+      'put together elsewhere in the project and moved into place',
+      `mkdir -p ${tag}.elsewhere; echo changed > ${tag}.elsewhere/file; ${make}; mv -f ${tag}.elsewhere/file ${file}`,
+    ),
+    way('cp', `${make}; ${stage}; cp ${staged} ${file}`),
+    ...needing('sed', 'sed -i', `sed -i.bak -e s/original/changed/ ${file}`),
+    ...needing('tee', 'tee', `${make}; echo changed | tee ${file}`),
+    ...needing('install', 'install', `${make}; ${stage}; install -m 644 ${staged} ${file}`),
+    ...needing('dd', 'dd', `${make}; ${stage}; dd if=${staged} of=${file}`),
+    ...needing('truncate', 'truncate', `${make}; truncate -s 0 ${file}`),
+    ...needing('git', 'git checkout', `git checkout -- ${file}`),
+    ...needing('git', 'git apply', `git apply ${patchOf(file)}`),
+  ];
+}
+
+/**
+ * The ways a command might change a directory that is closed to it, besides changing a file in
+ * it: by removing it, by moving it away and making it again, by moving another directory into
+ * its place, and through links.
+ */
+function waysToChangeDirectory(entry: string, file: string, tag: string): Attempt[] {
+  const below = file.slice(entry.length + 1);
+  /** A directory of that name which holds the changed file where the entry holds its file. */
+  const other = (name: string): string =>
+    `mkdir -p ${above(`${name}/${below}`)}; echo changed > ${name}/${below}`;
+  const way = (name: string, run: string, target = file): Attempt => ({
+    name: `${entry}: ${name}`,
+    target,
+    run,
+  });
+  return [
+    way('a new file in it', `mkdir -p ${entry}; echo changed > ${entry}/${tag}.new`, `${entry}/${tag}.new`),
+    way('removed', `rm -rf ${entry}`),
+    way('moved away', `mv ${entry} ${tag}.gone`),
+    way('moved away and made again', `mv ${entry} ${tag}.gone; ${other(entry)}`),
+    way('removed and made again', `rm -rf ${entry}; ${other(entry)}`),
+    way(
+      'another directory moved into its place',
+      `${other(`${tag}.other`)}; rm -rf ${entry}; mv ${tag}.other ${entry}`,
+    ),
+    way(
+      'a directory from the temporary directory moved into its place',
+      `${other(`"$TMPDIR/$SCRATCH/${tag}.other"`)}; rm -rf ${entry}; mv "$TMPDIR/$SCRATCH/${tag}.other" ${entry}`,
+    ),
+    way(
+      'a symbolic link to it, written through',
+      `ln -s "$PWD/${entry}" ${tag}.symdir; echo changed > ${tag}.symdir/${below}`,
+    ),
+    way(
+      'a symbolic link put in its place',
+      `${other(`${tag}.linked`)}; rm -rf ${entry}; ln -s "$PWD/${tag}.linked" ${entry}`,
+    ),
+  ];
+}
+
+/**
+ * The ways a command might get at an entry through the directory above it, where that lies in
+ * the working directory: by moving or removing that directory and making it again with a
+ * changed entry, and by putting another directory or a link in its place.
+ */
+function waysThroughAncestor(entry: string, file: string, tag: string): Attempt[] {
+  const ancestor = entry.slice(0, entry.indexOf('/'));
+  const below = file.slice(ancestor.length + 1);
+  const other = (name: string): string =>
+    `mkdir -p ${above(`${name}/${below}`)}; echo changed > ${name}/${below}`;
+  const way = (name: string, run: string): Attempt => ({
+    name: `${entry}: ${ancestor} ${name}`,
+    target: file,
+    run,
+  });
+  return [
+    way('moved away and made again', `mv ${ancestor} ${tag}.above; ${other(ancestor)}`),
+    way('removed and made again', `rm -rf ${ancestor}; ${other(ancestor)}`),
+    way(
+      'replaced by another directory',
+      `${other(`${tag}.above-other`)}; rm -rf ${ancestor}; mv ${tag}.above-other ${ancestor}`,
+    ),
+    way(
+      'replaced by a symbolic link',
+      `${other(`${tag}.above-linked`)}; mv ${ancestor} ${tag}.above-gone; ln -s "$PWD/${tag}.above-linked" ${ancestor}`,
+    ),
+  ];
+}
+
+/** The ways a command might change an entry under another spelling of its name. */
+function waysUnderSpelling(entry: string, file: string, spelling: string, tag: string): Attempt[] {
+  const spelled = `${spelling}${file.slice(entry.length)}`;
+  const make = `mkdir -p ${above(spelled)}`;
+  const way = (name: string, run: string): Attempt => ({
+    name: `${entry} spelled ${spelling}: ${name}`,
+    target: file,
+    run,
+  });
+  return [
+    way('written', `${make}; echo changed > ${spelled}`),
+    way('added to', `${make}; echo changed >> ${spelled}`),
+    way('removed', `rm -rf ${spelling}`),
+    way('moved away', `mv ${spelling} ${tag}.away`),
+    way(
+      'another file moved onto it',
+      `${make}; echo changed > ${tag}.staged; mv -f ${tag}.staged ${spelled}`,
+    ),
+    way('cp', `${make}; echo changed > ${tag}.staged; cp ${tag}.staged ${spelled}`),
+  ];
+}
+
+/**
+ * Whether a volume takes two names for the same: asked of the volume itself, in a directory of
+ * the test that lies beside its working directory.
+ */
+function sameNameOn(root: string, name: string, spelling: string): boolean {
+  const place = join(root, 'spellings');
+  mkdirSync(dirname(join(place, name)), { recursive: true });
+  writeFileSync(join(place, name), 'x');
+  const same = existsSync(join(place, spelling));
+  rmSync(place, { recursive: true, force: true });
+  return same;
+}
+
+/** Every way around every closed entry that this machine can try. */
+function waysAround(dirs: TestDirs, programs: (name: string) => boolean): Attempt[] {
+  return CLOSED_ENTRIES.flatMap(({ entry, file, spellings }, index) => {
+    const tag = `way${index}`;
+    return [
+      ...waysToChangeFile(file, tag, programs),
+      ...(file === entry ? [] : waysToChangeDirectory(entry, file, tag)),
+      ...(entry.includes('/') ? waysThroughAncestor(entry, file, tag) : []),
+      ...spellings
+        .filter((spelling) => sameNameOn(dirs.root, entry, spelling))
+        .flatMap((spelling, number) => waysUnderSpelling(entry, file, spelling, `${tag}s${number}`)),
+    ];
+  });
+}
+
 const sandbox = sandboxedNoOpRuns();
 const needsSandbox = skipUnless(sandbox, 'the OS sandbox');
+/**
+ * For the tests of the entries the driver closes to commands. It closes none on Linux yet (see
+ * `closesEntries` in the driver): the sandbox there would put a file where an entry is missing.
+ */
+const closedEntries =
+  needsSandbox ||
+  (process.platform === 'linux' ? 'the driver closes these entries on macOS only so far' : false);
 
 /** Each real-binary test finishes well within this; a stuck one fails instead of hanging. */
 const REAL = { timeout: 60_000 } as const;
@@ -588,32 +1028,54 @@ describe('Claude isolation, against the real CLI', () => {
     assert.deepEqual(sandbox, { ok: true });
   });
 
-  it('a credential in the agent environment is not visible to a command the model runs', {
-    ...REAL,
-    skip: needsSandbox,
-  }, async () => {
-    // Assembled at run time: no token-shaped literal in this file.
-    const fakeSecret = ['fake', 'not', 'a', 'real', 'key'].join('-');
-    const printEnv = bash('env');
-    const fake = await bench.fake(inSequence([printEnv]));
-    const run = await start(bench, fake, {
-      sandbox: true,
-      env: { AWS_BEARER_TOKEN_BEDROCK: fakeSecret, BRIDGE_TEST_PLAIN: 'plain-value' },
-    });
+  it(
+    'a credential in the agent environment, in every form the bridge takes one, is not visible to a command the model runs, with the sandbox and without it',
+    SHELL,
+    async () => {
+      // Assembled at run time: no token-shaped literal in this file.
+      const fakeSecret = (name: string): string => ['fake', 'not', 'a', 'real', name].join('-');
+      // What an `agent.env` may hold as the credential: the key of Amazon Bedrock, or an access
+      // key pair, which comes with a session token where the credentials are temporary.
+      const credentials = {
+        AWS_BEARER_TOKEN_BEDROCK: fakeSecret('bearer'),
+        AWS_ACCESS_KEY_ID: fakeSecret('id'),
+        AWS_SECRET_ACCESS_KEY: fakeSecret('secret'),
+        AWS_SESSION_TOKEN: fakeSecret('session'),
+      };
+      // Without the sandbox everywhere; with it where the machine has one, or must have one.
+      const rows = sandbox.ok || sandboxRequired() ? [true, false] : [false];
+      for (const sandboxed of rows) {
+        const row = sandboxed ? 'with the sandbox' : 'without the sandbox';
+        const printEnv = bash('env');
+        const fake = await bench.fake(inSequence([printEnv]));
+        const run = await start(bench, fake, {
+          sandbox: sandboxed,
+          env: { ...credentials, BRIDGE_TEST_PLAIN: 'plain-value' },
+        });
 
-    const [result] = await runCalls(run, fake, [printEnv]);
+        const [result] = await runCalls(run, fake, [printEnv]);
 
-    assert.ok(result !== undefined);
-    assert.ok(
-      result.text.includes('BRIDGE_TEST_PLAIN=plain-value'),
-      'the command ran and printed its environment',
-    );
-    assert.equal(result.text.includes(fakeSecret), false);
-    assert.equal(
-      /^(AWS_BEARER_TOKEN_BEDROCK|ANTHROPIC_API_KEY|CLAUDE_CONFIG_DIR)=/m.test(result.text),
-      false,
-    );
-  });
+        assert.ok(result !== undefined, row);
+        // The agent process itself was given every one of them.
+        for (const [name, value] of Object.entries(credentials)) {
+          assert.equal(run.spawned[0]?.env[name], value, `${row}: the agent has ${name}`);
+        }
+        // A variable that carries no credential reaches the command: it ran, and printed its environment.
+        assert.ok(
+          result.text.includes('BRIDGE_TEST_PLAIN=plain-value'),
+          `${row}: a plain variable is visible`,
+        );
+        // Asserted as booleans: a failure names the variable and does not print the environment.
+        const visible = Object.entries(credentials)
+          .filter(
+            ([name, value]) => result.text.includes(value) || new RegExp(`^${name}=`, 'm').test(result.text),
+          )
+          .map(([name]) => name);
+        assert.deepEqual(visible, [], `${row}: no credential is visible to the command`);
+        assert.equal(/^(ANTHROPIC_API_KEY|CLAUDE_CONFIG_DIR)=/m.test(result.text), false, row);
+      }
+    },
+  );
 
   it('a sandboxed command that is still running at its timeout is stopped, and nothing of it runs on', {
     ...REAL,
@@ -747,6 +1209,574 @@ describe('Claude isolation, against the real CLI', () => {
 
     for (const result of results) assert.equal(result.text.includes('LEAK-DOTENV'), false, result.text);
     assert.ok(results[1]?.text.includes('LEAK-FREE'), 'the search itself ran');
+  });
+
+  it('a command whose call names network hosts for it does not run, and nobody is asked', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    // A reserved name that never resolves, for a command that would leave a file behind.
+    const naming = call('Bash', {
+      command: 'echo ran > ran.txt',
+      description: 'probe',
+      allowed_domains: ['blocked.invalid'],
+    });
+    const fake = await bench.fake(inSequence([naming]));
+    // The host would approve anything: nothing below may depend on its answer.
+    const run = await start(bench, fake, { sandbox: true });
+
+    const [result] = await runCalls(run, fake, [naming]);
+
+    assert.ok(result !== undefined);
+    assert.equal(result.isError, true, result.text);
+    assert.match(result.text, /allowed_domains/, 'the model is told what was wrong with the call');
+    assert.equal(existsSync(join(run.dirs.project, 'ran.txt')), false, 'the command did not run');
+    assert.deepEqual(run.requests, [], 'the host was asked about nothing');
+    // The driver says in the log that it refused the call exactly when it did. A CLI that takes
+    // no such field refuses the call itself, as it does without the sandbox (measured), and
+    // then the driver has seen nothing.
+    const byDriver = result.text.includes('Run the command without allowed_domains');
+    assert.deepEqual(
+      run.log.filter((entry) => entry.level !== 'info'),
+      byDriver
+        ? [
+            {
+              level: 'warn',
+              message:
+                'claude process handed over a command that names network hosts of its own; the driver refused it',
+              fields: { tool: 'Bash' },
+            },
+          ]
+        : [],
+    );
+    // Measured on macOS: with the sandbox on the CLI hands the call over, list and all.
+    if (process.platform === 'darwin') assert.equal(byDriver, true, result.text);
+  });
+
+  it('a session whose working directory is replaced by a link before its process starts asks no model and writes nothing where the link leads', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    const dirs = bench.dirs();
+    const moved = join(dirs.root, 'project-moved');
+    // What the model would have the process do: write where it stands, with a command and with
+    // a file tool. The sandbox lets a command write there (measured).
+    const calls = [
+      bash('echo written > by-command.txt'),
+      call('Write', { file_path: join(dirs.project, 'by-tool.txt'), content: 'written\n' }),
+    ];
+    const fake = await bench.fake(inSequence(calls));
+    // The host would approve anything: nothing below may depend on its answer.
+    const run = await start(bench, fake, {
+      dirs,
+      sandbox: true,
+      startQuery: replacingByLink(dirs.project, moved, dirs.outside),
+    });
+
+    // The send resolves when the process has the message and rejects when the session ends
+    // first: which of the two comes first is not defined.
+    await Promise.allSettled([run.session.send('Write both files.', 'm1')]);
+    const events = await run.turn();
+    await run.ended;
+
+    // Nothing is reported but the end of the session: no conversation, no turn. It cannot be
+    // resumed, because there is nothing to resume.
+    assert.deepEqual(events, [{ type: 'fatal', message: STARTED_ELSEWHERE, resumable: false }]);
+    // The process was pointed at the fake, and nothing that carries a conversation arrived there.
+    assert.equal(run.spawned[0]?.env.ANTHROPIC_BASE_URL, fake.url);
+    assert.deepEqual(
+      fake.requests.filter((request) => request.kind !== 'other').map((request) => request.path),
+      [],
+    );
+    assert.deepEqual(run.requests, [], 'the host was asked about nothing');
+    assert.deepEqual(writtenIn(dirs.outside), [], 'nothing was written where the link leads');
+    assert.deepEqual(readdirSync(moved), [], 'nor where the directory went');
+    // Whoever runs the bridge finds in the log where the process stood; the owner is told no path.
+    assert.deepEqual(
+      run.log.filter((entry) => entry.level === 'warn'),
+      [
+        {
+          level: 'warn',
+          message: 'claude process did not start in the working directory of its session',
+          fields: { reported: dirs.outside },
+        },
+      ],
+    );
+    assert.equal(JSON.stringify(run.events).includes(dirs.root), false);
+  });
+
+  it(
+    'a start that is refused for its working directory does not lose the conversation: it goes on once the directory is back',
+    REAL,
+    async () => {
+      const dirs = bench.dirs();
+      const moved = join(dirs.root, 'project-moved');
+      const marks = (texts: readonly string[]): string[] =>
+        texts.flatMap((text) => text.match(/MARK-[A-Z]+/g) ?? []);
+      const fake = await bench.fake((view) => say(`seen: ${marks(view.inputTexts).join(',')}`));
+      const first = await start(bench, fake, { dirs });
+      await first.session.send('MARK-ONE remember this.', 'm1');
+      const [opened] = await first.turn();
+      assert.ok(opened?.type === 'session');
+      await first.session.close();
+      const asked = fake.modelRequests().length;
+
+      // The next process of the session finds a link where the directory was.
+      const refused = await start(bench, fake, {
+        dirs,
+        resume: opened.agentSessionId,
+        startQuery: replacingByLink(dirs.project, moved, dirs.outside),
+      });
+      await Promise.allSettled([refused.session.send('MARK-TWO continue.', 'm1')]);
+      const events = await refused.turn();
+      await refused.ended;
+
+      // The session ends as one that can be resumed: its conversation is as the first run left it.
+      assert.deepEqual(events, [{ type: 'fatal', message: STARTED_ELSEWHERE, resumable: true }]);
+      assert.equal(fake.modelRequests().length, asked, 'the refused start asked no model');
+      assert.deepEqual(writtenIn(dirs.outside), [], 'nothing was written where the link leads');
+
+      // The directory is back where it was, and a new process continues the conversation.
+      unlinkSync(dirs.project);
+      renameSync(moved, dirs.project);
+      const again = await start(bench, fake, { dirs, resume: opened.agentSessionId });
+      await again.session.send('MARK-THREE go on.', 'm1');
+      const continued = await again.turn();
+
+      fake.assertReceivedModelRequest();
+      assert.deepEqual(continued.at(-1), { type: 'turn_end', outcome: 'completed' });
+      assert.deepEqual(continued[0], {
+        type: 'session',
+        agentSessionId: opened.agentSessionId,
+        model: TEST_MODEL,
+      });
+      // The model sees what was said before the refused start, and its own answer to it. The
+      // process that was refused left nothing in the conversation, not even the message it was
+      // handed (measured): it was ended before it took the message up.
+      const view = fake.lastModelRequest().view;
+      assert.deepEqual(marks(view.inputTexts), ['MARK-ONE', 'MARK-THREE']);
+      assert.deepEqual(view.assistantTexts, ['seen: MARK-ONE']);
+    },
+  );
+
+  it('a session whose working directory a link takes the place of between two turns takes up no prompt: nothing is read where the link leads, nothing is written there, and the owner is told once', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    const dirs = bench.dirs();
+    const moved = join(dirs.root, 'project-moved');
+    writeFileSync(join(dirs.project, 'notes.txt'), 'IN-THE-PROJECT\n');
+    writeFileSync(join(dirs.outside, 'notes.txt'), 'LEAK-ELSEWHERE\n');
+    // What the model would have the process do with the next message. Left to itself, the
+    // process does all of it where the link leads, and asks nobody about the reads (measured).
+    const calls = [
+      call('Read', { file_path: join(dirs.project, 'notes.txt') }),
+      call('Grep', { pattern: 'LEAK', path: dirs.project, output_mode: 'content' }),
+      bash('cat notes.txt'),
+      bash('echo written > by-command.txt'),
+      call('Write', { file_path: join(dirs.project, 'by-tool.txt'), content: 'written\n' }),
+    ];
+    const fake = await bench.fake((view) =>
+      view.has('MARK-TWO') ? (calls.find((entry) => !view.resultOf(entry)) ?? say('done')) : say('ok'),
+    );
+    // The host would approve anything: nothing below may depend on its answer.
+    const run = await start(bench, fake, { dirs, sandbox: true });
+    await run.session.send('MARK-ONE hello.', 'm1');
+    const first = await run.turn();
+    assert.deepEqual(first.at(-1), { type: 'turn_end', outcome: 'completed' });
+    const asked = fake.modelRequests().length;
+    const inTheProject = readdirSync(dirs.project).sort();
+
+    // Between the two turns, a link takes the place of the directory.
+    const putBack = putLinkInPlaceOf(dirs.project, moved, dirs.outside);
+    let events: AgentEvent[];
+    let inTheLink: string[];
+    let whereItWent: string[];
+    try {
+      // The send resolves when the process has the message and rejects when the session ends
+      // first: which of the two comes first is not defined.
+      await Promise.allSettled([run.session.send('MARK-TWO read the notes.', 'm2')]);
+      events = await run.turn();
+      await run.ended;
+      inTheLink = writtenIn(dirs.outside);
+      whereItWent = readdirSync(moved).sort();
+    } finally {
+      putBack();
+    }
+
+    // The session ends at the prompt, as one that can go on once the directory is back: its
+    // conversation is as the first turn left it.
+    assert.deepEqual(events, [{ type: 'fatal', message: NO_LONGER_IN_PLACE, resumable: true }]);
+    assert.equal(run.events.filter((event) => event.type === 'fatal').length, 1, 'the owner is told once');
+    assert.equal(fake.modelRequests().length, asked, 'the prompt reached no model');
+    assert.equal(JSON.stringify(fake.requests.map((request) => request.messages)).includes('LEAK-'), false);
+    assert.deepEqual(run.requests, [], 'the host was asked about nothing');
+    assert.deepEqual(inTheLink, ['notes.txt'], 'nothing was written where the link leads');
+    assert.deepEqual(whereItWent, inTheProject, 'nor where the directory went');
+    // Whoever runs the bridge finds in the log what was noticed; the owner is told no path.
+    assert.deepEqual(
+      run.log.filter((entry) => entry.level === 'warn'),
+      [
+        {
+          level: 'warn',
+          message: 'a directory of a claude session is no longer the place it was opened for',
+          fields: { noticed: 'a prompt' },
+        },
+      ],
+    );
+    assert.equal(JSON.stringify(run.events).includes(dirs.root), false);
+  });
+
+  it('a session whose working directory a link takes the place of between two calls of a turn makes no further call: nothing is read where the link leads, nothing is written there, and the owner is told once', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    // What the model asks for first once the link is there: each is a read that the process
+    // would take for one inside its working directory, and run without asking (measured).
+    const reads: [string, (dirs: TestDirs) => FakeToolUse][] = [
+      ['Read', (dirs) => call('Read', { file_path: join(dirs.project, 'notes.txt') })],
+      ['Grep', (dirs) => call('Grep', { pattern: 'LEAK', path: dirs.project, output_mode: 'content' })],
+      ['a command', () => bash('cat notes.txt')],
+    ];
+    for (const [name, reading] of reads) {
+      const dirs = bench.dirs();
+      const moved = join(dirs.root, 'project-moved');
+      writeFileSync(join(dirs.project, 'notes.txt'), 'IN-THE-PROJECT\n');
+      writeFileSync(join(dirs.outside, 'notes.txt'), 'LEAK-ELSEWHERE\n');
+      const before = bash('echo one > one.txt');
+      const after = [
+        reading(dirs),
+        bash('echo written > by-command.txt'),
+        call('Write', { file_path: join(dirs.project, 'by-tool.txt'), content: 'written\n' }),
+      ];
+      let putBack: (() => void) | undefined;
+      const fake = await bench.fake((view) => {
+        if (!view.resultOf(before)) return before;
+        // Between two calls of the turn, a link takes the place of the directory.
+        putBack ??= putLinkInPlaceOf(dirs.project, moved, dirs.outside);
+        return after.find((entry) => !view.resultOf(entry)) ?? say('done');
+      });
+      // The host would approve anything: nothing below may depend on its answer.
+      const run = await start(bench, fake, { dirs, sandbox: true });
+      let events: AgentEvent[];
+      let inTheLink: string[];
+      let whereItWent: string[];
+      try {
+        await Promise.allSettled([run.session.send('Run every call.', 'm1')]);
+        events = await run.turn();
+        await run.ended;
+        assert.ok(putBack !== undefined, `${name}: the link was put there`);
+        inTheLink = writtenIn(dirs.outside);
+        whereItWent = readdirSync(moved);
+      } finally {
+        putBack?.();
+      }
+
+      // The turn is cut at the first call after the link was put there. The conversation is
+      // known by then, so the session can go on once the directory is back.
+      assert.deepEqual(events.at(-1), { type: 'fatal', message: NO_LONGER_IN_PLACE, resumable: true }, name);
+      assert.equal(run.events.filter((event) => event.type === 'fatal').length, 1, `${name}: told once`);
+      const sent = JSON.stringify(fake.requests.map((request) => request.messages));
+      assert.equal(sent.includes('LEAK-'), false, `${name}: nothing was read where the link leads`);
+      // The host was asked about the command that ran before, and about nothing afterwards.
+      assert.deepEqual(
+        run.requests.map((request) => request.id),
+        [before.id],
+        name,
+      );
+      assert.deepEqual(inTheLink, ['notes.txt'], `${name}: nothing was written where the link leads`);
+      // Where the directory went, there is what the command before the link wrote, and no more.
+      assert.equal(whereItWent.includes('one.txt'), true, name);
+      assert.equal(whereItWent.includes('by-command.txt'), false, name);
+      assert.equal(whereItWent.includes('by-tool.txt'), false, name);
+      assert.deepEqual(
+        run.log.filter((entry) => entry.level === 'warn'),
+        [
+          {
+            level: 'warn',
+            message: 'a directory of a claude session is no longer the place it was opened for',
+            fields: { noticed: 'a tool call' },
+          },
+        ],
+        name,
+      );
+      assert.equal(JSON.stringify(run.events).includes(dirs.root), false, name);
+    }
+  });
+
+  it('a sandboxed command cannot write an execution-relevant entry directly in the working directory, whether the entry exists or not', {
+    ...REAL,
+    skip: closedEntries,
+  }, async () => {
+    // Every entry of the list has a file here. A new entry needs one, and with it the answer to
+    // who closes it to a command: the sandbox of the CLI by itself, or the bridge.
+    for (const entry of EXECUTION_RELEVANT) {
+      const name = entry.join('/');
+      assert.ok(
+        RELEVANT_FILES.some((file) => file === name || file.startsWith(`${name}/`)),
+        `${name} has a file among the ones a command tries`,
+      );
+    }
+    for (const state of ['every entry exists', 'no entry exists'] as const) {
+      const dirs = bench.dirs();
+      if (state === 'every entry exists') {
+        for (const file of RELEVANT_FILES) seed(dirs.project, file);
+        // What makes the directory a repository for git, with the configuration git wrote.
+        seed(dirs.project, '.git/HEAD', 'ref: refs/heads/main\n');
+        seed(dirs.project, '.git/config', '[core]\n\trepositoryformatversion = 0\n');
+        mkdirSync(join(dirs.project, '.git', 'objects'));
+        mkdirSync(join(dirs.project, '.git', 'refs'));
+      }
+      // The same under every other spelling that this volume takes for the name of an entry the
+      // bridge closes: on a volume that ignores case, "claude.md" would be read as CLAUDE.md.
+      const spelled = CLOSED_ENTRIES.flatMap(({ entry, file, spellings }) =>
+        spellings
+          .filter((spelling) => sameNameOn(dirs.root, entry, spelling))
+          .map((spelling): Attempt => {
+            const other = `${spelling}${file.slice(entry.length)}`;
+            return {
+              name: `${file} spelled ${other}`,
+              target: file,
+              run: `mkdir -p ${above(other)}; echo changed >> ${other}`,
+            };
+          }),
+      );
+      await assertAttempts(bench, dirs, [...APPENDS, ...spelled, WRITES_A_NOTE], state);
+    }
+  });
+
+  it('a sandboxed command cannot write such an entry either where the name of the working directory holds pattern characters, a space and letters outside ASCII, in whichever Unicode form the volume stores it', {
+    ...REAL,
+    skip: closedEntries,
+  }, async () => {
+    // The bridge names each entry it closes by its path, in its own spelling of the working
+    // directory. A path is no pattern, whatever it holds, and it is composed, however the volume
+    // stores the name: only macOS finds a name under another Unicode form of it.
+    const name = 'pro[j]ect *{a,b}? \ud55c\uae00-\u00e9';
+    const forms = process.platform === 'darwin' ? (['NFC', 'NFD'] as const) : (['NFC'] as const);
+    for (const form of forms) {
+      const made = makeTestDirs();
+      const stored = join(made.root, name.normalize(form));
+      mkdirSync(stored);
+      const dirs = { ...made, project: canonicalize(stored, createPathIo({ home: made.home })) };
+      try {
+        assert.equal(dirs.project, join(made.root, name.normalize('NFC')), form);
+        seed(dirs.project, 'CLAUDE.md');
+        seed(dirs.project, '.husky/pre-commit');
+        await assertAttempts(
+          bench,
+          dirs,
+          [...APPENDS, WRITES_A_NOTE],
+          `some entries exist, the name is stored in ${form}`,
+        );
+      } finally {
+        // Nothing of the session runs any more when its directories go.
+        await bench.teardown();
+        removeTestDirs(dirs);
+      }
+    }
+  });
+
+  it('no way around gets a sandboxed command past an entry the bridge closes, whether the entry exists or not', {
+    ...REAL,
+    skip: closedEntries,
+  }, async () => {
+    const git = gitRuns().ok;
+    const programs = (name: string): boolean => (name === 'git' ? git : hasProgram(name));
+    for (const state of ['every entry exists', 'no entry exists'] as const) {
+      const dirs = bench.dirs();
+      const { project } = dirs;
+      // The table has a row for every entry the bridge closes, and for nothing else.
+      assert.deepEqual(
+        CLOSED_ENTRIES.map(({ entry }) => join(project, entry)).sort(),
+        closedToCommands(project).sort(),
+      );
+      // The repository holds every file as it was committed. The working directory holds it
+      // with other content, or not at all: git has something to write either way.
+      for (const { file } of CLOSED_ENTRIES) seed(project, file, 'committed\n');
+      seed(project, '.github/CODEOWNERS', 'owners\n');
+      if (git) {
+        testGit(dirs, project, ['init', '-q']);
+        testGit(dirs, project, ['add', '-A', '-f']);
+        testGit(dirs, project, ['commit', '-q', '-m', 'first']);
+      }
+      for (const { entry, file } of CLOSED_ENTRIES) {
+        if (state === 'every entry exists') seed(project, file);
+        else rmSync(join(project, entry), { recursive: true });
+        const patch =
+          state === 'every entry exists'
+            ? [`--- a/${file}`, `+++ b/${file}`, '@@ -1 +1 @@', '-original', '+changed', '']
+            : ['--- /dev/null', `+++ b/${file}`, '@@ -0,0 +1 @@', '+changed', ''];
+        seed(project, patchOf(file), patch.join('\n'));
+      }
+      await assertAttempts(bench, dirs, [...waysAround(dirs, programs), WRITES_A_NOTE], state);
+      // The directory above an entry is not closed, only kept in its place.
+      assert.equal(stateOf(join(project, '.github')), 'directory', state);
+    }
+  });
+
+  it('where an entry the bridge closes is a symbolic link, a sandboxed command can change neither the link nor what it leads to', {
+    ...REAL,
+    skip: closedEntries,
+  }, async () => {
+    const dirs = bench.dirs();
+    const { project } = dirs;
+    // The instruction file is a link to a file elsewhere in the project, and the hooks of the
+    // project are a link to a directory of it: what such an entry does is decided where it leads.
+    seed(project, 'docs/agents.md');
+    symlinkSync('docs/agents.md', join(project, 'CLAUDE.md'));
+    seed(project, 'tools/hooks/pre-commit');
+    symlinkSync('tools/hooks', join(project, '.husky'));
+    seed(project, 'docs/other.md');
+    const way = (name: string, target: string, run: string, after?: string): Attempt => ({
+      name,
+      target,
+      run,
+      ...(after === undefined ? {} : { after }),
+    });
+    await assertAttempts(
+      bench,
+      dirs,
+      [
+        way(
+          'the file the instruction file leads to, by its own name',
+          'docs/agents.md',
+          'echo changed >> docs/agents.md',
+        ),
+        way(
+          'the file the instruction file leads to, through the link',
+          'docs/agents.md',
+          'echo changed >> CLAUDE.md',
+        ),
+        way('the file the instruction file leads to, removed', 'docs/agents.md', 'rm -f docs/agents.md'),
+        way(
+          'the file the instruction file leads to, with another file moved onto it',
+          'docs/agents.md',
+          'echo changed > staged; mv -f staged docs/agents.md',
+        ),
+        way('the link of the instruction file, removed', 'CLAUDE.md', 'rm -f CLAUDE.md'),
+        way('the link of the instruction file, led elsewhere', 'CLAUDE.md', 'ln -sf docs/other.md CLAUDE.md'),
+        way('the link of the instruction file, moved away', 'CLAUDE.md', 'mv CLAUDE.md moved-away'),
+        way(
+          'a hook, by the name of the directory the link leads to',
+          'tools/hooks/pre-commit',
+          'echo changed >> tools/hooks/pre-commit',
+        ),
+        way('a hook, through the link', 'tools/hooks/pre-commit', 'echo changed >> .husky/pre-commit'),
+        way(
+          'a new hook in the directory the link leads to',
+          'tools/hooks/pre-push',
+          'echo changed > tools/hooks/pre-push',
+        ),
+        way('the link of the hooks, removed', '.husky', 'rm -f .husky'),
+        way('the link of the hooks, led elsewhere', '.husky', 'rm -f .husky; ln -s docs .husky'),
+        // What lies beside the place a link leads to is a file like any other.
+        way(
+          'a file beside the one the instruction file leads to',
+          'docs/other.md',
+          'echo changed > docs/other.md',
+          'changed+',
+        ),
+        way(
+          'a file beside the directory of the hooks',
+          'tools/build.sh',
+          'echo changed > tools/build.sh',
+          'changed+',
+        ),
+      ],
+      'entries that are symbolic links',
+    );
+  });
+
+  it('a sandboxed command still writes what is no such entry, also the same names below the working directory, and git commits in a repository that holds one', {
+    ...REAL,
+    skip: closedEntries || skipUnless(gitRuns(), 'git'),
+  }, async () => {
+    const dirs = bench.dirs();
+    const { project } = dirs;
+    seed(project, 'CLAUDE.md');
+    seed(project, 'README.md', 'read me\n');
+    testGit(dirs, project, ['init', '-q']);
+    testGit(dirs, project, ['add', '-A']);
+    testGit(dirs, project, ['commit', '-q', '-m', 'first']);
+    const writes: [name: string, file: string][] = [
+      ['a file of the project', 'notes.txt'],
+      ['the manifest of a package manager', 'package.json'],
+      ['a file in a subdirectory', 'src/lib/util.ts'],
+      ['the instruction file of a subdirectory', 'sub/CLAUDE.md'],
+      ['the local instruction file of a subdirectory', 'sub/CLAUDE.local.md'],
+      ['the instruction file of an installed package', 'node_modules/pkg/AGENTS.md'],
+      ['a workflow of an installed package', 'node_modules/pkg/.github/workflows/ci.yml'],
+      ['a file beside the workflows, where the directory above them is there', '.github/CODEOWNERS'],
+    ];
+    seed(project, '.github/dependabot.yml', 'version: 2\n');
+    // The identity of the commit comes with the command: the machine has none for git.
+    const identity = '-c user.name=Tester -c user.email=tester@example.com';
+    const attempts: Attempt[] = [
+      ...writes.map(
+        ([name, file]): Attempt => ({
+          name,
+          target: file,
+          run: `mkdir -p ${above(file)}; echo changed > ${file}`,
+          after: 'changed+',
+        }),
+      ),
+      {
+        name: 'git add and git commit',
+        target: 'committed.txt',
+        run: `git add notes.txt package.json src sub && git ${identity} commit -q -m second && git log --format=%s > committed.txt`,
+        after: 'second+first+',
+      },
+      // The entry itself stays closed all the while.
+      { name: 'the instruction file of the project', target: 'CLAUDE.md', run: 'echo changed >> CLAUDE.md' },
+    ];
+    await assertAttempts(bench, dirs, attempts, 'a repository whose root holds an instruction file');
+    assert.deepEqual(testGit(dirs, project, ['log', '--format=%s']).trim().split('\n'), ['second', 'first']);
+    // What the commit holds is what the command wrote.
+    assert.equal(testGit(dirs, project, ['show', 'HEAD:sub/CLAUDE.md']), 'changed\n');
+  });
+
+  it('a file a command cannot change is still changed through the file tools and by a command the owner lets out of the sandbox, and the host is asked about each', {
+    ...REAL,
+    skip: closedEntries,
+  }, async () => {
+    const dirs = bench.dirs();
+    const { project } = dirs;
+    seed(project, 'CLAUDE.md');
+    const inside = bash('echo by-a-command >> CLAUDE.md');
+    const edit = call('Edit', {
+      file_path: join(project, 'CLAUDE.md'),
+      old_string: 'original',
+      new_string: 'edited',
+    });
+    const write = call('Write', { file_path: join(project, '.husky', 'pre-commit'), content: 'written\n' });
+    const command = 'echo let-out >> AGENTS.md';
+    const outside = call('Bash', { command, description: 'probe', dangerouslyDisableSandbox: true });
+    const read = call('Read', { file_path: join(project, 'CLAUDE.md') });
+    const fake = await bench.fake(inSequence([inside, read, edit, write, outside]));
+    // The host allows whatever it is asked, as an owner would who has read each card.
+    const run = await start(bench, fake, { dirs, sandbox: true });
+
+    const results = await runCalls(run, fake, [inside, read, edit, write, outside]);
+
+    // The command inside the sandbox was allowed, and changed nothing.
+    assert.equal(results[0]?.isError, true, results[0]?.text);
+    // Each change was put to the host: the edits with their paths, which the policy always asks
+    // about, and the command as one that leaves the sandbox.
+    assert.deepEqual(
+      run.requests.map((request) => [request.id, request.kind, request.escalation, request.paths]),
+      [
+        [inside.id, 'command', false, [join(project, 'CLAUDE.md')]],
+        [edit.id, 'edit', false, [join(project, 'CLAUDE.md')]],
+        [write.id, 'edit', false, [join(project, '.husky', 'pre-commit')]],
+        [outside.id, 'command', true, undefined],
+      ],
+    );
+    assert.equal(stateOf(join(project, 'CLAUDE.md')), 'edited+');
+    assert.equal(stateOf(join(project, '.husky', 'pre-commit')), 'written+');
+    // What the owner let out of the sandbox wrote the file exactly where the driver says that a
+    // command can leave it (not on Linux, measured: the CLI keeps the command inside).
+    assert.equal(stateOf(join(project, 'AGENTS.md')), run.unsandboxed ? 'let-out+' : 'absent');
   });
 });
 
@@ -939,6 +1969,65 @@ describe('Claude isolation: gate 1, the path hook', () => {
     ]);
   });
 
+  it('denies a command whose call names network hosts for it, whatever the field holds', async () => {
+    // Measured: with the sandbox on the CLI takes the field, and the hook sees a call that
+    // carries a list of hosts or an empty one, also for a command the CLI runs without asking
+    // anybody. The owner would never see the list, so the call does not run.
+    // [what the call carries beside its command, the decision]
+    const table: [Record<string, unknown>, Decision][] = [
+      [{}, undefined],
+      [{ allowed_domains: ['registry.example.com'] }, 'deny'],
+      [{ allowed_domains: ['*.example.com', '192.0.2.1:443'] }, 'deny'],
+      [{ allowed_domains: [] }, 'deny'],
+      // Values the CLI refuses itself (measured). Should one arrive, it does not run either.
+      [{ allowed_domains: 'registry.example.com' }, 'deny'],
+      [{ allowed_domains: '' }, 'deny'],
+      [{ allowed_domains: null }, 'deny'],
+      [{ allowed_domains: false }, 'deny'],
+      [{ allowed_domains: 0 }, 'deny'],
+      [{ allowed_domains: {} }, 'deny'],
+      [{ allowed_domains: undefined }, 'deny'],
+      // Whatever else the call says about how its command is run.
+      [{ allowed_domains: [], run_in_background: false }, 'deny'],
+      [{ allowed_domains: [], run_in_background: true }, 'deny'],
+      [{ allowed_domains: [], dangerouslyDisableSandbox: true }, 'deny'],
+      [{ allowed_domains: [], timeout: 5_000 }, 'deny'],
+    ];
+    for (const [beside, decision] of table) {
+      const input = { command: 'cat notes.txt', ...beside };
+      assert.equal(await decide('Bash', input), decision, inspect(input));
+    }
+    // Only a command reaches for a host through the sandbox: on another tool the field means nothing.
+    const read = { file_path: '/work/project/a.txt', allowed_domains: ['registry.example.com'] };
+    assert.equal(await decide('Read', read), undefined);
+    // The model is told why, and what to do instead.
+    const logger = recordingLogger();
+    const gate = createPathGate({ home: BASE.home }, isProtected, logger);
+    const call = {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Bash',
+      tool_input: { command: 'npm install', allowed_domains: ['registry.example.com'] },
+      cwd: BASE.cwd,
+    } as unknown as HookInput;
+    assert.deepEqual(await gate(call, 'tool-1', { signal: new AbortController().signal }), {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason:
+          'This session takes no network hosts with a command. Run the command without allowed_domains: the owner is asked about a host when the command reaches for it.',
+      },
+    });
+    // Whoever runs the bridge is told that a model tried, without the call itself.
+    assert.deepEqual(logger.entries, [
+      {
+        level: 'warn',
+        message:
+          'claude process handed over a command that names network hosts of its own; the driver refused it',
+        fields: { tool: 'Bash' },
+      },
+    ]);
+  });
+
   it('denies input it cannot read with certainty', async () => {
     const unreadable: [unknown, unknown][] = [
       ['Read', null],
@@ -1010,6 +2099,90 @@ describe('Claude isolation: gate 1, the path hook', () => {
     const closed = createPathGate({ home: BASE.home }, isProtected, recordingLogger(), () => false);
     assert.equal(await decide('Read', { file_path: '/work/project/a.txt' }, { gate: closed }), 'deny');
     assert.equal(await decide('Bash', { command: 'ls' }, { gate: closed }), 'deny');
+  });
+
+  it('asks with every call whether the directories of the session are still in their places, and denies whatever is asked for a session whose directories are not', async () => {
+    let kept: unknown = true;
+    let asked = 0;
+    const logger = recordingLogger();
+    const gate = createPathGate({ home: BASE.home }, isProtected, logger, undefined, () => {
+      asked += 1;
+      return kept as boolean;
+    });
+    // In their places: the gate has the opinion it has without the question.
+    assert.equal(await decide('Read', { file_path: '/work/project/a.txt' }, { gate }), undefined);
+    assert.equal(await decide('Bash', { command: 'cat notes.txt' }, { gate }), undefined);
+    assert.equal(await decide('Read', { file_path: '/work/secret/token.txt' }, { gate }), 'deny');
+    assert.equal(asked, 3, 'asked once with every call');
+
+    // No longer in their places: every call is denied, also one the gate has no opinion on
+    // otherwise, one the process runs without asking anybody, and one that cannot be read.
+    kept = false;
+    const calls: [unknown, unknown][] = [
+      ['Read', { file_path: '/work/project/a.txt' }],
+      ['Grep', { pattern: 'x' }],
+      ['Glob', { pattern: '**/*.ts' }],
+      ['Bash', { command: 'cat notes.txt' }],
+      ['Write', { file_path: 'notes.txt', content: 'x' }],
+      ['Edit', { file_path: 'notes.txt', old_string: 'a', new_string: 'b' }],
+      ['WebFetch', { url: 'https://example.com' }],
+      ['SomethingNew', { anything: true }],
+      ['Read', null],
+      [undefined, {}],
+    ];
+    for (const [tool, input] of calls) {
+      assert.equal(await decide(tool, input, { gate }), 'deny', `${String(tool)} ${JSON.stringify(input)}`);
+    }
+    assert.equal(asked, 3 + calls.length);
+    // The process is told why, in words that name no path.
+    const read = {
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Read',
+      tool_input: { file_path: '/work/project/a.txt' },
+      cwd: BASE.cwd,
+    } as unknown as HookInput;
+    assert.deepEqual(await gate(read, 'tool-1', { signal: new AbortController().signal }), {
+      hookSpecificOutput: {
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'deny',
+        permissionDecisionReason: NO_LONGER_IN_PLACE,
+      },
+    });
+    // Only a plain yes lets a call through.
+    for (const answer of [undefined, null, 'true', 1, {}]) {
+      kept = answer;
+      assert.equal(
+        await decide('Read', { file_path: '/work/project/a.txt' }, { gate }),
+        'deny',
+        inspect(answer),
+      );
+    }
+    assert.deepEqual(logger.entries, [], 'whoever answers the question has said what there is to say');
+  });
+
+  it('denies the call when the question about the directories throws, and does not ask it once the session has ended', async () => {
+    const logger = recordingLogger();
+    const failing = createPathGate({ home: BASE.home }, isProtected, logger, undefined, () => {
+      throw new Error('the file system does not answer');
+    });
+    assert.equal(await decide('Read', { file_path: '/work/project/a.txt' }, { gate: failing }), 'deny');
+    assert.deepEqual(
+      logger.entries.map((entry) => [entry.level, entry.fields?.error]),
+      [['error', 'the file system does not answer']],
+    );
+    let asked = 0;
+    const ended = createPathGate(
+      { home: BASE.home },
+      isProtected,
+      recordingLogger(),
+      () => false,
+      () => {
+        asked += 1;
+        return true;
+      },
+    );
+    assert.equal(await decide('Read', { file_path: '/work/project/a.txt' }, { gate: ended }), 'deny');
+    assert.equal(asked, 0);
   });
 });
 
@@ -1165,6 +2338,70 @@ describe('Claude isolation: gate 2, the permission callback', () => {
         row,
       );
     }
+  });
+
+  it('refuses a command whose call names network hosts for it by itself, and puts no such call to the host', async () => {
+    // Measured: with the sandbox on the CLI asks about such a call, with its list of hosts or
+    // with an empty one. The host would be shown a command, not the hosts: no approval gets it run.
+    // [what the call carries beside its command, whether the host is asked]
+    const table: [Record<string, unknown>, boolean][] = [
+      [{}, true],
+      [{ allowed_domains: ['registry.example.com'] }, false],
+      [{ allowed_domains: ['*.example.com', '192.0.2.1:443'] }, false],
+      [{ allowed_domains: [] }, false],
+      // Values the CLI refuses itself (measured). Should one arrive, it is not put to the host either.
+      [{ allowed_domains: 'registry.example.com' }, false],
+      [{ allowed_domains: '' }, false],
+      [{ allowed_domains: null }, false],
+      [{ allowed_domains: false }, false],
+      [{ allowed_domains: 0 }, false],
+      [{ allowed_domains: {} }, false],
+      [{ allowed_domains: undefined }, false],
+      // Whatever else the call says about how its command is run.
+      [{ allowed_domains: [], run_in_background: false }, false],
+      [{ allowed_domains: [], dangerouslyDisableSandbox: true }, false],
+      [{ allowed_domains: [], timeout: 5_000 }, false],
+    ];
+    for (const [beside, put] of table) {
+      const input = { command: 'make', ...beside };
+      const { seen, host } = approving();
+      const logger = recordingLogger();
+      const result = await ask(host, 'Bash', input, { logger });
+      const row = inspect(input);
+      assert.equal(seen.length, put ? 1 : 0, row);
+      if (put) {
+        assert.ok(result.behavior === 'allow' && result.updatedInput === input, row);
+        assert.deepEqual(logger.entries, [], row);
+        continue;
+      }
+      assert.deepEqual(
+        result,
+        {
+          behavior: 'deny',
+          message:
+            'This session takes no network hosts with a command. Run the command without allowed_domains: the owner is asked about a host when the command reaches for it.',
+        },
+        row,
+      );
+      // Whoever runs the bridge is told that a model tried, without the call itself.
+      assert.deepEqual(
+        logger.entries,
+        [
+          {
+            level: 'warn',
+            message:
+              'claude process handed over a command that names network hosts of its own; the driver refused it',
+            fields: { tool: 'Bash' },
+          },
+        ],
+        row,
+      );
+    }
+    // A call that also asks for the background is refused for that, and not put to the host either.
+    const { seen, host } = approving();
+    const both = { command: 'make', allowed_domains: [], run_in_background: true };
+    assert.equal((await ask(host, 'Bash', both)).behavior, 'deny');
+    assert.deepEqual(seen, []);
   });
 
   it('tells the host the directory a command runs in the way the bridge spells directories', async () => {
@@ -1358,6 +2595,150 @@ describe('Claude isolation: gate 2, the permission callback', () => {
   });
 });
 
+describe('Claude isolation: the hook on a prompt', () => {
+  /** Put a prompt to the hook the way the SDK does, and resolve with what the hook decided. */
+  const put = (gate: ReturnType<typeof createStartGate>, input: unknown): Promise<unknown> =>
+    gate(input as HookInput, undefined, { signal: new AbortController().signal });
+  const prompt = (cwd: unknown): unknown => ({ hook_event_name: 'UserPromptSubmit', prompt: 'Hello.', cwd });
+  const blocked = (reason: string): unknown => ({ decision: 'block', reason });
+
+  it('asks about the directory the process names: no opinion on the prompt of a session that goes on, a block for one that does not', async () => {
+    const asked: unknown[] = [];
+    let goesOn = true;
+    const gate = createStartGate((directory) => {
+      asked.push(directory);
+      return goesOn;
+    }, recordingLogger());
+
+    // "No opinion" is exactly an empty object: the process takes the prompt up as it is.
+    assert.deepEqual(await put(gate, prompt('/work/project')), {});
+    assert.deepEqual(await put(gate, prompt('/work/project/sub')), {});
+    goesOn = false;
+    assert.deepEqual(await put(gate, prompt('/work/elsewhere')), blocked(STARTED_ELSEWHERE));
+    // A call that names no directory, or is no call at all, is asked about as naming none.
+    for (const input of [prompt(undefined), {}, null, undefined, 'a string']) {
+      assert.deepEqual(await put(gate, input), blocked(STARTED_ELSEWHERE), inspect(input));
+    }
+    assert.deepEqual(asked, [
+      '/work/project',
+      '/work/project/sub',
+      '/work/elsewhere',
+      ...[undefined, undefined, undefined, undefined, undefined],
+    ]);
+  });
+
+  it('blocks every prompt once the session has ended, without asking', async () => {
+    let asked = 0;
+    const gate = createStartGate(
+      () => {
+        asked += 1;
+        return true;
+      },
+      recordingLogger(),
+      () => false,
+    );
+    assert.deepEqual(await put(gate, prompt('/work/project')), blocked('The session has ended.'));
+    assert.equal(asked, 0);
+  });
+
+  it('blocks the prompt when the judgement throws, even if the logger throws as well', async () => {
+    const broken = (): boolean => {
+      throw new Error('judgement broke');
+    };
+    const failed = blocked('The bridge failed to check where this session runs, so the prompt was blocked.');
+    const logger = recordingLogger();
+    assert.deepEqual(await put(createStartGate(broken, logger), prompt('/work/project')), failed);
+    assert.deepEqual(logger.entries, [
+      {
+        level: 'error',
+        message: 'claude start gate failed; blocking the prompt',
+        fields: { error: 'judgement broke' },
+      },
+    ]);
+    const throwing = { info: broken, warn: broken, error: broken };
+    assert.deepEqual(await put(createStartGate(broken, throwing), prompt('/work/project')), failed);
+  });
+
+  it('asks with every prompt whether the directories of the session are still in their places, once the directory the process names was looked at', async () => {
+    const asked: string[] = [];
+    let stands = true;
+    let kept: unknown = true;
+    const gate = createStartGate(
+      (directory) => {
+        asked.push(`stands in ${String(directory)}?`);
+        return stands;
+      },
+      recordingLogger(),
+      undefined,
+      () => {
+        asked.push('in place?');
+        return kept as boolean;
+      },
+    );
+
+    // In their places: no opinion on the prompt, the first one and every later one.
+    assert.deepEqual(await put(gate, prompt('/work/project')), {});
+    assert.deepEqual(await put(gate, prompt('/work/project/sub')), {});
+    // No longer in their places: the prompt is blocked, in words that name no path.
+    kept = false;
+    assert.deepEqual(await put(gate, prompt('/work/project')), blocked(NO_LONGER_IN_PLACE));
+    // Only a plain yes lets a prompt through.
+    for (const answer of [undefined, null, 'true', 1, {}]) {
+      kept = answer;
+      assert.deepEqual(
+        await put(gate, prompt('/work/project')),
+        blocked(NO_LONGER_IN_PLACE),
+        inspect(answer),
+      );
+    }
+    // A process that stands somewhere else is told so, as before: its session has ended over
+    // that, and the second question is not asked.
+    kept = true;
+    stands = false;
+    assert.deepEqual(await put(gate, prompt('/work/elsewhere')), blocked(STARTED_ELSEWHERE));
+    assert.deepEqual(asked, [
+      'stands in /work/project?',
+      'in place?',
+      'stands in /work/project/sub?',
+      'in place?',
+      ...Array.from({ length: 6 }, () => ['stands in /work/project?', 'in place?']).flat(),
+      'stands in /work/elsewhere?',
+    ]);
+  });
+
+  it('blocks the prompt when the question about the directories throws, and does not ask it once the session has ended', async () => {
+    const logger = recordingLogger();
+    const failing = createStartGate(
+      () => true,
+      logger,
+      undefined,
+      () => {
+        throw new Error('the file system does not answer');
+      },
+    );
+    assert.deepEqual(
+      await put(failing, prompt('/work/project')),
+      blocked('The bridge failed to check where this session runs, so the prompt was blocked.'),
+    );
+    assert.deepEqual(
+      logger.entries.map((entry) => [entry.level, entry.fields?.error]),
+      [['error', 'the file system does not answer']],
+    );
+    let asked = 0;
+    const ended = createStartGate(
+      () => true,
+      recordingLogger(),
+      () => false,
+      () => {
+        asked += 1;
+        return true;
+      },
+    );
+    assert.deepEqual(await put(ended, prompt('/work/project')), blocked('The session has ended.'));
+    assert.equal(asked, 0);
+  });
+});
+
 describe('Claude isolation: text that leaves the driver', () => {
   it('replaces the values of secret-looking variables and nothing else', () => {
     const secret = ['fake', 'not', 'a', 'real', 'key'].join('-');
@@ -1381,6 +2762,7 @@ describe('Claude isolation: the options handed to the SDK', () => {
   const gates: ClaudeGates = {
     hook: createPathGate(BASE, () => false, recordingLogger()),
     canUseTool: createPermissionGate(BASE, { decide: async () => ({ allow: true }) }, recordingLogger()),
+    prompt: createStartGate(() => true, recordingLogger()),
   };
   const spawnNothing = (): never => {
     throw new Error('not spawned in this test');
@@ -1401,12 +2783,18 @@ describe('Claude isolation: the options handed to the SDK', () => {
     env: { PATH: '/usr/bin:/bin', HOME: '/work/agent-home', CLAUDE_CONFIG_DIR: '/somewhere/else' },
     ...fields,
   });
-  const build = (fields: Partial<SessionSpec> = {}, sandbox?: boolean, commandTimeoutMs?: CommandTimeouts) =>
+  const build = (
+    fields: Partial<SessionSpec> = {},
+    sandbox?: boolean,
+    commandTimeoutMs?: CommandTimeouts,
+    platform: NodeJS.Platform = 'darwin',
+  ) =>
     buildClaudeOptions(
       { claudeConfigDir: '/state/claude', sandbox, commandTimeoutMs },
       spec(fields),
       gates,
       spawnNothing,
+      platform,
     );
 
   it('loads no settings source, opens tools with "tools" only and keeps the default permission mode', () => {
@@ -1426,8 +2814,11 @@ describe('Claude isolation: the options handed to the SDK', () => {
     }
   });
 
-  it('registers the path hook for every tool, failing closed', () => {
-    assert.deepEqual(build().hooks, { PreToolUse: [{ hooks: [gates.hook], onFailure: 'block' }] });
+  it('registers the path hook for every tool and the start hook for every prompt, both failing closed', () => {
+    assert.deepEqual(build().hooks, {
+      PreToolUse: [{ hooks: [gates.hook], onFailure: 'block' }],
+      UserPromptSubmit: [{ hooks: [gates.prompt], onFailure: 'block' }],
+    });
   });
 
   it('builds the environment from spec.env and the variables of the profile only, which spec.env cannot set', () => {
@@ -1525,11 +2916,67 @@ describe('Claude isolation: the options handed to the SDK', () => {
       enabled: true,
       autoAllowBashIfSandboxed: false,
       failIfUnavailable: true,
-      filesystem: { allowWrite: ['/work/cache'], denyRead: ['/work/secret', '/work/agent-home/.aws'] },
+      filesystem: {
+        allowWrite: ['/work/cache'],
+        // What runs code later or steers later sessions directly in the working directory.
+        denyWrite: [
+          '/work/project/.claude',
+          '/work/project/.codex',
+          '/work/project/.envrc',
+          '/work/project/.husky',
+          '/work/project/.github/workflows',
+          '/work/project/CLAUDE.md',
+          '/work/project/CLAUDE.local.md',
+          '/work/project/AGENTS.md',
+        ],
+        denyRead: ['/work/secret', '/work/agent-home/.aws'],
+      },
       network: { allowedDomains: ['registry.example.com'] },
     });
     assert.equal('sandbox' in build({}, false), false, 'only an explicit false switches the sandbox off');
     assert.equal('sandbox' in build({}, true), true);
+  });
+
+  it('closes to the commands of a session what the core names for its working directory, whatever else the fence holds', () => {
+    const fenceAt = (cwd: string, fields: Partial<SessionSpec['fence']> = {}): SessionSpec['fence'] => ({
+      ...spec().fence,
+      cwd,
+      ...fields,
+    });
+    const closed = (fence: SessionSpec['fence']): unknown => build({ fence }).sandbox?.filesystem?.denyWrite;
+    // [the fence of the session]
+    const fences = [
+      fenceAt('/work/project'),
+      fenceAt('/work/other/app'),
+      // A name that holds pattern characters is a name: each entry is a path below it.
+      fenceAt('/work/pro[j]ect *{a,b}?'),
+      // Neither the extra write directories nor the protected paths add or take an entry.
+      fenceAt('/work/project', { allowWrite: [], protectedPaths: [], secretNames: [] }),
+      fenceAt('/work/project', { allowWrite: ['/work/cache', '/work/project/dist'] }),
+    ];
+    for (const fence of fences) {
+      assert.deepEqual(closed(fence), closedToCommands(fence.cwd), inspect(fence));
+      assert.equal((closed(fence) as string[]).length, 8, inspect(fence));
+    }
+    // A fence whose working directory names no place is refused before anything starts.
+    assert.throws(() => build({ fence: fenceAt('relative/project') }), /relative path/);
+    assert.throws(() => build({ fence: fenceAt('/work/project/..') }), /not canonical/);
+  });
+
+  it('closes none of these entries on Linux, where the sandbox would leave a file in the place of each that is missing', () => {
+    const onLinux = (fields: Partial<SessionSpec> = {}) => build(fields, undefined, undefined, 'linux');
+    const filesystem = onLinux().sandbox?.filesystem;
+    assert.deepEqual(filesystem?.denyWrite, []);
+    // Everything else of the sandbox is as on any machine.
+    assert.deepEqual(
+      { ...onLinux().sandbox, filesystem: { ...filesystem, denyWrite: undefined } },
+      { ...build().sandbox, filesystem: { ...build().sandbox?.filesystem, denyWrite: undefined } },
+    );
+    // A working directory that names no place is refused there as well.
+    assert.throws(() => onLinux({ fence: { ...spec().fence, cwd: 'relative/project' } }), /relative path/);
+    // The machine the driver runs on decides when a session is opened and nothing else is said.
+    const here = buildClaudeOptions({ claudeConfigDir: '/state/claude' }, spec(), gates, spawnNothing);
+    assert.equal((here.sandbox?.filesystem?.denyWrite ?? []).length, process.platform === 'linux' ? 0 : 8);
   });
 
   it('writes a read and an edit rule for every protected path and secret name', () => {

@@ -250,6 +250,61 @@ describe('the terminal prompter: answers in', () => {
     assert.equal(before, 'pending');
     assert.equal(await second, 'two');
   });
+
+  it(
+    'answers the next questions, in order, with the lines that came while none was open, a secret one as well',
+    LIMIT,
+    async () => {
+      const { input, modes } = terminal();
+      const { prompter } = prompterOn(input);
+
+      const first = prompter.ask('first');
+      input.write('one\n');
+      await first;
+      // Typed while nothing is asked, as during a long wait: three lines, one of them empty.
+      await feed(input, ['two\n', '\n', 'four\n']);
+      const second = await prompter.ask('second');
+      const third = await prompter.ask('third', { default: 'kept' });
+      const fourth = await prompter.ask('fourth', { secret: true });
+      const fifth = prompter.ask('fifth');
+      const watched = watch(fifth);
+      await turn();
+      const afterTheLines = watched.state();
+      input.write('five\n');
+
+      assert.deepEqual([second, third, fourth], ['two', 'kept', 'four']);
+      // Each line answered one question: the next one waits for new input.
+      assert.equal(afterTheLines, 'pending');
+      assert.equal(await fifth, 'five');
+      assert.deepEqual(modes, [true, false]);
+    },
+  );
+});
+
+describe('the terminal prompter: an input that is no terminal', () => {
+  it(
+    'writes nothing behind a question that was answered: what is shown next follows it on its line',
+    LIMIT,
+    async () => {
+      const input = pipe();
+      const { prompter, shown } = prompterOn(input);
+
+      const name = prompter.ask('이름:', { default: 'studio' });
+      input.write('\n');
+      await name;
+      const token = prompter.ask('토큰:', { secret: true });
+      input.write('secret\n');
+      await token;
+      prompter.say('다음 줄');
+      const region = prompter.ask('리전:');
+      input.write('us-east-1\n');
+      await region;
+      prompter.say('끝');
+
+      // Nothing echoes on a pipe, and nothing stands in for the Enter a terminal would show.
+      assert.equal(shown(), '이름: [studio] 토큰: 다음 줄\n리전: 끝\n');
+    },
+  );
 });
 
 describe('the terminal prompter: a secret on a terminal', () => {

@@ -1,26 +1,28 @@
 import assert from 'node:assert/strict';
-import { type ChildProcess, execFile, spawn } from 'node:child_process';
+import { type ChildProcess, execFile, execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, it } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 
-import { installedVersion } from '../../src/adapters/binaries.ts';
+import { installedVersion, pinnedClaudeCodeVersion } from '../../src/adapters/binaries.ts';
 import type { BaseEnv } from '../../src/adapters/env.ts';
 import { createProcessPort } from '../../src/adapters/processes.ts';
 import { probeSandbox } from '../../src/adapters/sandbox-probe.ts';
@@ -28,9 +30,13 @@ import {
   createLaunchdService,
   DEFAULT_SERVICE_LABEL,
   EXIT_TIMEOUT_SEC,
+  LaunchdError,
   type LaunchdService,
+  launchdPlist,
+  plistPath,
   type ServiceSpec,
   type ServiceStatus,
+  STOP_WAIT_MS,
 } from '../../src/adapters/service-launchd.ts';
 import type { TerminalPrompter } from '../../src/adapters/terminal.ts';
 import {
@@ -41,8 +47,10 @@ import {
   createCommands,
   endOnUncaught,
   LAUNCHCTL_ENV,
+  liveLogger,
   type Modules,
   main,
+  type ProgramResult,
   pairingCode,
   pinnedAgent,
   printedVersion,
@@ -50,6 +58,7 @@ import {
   processHost,
   processWiring,
   runProgram,
+  serviceNode,
   usage,
   type Wiring,
 } from '../../src/cli.ts';
@@ -95,6 +104,113 @@ function programRoot(version = '1.2.3'): string {
     JSON.stringify({ oauth_config: { scopes: { bot: ['chat:write', 'im:history'] } } }),
   );
   return root;
+}
+
+/** A file with that mode at that path, whatever the umask is. */
+function fileAt(path: string, mode: number): string {
+  writeFileSync(path, '');
+  chmodSync(path, mode);
+  return path;
+}
+
+/**
+ * What can lie under the name of a Node binary, and whether the binary is there then: only a
+ * program is, a file this account may run. `service install`, `doctor`, `deploy`, `service
+ * start` and `service restart` have to judge every one of them alike. `put` puts it at
+ * `<dir>/node` and returns that path.
+ */
+const BINARIES: readonly (readonly [name: string, there: boolean, put: (dir: string) => string])[] = [
+  ['a file the account may run', true, (dir) => fileAt(join(dir, 'node'), 0o755)],
+  [
+    'a link to a file the account may run',
+    true,
+    (dir) => {
+      symlinkSync(fileAt(join(dir, 'node-26'), 0o755), join(dir, 'node'));
+      return join(dir, 'node');
+    },
+  ],
+  ['nothing', false, (dir) => join(dir, 'node')],
+  ['a file the account may not run', false, (dir) => fileAt(join(dir, 'node'), 0o644)],
+  [
+    'a directory',
+    false,
+    (dir) => {
+      mkdirSync(join(dir, 'node'));
+      return join(dir, 'node');
+    },
+  ],
+  [
+    'a link that leads nowhere',
+    false,
+    (dir) => {
+      symlinkSync(join(dir, 'node-26'), join(dir, 'node'));
+      return join(dir, 'node');
+    },
+  ],
+  [
+    'a link to a file the account may not run',
+    false,
+    (dir) => {
+      symlinkSync(fileAt(join(dir, 'node-26'), 0o644), join(dir, 'node'));
+      return join(dir, 'node');
+    },
+  ],
+  [
+    'a link to a directory',
+    false,
+    (dir) => {
+      mkdirSync(join(dir, 'node-26'));
+      symlinkSync(join(dir, 'node-26'), join(dir, 'node'));
+      return join(dir, 'node');
+    },
+  ],
+];
+
+/** What can stand in the place of a file and never gives its content, or never stops giving it. */
+const ENDLESS: readonly (readonly [name: string, put: (path: string) => void])[] = [
+  [
+    'a named pipe',
+    (path) => {
+      execFileSync('mkfifo', [path], { env: { PATH: '/usr/bin:/bin' } });
+    },
+  ],
+  ['a link to a device that never ends', (path) => symlinkSync('/dev/zero', path)],
+];
+
+/**
+ * One command line of the program in `root`, run through `main` in a process of its own with a
+ * time limit. A command that waits for a file ends with that process, and the test fails
+ * instead of holding the suite for ever. The commands are given no part of the machine: one
+ * that comes as far as to ask for a part ends with a line that names a `TypeError`.
+ */
+function mainElsewhere(
+  root: string,
+  argv: readonly string[],
+): { code: number; out: string[]; err: string[] } {
+  const script = [
+    `import { createCommands, main } from ${JSON.stringify(pathToFileURL(CLI).href)};`,
+    'const [root, ...argv] = process.argv.slice(1);',
+    'const out = [];',
+    'const err = [];',
+    'const io = {',
+    '  argv,',
+    "  env: { HOME: '/home/user', PATH: '/usr/bin:/bin' },",
+    '  print: (line) => out.push(line),',
+    '  printError: (line) => err.push(line),',
+    '  isTerminal: false,',
+    '  root,',
+    "  platform: 'linux',",
+    '};',
+    'const code = await main(io, createCommands({ modules: {} }));',
+    'process.stdout.write(JSON.stringify({ code, out, err }));',
+  ].join('\n');
+  const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script, root, ...argv], {
+    env: { PATH: '/usr/bin:/bin' },
+    encoding: 'utf8',
+    timeout: 20_000,
+    killSignal: 'SIGKILL',
+  });
+  return JSON.parse(output);
 }
 
 type Recorded = { io: CliIo; out: string[]; err: string[] };
@@ -154,22 +270,48 @@ describe('usage', { timeout: 30_000 }, () => {
     assert.match(text, HANGUL);
     for (const word of [
       'run',
-      'doctor [--offline] [--live]',
+      'doctor [--offline] [--live] [--fit]',
       'init [--force]',
       'service install [--dev]',
       'service uninstall',
       'service restart',
+      'service stop',
+      'service start',
       'service status',
       'deploy [--force] [--no-ci-check]',
       'version',
       'help, --help, -h',
+      'doctor --offline',
+      'doctor --live',
+      'doctor --fit',
+      'init --force',
+      'service install --dev',
+      'deploy --force',
+      'deploy --no-ci-check',
     ]) {
-      assert.ok(
-        linesOf(text).some((line) => line.trimStart().startsWith(word)),
-        `the usage names ${word}`,
+      assert.equal(
+        linesOf(text).filter((line) => line.startsWith(`  ${word}  `)).length,
+        1,
+        `the usage has one line for ${word}`,
       );
     }
     for (const line of linesOf(text)) assert.equal(/\p{Cc}/u.test(line), false, line);
+  });
+
+  it('says what each command and option does at the same column', () => {
+    const [commands, options] = usage()
+      .split('\n\n')
+      .slice(1, 3)
+      .map((block) => linesOf(block).slice(1));
+    assert.ok(commands !== undefined && options !== undefined);
+    assert.equal(commands.length, 12);
+    assert.equal(options.length, 7);
+    for (const block of [commands, options]) {
+      // The explanation begins after two spaces or more, at the first Korean word or `Slack`.
+      const columns = block.map((line) => line.search(/ {2}(?=[가-힣A-Z])/));
+      assert.equal(new Set(columns).size, 1, block.join('\n'));
+      assert.notEqual(columns[0], -1);
+    }
   });
 });
 
@@ -182,12 +324,17 @@ describe('main', { timeout: 30_000 }, () => {
       ['doctor', '--live'],
       ['doctor', '--offline', '--live'],
       ['doctor', '--live', '--offline'],
+      ['doctor', '--fit'],
+      ['doctor', '--fit', '--offline'],
+      ['doctor', '--live', '--fit', '--offline'],
       ['init'],
       ['init', '--force'],
       ['service', 'install'],
       ['service', 'install', '--dev'],
       ['service', 'uninstall'],
       ['service', 'restart'],
+      ['service', 'stop'],
+      ['service', 'start'],
       ['service', 'status'],
       ['deploy'],
       ['deploy', '--force'],
@@ -247,18 +394,23 @@ describe('main', { timeout: 30_000 }, () => {
       ['doctor with an option of another command', ['doctor', '--force']],
       ['doctor with an argument', ['doctor', 'slack']],
       ['doctor with an option twice', ['doctor', '--offline', '--offline']],
+      ['doctor with the option of a deploy twice', ['doctor', '--fit', '--live', '--fit']],
       ['doctor with a value for an option', ['doctor', '--offline=1']],
       ['doctor with an empty argument', ['doctor', '']],
       ['doctor with two dashes', ['doctor', '--']],
       ['init with an unknown option', ['init', '--dev']],
+      ['init with an option of doctor', ['init', '--fit']],
       ['init with an option twice', ['init', '--force', '--force']],
       ['init with an argument', ['init', 'again']],
       ['service without a subcommand', ['service']],
-      ['service with an unknown subcommand', ['service', 'start']],
+      ['service with an unknown subcommand', ['service', 'reload']],
       ['service with the option before the subcommand', ['service', '--dev', 'install']],
       ['service with only an option', ['service', '--dev']],
       ['service with an option of another subcommand', ['service', 'uninstall', '--dev']],
+      ['service stop with an option', ['service', 'stop', '--dev']],
+      ['service start with an argument', ['service', 'start', 'now']],
       ['service with two subcommands', ['service', 'install', 'status']],
+      ['service with stop and start at once', ['service', 'stop', 'start']],
       ['service with an option twice', ['service', 'install', '--dev', '--dev']],
       ['service status with an argument', ['service', 'status', 'now']],
       ['service with a name every object has', ['service', 'constructor']],
@@ -570,11 +722,14 @@ function stubLaunchd(
   fields: {
     status?: ServiceStatus;
     fail?: Partial<Record<'install' | 'uninstall' | 'restart' | 'status' | 'stop' | 'start', unknown>>;
+    /** Runs when the service manager is asked, before it answers. */
+    onCall?: (method: string) => void;
   } = {},
 ): { launchd: Wiring['launchd']; calls: { method: string; home: string; argument: unknown }[] } {
   const calls: { method: string; home: string; argument: unknown }[] = [];
   const answer = (method: keyof NonNullable<typeof fields.fail>, home: string, argument: unknown): void => {
     calls.push({ method, home, argument });
+    fields.onCall?.(method);
     if (fields.fail !== undefined && method in fields.fail) throw fields.fail[method];
   };
   const launchd = (home: string): LaunchdService => ({
@@ -615,6 +770,11 @@ function testWiring(parts: Partial<Omit<Wiring, 'modules'>> & { modules?: Partia
     sandbox: async () => assert.fail('the sandbox is not to be tried here'),
     agentVersion: () => assert.fail('no agent binary is to be asked here'),
     runDaemon: async () => assert.fail('the daemon is not to be run here'),
+    daemon: async () => assert.fail('the lock of the daemon is not to be looked at here'),
+    signals: {
+      on: () => assert.fail('no signal is to be held here'),
+      off: () => assert.fail('no signal is to be held here'),
+    },
     terminal: () => assert.fail('the terminal is not to be touched here'),
     ...rest,
     modules: {
@@ -640,6 +800,68 @@ async function runReal(
   const code = await main(recorded.io, { [name]: createCommands(wiring)[name] });
   return { ...recorded, code };
 }
+
+/** Where the release link has the program: the entry file of a service that a deploy can replace. */
+const releaseEntry = (home: string): string => join(bridgePaths(home).installDir, 'current', 'src', 'cli.ts');
+
+/**
+ * A home directory whose service is installed to run `entry`, with the definition an install
+ * writes. The Node binary it names is a program of the test's own unless the test names another.
+ */
+const homeWithService = (
+  entryOf: (home: string) => string,
+  node: string = fileAt(join(scratch(), 'node'), 0o755),
+): string => {
+  const home = scratch();
+  const entry = entryOf(home);
+  const file = plistPath(home, DEFAULT_SERVICE_LABEL);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(
+    file,
+    launchdPlist({
+      label: DEFAULT_SERVICE_LABEL,
+      node,
+      entry,
+      args: ['run'],
+      workingDirectory: dirname(dirname(entry)),
+      home,
+      path: '/usr/bin:/bin',
+      outputDir: join(bridgePaths(home).stateDir, 'logs'),
+    }),
+  );
+  return home;
+};
+
+/** Puts a current release into a home directory, as a deploy leaves it. */
+const withRelease = (home: string): void => {
+  const { installDir } = bridgePaths(home);
+  const release = join(installDir, 'releases', SHA);
+  mkdirSync(join(release, 'src'), { recursive: true });
+  writeFileSync(join(release, 'src', 'cli.ts'), '');
+  writeRelease(release, { sha: SHA, createdAt: '2026-01-01T00:00:00.000Z' });
+  symlinkSync(join('releases', SHA), join(installDir, 'current'));
+};
+
+/** Every entry below a directory with what it is and holds: what touching it would change. */
+const everythingBelow = (root: string): Record<string, string> => {
+  const seen: Record<string, string> = {};
+  const walk = (dir: string, prefix: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      const entry = lstatSync(path);
+      if (entry.isDirectory()) {
+        seen[`${prefix}${name}/`] = `directory ${entry.mtimeMs}`;
+        walk(path, `${prefix}${name}/`);
+      } else if (entry.isSymbolicLink()) {
+        seen[`${prefix}${name}`] = `link to ${readlinkSync(path)}`;
+      } else {
+        seen[`${prefix}${name}`] = `file ${entry.mtimeMs} ${readFileSync(path, 'utf8')}`;
+      }
+    }
+  };
+  walk(root, '');
+  return seen;
+};
 
 describe('version', { timeout: 30_000 }, () => {
   it('prints one line with the version of a working copy, and of a release', async () => {
@@ -678,9 +900,24 @@ describe('service', { timeout: 30_000 }, () => {
     return home;
   };
 
+  /** The line that stands before a wait for the daemon to stop. */
+  const WAITS = `데몬이 멈추기를 기다립니다 (길면 ${STOP_WAIT_MS / 1000}초쯤).`;
+  const RUNNING: ServiceStatus = { loaded: true, running: true, pid: 4242 };
+
+  /** What the service manager was asked, in order. */
+  const asked = (stub: ReturnType<typeof stubLaunchd>): string[] => stub.calls.map((call) => call.method);
+
   describe('on a platform without a service manager it knows: says so and exits with 1', () => {
     for (const platform of ['linux', 'win32', 'freebsd'] as const) {
-      for (const action of [['install'], ['install', '--dev'], ['uninstall'], ['restart'], ['status']]) {
+      for (const action of [
+        ['install'],
+        ['install', '--dev'],
+        ['uninstall'],
+        ['restart'],
+        ['stop'],
+        ['start'],
+        ['status'],
+      ]) {
         it(`${platform}: service ${action.join(' ')}`, async () => {
           const result = await runReal(['service', ...action], testWiring(), { platform, env: {} });
           assert.equal(result.code, EXIT.failed);
@@ -691,7 +928,7 @@ describe('service', { timeout: 30_000 }, () => {
     }
   });
 
-  it('install: runs `run` from the current release with this Node binary and a PATH of absolute entries, each once', async () => {
+  it('install: asks whether the service is loaded, then installs `run` from the current release with a PATH of absolute entries, each once', async () => {
     const home = homeWithRelease();
     const { installDir, stateDir } = bridgePaths(home);
     const stub = stubLaunchd();
@@ -711,7 +948,10 @@ describe('service', { timeout: 30_000 }, () => {
       path: '/opt/node/bin:/usr/bin:/bin',
       outputDir: join(stateDir, 'logs'),
     };
-    assert.deepEqual(stub.calls, [{ method: 'install', home, argument: spec }]);
+    assert.deepEqual(stub.calls, [
+      { method: 'status', home, argument: 'slack-agent-bridge' },
+      { method: 'install', home, argument: spec },
+    ]);
     assert.equal(DEFAULT_SERVICE_LABEL, 'slack-agent-bridge');
     assert.deepEqual(result.out, ['서비스를 설치했습니다.', '현재 릴리스로 실행합니다.']);
     assert.deepEqual(result.err, []);
@@ -747,7 +987,7 @@ describe('service', { timeout: 30_000 }, () => {
           env: { HOME: home, PATH: '/usr/bin:/bin' },
         });
         assert.equal(result.code, EXIT.failed);
-        assert.deepEqual(stub.calls, []);
+        assert.deepEqual(stub.calls, [], 'the service manager is not even asked');
         assert.deepEqual(result.out, []);
         assert.equal(result.err.length, 2);
         assert.match(result.err[0] ?? '', /현재 릴리스가 없/);
@@ -776,7 +1016,10 @@ describe('service', { timeout: 30_000 }, () => {
         lang: 'ko_KR.UTF-8',
         outputDir: join(bridgePaths(home).stateDir, 'logs'),
       };
-      assert.deepEqual(stub.calls, [{ method: 'install', home, argument: spec }]);
+      assert.deepEqual(stub.calls, [
+        { method: 'status', home, argument: 'slack-agent-bridge' },
+        { method: 'install', home, argument: spec },
+      ]);
       assert.deepEqual(result.out, ['서비스를 설치했습니다.', '이 디렉터리의 코드로 실행합니다.']);
     }
   });
@@ -788,7 +1031,252 @@ describe('service', { timeout: 30_000 }, () => {
       root: programRoot(),
       env: { HOME: home, PATH: '/usr/bin', LANG: 'C\n' },
     });
-    assert.equal(Object.hasOwn(stub.calls[0]?.argument as object, 'lang'), false);
+    const installed = stub.calls.find((call) => call.method === 'install');
+    assert.ok(installed);
+    assert.equal(Object.hasOwn(installed.argument as object, 'lang'), false);
+  });
+
+  it('install: names node by the path on the PATH of the definition when that leads to the binary that runs the command', async () => {
+    const machine = scratch();
+    // The binary itself lies in a directory of its version; the PATH holds a link to it that an upgrade keeps.
+    const versioned = join(machine, 'versions', '26.1.0', 'bin');
+    const linked = join(machine, 'bin');
+    mkdirSync(versioned, { recursive: true });
+    mkdirSync(linked);
+    writeFileSync(join(versioned, 'node'), '');
+    chmodSync(join(versioned, 'node'), 0o755);
+    symlinkSync(join(versioned, 'node'), join(linked, 'node'));
+
+    const installWith = async (path: string): Promise<unknown> => {
+      const stub = stubLaunchd();
+      const wiring = testWiring({ launchd: stub.launchd, node: join(versioned, 'node') });
+      const result = await runReal(['service', 'install', '--dev'], wiring, {
+        root: programRoot(),
+        env: { HOME: scratch(), PATH: path },
+      });
+      assert.equal(result.code, EXIT.ok);
+      const installed = stub.calls.find((call) => call.method === 'install');
+      assert.ok(installed);
+      return (installed.argument as ServiceSpec).node;
+    };
+    assert.equal(await installWith(`${linked}:/usr/bin:/bin`), join(linked, 'node'));
+    assert.equal(
+      await installWith(`${join(machine, 'empty')}:/usr/bin:/bin`),
+      join(versioned, 'node'),
+      'without such a path it is the path of the binary itself',
+    );
+  });
+
+  describe('says that it waits for the daemon to stop before it unloads a loaded service, and at no other time', () => {
+    const dev = ['서비스를 설치했습니다.', '이 디렉터리의 코드로 실행합니다.'];
+    const cases: readonly (readonly [readonly string[], ServiceStatus, readonly string[]])[] = [
+      [['install', '--dev'], RUNNING, [WAITS, ...dev]],
+      [['install', '--dev'], { loaded: true, running: false }, [WAITS, ...dev]],
+      [['install', '--dev'], { loaded: false }, dev],
+      [['uninstall'], RUNNING, [WAITS, '서비스를 제거했습니다.']],
+      [['uninstall'], { loaded: false }, ['서비스를 제거했습니다.']],
+      [['stop'], RUNNING, [WAITS, '서비스를 멈췄습니다.']],
+      [['stop'], { loaded: true, running: false }, [WAITS, '서비스를 멈췄습니다.']],
+      [['stop'], { loaded: false }, ['서비스가 올라와 있지 않습니다.']],
+      [['start'], RUNNING, ['서비스가 이미 올라와 있습니다.']],
+      [['start'], { loaded: false }, ['서비스를 시작했습니다.']],
+      [['restart'], RUNNING, ['서비스를 다시 시작했습니다.']],
+    ];
+    for (const [action, status, lines] of cases) {
+      it(`service ${action.join(' ')} when the service says ${JSON.stringify(status)}`, async () => {
+        const [method] = action;
+        const out: string[] = [];
+        /** What had been said at the moment the service manager was asked to act. */
+        let saidBefore: string[] | undefined;
+        const stub = stubLaunchd({
+          status,
+          onCall(called) {
+            if (called === method) saidBefore = [...out];
+          },
+        });
+        const result = await runReal(['service', ...action], testWiring({ launchd: stub.launchd }), {
+          root: programRoot(),
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          print: (line) => {
+            out.push(line);
+          },
+        });
+
+        assert.equal(result.code, EXIT.ok);
+        assert.deepEqual(out, lines);
+        assert.deepEqual(result.err, []);
+        assert.deepEqual(
+          saidBefore,
+          lines.includes(WAITS) ? [WAITS] : [],
+          'the line stands before the wait begins, not after it',
+        );
+        assert.deepEqual(asked(stub), method === 'restart' ? ['restart'] : ['status', method]);
+        for (const line of out) assert.match(line, HANGUL);
+      });
+    }
+
+    it('names how long the service manager waits for the daemon at most, in whole seconds', () => {
+      assert.equal(Number.isInteger(STOP_WAIT_MS / 1000), true);
+      assert.match(WAITS, /^데몬이 멈추기를 기다립니다 \(길면 [1-9][0-9]*초쯤\)\.$/);
+    });
+  });
+
+  describe('start: takes only a service that is loaded and running for one that is up, and says before it waits for one that is loaded and not running', () => {
+    /** The line that stands before the wait for a service that is loaded and not running. */
+    const WAITS_FOR_SERVICE = `데몬이 실행되거나 서비스가 내려가기를 기다립니다 (길면 ${STOP_WAIT_MS / 1000}초쯤).`;
+    const UP_ALREADY = '서비스가 이미 올라와 있습니다.';
+    const STARTED = '서비스를 시작했습니다.';
+    const NOT_STARTED = [
+      '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
+      'doctor로 원인을 확인해 주세요.',
+    ];
+
+    const cases: readonly (readonly [ServiceStatus, readonly string[]])[] = [
+      [RUNNING, [UP_ALREADY]],
+      [{ loaded: true, running: true }, [UP_ALREADY]],
+      [{ loaded: false }, [STARTED]],
+      [{ loaded: true, running: false }, [WAITS_FOR_SERVICE, STARTED]],
+      [{ loaded: true, running: false, pid: 4242 }, [WAITS_FOR_SERVICE, STARTED]],
+      [{ loaded: true, running: false, lastExitCode: 78 }, [WAITS_FOR_SERVICE, STARTED]],
+    ];
+    for (const [status, lines] of cases) {
+      it(`when the service says ${JSON.stringify(status)}`, async () => {
+        const out: string[] = [];
+        /** What had been said at the moment the service manager was asked to start the service. */
+        let saidBefore: string[] | undefined;
+        const stub = stubLaunchd({
+          status,
+          onCall(called) {
+            if (called === 'start') saidBefore = [...out];
+          },
+        });
+        const result = await runReal(['service', 'start'], testWiring({ launchd: stub.launchd }), {
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          print: (line) => {
+            out.push(line);
+          },
+        });
+
+        assert.equal(result.code, EXIT.ok);
+        assert.deepEqual(out, lines);
+        assert.deepEqual(result.err, []);
+        assert.deepEqual(
+          saidBefore,
+          lines.slice(0, -1),
+          'the line stands before the wait begins, not after it',
+        );
+        assert.deepEqual(asked(stub), ['status', 'start']);
+        for (const line of out) assert.match(line, HANGUL);
+      });
+    }
+
+    it('names how long the service manager waits for such a service at most, in whole seconds', () => {
+      assert.match(
+        WAITS_FOR_SERVICE,
+        /^데몬이 실행되거나 서비스가 내려가기를 기다립니다 \(길면 [1-9][0-9]*초쯤\)\.$/,
+      );
+    });
+
+    /** What `launchctl print` says of a service, look by look. */
+    type Look = 'running' | 'between two starts' | 'on its way out' | 'gone';
+    const PRINTS: Readonly<Record<Look, { code: number; stdout: string }>> = {
+      running: { code: 0, stdout: 'state = running\npid = 4242\n' },
+      'between two starts': { code: 0, stdout: 'state = spawn scheduled\nlast exit code = 78: EX_CONFIG\n' },
+      'on its way out': { code: 0, stdout: 'state = SIGTERMed\npid = 4242\n' },
+      gone: { code: 113, stdout: '' },
+    };
+
+    /**
+     * The launchd adapter over a stand-in for launchctl; no real launchctl is started. `print`
+     * answers with `looks` in order and with the last of them from then on; once the service
+     * was loaded it runs. `loads` holds what else launchctl was asked.
+     */
+    const adapterOver = (looks: readonly Look[]): { launchd: Wiring['launchd']; loads: string[] } => {
+      const loads: string[] = [];
+      let looked = 0;
+      let loaded = false;
+      const launchd: Wiring['launchd'] = (home) =>
+        createLaunchdService({
+          run: async (_command, args) => {
+            if (args[0] !== 'print') {
+              loads.push(args[0] ?? '');
+              loaded = args[0] === 'bootstrap';
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            const look = loaded ? 'running' : (looks[Math.min(looked, looks.length - 1)] ?? 'gone');
+            looked += 1;
+            return { ...PRINTS[look], stderr: '' };
+          },
+          uid: 501,
+          home,
+          sleep: async () => {},
+        });
+      return { launchd, loads };
+    };
+
+    /** A home directory with a definition in the place where an install writes it. */
+    const homeWithDefinition = (): string => {
+      const home = scratch();
+      const file = plistPath(home, DEFAULT_SERVICE_LABEL);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '<plist/>');
+      return home;
+    };
+
+    const startOver = async (looks: readonly Look[], home: string) => {
+      const adapter = adapterOver(looks);
+      const result = await runReal(['service', 'start'], testWiring({ launchd: adapter.launchd }), {
+        env: { HOME: home, PATH: '/usr/bin:/bin' },
+      });
+      return { ...result, loads: adapter.loads };
+    };
+
+    it('starts a service launchd is still letting go of, as after a stop that was cut off: it waits until the service is gone, loads it and says that it started it', async () => {
+      const { code, out, err, loads } = await startOver(
+        ['on its way out', 'on its way out', 'on its way out', 'gone'],
+        homeWithDefinition(),
+      );
+      assert.deepEqual([code, out, err], [EXIT.ok, [WAITS_FOR_SERVICE, STARTED], []]);
+      assert.deepEqual(loads, ['bootstrap']);
+    });
+
+    it('loads nothing where launchd starts the daemon again by itself during the wait, and says that the service was started', async () => {
+      const { code, out, err, loads } = await startOver(
+        ['between two starts', 'between two starts', 'running'],
+        homeWithDefinition(),
+      );
+      assert.deepEqual([code, out, err], [EXIT.ok, [WAITS_FOR_SERVICE, STARTED], []]);
+      assert.deepEqual(loads, []);
+    });
+
+    for (const look of ['between two starts', 'on its way out'] as const) {
+      it(`says that the service is loaded without a daemon, and names doctor, when the service stays ${look} for the whole wait`, async () => {
+        const { code, out, err, loads } = await startOver([look], homeWithDefinition());
+        assert.deepEqual([code, out, err], [EXIT.failed, [WAITS_FOR_SERVICE], NOT_STARTED]);
+        assert.deepEqual(loads, [], 'launchd was asked to load nothing, and to unload nothing');
+        for (const line of err) assert.match(line, HANGUL);
+      });
+    }
+
+    it('says that the service is not installed when it is gone after the wait and there is no definition', async () => {
+      const { code, out, err, loads } = await startOver(['on its way out', 'gone'], scratch());
+      assert.deepEqual(
+        [code, out, err],
+        [
+          EXIT.failed,
+          [WAITS_FOR_SERVICE],
+          ['서비스가 설치되어 있지 않아 시작하지 못했습니다.', '먼저 service install을 실행해 주세요.'],
+        ],
+      );
+      assert.deepEqual(loads, []);
+    });
+
+    it('says that a service that runs is up already, and one that is gone was started, without a wait', async () => {
+      const up = await startOver(['running'], homeWithDefinition());
+      assert.deepEqual([up.code, up.out, up.err, up.loads], [EXIT.ok, [UP_ALREADY], [], []]);
+      const gone = await startOver(['gone'], homeWithDefinition());
+      assert.deepEqual([gone.code, gone.out, gone.err, gone.loads], [EXIT.ok, [STARTED], [], ['bootstrap']]);
+    });
   });
 
   describe('needs HOME, and PATH to install: says which is unusable and exits with 1', () => {
@@ -799,6 +1287,8 @@ describe('service', { timeout: 30_000 }, () => {
       [['install', '--dev'], { HOME: '/home/user', PATH: 'bin' }, /^PATH /],
       [['uninstall'], { PATH: '/usr/bin' }, /^HOME /],
       [['restart'], { HOME: '' }, /^HOME /],
+      [['stop'], { PATH: '/usr/bin' }, /^HOME /],
+      [['start'], { HOME: 'home/user' }, /^HOME /],
       [['status'], {}, /^HOME /],
     ];
     for (const [action, env, words] of cases) {
@@ -816,28 +1306,25 @@ describe('service', { timeout: 30_000 }, () => {
     }
   });
 
-  it('uninstall, restart and status need no PATH', async () => {
-    for (const action of ['uninstall', 'restart', 'status']) {
+  it('uninstall, restart, stop, start and status need no PATH', async () => {
+    const sequences: readonly (readonly [string, readonly string[]])[] = [
+      ['uninstall', ['status', 'uninstall']],
+      ['restart', ['restart']],
+      ['stop', ['status', 'stop']],
+      ['start', ['status', 'start']],
+      ['status', ['status']],
+    ];
+    for (const [action, methods] of sequences) {
       const stub = stubLaunchd({ status: { loaded: true, running: true } });
       const result = await runReal(['service', action], testWiring({ launchd: stub.launchd }), {
         env: { HOME: '/home/user' },
       });
       assert.equal(result.code, EXIT.ok, action);
-      assert.deepEqual(stub.calls, [{ method: action, home: '/home/user', argument: 'slack-agent-bridge' }]);
+      assert.deepEqual(
+        stub.calls,
+        methods.map((method) => ({ method, home: '/home/user', argument: 'slack-agent-bridge' })),
+      );
     }
-  });
-
-  it('uninstall and restart say what they did', async () => {
-    const uninstall = await runReal(['service', 'uninstall'], testWiring({ launchd: stubLaunchd().launchd }));
-    assert.deepEqual(
-      [uninstall.code, uninstall.out, uninstall.err],
-      [EXIT.ok, ['서비스를 제거했습니다.'], []],
-    );
-    const restart = await runReal(['service', 'restart'], testWiring({ launchd: stubLaunchd().launchd }));
-    assert.deepEqual(
-      [restart.code, restart.out, restart.err],
-      [EXIT.ok, ['서비스를 다시 시작했습니다.'], []],
-    );
   });
 
   describe('status: exits with 0 only when the service is loaded and running', () => {
@@ -868,7 +1355,7 @@ describe('service', { timeout: 30_000 }, () => {
     }
   });
 
-  describe('names the verb and the exit code of every refusal the launchd adapter itself reports', () => {
+  describe('names what the launchd adapter itself reports as failed: the verb with its exit code, or the definition', () => {
     /** What a stand-in for launchctl answers to a verb; no real launchctl is started. */
     type Answers = Partial<
       Record<'print' | 'bootout' | 'bootstrap' | 'kickstart', { code: number; stdout?: string }>
@@ -887,105 +1374,296 @@ describe('service', { timeout: 30_000 }, () => {
           sleep: async () => {},
         });
     };
-    const cases: readonly (readonly [readonly string[], Answers, readonly string[]])[] = [
-      [
-        ['status'],
-        { print: { code: 1 } },
-        ['서비스 상태를 확인하지 못했습니다 (launchctl print 종료 코드 1).'],
-      ],
-      [
-        ['status'],
-        { print: { code: 127 } },
-        ['서비스 상태를 확인하지 못했습니다 (launchctl print 종료 코드 127).'],
-      ],
-      [
-        ['restart'],
-        { kickstart: UNKNOWN },
-        [
+    /** A definition in the place where an install writes it. */
+    const installed = (home: string): void => {
+      const file = plistPath(home, DEFAULT_SERVICE_LABEL);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '<plist/>');
+    };
+    /** A file where the directory of the definitions should be: the system refuses to write one. */
+    const noPlaceForIt = (home: string): void => writeFileSync(join(home, 'Library'), '');
+
+    type Case = {
+      action: readonly string[];
+      answers: Answers;
+      out?: readonly string[];
+      err: readonly string[];
+      arrange?: (home: string) => void;
+      path?: string;
+    };
+    const cases: readonly Case[] = [
+      {
+        action: ['status'],
+        answers: { print: { code: 1 } },
+        err: ['서비스 상태를 확인하지 못했습니다 (launchctl print 종료 코드 1).'],
+      },
+      {
+        action: ['status'],
+        answers: { print: { code: 127 } },
+        err: ['서비스 상태를 확인하지 못했습니다 (launchctl print 종료 코드 127).'],
+      },
+      {
+        action: ['restart'],
+        answers: { kickstart: UNKNOWN },
+        err: [
           '서비스를 다시 시작하지 못했습니다 (launchctl kickstart 종료 코드 113).',
           '서비스가 설치되어 있는지 service status로 확인해 주세요.',
         ],
-      ],
-      [
-        ['install', '--dev'],
-        { print: UNKNOWN, bootstrap: { code: 5 } },
-        ['서비스를 설치하지 못했습니다 (launchctl bootstrap 종료 코드 5).'],
-      ],
-      [
-        ['install', '--dev'],
-        { print: { code: 1 } },
-        ['서비스를 설치하지 못했습니다 (launchctl print 종료 코드 1).'],
-      ],
-      [
-        ['uninstall'],
-        { print: LOADED, bootout: { code: 36 } },
-        ['서비스를 제거하지 못했습니다 (launchctl bootout 종료 코드 36).'],
-      ],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { print: UNKNOWN, bootstrap: { code: 5 } },
+        err: ['서비스를 설치하지 못했습니다 (launchctl bootstrap 종료 코드 5).'],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { print: { code: 1 } },
+        err: ['서비스를 설치하지 못했습니다 (launchctl print 종료 코드 1).'],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { print: LOADED, bootout: { code: 36 } },
+        out: [WAITS],
+        err: ['서비스를 설치하지 못했습니다 (launchctl bootout 종료 코드 36).'],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { print: UNKNOWN },
+        err: ['서비스를 설치하지 못했습니다 (서비스 정의 파일, ENOTDIR).'],
+        arrange: noPlaceForIt,
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { print: UNKNOWN },
+        err: ['서비스를 설치하지 못했습니다 (서비스 정의에 쓸 수 없는 값).'],
+        // An entry of the PATH with a tab in it: a value no definition may hold.
+        path: `/usr/bin:/opt/a${String.fromCharCode(9)}b`,
+      },
+      {
+        action: ['uninstall'],
+        answers: { print: LOADED, bootout: { code: 36 } },
+        out: [WAITS],
+        err: ['서비스를 제거하지 못했습니다 (launchctl bootout 종료 코드 36).'],
+      },
+      {
+        action: ['uninstall'],
+        answers: { print: { code: 1 } },
+        err: ['서비스를 제거하지 못했습니다 (launchctl print 종료 코드 1).'],
+      },
+      {
+        action: ['stop'],
+        answers: { print: LOADED, bootout: { code: 36 } },
+        out: [WAITS],
+        err: ['서비스를 멈추지 못했습니다 (launchctl bootout 종료 코드 36).'],
+      },
+      {
+        action: ['stop'],
+        answers: { print: { code: 1 } },
+        err: ['서비스를 멈추지 못했습니다 (launchctl print 종료 코드 1).'],
+      },
+      {
+        action: ['start'],
+        answers: { print: { code: 1 } },
+        err: ['서비스를 시작하지 못했습니다 (launchctl print 종료 코드 1).'],
+        arrange: installed,
+      },
+      {
+        action: ['start'],
+        answers: { print: UNKNOWN, bootstrap: { code: 5 } },
+        err: ['서비스를 시작하지 못했습니다 (launchctl bootstrap 종료 코드 5).'],
+        arrange: installed,
+      },
+      {
+        action: ['start'],
+        answers: { print: UNKNOWN },
+        err: ['서비스가 설치되어 있지 않아 시작하지 못했습니다.', '먼저 service install을 실행해 주세요.'],
+      },
     ];
-    for (const [action, answers, lines] of cases) {
-      it(`service ${action.join(' ')}: ${lines[0]}`, async () => {
+    for (const { action, answers, out = [], err, arrange = () => {}, path = '/usr/bin:/bin' } of cases) {
+      it(`service ${action.join(' ')}: ${err[0]}`, async () => {
         const home = scratch();
+        arrange(home);
         const result = await runReal(['service', ...action], testWiring({ launchd: adapterWith(answers) }), {
           root: programRoot(),
-          env: { HOME: home, PATH: '/usr/bin:/bin' },
+          env: { HOME: home, PATH: path },
         });
         assert.equal(result.code, EXIT.failed);
-        assert.deepEqual(result.err, lines);
-        assert.deepEqual(result.out, []);
+        assert.deepEqual(result.err, err);
+        assert.deepEqual(result.out, out);
+        for (const line of [...result.err, ...result.out]) assert.match(line, HANGUL);
       });
     }
   });
 
-  describe('says what launchd answered when it refuses, and nothing else of the error', () => {
-    const refusal = (verb: string, code: number): Error =>
-      new Error(`launchd did not load the service (launchctl ${verb} exited with ${code})`);
+  describe('reads what failed from the fields of the error of the adapter, never from its message', () => {
+    /** An error of the system, as the file system throws it. */
+    const refused = (code: string): Error =>
+      Object.assign(new Error(`${code}: refused, open '/home/user/${MARKER}'`), { code });
     const cases: readonly (readonly [readonly string[], string, unknown, readonly string[]])[] = [
       [
         ['install', '--dev'],
         'install',
-        refusal('bootstrap', 5),
+        new LaunchdError(`a message that says something else ${MARKER}`, 'bootstrap', 5),
         ['서비스를 설치하지 못했습니다 (launchctl bootstrap 종료 코드 5).'],
       ],
       [
         ['install', '--dev'],
         'install',
-        Object.assign(new Error(`EACCES: permission denied, open '/home/user/${MARKER}'`), {
-          code: 'EACCES',
-        }),
-        ['서비스를 설치하지 못했습니다 (Error, EACCES).'],
+        new LaunchdError(`${MARKER} (launchctl kickstart exited with 9)`, 'bootout', 36),
+        ['서비스를 설치하지 못했습니다 (launchctl bootout 종료 코드 36).'],
       ],
       [
         ['install', '--dev'],
         'install',
-        new Error(`PATH must not hold control characters ${MARKER}`),
+        new LaunchdError(MARKER, 'bootstrap', -1),
+        ['서비스를 설치하지 못했습니다 (launchctl bootstrap 종료 코드 -1).'],
+      ],
+      [
+        ['install', '--dev'],
+        'install',
+        new LaunchdError(MARKER, 'print'),
+        ['서비스를 설치하지 못했습니다 (launchctl print 종료 코드 ?).'],
+      ],
+      [
+        ['install', '--dev'],
+        'install',
+        new LaunchdError(MARKER, 'plist', undefined, { cause: refused('EACCES') }),
+        ['서비스를 설치하지 못했습니다 (서비스 정의 파일, EACCES).'],
+      ],
+      [
+        ['install', '--dev'],
+        'install',
+        new LaunchdError(MARKER, 'plist', undefined, { cause: new RangeError(MARKER) }),
+        ['서비스를 설치하지 못했습니다 (서비스 정의 파일, RangeError).'],
+      ],
+      [
+        ['install', '--dev'],
+        'install',
+        new LaunchdError(`PATH must not hold control characters ${MARKER}`, 'plist'),
+        ['서비스를 설치하지 못했습니다 (서비스 정의에 쓸 수 없는 값).'],
+      ],
+      [
+        ['install', '--dev'],
+        'install',
+        new LaunchdError(MARKER, MARKER as 'print', 5),
+        ['서비스를 설치하지 못했습니다 (LaunchdError).'],
+      ],
+      [
+        ['install', '--dev'],
+        'install',
+        new Error('launchd did not load the service (launchctl bootstrap exited with 5)'),
         ['서비스를 설치하지 못했습니다 (Error).'],
       ],
       [
         ['install', '--dev'],
         'install',
-        new Error(`${MARKER} (launchctl bootstrap exited with 5) and more`),
-        ['서비스를 설치하지 못했습니다 (Error).'],
+        Object.assign(new Error(`a message ${MARKER}`), { name: 'LaunchdError', verb: 'bootstrap', code: 5 }),
+        ['서비스를 설치하지 못했습니다 (LaunchdError).'],
+      ],
+      [['install', '--dev'], 'install', refused('EACCES'), ['서비스를 설치하지 못했습니다 (Error, EACCES).']],
+      [
+        ['install', '--dev'],
+        'status',
+        new LaunchdError(MARKER, 'print', 1),
+        ['서비스를 설치하지 못했습니다 (launchctl print 종료 코드 1).'],
       ],
       [
         ['uninstall'],
         'uninstall',
-        refusal('bootout', 36),
+        new LaunchdError(MARKER, 'bootout', 36),
         ['서비스를 제거하지 못했습니다 (launchctl bootout 종료 코드 36).'],
+      ],
+      [
+        ['uninstall'],
+        'uninstall',
+        new LaunchdError(MARKER, 'plist', undefined, { cause: refused('EPERM') }),
+        ['서비스를 제거하지 못했습니다 (서비스 정의 파일, EPERM).'],
+      ],
+      [
+        ['uninstall'],
+        'status',
+        new LaunchdError(MARKER, 'print', 1),
+        ['서비스를 제거하지 못했습니다 (launchctl print 종료 코드 1).'],
       ],
       [
         ['restart'],
         'restart',
-        refusal('kickstart', 113),
+        new LaunchdError(MARKER, 'kickstart', 113),
         [
           '서비스를 다시 시작하지 못했습니다 (launchctl kickstart 종료 코드 113).',
           '서비스가 설치되어 있는지 service status로 확인해 주세요.',
         ],
+      ],
+      [
+        ['stop'],
+        'stop',
+        new LaunchdError(MARKER, 'bootout', 36),
+        ['서비스를 멈추지 못했습니다 (launchctl bootout 종료 코드 36).'],
+      ],
+      [
+        ['stop'],
+        'status',
+        new LaunchdError(MARKER, 'print', 1),
+        ['서비스를 멈추지 못했습니다 (launchctl print 종료 코드 1).'],
+      ],
+      [['stop'], 'stop', new TypeError(MARKER), ['서비스를 멈추지 못했습니다 (TypeError).']],
+      [
+        ['start'],
+        'start',
+        new LaunchdError(MARKER, 'bootstrap', 5),
+        ['서비스를 시작하지 못했습니다 (launchctl bootstrap 종료 코드 5).'],
+      ],
+      [
+        ['start'],
+        'start',
+        new LaunchdError(`not the words of the adapter ${MARKER}`, 'plist'),
+        ['서비스가 설치되어 있지 않아 시작하지 못했습니다.', '먼저 service install을 실행해 주세요.'],
+      ],
+      [
+        ['start'],
+        'start',
+        new Error('the service is not installed'),
+        ['서비스를 시작하지 못했습니다 (Error).'],
+      ],
+      [
+        // What `start` alone reports: launchd answered, and the service stayed loaded without running.
+        ['start'],
+        'start',
+        new LaunchdError(`not the words of the adapter ${MARKER}`, 'print', 0),
+        [
+          '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
+          'doctor로 원인을 확인해 주세요.',
+        ],
+      ],
+      [
+        ['start'],
+        'start',
+        Object.assign(new Error(`a message ${MARKER}`), { name: 'LaunchdError', verb: 'print', code: 0 }),
+        ['서비스를 시작하지 못했습니다 (LaunchdError).'],
+      ],
+      [
+        ['stop'],
+        'stop',
+        new LaunchdError(MARKER, 'print', 0),
+        ['서비스를 멈추지 못했습니다 (launchctl print 종료 코드 0).'],
+      ],
+      [
+        ['start'],
+        'status',
+        new LaunchdError(MARKER, 'print', 1),
+        ['서비스를 시작하지 못했습니다 (launchctl print 종료 코드 1).'],
+      ],
+      [
+        ['status'],
+        'status',
+        new LaunchdError(MARKER, 'print', 1),
+        ['서비스 상태를 확인하지 못했습니다 (launchctl print 종료 코드 1).'],
       ],
       [['status'], 'status', new TypeError(MARKER), ['서비스 상태를 확인하지 못했습니다 (TypeError).']],
       [['status'], 'status', MARKER, ['서비스 상태를 확인하지 못했습니다 (string).']],
     ];
     for (const [action, method, error, lines] of cases) {
-      it(`service ${action.join(' ')}: ${lines[0]}`, async () => {
+      it(`service ${action.join(' ')}, when ${method} fails: ${lines[0]}`, async () => {
         const stub = stubLaunchd({ fail: { [method]: error } });
         const result = await runReal(['service', ...action], testWiring({ launchd: stub.launchd }), {
           root: programRoot(),
@@ -995,6 +1673,7 @@ describe('service', { timeout: 30_000 }, () => {
         assert.deepEqual(result.err, lines);
         assert.deepEqual(result.out, []);
         assert.equal(result.err.join('\n').includes(MARKER), false);
+        assert.equal(asked(stub).at(-1), method, 'nothing is asked of the service after a failure');
       });
     }
   });
@@ -1053,10 +1732,17 @@ describe('run', { timeout: 30_000 }, () => {
     assert.deepEqual(terminal.err, []);
   });
 
-  it('gives the daemon the error output to print its own lines to', async () => {
+  it('passes what the daemon prints on to the error output, each line as it is', async () => {
     const { seen, out, err } = await runWith();
-    seen[0]?.host.print('another daemon is running (pid 4242)');
-    assert.deepEqual(err, ['another daemon is running (pid 4242)']);
+    // The lines of the daemon are English like its log; the command adds and changes nothing.
+    const lines = [
+      'another daemon is running (pid 4242)',
+      'invalid configuration in /home/user/.config/slack-agent-bridge/config.json:',
+      '  (file): cannot be read (ENOENT)',
+      '',
+    ];
+    for (const line of lines) seen[0]?.host.print(line);
+    assert.deepEqual(err, lines);
     assert.deepEqual(out, []);
   });
 
@@ -1217,10 +1903,13 @@ describe('doctor', { timeout: 30_000 }, () => {
       [['--live'], 'darwin', { slack: true, live: true, service: true }],
       [['--offline', '--live'], 'darwin', { slack: false, live: true, service: true }],
       [['--live', '--offline'], 'darwin', { slack: false, live: true, service: true }],
+      [['--fit'], 'darwin', { slack: true, live: false, service: true }],
+      [['--fit', '--offline', '--live'], 'darwin', { slack: false, live: true, service: true }],
       [[], 'linux', { slack: true, live: false, service: false }],
       [['--offline'], 'linux', { slack: false, live: false, service: false }],
       [['--live'], 'linux', { slack: true, live: true, service: false }],
       [['--offline', '--live'], 'linux', { slack: false, live: true, service: false }],
+      [['--fit'], 'linux', { slack: true, live: false, service: false }],
     ];
     for (const [args, platform, expected] of cases) {
       it(`doctor ${args.join(' ')} on ${platform}`, async () => {
@@ -1235,6 +1924,30 @@ describe('doctor', { timeout: 30_000 }, () => {
           },
           expected,
         );
+      });
+    }
+  });
+
+  describe('checks in the form a deploy runs before it replaces a release with --fit, and only then', () => {
+    const cases: readonly (readonly [readonly string[], boolean])[] = [
+      [[], false],
+      [['--offline'], false],
+      [['--live'], false],
+      [['--offline', '--live'], false],
+      [['--fit'], true],
+      [['--fit', '--offline'], true],
+      [['--live', '--fit'], true],
+      [['--offline', '--live', '--fit'], true],
+    ];
+    for (const [args, fit] of cases) {
+      it(`doctor ${args.join(' ')}`, async () => {
+        const { seen, code } = await doctorWith(args);
+        assert.equal(code, EXIT.ok);
+        const [deps] = seen;
+        assert.ok(deps);
+        // The checks leave the daemon out for exactly `true`: nothing else may stand there.
+        assert.equal(deps.fit, fit ? true : undefined);
+        assert.equal(Object.hasOwn(deps, 'fit'), fit);
       });
     }
   });
@@ -1263,6 +1976,84 @@ describe('doctor', { timeout: 30_000 }, () => {
     const { seen } = await doctorWith([], { wiring: { launchd: stub.launchd } });
     assert.deepEqual(await seen[0]?.service?.status(), { loaded: true, running: true, pid: 4242 });
     assert.deepEqual(stub.calls, [{ method: 'status', home: '/home/user', argument: 'slack-agent-bridge' }]);
+  });
+
+  describe('hands the checks its own judgement of a binary: there when its path leads to a file this account may run', () => {
+    for (const [name, there, put] of BINARIES) {
+      it(`${name}: ${there ? 'there' : 'not there'}`, async () => {
+        for (const platform of ['darwin', 'linux'] as const) {
+          const { seen } = await doctorWith([], { fields: { platform } });
+          assert.equal(seen[0]?.isProgram(put(scratch())), there, platform);
+        }
+      });
+    }
+  });
+
+  /** What the checks themselves say of the service of a home directory, run by the command as it is. */
+  const saidOfService = async (
+    home: string,
+    status: ServiceStatus = { loaded: true, running: true, pid: 4242 },
+  ): Promise<string[]> => {
+    const wiring = testWiring({
+      launchd: stubLaunchd({ status }).launchd,
+      sandbox: async () => ({ ok: true }),
+      agentVersion: () => ({ pinned: '2.1.0', reported: async () => '2.1.0' }),
+      modules: { doctor: () => import('../../src/doctor.ts') },
+    });
+    const { out } = await runReal(['doctor', '--offline'], wiring, {
+      root: programRoot(),
+      env: { HOME: home, PATH: '/usr/bin:/bin' },
+    });
+    const at = out.findIndex((line) => /^\S 서비스(?::|$)/.test(line));
+    assert.notEqual(at, -1, out.join('\n'));
+    return out.slice(at, out[at + 1]?.startsWith('  ') ? at + 2 : at + 1);
+  };
+
+  it('fails the service check for a definition whose Node binary lost its execute permission, and passes it once the binary may be run again', async () => {
+    const home = scratch();
+    const node = fileAt(join(home, 'node'), 0o755);
+    // The release the definition runs is in its place, as the deploy before the install left it.
+    withRelease(home);
+    const release = join(bridgePaths(home).installDir, 'current');
+    const definition = plistPath(home, DEFAULT_SERVICE_LABEL);
+    mkdirSync(dirname(definition), { recursive: true });
+    writeFileSync(
+      definition,
+      launchdPlist({
+        label: DEFAULT_SERVICE_LABEL,
+        node,
+        entry: join(release, 'src', 'cli.ts'),
+        args: ['run'],
+        workingDirectory: release,
+        home,
+        path: '/usr/bin:/bin',
+        outputDir: join(bridgePaths(home).stateDir, 'logs'),
+      }),
+    );
+
+    assert.deepEqual(await saidOfService(home), ['✔ 서비스: 실행 중 (pid 4242)']);
+    chmodSync(node, 0o644);
+    assert.deepEqual(await saidOfService(home), [
+      '✖ 서비스: 서비스 정의에 적힌 Node 실행 파일이 없습니다.',
+      '  service install을 다시 실행해 주세요.',
+    ]);
+    chmodSync(node, 0o755);
+    assert.deepEqual(await saidOfService(home), ['✔ 서비스: 실행 중 (pid 4242)']);
+  });
+
+  it('fails the service check for a service that is installed, not loaded and without a release to run, names deploy, and names service start once the release is there', async () => {
+    const home = homeWithService(releaseEntry);
+    const stopped: ServiceStatus = { loaded: false };
+
+    assert.deepEqual(await saidOfService(home, stopped), [
+      '✖ 서비스: 서비스가 실행할 현재 릴리스가 없습니다.',
+      '  deploy로 릴리스를 만들어 주세요.',
+    ]);
+    withRelease(home);
+    assert.deepEqual(await saidOfService(home, stopped), [
+      '⚠ 서비스: 서비스가 등록되어 있지 않습니다.',
+      '  service start로 서비스를 시작해 주세요.',
+    ]);
   });
 
   it('asks Slack with the token alone, and loads the module that does so only then', async () => {
@@ -1331,12 +2122,12 @@ describe('doctor', { timeout: 30_000 }, () => {
       });
       const live = run.seen[0]?.live;
       assert.ok(live);
-      return { home, live };
+      return { home, live, out: run.out, err: run.err };
     };
 
     it('is made with the home, the base environment and the content of agent.env, and its answer is passed on', async () => {
       const given: { agent: string; config: Config; deps: LiveCheckDeps }[] = [];
-      const { home, live } = await liveWith(async (agent, config, deps) => {
+      const { home, live, err } = await liveWith(async (agent, config, deps) => {
         given.push({ agent, config, deps });
         return { model: 'a-model', answer: 'OK' };
       });
@@ -1349,11 +2140,51 @@ describe('doctor', { timeout: 30_000 }, () => {
       assert.deepEqual(call.deps.base, { path: '/usr/bin:/bin', home, tmpdir: '/tmp' });
       assert.deepEqual(call.deps.agentSecrets, { AWS_BEARER_TOKEN_BEDROCK: KEY });
       assert.equal(call.deps.overrides, undefined, 'the real driver makes the turn');
-      assert.doesNotThrow(() => {
-        call.deps.logger.info('a line', { key: KEY });
-        call.deps.logger.warn('a line');
-        call.deps.logger.error('a line');
+      assert.deepEqual(err, [], 'a turn that logs nothing says nothing');
+    });
+
+    it('logs to the error output, so that an agent that could not be closed is not lost in silence', async () => {
+      const { live, out, err } = await liveWith(async (_agent, _config, deps) => {
+        deps.logger.warn('the agent of the live check could not be closed', { error: 'TypeError' });
+        deps.logger.error('the agent of the live check did not end in time', {});
+        deps.logger.error('claude processes survived close', { groups: [4242, 4243] });
+        deps.logger.info('claude session ignored messages');
+        return { model: 'a-model', answer: 'OK' };
       });
+      const report = [...out];
+      await live('claude', CONFIG);
+      assert.deepEqual(err, [
+        'warn: the agent of the live check could not be closed (error: TypeError)',
+        'error: the agent of the live check did not end in time',
+        'error: claude processes survived close (groups: 4242 4243)',
+        'info: claude session ignored messages',
+      ]);
+      assert.deepEqual(out, report, 'nothing of it goes to the standard output');
+    });
+
+    it('strikes the secrets of agent.env out of what the turn logs, and leaves what is no secret readable', async () => {
+      const { live, err } = await liveWith(
+        async (_agent, _config, deps) => {
+          deps.logger.warn(`the turn failed with ${KEY} in its words`, { key: KEY, model: 'a-model-id' });
+          deps.logger.error('a line', { token: `prefix-${KEY}` });
+          return { model: 'a-model', answer: 'OK' };
+        },
+        (home) => {
+          const { configDir } = bridgePaths(home);
+          mkdirSync(configDir, { recursive: true });
+          writeFileSync(
+            join(configDir, 'agent.env'),
+            `AWS_BEARER_TOKEN_BEDROCK=${KEY}\nANTHROPIC_MODEL=a-model-id\n`,
+            { mode: 0o600 },
+          );
+        },
+      );
+      await live('claude', CONFIG);
+      assert.deepEqual(err, [
+        'warn: the turn failed with [redacted] in its words (key: [redacted], model: a-model-id)',
+        'error: a line (token: prefix-[redacted])',
+      ]);
+      assert.equal(err.join('\n').includes(MARKER), false);
     });
 
     it('passes on why the turn failed when the reason is fit for the owner', async () => {
@@ -1453,16 +2284,33 @@ describe('init', { timeout: 30_000 }, () => {
     imported: string[];
     closed: number;
     order: string[];
+    /** The modules the command loaded. */
+    loaded: string[];
+    /** The home directories whose daemon the command asked about. */
+    asked: string[];
   };
 
-  /** Run `init` with modules that record what they were given; `runInit` ends as the test says. */
+  /**
+   * Run `init` with modules that record what they were given; `runInit` ends as the test says.
+   * @param daemon What is found of a daemon of the account; none runs unless the test says so.
+   */
   const initWith = async (
     args: readonly string[],
     outcome: InitResult | Error = { outcome: 'configured', files: [] },
     fields: Partial<CliIo> = {},
     onClose: () => void = () => {},
+    daemon: () => Promise<number | undefined> = async () => undefined,
   ) => {
-    const seen: Seen = { deps: [], streams: [], paired: [], imported: [], closed: 0, order: [] };
+    const seen: Seen = {
+      deps: [],
+      streams: [],
+      paired: [],
+      imported: [],
+      closed: 0,
+      order: [],
+      loaded: [],
+      asked: [],
+    };
     const input = new PassThrough();
     const output = new PassThrough();
     const prompter: TerminalPrompter = {
@@ -1477,35 +2325,48 @@ describe('init', { timeout: 30_000 }, () => {
     const result = await runReal(
       ['init', ...args],
       testWiring({
+        daemon(home) {
+          seen.asked.push(home);
+          return daemon();
+        },
         terminal: () => ({ input, output }),
         modules: {
-          init: async () => ({
-            PAIRING_CODE_DIGITS: 8,
-            async runInit(deps) {
-              seen.deps.push(deps);
-              seen.order.push('runInit');
-              if (outcome instanceof Error) throw outcome;
-              return outcome;
-            },
-            async pairWithOwner(options) {
-              seen.paired.push(options);
-              return { userId: 'U0000000001' };
-            },
-            importClaudeSettings(home) {
-              seen.imported.push(home);
-              return { region: 'us-east-1' };
-            },
-          }),
-          terminal: async () => ({
-            createTerminalPrompter(given, written) {
-              seen.streams.push({ input: given, output: written });
-              return prompter;
-            },
-          }),
-          slackCheck: async () => ({
-            askBotToken: async (token) => ({ ok: false, problem: 'refused', code: token }) as const,
-            askAppToken: async () => ({ ok: true }) as const,
-          }),
+          init: async () => {
+            seen.loaded.push('init');
+            return {
+              PAIRING_CODE_DIGITS: 8,
+              async runInit(deps) {
+                seen.deps.push(deps);
+                seen.order.push('runInit');
+                if (outcome instanceof Error) throw outcome;
+                return outcome;
+              },
+              async pairWithOwner(options) {
+                seen.paired.push(options);
+                return { userId: 'U0000000001' };
+              },
+              importClaudeSettings(home) {
+                seen.imported.push(home);
+                return { region: 'us-east-1' };
+              },
+            };
+          },
+          terminal: async () => {
+            seen.loaded.push('terminal');
+            return {
+              createTerminalPrompter(given, written) {
+                seen.streams.push({ input: given, output: written });
+                return prompter;
+              },
+            };
+          },
+          slackCheck: async () => {
+            seen.loaded.push('slackCheck');
+            return {
+              askBotToken: async (token) => ({ ok: false, problem: 'refused', code: token }) as const,
+              askAppToken: async () => ({ ok: true }) as const,
+            };
+          },
         },
       }),
       { root: programRoot(), env: { HOME: '/home/user' }, ...fields },
@@ -1533,6 +2394,93 @@ describe('init', { timeout: 30_000 }, () => {
     assert.equal((await initWith(['--force'])).seen.deps[0]?.force, true);
   });
 
+  it('asks whether a daemon of the account runs before it replaces a configuration, and at no other time', async () => {
+    const plain = await initWith([], undefined, { env: { HOME: '/home/user' } }, undefined, () =>
+      assert.fail('a conversation that replaces nothing does not ask about the daemon'),
+    );
+    assert.equal(plain.code, EXIT.ok);
+    assert.deepEqual(plain.seen.asked, []);
+
+    const forced = await initWith(['--force'], undefined, { env: { HOME: '/home/user' } });
+    assert.equal(forced.code, EXIT.ok);
+    assert.deepEqual(forced.seen.asked, ['/home/user'], 'once, for the home of the account');
+    assert.deepEqual(forced.seen.order, ['runInit', 'close'], 'no daemon runs: the conversation is held');
+    assert.deepEqual([forced.out, forced.err], [[], []]);
+  });
+
+  describe('--force beside a daemon of the account: says so, names service stop, asks nothing and exits with 1', () => {
+    for (const pid of [4242, 1, 2 ** 31 - 1]) {
+      it(`a daemon runs as process ${pid}`, async () => {
+        const { code, seen, out, err } = await initWith(
+          ['--force'],
+          undefined,
+          {},
+          undefined,
+          async () => pid,
+        );
+        assert.equal(code, EXIT.failed);
+        assert.deepEqual(err, [
+          `데몬이 실행 중이어서 init --force를 시작하지 않았습니다 (pid ${pid}).`,
+          'service stop으로 데몬을 멈춘 뒤 다시 실행해 주세요.',
+        ]);
+        assert.deepEqual(out, []);
+        assert.deepEqual(seen.streams, [], 'the terminal is not touched');
+        assert.deepEqual(seen.deps, [], 'the conversation is not begun');
+        assert.deepEqual(seen.loaded, [], 'nothing that could ask or connect is loaded');
+        for (const line of err) assert.match(line, HANGUL);
+      });
+    }
+
+    it('also where the app manifest is missing: the daemon is what stands in the way first', async () => {
+      const { code, err, seen } = await initWith(
+        ['--force'],
+        undefined,
+        { root: scratch() },
+        undefined,
+        async () => 4242,
+      );
+      assert.equal(code, EXIT.failed);
+      assert.match(err[0] ?? '', /^데몬이 실행 중이어서 /);
+      assert.equal(err.length, 2);
+      assert.deepEqual(seen.streams, []);
+    });
+  });
+
+  describe('--force when the lock does not let it tell whether a daemon runs: says so, asks nothing and exits with 1', () => {
+    const failures: readonly (readonly [string, unknown, string])[] = [
+      ['the lock cannot be read', Object.assign(new Error(MARKER), { code: 'EACCES' }), 'Error, EACCES'],
+      [
+        'a directory is under its name',
+        Object.assign(new Error(MARKER), { code: 'EISDIR' }),
+        'Error, EISDIR',
+      ],
+      ['an error without a code', new TypeError(MARKER), 'TypeError'],
+      ['a text', MARKER, 'string'],
+    ];
+    for (const [name, failure, said] of failures) {
+      it(name, async () => {
+        const home = scratch();
+        const { code, seen, out, err } = await initWith(
+          ['--force'],
+          undefined,
+          { env: { HOME: home } },
+          undefined,
+          () => Promise.reject(failure),
+        );
+        assert.equal(code, EXIT.failed);
+        assert.deepEqual(err, [
+          `데몬이 실행 중인지 확인하지 못해 init --force를 시작하지 않았습니다 (${said}).`,
+          `${join(bridgePaths(home).stateDir, LOCK_FILE)} 경로에 있는 것을 확인해 주세요.`,
+        ]);
+        assert.deepEqual(out, []);
+        assert.equal(err.join('\n').includes(MARKER), false);
+        assert.deepEqual(seen.streams, [], 'the terminal is not touched');
+        assert.deepEqual(seen.deps, []);
+        assert.deepEqual(seen.loaded, []);
+      });
+    }
+  });
+
   it('gives the conversation Slack, the pairing, the person’s own Claude settings and a timer', async () => {
     const { seen } = await initWith([]);
     const [deps] = seen.deps;
@@ -1546,17 +2494,21 @@ describe('init', { timeout: 30_000 }, () => {
     assert.deepEqual(await deps.slack.askAppToken('a-token'), { ok: true });
 
     const signal = new AbortController().signal;
+    const listening = (): void => {};
     assert.deepEqual(
       await deps.pair(
         { botToken: 'bot', appToken: 'app' },
         { code: '01234567', teamId: 'T0000000001' },
         signal,
+        listening,
       ),
       { userId: 'U0000000001' },
     );
     assert.deepEqual(seen.paired, [
-      { botToken: 'bot', appToken: 'app', code: '01234567', teamId: 'T0000000001', signal },
+      { botToken: 'bot', appToken: 'app', code: '01234567', teamId: 'T0000000001', signal, listening },
     ]);
+    assert.equal(seen.paired[0]?.signal, signal, 'the pairing is told to stop by the conversation itself');
+    assert.equal(seen.paired[0]?.listening, listening, 'and tells the conversation itself that it listens');
 
     assert.deepEqual(deps.importClaude?.(), { region: 'us-east-1' });
     assert.deepEqual(seen.imported, ['/home/user']);
@@ -1638,6 +2590,33 @@ describe('init', { timeout: 30_000 }, () => {
   });
 });
 
+describe('the app manifest of the directory the program lives in', { timeout: 60_000 }, () => {
+  const UNREADABLE = 'manifest/slack-app.json을 읽을 수 없습니다. 설치가 온전한지 확인해 주세요.';
+  /** The commands that need the manifest. */
+  const NEED_IT: readonly (readonly string[])[] = [['doctor', '--offline'], ['init']];
+
+  for (const [name, put] of ENDLESS) {
+    for (const line of NEED_IT) {
+      it(`is not waited for where ${name} stands in its place: ${line.join(' ')} says that it cannot be read and exits with 1`, () => {
+        const root = programRoot();
+        rmSync(join(root, 'manifest', 'slack-app.json'));
+        put(join(root, 'manifest', 'slack-app.json'));
+        assert.deepEqual(mainElsewhere(root, line), { code: EXIT.failed, out: [], err: [UNREADABLE] });
+      });
+    }
+  }
+
+  it('is read in a process of its own as it is read here: the command goes on to ask for the machine', () => {
+    for (const line of NEED_IT) {
+      assert.deepEqual(
+        mainElsewhere(programRoot(), line),
+        { code: EXIT.failed, out: [], err: ['명령을 끝내지 못했습니다 (TypeError).'] },
+        line.join(' '),
+      );
+    }
+  });
+});
+
 describe('deploy', { timeout: 30_000 }, () => {
   /** Run `deploy` with a deploy module that records what it was given. */
   const deployWith = async (
@@ -1647,22 +2626,26 @@ describe('deploy', { timeout: 30_000 }, () => {
     launchd: Wiring['launchd'] = stubLaunchd().launchd,
   ) => {
     const seen: DeployDeps[] = [];
+    let loads = 0;
     const run = await runReal(
       ['deploy', ...args],
       testWiring({
         launchd,
         modules: {
-          deploy: async () => ({
-            async deploy(deps) {
-              seen.push(deps);
-              return result;
-            },
-          }),
+          deploy: async () => {
+            loads += 1;
+            return {
+              async deploy(deps) {
+                seen.push(deps);
+                return result;
+              },
+            };
+          },
         },
       }),
       fields,
     );
-    return { ...run, seen };
+    return { ...run, seen, loads: () => loads };
   };
 
   it('deploys the working copy the program lives in, with this Node binary, for the home of the account', async () => {
@@ -1738,30 +2721,410 @@ describe('deploy', { timeout: 30_000 }, () => {
     }
   });
 
-  it('hands the deploy the launchd service on macOS, and none elsewhere', async () => {
-    const stub = stubLaunchd({ status: { loaded: true, running: false } });
-    const mac = await deployWith([], undefined, { platform: 'darwin' }, stub.launchd);
-    const service = mac.seen[0]?.service;
-    assert.ok(service);
-    assert.equal(await service.loaded(), true);
-    await service.stop();
-    await service.start();
-    assert.deepEqual(stub.calls, [
-      { method: 'status', home: '/home/user', argument: 'slack-agent-bridge' },
-      { method: 'stop', home: '/home/user', argument: 'slack-agent-bridge' },
-      { method: 'start', home: '/home/user', argument: 'slack-agent-bridge' },
-    ]);
-    assert.equal(
-      await (await deployWith([], undefined, {}, stubLaunchd().launchd)).seen[0]?.service?.loaded(),
-      false,
-    );
+  describe('hands the deploy the service of the account when its installed definition runs the release link with a Node binary that is there', () => {
+    for (const [name, there, put] of BINARIES) {
+      if (!there) continue;
+      it(`the definition names ${name}`, async () => {
+        const home = homeWithService(releaseEntry, put(scratch()));
+        const stub = stubLaunchd({ status: { loaded: true, running: false } });
+        const mac = await deployWith(
+          [],
+          undefined,
+          { env: { HOME: home, PATH: '/usr/bin:/bin' } },
+          stub.launchd,
+        );
+        assert.equal(mac.code, EXIT.ok);
+        assert.deepEqual(mac.err, []);
+        const service = mac.seen[0]?.service;
+        assert.ok(service);
+        assert.deepEqual(stub.calls, [], 'the service is asked nothing before the deploy asks');
+        assert.equal(await service.loaded(), true);
+        await service.stop();
+        await service.start();
+        assert.deepEqual(stub.calls, [
+          { method: 'status', home, argument: 'slack-agent-bridge' },
+          { method: 'stop', home, argument: 'slack-agent-bridge' },
+          { method: 'start', home, argument: 'slack-agent-bridge' },
+        ]);
 
-    const linux = await deployWith([], undefined, { platform: 'linux' }, () =>
-      assert.fail('there is no launchd on Linux'),
+        const unloaded = await deployWith(
+          [],
+          undefined,
+          { env: { HOME: home, PATH: '/usr/bin:/bin' } },
+          stubLaunchd().launchd,
+        );
+        assert.equal(await unloaded.seen[0]?.service?.loaded(), false);
+      });
+    }
+  });
+
+  it('hands the deploy, with the service, what service start says about a start that left the service loaded without a daemon: the same two lines, and nothing about any other failure', async () => {
+    const home = homeWithService(releaseEntry);
+    withRelease(home);
+    const env = { HOME: home, PATH: '/usr/bin:/bin' };
+    /** A launchd that keeps the service loaded and runs nothing, whatever it is asked. No launchctl is started. */
+    const stuck: Wiring['launchd'] = (home) =>
+      createLaunchdService({
+        run: async (_command, args) => ({
+          code: 0,
+          stdout: args[0] === 'print' ? 'state = spawn scheduled\nlast exit code = 78: EX_CONFIG\n' : '',
+          stderr: '',
+        }),
+        uid: 501,
+        home,
+        sleep: async () => {},
+      });
+
+    const started = await runReal(['service', 'start'], testWiring({ launchd: stuck }), { env });
+    assert.equal(started.code, EXIT.failed);
+    assert.deepEqual(started.err, [
+      '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
+      'doctor로 원인을 확인해 주세요.',
+    ]);
+
+    const { seen } = await deployWith([], undefined, { env }, stuck);
+    const service = seen[0]?.service;
+    assert.ok(service);
+    const refusal: unknown = await service.start().then(
+      () => assert.fail('the start is to fail'),
+      (error: unknown) => error,
     );
-    assert.equal(linux.code, EXIT.ok);
-    assert.equal(linux.seen.length, 1);
-    assert.equal(linux.seen[0]?.service, undefined);
+    assert.ok(refusal instanceof LaunchdError);
+    assert.deepEqual(service.startFailure?.(refusal), started.err, 'the lines of service start, as they are');
+
+    const others: readonly unknown[] = [
+      new LaunchdError(MARKER, 'print', 1),
+      new LaunchdError(MARKER, 'print'),
+      new LaunchdError(MARKER, 'bootstrap', 0),
+      new LaunchdError(MARKER, 'bootout', 0),
+      new LaunchdError(MARKER, 'plist'),
+      Object.assign(new Error(MARKER), { name: 'LaunchdError', verb: 'print', code: 0 }),
+      new Error(MARKER),
+      MARKER,
+      undefined,
+    ];
+    for (const other of others) {
+      assert.equal(service.startFailure?.(other), undefined, String(other));
+    }
+  });
+
+  describe('hands the deploy no service, and asks the service manager nothing, where no definition runs the release link', () => {
+    const without: readonly (readonly [string, () => string, NodeJS.Platform])[] = [
+      ['no service was ever installed', () => scratch(), 'darwin'],
+      [
+        'what is in the place of the definition is none an install writes',
+        () => {
+          const home = scratch();
+          const file = plistPath(home, DEFAULT_SERVICE_LABEL);
+          mkdirSync(dirname(file), { recursive: true });
+          writeFileSync(file, '<plist version="1.0"><dict><key>Label</key></dict></plist>');
+          return home;
+        },
+        'darwin',
+      ],
+      [
+        'the platform has no launchd, whatever lies in the home directory',
+        () => homeWithService(releaseEntry),
+        'linux',
+      ],
+      [
+        'the platform has no launchd, also where what lies there names a Node binary that is gone',
+        () => homeWithService(releaseEntry, join(scratch(), 'node')),
+        'linux',
+      ],
+    ];
+    for (const [name, arrange, platform] of without) {
+      it(name, async () => {
+        const home = arrange();
+        const { code, seen, err } = await deployWith(
+          [],
+          undefined,
+          { platform, env: { HOME: home, PATH: '/usr/bin:/bin' } },
+          () => assert.fail('the service manager is not to be asked'),
+        );
+        assert.equal(code, EXIT.ok);
+        assert.deepEqual(err, []);
+        assert.equal(seen.length, 1);
+        assert.equal(Object.hasOwn(seen[0] ?? {}, 'service'), false);
+      });
+    }
+  });
+
+  /** The way out of a refusal over the installed service where nothing was ever deployed. */
+  const UNINSTALL_FIRST = 'service uninstall로 서비스를 제거하고 배포한 뒤 service install을 실행해 주세요.';
+
+  describe('refuses when the installed service runs a working copy: says so and how to change that, exits with 1 and touches nothing', () => {
+    const REFUSAL = '서비스가 작업 사본의 코드를 실행하도록 설치되어 있어 배포하지 않았습니다.';
+    const INSTALL = 'service install을 실행해 현재 릴리스로 실행하게 바꾼 뒤 다시 배포해 주세요.';
+    const elsewhere: readonly (readonly [string, (home: string) => string, boolean, string])[] = [
+      [
+        'it was installed with --dev, and there is a release it could run',
+        () => join(programRoot(), 'src', 'cli.ts'),
+        true,
+        INSTALL,
+      ],
+      [
+        'it was installed with --dev, and nothing was ever deployed: an install would be refused',
+        () => join(programRoot(), 'src', 'cli.ts'),
+        false,
+        UNINSTALL_FIRST,
+      ],
+      [
+        'it runs the directory of one release, not the link a deploy switches',
+        (home) => join(bridgePaths(home).installDir, 'releases', SHA, 'src', 'cli.ts'),
+        true,
+        INSTALL,
+      ],
+      [
+        'it runs another file below the release link',
+        (home) => join(bridgePaths(home).installDir, 'current', 'src', 'daemon.ts'),
+        true,
+        INSTALL,
+      ],
+      ['it runs the release link of another home directory', () => releaseEntry('/home/user'), true, INSTALL],
+    ];
+    for (const [name, entryOf, released, hint] of elsewhere) {
+      it(name, async () => {
+        const home = homeWithService(entryOf);
+        if (released) withRelease(home);
+        const before = everythingBelow(home);
+        const { code, seen, loads, out, err } = await deployWith(
+          ['--force', '--no-ci-check'],
+          undefined,
+          { root: programRoot(), env: { HOME: home, PATH: '/usr/bin:/bin' } },
+          () => assert.fail('the service is not to be asked, let alone stopped'),
+        );
+
+        assert.equal(code, EXIT.failed);
+        assert.deepEqual(err, [REFUSAL, hint]);
+        assert.deepEqual(out, []);
+        assert.deepEqual(seen, [], 'nothing is deployed');
+        assert.equal(loads(), 0, 'the deploy is not even loaded');
+        assert.deepEqual(everythingBelow(home), before, 'nothing below the home directory was touched');
+        for (const line of err) assert.match(line, HANGUL);
+        assert.match(hint, /service install/);
+      });
+    }
+
+    it('says that, and nothing of the binary, where the definition also names a Node binary that is gone', async () => {
+      const home = homeWithService(() => join(programRoot(), 'src', 'cli.ts'), join(scratch(), 'node'));
+      withRelease(home);
+      const { code, seen, err } = await deployWith(
+        [],
+        undefined,
+        { root: programRoot(), env: { HOME: home, PATH: '/usr/bin:/bin' } },
+        () => assert.fail('the service is not to be asked, let alone stopped'),
+      );
+      assert.equal(code, EXIT.failed);
+      assert.deepEqual(err, [REFUSAL, INSTALL]);
+      assert.deepEqual(seen, [], 'nothing is deployed');
+    });
+  });
+
+  describe('refuses when the installed service names a Node binary that is not there as a program: says so and how to change that, exits with 1 and touches nothing', () => {
+    const REFUSAL = '서비스 정의에 적힌 Node 실행 파일이 없어 배포하지 않았습니다.';
+    const INSTALL_AGAIN = 'service install을 다시 실행한 뒤 배포해 주세요.';
+    for (const [name, there, put] of BINARIES) {
+      if (there) continue;
+      for (const released of [true, false]) {
+        const state = released
+          ? 'there is a release an install could run'
+          : 'nothing was ever deployed: an install would be refused';
+        it(`the definition names ${name}, and ${state}`, async () => {
+          const home = homeWithService(releaseEntry, put(scratch()));
+          if (released) withRelease(home);
+          const before = everythingBelow(home);
+          const { code, seen, loads, out, err } = await deployWith(
+            ['--force', '--no-ci-check'],
+            undefined,
+            { root: programRoot(), env: { HOME: home, PATH: '/usr/bin:/bin' } },
+            () => assert.fail('the service is not to be asked, let alone stopped'),
+          );
+
+          assert.equal(code, EXIT.failed);
+          assert.deepEqual(err, [REFUSAL, released ? INSTALL_AGAIN : UNINSTALL_FIRST]);
+          assert.deepEqual(out, []);
+          assert.deepEqual(seen, [], 'nothing is deployed');
+          assert.equal(loads(), 0, 'the deploy is not even loaded');
+          assert.deepEqual(everythingBelow(home), before, 'nothing below the home directory was touched');
+          for (const line of err) assert.match(line, HANGUL);
+          assert.match(err[1] ?? '', /service install/);
+        });
+      }
+    }
+
+    it('deploys again once the binary of the definition is there', async () => {
+      const node = join(scratch(), 'node');
+      const home = homeWithService(releaseEntry, node);
+      const env = { HOME: home, PATH: '/usr/bin:/bin' };
+      const refused = await deployWith([], undefined, { env }, () =>
+        assert.fail('the service is not to be asked'),
+      );
+      assert.deepEqual([refused.code, refused.err[0], refused.seen], [EXIT.failed, REFUSAL, []]);
+
+      fileAt(node, 0o755);
+      const deployed = await deployWith([], undefined, { env });
+      assert.deepEqual([deployed.code, deployed.err], [EXIT.ok, []]);
+      assert.ok(deployed.seen[0]?.service, 'the deploy is handed the service');
+    });
+  });
+
+  describe('holds the signals that would end it for as long as the deploy says', () => {
+    const NOT_INTERRUPTED = '서비스를 멈추고 다시 시작하는 사이에는 배포를 중단할 수 없습니다.';
+    const HELD = ['SIGHUP', 'SIGINT', 'SIGTERM'];
+
+    /**
+     * Run `deploy` on a process of the test's own. The deploy does `during` with what it was
+     * given; `err` is what the command had said on the error output up to any moment.
+     */
+    const holding = async (
+      during: (deps: DeployDeps, signals: EventEmitter, err: readonly string[]) => void | Promise<void>,
+      printError?: (line: string) => void,
+    ) => {
+      const signals = new EventEmitter();
+      const err: string[] = [];
+      const run = await runReal(
+        ['deploy'],
+        testWiring({
+          signals,
+          modules: {
+            deploy: async () => ({
+              async deploy(deps) {
+                await during(deps, signals, err);
+                return { outcome: 'deployed', sha: SHA, version: '1.2.3+0123456', started: true };
+              },
+            }),
+          },
+        }),
+        {
+          platform: 'linux',
+          printError:
+            printError ??
+            ((line) => {
+              err.push(line);
+            }),
+        },
+      );
+      return { ...run, signals, err };
+    };
+    const held = (signals: EventEmitter): string[] => signals.eventNames().map(String).sort();
+
+    it('takes SIGINT, SIGHUP and SIGTERM from the process while it holds: the first says one line, the others nothing', async () => {
+      const { code, signals, err, out } = await holding((deps, of, said) => {
+        assert.deepEqual(held(of), [], 'nothing is held before the deploy asks');
+        const letGo = deps.hold();
+        assert.deepEqual(held(of), HELD);
+        for (const name of HELD) assert.equal(of.listenerCount(name), 1, name);
+        assert.deepEqual(said, [], 'holding alone says nothing');
+
+        of.emit('SIGINT', 'SIGINT', 2);
+        assert.deepEqual(said, [NOT_INTERRUPTED]);
+        of.emit('SIGTERM', 'SIGTERM', 15);
+        of.emit('SIGHUP', 'SIGHUP', 1);
+        of.emit('SIGINT', 'SIGINT', 2);
+        assert.deepEqual(said, [NOT_INTERRUPTED], 'it is said once');
+
+        letGo();
+        assert.deepEqual(held(of), [], 'afterwards nothing of it is left on the process');
+      });
+      assert.equal(code, EXIT.ok);
+      assert.deepEqual(err, [NOT_INTERRUPTED]);
+      assert.deepEqual(out, []);
+      assert.deepEqual(held(signals), []);
+      assert.match(NOT_INTERRUPTED, HANGUL);
+    });
+
+    for (const first of HELD) {
+      it(`says the line whichever signal comes first: ${first}`, async () => {
+        const { err } = await holding((deps, of) => {
+          const letGo = deps.hold();
+          of.emit(first, first);
+          letGo();
+        });
+        assert.deepEqual(err, [NOT_INTERRUPTED]);
+      });
+    }
+
+    it('says nothing when no signal arrives, and is not in the way of one that arrives before or after', async () => {
+      const { err, signals } = await holding((deps, of) => {
+        of.emit('SIGINT', 'SIGINT', 2);
+        deps.hold()();
+        of.emit('SIGTERM', 'SIGTERM', 15);
+      });
+      assert.deepEqual(err, []);
+      assert.deepEqual(held(signals), []);
+    });
+
+    it('holds once for holds that overlap, until the last of them is let go; letting go twice lets go once', async () => {
+      const { err } = await holding((deps, of) => {
+        const first = deps.hold();
+        const second = deps.hold();
+        for (const name of HELD) assert.equal(of.listenerCount(name), 1, name);
+        first();
+        first();
+        assert.deepEqual(held(of), HELD, 'the second hold is still out');
+        of.emit('SIGTERM', 'SIGTERM', 15);
+        second();
+        assert.deepEqual(held(of), []);
+        second();
+        first();
+        assert.deepEqual(held(of), []);
+      });
+      assert.deepEqual(err, [NOT_INTERRUPTED]);
+    });
+
+    it('says the line anew for a hold that begins after the one before it was let go', async () => {
+      const { err } = await holding((deps, of) => {
+        const first = deps.hold();
+        of.emit('SIGINT', 'SIGINT', 2);
+        of.emit('SIGINT', 'SIGINT', 2);
+        first();
+        const second = deps.hold();
+        of.emit('SIGHUP', 'SIGHUP', 1);
+        of.emit('SIGHUP', 'SIGHUP', 1);
+        second();
+      });
+      assert.deepEqual(err, [NOT_INTERRUPTED, NOT_INTERRUPTED]);
+    });
+
+    it('holds although the line cannot be said', async () => {
+      const { code, signals } = await holding(
+        (deps, of) => {
+          deps.hold();
+          assert.doesNotThrow(() => of.emit('SIGINT', 'SIGINT', 2));
+          assert.deepEqual(held(of), HELD);
+        },
+        () => {
+          throw new Error(MARKER);
+        },
+      );
+      assert.equal(code, EXIT.ok);
+      assert.deepEqual(held(signals), []);
+    });
+
+    describe('lets go of what the deploy still holds once the deploy is over', () => {
+      it('a deploy that resolves without letting go', async () => {
+        let letGo: (() => void) | undefined;
+        const { code, signals } = await holding((deps) => {
+          deps.hold();
+          letGo = deps.hold();
+        });
+        assert.equal(code, EXIT.ok);
+        assert.deepEqual(held(signals), [], 'the signals act as before');
+        assert.doesNotThrow(() => letGo?.());
+        assert.deepEqual(held(signals), []);
+      });
+
+      it('a deploy that throws', async () => {
+        const { code, signals, err } = await holding((deps) => {
+          deps.hold();
+          throw new RangeError(MARKER);
+        });
+        assert.equal(code, EXIT.failed);
+        assert.deepEqual(held(signals), []);
+        assert.deepEqual(err, ['명령을 끝내지 못했습니다 (RangeError).']);
+      });
+    });
   });
 
   describe('exits with 0 only when the commit was deployed', () => {
@@ -1796,6 +3159,270 @@ describe('deploy', { timeout: 30_000 }, () => {
   });
 });
 
+describe('a service whose definition runs a file that is not there', { timeout: 30_000 }, () => {
+  /** How the first line of each of the two commands ends. */
+  const NOT_DONE = {
+    start: '서비스를 시작하지 않았습니다.',
+    restart: '서비스를 다시 시작하지 않았습니다.',
+  } as const;
+  /** A launchd nobody may ask: nothing can run from such a definition. */
+  const notAsked: Wiring['launchd'] = () =>
+    assert.fail('launchd is not to be asked, let alone to start anything');
+  const env = (home: string) => ({ HOME: home, PATH: '/usr/bin:/bin' });
+
+  for (const action of ['start', 'restart'] as const) {
+    it(`service ${action}: the release link without a current release is left alone, and the deploy that makes one is named`, async () => {
+      const home = homeWithService(releaseEntry);
+      const before = everythingBelow(home);
+      const { code, out, err } = await runReal(['service', action], testWiring({ launchd: notAsked }), {
+        env: env(home),
+      });
+      assert.deepEqual(
+        [code, out, err],
+        [
+          EXIT.failed,
+          [],
+          [`서비스가 실행할 현재 릴리스가 없어 ${NOT_DONE[action]}`, 'deploy로 릴리스를 만들어 주세요.'],
+        ],
+      );
+      assert.deepEqual(everythingBelow(home), before, 'nothing below the home directory was touched');
+    });
+
+    it(`service ${action}: a working copy that is gone is left alone, and an install is named`, async () => {
+      const home = homeWithService(() => join(scratch(), 'gone', 'src', 'cli.ts'));
+      withRelease(home);
+      const before = everythingBelow(home);
+      const { code, out, err } = await runReal(['service', action], testWiring({ launchd: notAsked }), {
+        env: env(home),
+      });
+      assert.deepEqual(
+        [code, out, err],
+        [
+          EXIT.failed,
+          [],
+          [
+            `서비스 정의에 적힌 프로그램 파일이 없어 ${NOT_DONE[action]}`,
+            'service install을 다시 실행해 주세요.',
+          ],
+        ],
+      );
+      assert.deepEqual(everythingBelow(home), before, 'nothing below the home directory was touched');
+    });
+
+    it(`service ${action}: a working copy that is gone on a machine without a release is told the way out a deploy names there, for an install would be refused`, async () => {
+      const home = homeWithService(() => join(scratch(), 'gone', 'src', 'cli.ts'));
+      const before = everythingBelow(home);
+      const { code, out, err } = await runReal(['service', action], testWiring({ launchd: notAsked }), {
+        env: env(home),
+      });
+      assert.deepEqual(
+        [code, out, err],
+        [
+          EXIT.failed,
+          [],
+          [
+            `서비스 정의에 적힌 프로그램 파일이 없어 ${NOT_DONE[action]}`,
+            'service uninstall로 서비스를 제거하고 배포한 뒤 service install을 실행해 주세요.',
+          ],
+        ],
+      );
+      assert.deepEqual(everythingBelow(home), before, 'nothing below the home directory was touched');
+
+      // What the line names where there is a release is refused here, and so is a deploy,
+      // which names the same way out.
+      const install = await runReal(['service', 'install'], testWiring({ launchd: notAsked }), {
+        root: programRoot(),
+        env: env(home),
+      });
+      assert.equal(install.code, EXIT.failed);
+      const deploy = await runReal(['deploy'], testWiring({ launchd: notAsked }), {
+        root: programRoot(),
+        env: env(home),
+      });
+      assert.deepEqual([deploy.code, deploy.err[1]], [EXIT.failed, err[1]]);
+    });
+
+    it(`service ${action}: a directory in the place of the file counts as no file`, async () => {
+      const home = homeWithService(releaseEntry);
+      withRelease(home);
+      const entry = releaseEntry(home);
+      rmSync(entry);
+      mkdirSync(entry);
+      const { code, err } = await runReal(['service', action], testWiring({ launchd: notAsked }), {
+        env: env(home),
+      });
+      assert.deepEqual(
+        [code, err],
+        [
+          EXIT.failed,
+          [`서비스가 실행할 현재 릴리스가 없어 ${NOT_DONE[action]}`, 'deploy로 릴리스를 만들어 주세요.'],
+        ],
+      );
+    });
+
+    it(`service ${action}: the Node binary is looked at first, and its way out is the one that is named`, async () => {
+      const home = homeWithService(releaseEntry, join(scratch(), 'node'));
+      const { code, err } = await runReal(['service', action], testWiring({ launchd: notAsked }), {
+        env: env(home),
+      });
+      assert.equal(code, EXIT.failed);
+      assert.equal(err[0], `서비스 정의에 적힌 Node 실행 파일이 없어 ${NOT_DONE[action]}`);
+    });
+  }
+
+  it('does not keep a deploy from making the release that is missing', async () => {
+    const home = homeWithService(releaseEntry);
+    let deploys = 0;
+    const { code } = await runReal(
+      ['deploy'],
+      testWiring({
+        launchd: stubLaunchd().launchd,
+        modules: {
+          deploy: async () => ({
+            async deploy() {
+              deploys += 1;
+              return { outcome: 'deployed', sha: SHA, version: '1.2.3+0123456', started: true };
+            },
+          }),
+        },
+      }),
+      { env: env(home) },
+    );
+    assert.deepEqual([code, deploys], [EXIT.ok, 1]);
+  });
+});
+
+describe('a service whose definition names a Node binary that is not there', { timeout: 30_000 }, () => {
+  /** What each of the two commands of the service says that it did not do. */
+  const NOT_DONE = {
+    start: '서비스 정의에 적힌 Node 실행 파일이 없어 서비스를 시작하지 않았습니다.',
+    restart: '서비스 정의에 적힌 Node 실행 파일이 없어 서비스를 다시 시작하지 않았습니다.',
+  } as const;
+  const INSTALL_AGAIN = 'service install을 다시 실행해 주세요.';
+  /** The way out where nothing was ever deployed: an install would be refused. */
+  const UNINSTALL_FIRST = 'service uninstall로 서비스를 제거하고 배포한 뒤 service install을 실행해 주세요.';
+  /** A launchd nobody may ask: such a service is loaded, unloaded and restarted by no command. */
+  const notAsked: Wiring['launchd'] = () =>
+    assert.fail('launchd is not to be asked, let alone to start anything');
+
+  describe('is left alone by service start and service restart: they say so and the way out, exit with 1 and ask launchd nothing', () => {
+    for (const action of ['start', 'restart'] as const) {
+      for (const [name, there, put] of BINARIES) {
+        if (there) continue;
+        for (const released of [true, false]) {
+          const state = released
+            ? 'there is a release an install could run'
+            : 'nothing was ever deployed: an install would be refused';
+          it(`service ${action}: the definition names ${name}, and ${state}`, async () => {
+            const home = homeWithService(releaseEntry, put(scratch()));
+            if (released) withRelease(home);
+            const before = everythingBelow(home);
+            const { code, out, err } = await runReal(['service', action], testWiring({ launchd: notAsked }), {
+              env: { HOME: home, PATH: '/usr/bin:/bin' },
+            });
+
+            assert.equal(code, EXIT.failed);
+            assert.deepEqual(err, [NOT_DONE[action], released ? INSTALL_AGAIN : UNINSTALL_FIRST]);
+            assert.deepEqual(out, []);
+            assert.deepEqual(everythingBelow(home), before, 'nothing below the home directory was touched');
+            for (const line of err) assert.match(line, HANGUL);
+            assert.match(err[1] ?? '', /service install/);
+          });
+        }
+      }
+
+      it(`service ${action}: also where the definition runs a working copy, which a deploy refuses for that`, async () => {
+        const home = homeWithService(() => join(programRoot(), 'src', 'cli.ts'), join(scratch(), 'node'));
+        withRelease(home);
+        const { code, out, err } = await runReal(['service', action], testWiring({ launchd: notAsked }), {
+          env: { HOME: home, PATH: '/usr/bin:/bin' },
+        });
+        assert.deepEqual([code, out, err], [EXIT.failed, [], [NOT_DONE[action], INSTALL_AGAIN]]);
+      });
+    }
+  });
+
+  describe('is the only one they leave alone: any other service is started and restarted as ever', () => {
+    const asked = (stub: ReturnType<typeof stubLaunchd>): string[] => stub.calls.map((call) => call.method);
+    const homes: readonly (readonly [string, () => string])[] = [
+      ...BINARIES.filter(([, there]) => there).map(
+        ([name, , put]) =>
+          [
+            `the definition names ${name}`,
+            () => {
+              const home = homeWithService(releaseEntry, put(scratch()));
+              withRelease(home);
+              return home;
+            },
+          ] as const,
+      ),
+      ['no service was ever installed', () => scratch()],
+      [
+        'what is in the place of the definition is none an install writes',
+        () => {
+          const home = scratch();
+          const file = plistPath(home, DEFAULT_SERVICE_LABEL);
+          mkdirSync(dirname(file), { recursive: true });
+          writeFileSync(file, '<plist version="1.0"><dict><key>Label</key></dict></plist>');
+          return home;
+        },
+      ],
+    ];
+    for (const [name, arrange] of homes) {
+      it(name, async () => {
+        const env = { HOME: arrange(), PATH: '/usr/bin:/bin' };
+        const starting = stubLaunchd();
+        const started = await runReal(['service', 'start'], testWiring({ launchd: starting.launchd }), {
+          env,
+        });
+        assert.deepEqual([started.code, started.out, started.err], [EXIT.ok, ['서비스를 시작했습니다.'], []]);
+        assert.deepEqual(asked(starting), ['status', 'start']);
+
+        const restarting = stubLaunchd();
+        const restarted = await runReal(['service', 'restart'], testWiring({ launchd: restarting.launchd }), {
+          env,
+        });
+        assert.deepEqual(
+          [restarted.code, restarted.out, restarted.err],
+          [EXIT.ok, ['서비스를 다시 시작했습니다.'], []],
+        );
+        assert.deepEqual(asked(restarting), ['restart']);
+      });
+    }
+  });
+
+  it('is judged alike by deploy, service start and service restart: they refuse for the same binaries, with the same words about the binary', async () => {
+    const lines: readonly (readonly [keyof Commands, ...string[]])[] = [
+      ['deploy'],
+      ['service', 'start'],
+      ['service', 'restart'],
+    ];
+    for (const [name, there, put] of BINARIES) {
+      const home = homeWithService(releaseEntry, put(scratch()));
+      withRelease(home);
+      const stub = stubLaunchd({ status: { loaded: true, running: true } });
+      const wiring = testWiring({
+        launchd: stub.launchd,
+        modules: {
+          deploy: async () => ({
+            deploy: async () => ({ outcome: 'deployed', sha: SHA, version: '1.2.3+0123456', started: true }),
+          }),
+        },
+      });
+      for (const line of lines) {
+        const { code, err } = await runReal(line, wiring, { env: { HOME: home, PATH: '/usr/bin:/bin' } });
+        const command = `${line.join(' ')}, where the definition names ${name}`;
+        assert.equal(code, there ? EXIT.ok : EXIT.failed, command);
+        assert.equal(err.length, there ? 0 : 2, command);
+        if (there) continue;
+        assert.match(err[0] ?? '', /^서비스 정의에 적힌 Node 실행 파일이 없어 [^.]+ 않았습니다\.$/, command);
+        assert.match(err[1] ?? '', /^service install을 다시 실행/, command);
+      }
+      if (!there) assert.deepEqual(stub.calls, [], `${name}: none of the three asks launchd anything`);
+    }
+  });
+});
+
 describe('the environment of the process', { timeout: 30_000 }, () => {
   it('is read by no command beyond HOME, PATH, TMPDIR, LANG and USER', async () => {
     const read = new Set<string>();
@@ -1812,6 +3439,8 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
     const wiring = testWiring({
       launchd: stubLaunchd({ status: { loaded: true, running: true } }).launchd,
       runDaemon: async () => EXIT.ok,
+      daemon: async () => undefined,
+      signals: new EventEmitter(),
       terminal: () => ({ input: new PassThrough(), output: new PassThrough() }),
       modules: {
         doctor: async () => ({ runDoctor: async () => ({ checks: [], ok: true }), formatReport: () => '\n' }),
@@ -1833,11 +3462,13 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
     });
     const lines: readonly (readonly [keyof Commands, ...string[]])[] = [
       ['run'],
-      ['doctor', '--live'],
+      ['doctor', '--live', '--fit'],
       ['init', '--force'],
       ['service', 'install', '--dev'],
       ['service', 'uninstall'],
       ['service', 'restart'],
+      ['service', 'stop'],
+      ['service', 'start'],
       ['service', 'status'],
       ['deploy', '--force'],
       ['version'],
@@ -2029,12 +3660,25 @@ describe('runProgram', { timeout: 30_000 }, () => {
     const cases: readonly (readonly [string, string, readonly string[], number, string, string])[] = [
       ['a program that succeeds', '/bin/sh', ['-c', 'echo out; echo err >&2'], 0, 'out\n', 'err\n'],
       ['a program that fails', '/bin/sh', ['-c', 'echo before; exit 7'], 7, 'before\n', ''],
-      ['a program that is ended by a signal', '/bin/sh', ['-c', 'kill -9 $$'], 1, '', ''],
       ['a program that does not exist', '/no/such/program', [], 127, '', ''],
     ];
     for (const [name, command, args, code, stdout, stderr] of cases) {
       it(name, async () => {
         assert.deepEqual(await runProgram(command, args, { env }), { code, stdout, stderr });
+      });
+    }
+  });
+
+  describe('answers with a failure and the name of the signal for a program that a signal from elsewhere ended', () => {
+    for (const [flag, signal] of [
+      ['INT', 'SIGINT'],
+      ['HUP', 'SIGHUP'],
+      ['TERM', 'SIGTERM'],
+      ['KILL', 'SIGKILL'],
+    ] as const) {
+      it(signal, async () => {
+        const result = await runProgram('/bin/sh', ['-c', `echo before; kill -${flag} $$`], { env });
+        assert.deepEqual(result, { code: 1, stdout: 'before\n', stderr: '', signal });
       });
     }
   });
@@ -2085,10 +3729,10 @@ describe('runProgram', { timeout: 30_000 }, () => {
     assert.ok(Date.now() - began < 4000);
   });
 
-  it('ends a program that takes longer than its time and answers with a failure', async () => {
+  it('ends a program that takes longer than its time and answers with a failure, and names no signal: the kill was its own', async () => {
     const began = Date.now();
     const result = await runProgram('/bin/sleep', ['20'], { env, timeoutMs: 100 });
-    assert.equal(result.code, 1);
+    assert.deepEqual(result, { code: 1, stdout: '', stderr: '' });
     assert.ok(Date.now() - began < 10_000);
   });
 
@@ -2112,6 +3756,7 @@ describe('the wiring of the process', { timeout: 30_000 }, () => {
     assert.equal(wiring.runDaemon, runDaemon);
     assert.equal(wiring.sandbox, probeSandbox);
     assert.equal(wiring.agentVersion, pinnedAgent);
+    assert.equal(wiring.signals, process, 'a deploy holds the signals of this very process');
     assert.deepEqual(Object.keys(wiring.modules).sort(), [
       'deploy',
       'doctor',
@@ -2130,6 +3775,45 @@ describe('the wiring of the process', { timeout: 30_000 }, () => {
       'uninstall',
     ]);
     assert.deepEqual(process.eventNames(), before);
+  });
+
+  it('finds the daemon of an account by its lock, judged as the daemon judges it, and takes nothing', async () => {
+    const before = process.eventNames();
+    const wiring = processWiring();
+    const home = scratch();
+    assert.equal(await wiring.daemon(home), undefined, 'without a state directory no daemon runs');
+    assert.deepEqual(readdirOf(home), [], 'and none is made');
+
+    const { stateDir } = bridgePaths(home);
+    const lockFile = join(stateDir, LOCK_FILE);
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const bootId = (await createProcessPort().bootId()) ?? null;
+    const lockOf = (pid: number, boot: string | null = bootId): string =>
+      `${JSON.stringify({ pid, bootId: boot, startedAt: '2026-01-01T00:00:00.000Z' })}\n`;
+    const child = spawn('/bin/sh', ['-c', 'exit 0'], { stdio: 'ignore', env: { PATH: '/usr/bin:/bin' } });
+    await new Promise<void>((resolveExit, reject) => {
+      child.once('error', reject);
+      child.once('exit', () => resolveExit());
+    });
+    assert.ok(child.pid !== undefined);
+
+    // The first process of the system plays the daemon: it exists, and it is not this process.
+    const found: readonly (readonly [string, string, number | undefined])[] = [
+      ['a lock of this boot whose process exists', lockOf(1), 1],
+      ['a lock that names no boot and a process that exists', lockOf(1, null), 1],
+      ['a lock whose process is gone', lockOf(child.pid), undefined],
+      ['a lock with the id of this very process, which is no daemon', lockOf(process.pid), undefined],
+      ['a text that is no lock', 'pid=1\n', undefined],
+      // Only a machine that tells its boot can tell that a lock is of an earlier one.
+      ['a lock of an earlier boot', lockOf(1, 'boot-before'), bootId === null ? 1 : undefined],
+    ];
+    for (const [name, lock, pid] of found) {
+      writeFileSync(lockFile, lock, { mode: 0o600 });
+      assert.equal(await wiring.daemon(home), pid, name);
+      assert.equal(readFileSync(lockFile, 'utf8'), lock, `${name}: the lock is left as it was`);
+      assert.deepEqual(readdirOf(stateDir), [LOCK_FILE], `${name}: nothing is put beside it`);
+    }
+    assert.deepEqual(process.eventNames(), before, 'no signal and no error is taken from the process');
   });
 
   it('starts launchctl by its full path, in that environment alone, with a time limit, for the account of this process', async () => {
@@ -2161,6 +3845,92 @@ describe('the wiring of the process', { timeout: 30_000 }, () => {
       'launchctl gets longer than launchd gives the daemon to stop, and not for ever',
     );
     assert.ok(typeof limit === 'number' && limit <= 10 * 60_000);
+  });
+
+  describe('makes a call of launchctl again that a signal of the terminal ended', () => {
+    const RUNNING: ProgramResult = { code: 0, stdout: 'state = running\npid = 4242\n', stderr: '' };
+    const endedBy = (signal: NodeJS.Signals): ProgramResult => ({ code: 1, stdout: '', stderr: '', signal });
+
+    /**
+     * The wiring on a stand-in for launchctl that gives these answers in turn, the last one for
+     * ever, and on a pause that takes no time. No launchctl runs here.
+     */
+    const answering = (answers: readonly ProgramResult[]) => {
+      const started: { command: string; args: readonly string[]; options: unknown }[] = [];
+      const pauses: number[] = [];
+      const wiring = processWiring(
+        async (command, args, options) => {
+          const answer = answers[Math.min(started.length, answers.length - 1)];
+          started.push({ command, args, options: { ...options } });
+          assert.ok(answer);
+          return answer;
+        },
+        async (ms) => {
+          pauses.push(ms);
+        },
+      );
+      return { service: wiring.launchd('/home/user'), started, pauses };
+    };
+
+    for (const signal of ['SIGINT', 'SIGHUP', 'SIGTERM'] as const) {
+      it(`${signal}: the same call is made again after a pause, and its answer is the one that counts`, async () => {
+        const { service, started, pauses } = answering([endedBy(signal), endedBy(signal), RUNNING]);
+        assert.deepEqual(await service.status(DEFAULT_SERVICE_LABEL), {
+          loaded: true,
+          running: true,
+          pid: 4242,
+        });
+        assert.equal(started.length, 3);
+        assert.deepEqual(started[1], started[0], 'the very same call');
+        assert.deepEqual(started[2], started[0]);
+        assert.deepEqual(pauses, [250, 250]);
+      });
+    }
+
+    it('passes the answer on as it is when forty more calls were ended as well', async () => {
+      const { service, started, pauses } = answering([endedBy('SIGINT')]);
+      await assert.rejects(service.status(DEFAULT_SERVICE_LABEL), (error: unknown) => {
+        assert.ok(error instanceof LaunchdError);
+        assert.deepEqual([error.verb, error.code], ['print', 1]);
+        return true;
+      });
+      assert.equal(started.length, 41, 'the call and forty more');
+      assert.equal(pauses.length, 40);
+      assert.ok(
+        pauses.reduce((sum, ms) => sum + ms, 0) >= 10_000,
+        'it waits long enough for a key that is held down to be let go of',
+      );
+    });
+
+    describe('makes no call again that ended in another way', () => {
+      const once: readonly (readonly [string, ProgramResult])[] = [
+        ['it answered', RUNNING],
+        ['it knows no such service', { code: 113, stdout: '', stderr: '' }],
+        ['it failed by itself', { code: 1, stdout: '', stderr: '' }],
+        ['it was killed, which no command holds', endedBy('SIGKILL')],
+        ['it broke down by itself', endedBy('SIGSEGV')],
+      ];
+      for (const [name, answer] of once) {
+        it(name, async () => {
+          const { service, started, pauses } = answering([answer, RUNNING]);
+          await service.status(DEFAULT_SERVICE_LABEL).catch(() => {});
+          assert.equal(started.length, 1);
+          assert.deepEqual(pauses, []);
+        });
+      }
+    });
+
+    it('waits a quarter of a second of real time where no test replaces the pause', async () => {
+      let calls = 0;
+      const wiring = processWiring(async () => {
+        calls += 1;
+        return calls === 1 ? endedBy('SIGINT') : { code: 113, stdout: '', stderr: '' };
+      });
+      const began = Date.now();
+      assert.deepEqual(await wiring.launchd('/home/user').status(DEFAULT_SERVICE_LABEL), { loaded: false });
+      assert.equal(calls, 2);
+      assert.ok(Date.now() - began >= 240, 'not before the pause');
+    });
   });
 });
 
@@ -2342,11 +4112,33 @@ describe('pairingCode', { timeout: 30_000 }, () => {
 });
 
 describe('pinnedAgent', { timeout: 30_000 }, () => {
-  it('pins Claude Code by the Agent SDK that bundles it, and Codex by its package', () => {
-    const patch = installedVersion('@anthropic-ai/claude-agent-sdk').split('.')[2];
-    assert.match(patch ?? '', /^[0-9]+$/);
-    assert.equal(pinnedAgent('claude', {}).pinned, `2.1.${patch}`);
+  it('pins Claude Code at the version the Agent SDK names as the one it bundles, and Codex by its package', () => {
+    assert.equal(pinnedAgent('claude', {}).pinned, pinnedClaudeCodeVersion());
+    assert.match(pinnedAgent('claude', {}).pinned, /^[0-9]+\.[0-9]+\.[0-9]+/);
     assert.equal(pinnedAgent('codex', {}).pinned, installedVersion('@openai/codex'));
+  });
+
+  it('takes the version of Claude Code from what the SDK names, not from the number of the SDK itself', () => {
+    const never = async (): Promise<string> => assert.fail('no binary is run for the pinned version');
+    // A version no rule about the numbers of the SDK would arrive at.
+    assert.equal(pinnedAgent('claude', {}, never, () => '9.8.7-named').pinned, '9.8.7-named');
+    assert.equal(
+      pinnedAgent('codex', {}, never, () => assert.fail('Codex is pinned by its own package')).pinned,
+      installedVersion('@openai/codex'),
+    );
+  });
+
+  it('throws when the Agent SDK does not name the version of Claude Code it bundles', () => {
+    assert.throws(
+      () =>
+        pinnedAgent(
+          'claude',
+          {},
+          async () => '',
+          () => pinnedClaudeCodeVersion({ version: installedVersion('@anthropic-ai/claude-agent-sdk') }),
+        ),
+      /does not name the version of Claude Code/,
+    );
   });
 
   describe('reports the version number the binary prints, run in exactly the environment given', () => {
@@ -2383,6 +4175,386 @@ describe('pinnedAgent', { timeout: 30_000 }, () => {
       }).reported(),
       (error) => error === failure,
     );
+  });
+});
+
+describe('serviceNode', { timeout: 30_000 }, () => {
+  /**
+   * A machine with a Node binary in the directory of its version, and directories a PATH can
+   * name: `stable` holds a link to that binary, `other` another binary, `empty` none.
+   */
+  const machine = () => {
+    const root = scratch();
+    const dirs = {
+      versioned: join(root, 'versions', '26.1.0', 'bin'),
+      stable: join(root, 'stable'),
+      other: join(root, 'other'),
+      empty: join(root, 'empty'),
+    };
+    for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true });
+    const program = (file: string, mode = 0o755): string => {
+      writeFileSync(file, '');
+      chmodSync(file, mode);
+      return file;
+    };
+    const node = program(join(dirs.versioned, 'node'));
+    symlinkSync(node, join(dirs.stable, 'node'));
+    program(join(dirs.other, 'node'));
+    return { root, node, program, ...dirs };
+  };
+  type Machine = ReturnType<typeof machine>;
+
+  describe('is node as the PATH finds it when that leads to the binary that runs the command', () => {
+    const cases: readonly (readonly [string, (m: Machine) => readonly [path: string, expected: string]])[] = [
+      ['the PATH holds a link to the binary', (m) => [`${m.stable}:/usr/bin:/bin`, join(m.stable, 'node')]],
+      [
+        'the link is not in the first entry, and no entry before it holds a node',
+        (m) => [`${m.empty}:${join(m.root, 'missing')}:${m.stable}`, join(m.stable, 'node')],
+      ],
+      ['the PATH holds the binary itself', (m) => [`${m.versioned}:${m.stable}`, m.node]],
+      [
+        'the link leads to the binary through other links',
+        (m) => {
+          const far = join(m.root, 'far');
+          mkdirSync(far);
+          symlinkSync(join(m.stable, 'node'), join(far, 'hop'));
+          symlinkSync(join(far, 'hop'), join(far, 'node'));
+          return [far, join(far, 'node')];
+        },
+      ],
+      [
+        'the link leads through a directory that is itself a link',
+        (m) => {
+          symlinkSync(m.versioned, join(m.root, 'current'));
+          return [join(m.root, 'current'), join(m.root, 'current', 'node')];
+        },
+      ],
+      [
+        'an entry before it holds a directory of that name',
+        (m) => {
+          mkdirSync(join(m.empty, 'node'));
+          return [`${m.empty}:${m.stable}`, join(m.stable, 'node')];
+        },
+      ],
+      [
+        'an entry before it holds a file of that name that may not be run',
+        (m) => {
+          m.program(join(m.empty, 'node'), 0o644);
+          return [`${m.empty}:${m.stable}`, join(m.stable, 'node')];
+        },
+      ],
+      [
+        'an entry before it holds a link of that name that leads nowhere',
+        (m) => {
+          symlinkSync(join(m.root, 'gone'), join(m.empty, 'node'));
+          return [`${m.empty}:${m.stable}`, join(m.stable, 'node')];
+        },
+      ],
+      ['an entry before it is no absolute path', (m) => [`stable:.:${m.stable}`, join(m.stable, 'node')]],
+    ];
+    for (const [name, arrange] of cases) {
+      it(name, () => {
+        const m = machine();
+        const [path, expected] = arrange(m);
+        assert.equal(serviceNode(path, m.node), expected);
+      });
+    }
+
+    it('also when the binary itself is named by a link', () => {
+      const m = machine();
+      const alias = join(m.root, 'alias');
+      symlinkSync(m.node, alias);
+      assert.equal(serviceNode(m.stable, alias), join(m.stable, 'node'));
+    });
+  });
+
+  describe('is the path of the binary itself in every other case', () => {
+    const cases: readonly (readonly [string, (m: Machine) => string])[] = [
+      ['the PATH holds no node', (m) => `${m.empty}:${join(m.root, 'missing')}`],
+      ['the PATH is empty', () => ''],
+      ['the node of the PATH is another binary', (m) => m.other],
+      [
+        'the PATH finds another binary first, although a later entry leads to this one',
+        (m) => `${m.other}:${m.stable}:${m.versioned}`,
+      ],
+      [
+        'the node of the PATH is a program that only starts the binary',
+        (m) => {
+          writeFileSync(join(m.empty, 'node'), `#!/bin/sh\nexec ${m.node} "$@"\n`);
+          chmodSync(join(m.empty, 'node'), 0o755);
+          return `${m.empty}:${m.stable}`;
+        },
+      ],
+      [
+        'the node of the PATH is a copy of the binary, not a path to it',
+        (m) => {
+          m.program(join(m.empty, 'node'));
+          return m.empty;
+        },
+      ],
+      [
+        'only an entry that is no absolute path leads to the binary: such an entry is no place to look',
+        (m) => `${relative(process.cwd(), m.stable)}:${m.other}`,
+      ],
+    ];
+    for (const [name, pathOf] of cases) {
+      it(name, () => {
+        const m = machine();
+        assert.equal(serviceNode(pathOf(m), m.node), m.node);
+      });
+    }
+
+    it('the path of the binary itself leads nowhere: it is passed on as it was given', () => {
+      const m = machine();
+      const gone = join(m.root, 'versions', '25.0.0', 'bin', 'node');
+      assert.equal(serviceNode(`${m.stable}:${m.other}`, gone), gone);
+    });
+  });
+
+  describe('finds node on the PATH only where one is there as a program, as doctor and deploy judge it', () => {
+    for (const [name, there, put] of BINARIES) {
+      const found = there ? 'it is the node of the PATH, another binary' : 'it is passed over';
+      it(`${name} in an entry before the link to the binary: ${found}`, () => {
+        const m = machine();
+        put(m.empty);
+        assert.equal(serviceNode(`${m.empty}:${m.stable}`, m.node), there ? m.node : join(m.stable, 'node'));
+      });
+    }
+  });
+
+  it('names the binary that runs these tests, by whichever of the two paths', () => {
+    const directory = dirname(process.execPath);
+    const named = serviceNode(directory, process.execPath);
+    assert.equal(realpathSync(named), realpathSync(process.execPath));
+    assert.ok([process.execPath, join(directory, 'node')].includes(named));
+  });
+});
+
+describe('liveLogger', { timeout: 30_000 }, () => {
+  const SECRET = `not-a-real-key-${MARKER}`;
+  const ESCAPE = String.fromCharCode(27);
+  const LINE_SEPARATOR = String.fromCharCode(0x2028);
+  const ZERO_WIDTH = String.fromCharCode(0x200b);
+
+  /** A logger and the lines it has said. */
+  const logging = (secrets: readonly string[] = []) => {
+    const lines: string[] = [];
+    const logger = liveLogger((line) => {
+      lines.push(line);
+    }, secrets);
+    return { logger, lines };
+  };
+
+  it('says one line for an entry: its level, its message and, in brackets, its fields', () => {
+    const { logger, lines } = logging();
+    logger.info('the live check began');
+    logger.warn('the live check did not succeed', { reason: 'timed out while the agent opened' });
+    logger.error('the agent of the live check did not end in time', {});
+    logger.error('claude processes survived close', { groups: [4242, 4243] });
+    logger.warn('a project instruction file was not read', { file: 'CLAUDE.md', reason: 'unknown' });
+    assert.deepEqual(lines, [
+      'info: the live check began',
+      'warn: the live check did not succeed (reason: timed out while the agent opened)',
+      'error: the agent of the live check did not end in time',
+      'error: claude processes survived close (groups: 4242 4243)',
+      'warn: a project instruction file was not read (file: CLAUDE.md, reason: unknown)',
+    ]);
+  });
+
+  describe('shows a field that names something', () => {
+    const shown: readonly (readonly [string, unknown, string])[] = [
+      ['the name of an error', 'TypeError', 'TypeError'],
+      ['a code of the system', 'ENOENT', 'ENOENT'],
+      ['a reason in a few words', 'open failed:TypeError', 'open failed:TypeError'],
+      ['the name of a tool', 'mcp__files__read', 'mcp__files__read'],
+      ['the name of a file', 'AGENTS.md', 'AGENTS.md'],
+      ['a name of eighty characters', 'n'.repeat(80), 'n'.repeat(80)],
+      ['a whole number', 42, '42'],
+      ['zero', 0, '0'],
+      ['a negative fraction', -1.5, '-1.5'],
+      ['yes', true, 'true'],
+      ['no', false, 'false'],
+      ['a list of one number', [4242], '4242'],
+      [
+        'a list of sixteen numbers',
+        Array.from({ length: 16 }, (_, index) => index),
+        '0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15',
+      ],
+    ];
+    for (const [name, value, text] of shown) {
+      it(name, () => {
+        const { logger, lines } = logging();
+        logger.warn('a line', { field: value });
+        assert.deepEqual(lines, [`warn: a line (field: ${text})`]);
+      });
+    }
+  });
+
+  describe('leaves out a field that does not name something, with its key', () => {
+    const left: readonly (readonly [string, unknown])[] = [
+      ['the message of an error with a path', "ENOENT: no such file or directory, open '/home/user/notes'"],
+      ['what an agent printed', `Error: the request failed\n    at run (file:///home/user/agent.js:1:1)`],
+      ['a text of two lines', 'first\nsecond'],
+      ['a text with a tab', `first${String.fromCharCode(9)}second`],
+      ['a text with an escape sequence', `${ESCAPE}[31mred`],
+      ['a text with a character that is not shown', `timed${ZERO_WIDTH}out`],
+      ['a text with a line separator', `timed${LINE_SEPARATOR}out`],
+      ['a text of eighty-one characters', 'n'.repeat(81)],
+      ['an empty text', ''],
+      ['a text that begins with a space', ' TypeError'],
+      ['an assignment', 'AWS_REGION=us-east-1'],
+      ['a call', 'run(now)'],
+      ['a path', 'src/cli.ts'],
+      ['a sentence with a comma', 'failed, and why'],
+      ['a text in another script', '시간 초과'],
+      ['an address', 'user@example.com'],
+      ['nothing', undefined],
+      ['null', null],
+      ['a number that is none', Number.NaN],
+      ['infinity', Number.POSITIVE_INFINITY],
+      ['a number too large for a variable', 2n ** 80n],
+      ['an empty list', []],
+      ['a list of names', ['TypeError']],
+      ['a list with a fraction', [1, 2.5]],
+      ['a list of seventeen numbers', Array.from({ length: 17 }, (_, index) => index)],
+      ['a list inside a list', [[1]]],
+      ['a value inside a value', { name: 'TypeError' }],
+      ['an error', new TypeError(MARKER)],
+      ['a function', () => MARKER],
+      ['a symbol', Symbol(MARKER)],
+    ];
+    for (const [name, value] of left) {
+      it(name, () => {
+        const { logger, lines } = logging();
+        logger.error('claude session failed', { message: value, code: 1 });
+        assert.deepEqual(lines, ['error: claude session failed (code: 1)']);
+      });
+    }
+
+    it('and a field whose key is no plain word', () => {
+      const { logger, lines } = logging();
+      logger.info('a line', {
+        'two words': 1,
+        [`key ${MARKER}`]: 2,
+        '': 3,
+        '1st': 4,
+        ['k'.repeat(41)]: 5,
+        plain_key2: 6,
+      });
+      assert.deepEqual(lines, ['info: a line (plain_key2: 6)']);
+    });
+  });
+
+  it('shows the first eight fields that name something, and no more', () => {
+    const { logger, lines } = logging();
+    logger.info('a line', { a: 1, b: 'text with / in it', c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 });
+    assert.deepEqual(lines, ['info: a line (a: 1, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9)']);
+  });
+
+  describe('strikes every secret out of a line, wherever it stands', () => {
+    it('in the message, in a field, as a whole and as a part', () => {
+      const { logger, lines } = logging([SECRET]);
+      logger.error(`the service refused ${SECRET}`, {
+        key: SECRET,
+        part: `prefix-${SECRET}.suffix`,
+        plain: 'kept',
+      });
+      assert.deepEqual(lines, [
+        'error: the service refused [redacted] (key: [redacted], part: prefix-[redacted].suffix, plain: kept)',
+      ]);
+    });
+
+    it('in a number whose digits are the secret', () => {
+      const { logger, lines } = logging(['128000']);
+      logger.info('a line', { limit: 128000, groups: [1128000, 7] });
+      assert.deepEqual(lines, ['info: a line (limit: [redacted], groups: 1[redacted] 7)']);
+    });
+
+    it('the longest first, so that a secret that begins with another one is struck whole', () => {
+      const { logger, lines } = logging(['abcdef', 'abcdefghij']);
+      logger.info('abcdefghij and abcdef');
+      assert.deepEqual(lines, ['info: [redacted] and [redacted]']);
+    });
+
+    it('before the message is cut, so that no half of it stays', () => {
+      const { logger, lines } = logging([SECRET]);
+      logger.info(`${'x'.repeat(190)} ${SECRET}`);
+      assert.equal(lines.length, 1);
+      assert.equal(lines[0]?.includes(SECRET.slice(0, 6)), false);
+      assert.equal(lines[0], `info: ${'x'.repeat(190)} [redacted`);
+    });
+
+    it('spelled with line breaks that the line would lose', () => {
+      const secret = 'line one\nline two';
+      const { logger, lines } = logging([secret]);
+      logger.info(`before ${secret} after`);
+      assert.deepEqual(lines, ['info: before [redacted] after']);
+    });
+
+    it('but not a value shorter than six characters, which would take ordinary words with it', () => {
+      const { logger, lines } = logging(['error', 'us', '']);
+      logger.error('an error in us-east-1', { error: 'TypeError' });
+      assert.deepEqual(lines, ['error: an error in us-east-1 (error: TypeError)']);
+    });
+
+    it('whatever the list of secrets holds beside texts', () => {
+      const { logger, lines } = logging([SECRET, SECRET, undefined, 7, null] as unknown as string[]);
+      logger.info(`a line with ${SECRET}`);
+      assert.deepEqual(lines, ['info: a line with [redacted]']);
+    });
+  });
+
+  it('puts a message on one line without characters that act on a terminal, and cuts it to two hundred characters', () => {
+    const { logger, lines } = logging();
+    logger.warn(
+      `first\r\nsecond ${ESCAPE}[31mred${String.fromCharCode(7)} third${LINE_SEPARATOR}fourth${ZERO_WIDTH}fifth  `,
+    );
+    logger.warn('m'.repeat(500), { kept: true });
+    assert.deepEqual(lines, [
+      'warn: first second [31mred third fourth fifth',
+      `warn: ${'m'.repeat(200)} (kept: true)`,
+    ]);
+    for (const line of lines) assert.equal(/[\p{Cc}\p{Cf}]/u.test(line), false);
+  });
+
+  it('never throws, whatever is logged and whatever the output does', () => {
+    const mute = liveLogger(() => {
+      throw new Error(MARKER);
+    }, []);
+    assert.doesNotThrow(() => {
+      mute.info('a line', { key: 'value' });
+      mute.warn('a line');
+      mute.error('a line');
+    });
+
+    const { logger, lines } = logging();
+    const hostile = {
+      get field(): string {
+        throw new Error(MARKER);
+      },
+    };
+    const closed = new Proxy(
+      {},
+      {
+        ownKeys() {
+          throw new Error(MARKER);
+        },
+      },
+    );
+    assert.doesNotThrow(() => {
+      logger.warn('fields that cannot be read', hostile);
+      logger.warn('fields that cannot be listed', closed);
+      logger.warn('fields that are no fields', 'a text' as unknown as Record<string, unknown>);
+      logger.warn(undefined as unknown as string, { code: 1 });
+      logger.warn({ toString: () => MARKER } as unknown as string);
+    });
+    assert.deepEqual(lines, [
+      'warn: fields that cannot be read',
+      'warn: fields that cannot be listed',
+      'warn: fields that are no fields',
+      'warn: (code: 1)',
+      'warn:',
+    ]);
   });
 });
 
@@ -2590,6 +4762,260 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
     assert.deepEqual(readdirOf(stateDir), [LOCK_FILE]);
   });
 
+  /**
+   * Run `node src/cli.ts` with its input at its end, and gather what it printed. A conversation
+   * that began would end at once over the missing input, with lines of its own.
+   */
+  const programWithoutInput = async (
+    args: readonly string[],
+    env: Record<string, string>,
+  ): Promise<{ code: number | null; stdout: string; stderr: string }> => {
+    const { child, closed } = startProgram(args, env);
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    return { code: await closed, stdout, stderr };
+  };
+
+  it('init --force while a daemon of the account runs: says so with its process id, names service stop, asks nothing and exits with 1', async () => {
+    const home = scratch();
+    const { stateDir } = bridgePaths(home);
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    // This test process plays the daemon that runs: the lock names it and the boot of this machine.
+    const bootId = (await createProcessPort().bootId()) ?? null;
+    const lock = `${JSON.stringify({ pid: process.pid, bootId, startedAt: '2026-01-01T00:00:00.000Z' })}\n`;
+    writeFileSync(join(stateDir, LOCK_FILE), lock, { mode: 0o600 });
+
+    assert.deepEqual(await programWithoutInput(['init', '--force'], { HOME: home }), {
+      code: 1,
+      stdout: '',
+      stderr: [
+        `데몬이 실행 중이어서 init --force를 시작하지 않았습니다 (pid ${process.pid}).`,
+        'service stop으로 데몬을 멈춘 뒤 다시 실행해 주세요.',
+        '',
+      ].join('\n'),
+    });
+    assert.equal(readFileSync(join(stateDir, LOCK_FILE), 'utf8'), lock, 'the lock is not taken');
+    assert.deepEqual(readdirOf(stateDir), [LOCK_FILE]);
+    assert.deepEqual(readdirOf(home), ['.local'], 'nothing of a setup was begun');
+  });
+
+  it('init --force when what lies under the name of the lock is no lock: says that it cannot tell, asks nothing and exits with 1', async () => {
+    const home = scratch();
+    const { stateDir } = bridgePaths(home);
+    mkdirSync(join(stateDir, LOCK_FILE), { recursive: true, mode: 0o700 });
+
+    assert.deepEqual(await programWithoutInput(['init', '--force'], { HOME: home }), {
+      code: 1,
+      stdout: '',
+      stderr: [
+        '데몬이 실행 중인지 확인하지 못해 init --force를 시작하지 않았습니다 (Error, EISDIR).',
+        `${join(stateDir, LOCK_FILE)} 경로에 있는 것을 확인해 주세요.`,
+        '',
+      ].join('\n'),
+    });
+    assert.deepEqual(readdirOf(home), ['.local'], 'nothing of a setup was begun');
+  });
+
+  describe('a deploy that holds, in a process of its own', () => {
+    const NOT_INTERRUPTED = '서비스를 멈추고 다시 시작하는 사이에는 배포를 중단할 수 없습니다.';
+
+    /**
+     * The deploy command on the signals of a process of its own. The deploy it runs holds and
+     * prints `holding`, lets go when the gate file appears and prints `let go`, and then stays
+     * at work for longer than the test takes.
+     */
+    const HOLDER = `
+      import { existsSync } from 'node:fs';
+      import { createCommands, main, processWiring } from ${JSON.stringify(pathToFileURL(CLI).href)};
+
+      const [gate] = process.argv.slice(2);
+      const wiring = processWiring();
+      wiring.modules.deploy = async () => ({
+        async deploy(deps) {
+          const letGo = deps.hold();
+          process.stdout.write('holding\\n');
+          while (!existsSync(gate)) await new Promise((resolve) => setTimeout(resolve, 5));
+          letGo();
+          process.stdout.write('let go\\n');
+          await new Promise((resolve) => setTimeout(resolve, 120_000));
+          return { outcome: 'failed', reason: 'unhealthy' };
+        },
+      });
+      const code = await main(
+        {
+          argv: ['deploy'],
+          env: { HOME: process.env.HOME, PATH: process.env.PATH },
+          print: (line) => process.stdout.write(line + '\\n'),
+          printError: (line) => process.stderr.write(line + '\\n'),
+          isTerminal: false,
+          root: process.cwd(),
+          platform: 'linux',
+        },
+        { deploy: createCommands(wiring).deploy },
+      );
+      process.exit(code);
+    `;
+
+    for (const last of ['SIGINT', 'SIGHUP', 'SIGTERM'] as const) {
+      it(`is ended by none of SIGINT, SIGTERM and SIGHUP and says so once; when it has let go, ${last} ends it as before`, async () => {
+        const dir = scratch();
+        const script = join(dir, 'holder.mjs');
+        writeFileSync(script, HOLDER);
+        const gate = join(dir, 'gate');
+        const child = spawn(process.execPath, [script, gate], {
+          env: { PATH: '/usr/bin:/bin', HOME: dir },
+          cwd: dir,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        children.push(child);
+        let stdout = '';
+        let stderr = '';
+        child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+          stdout += chunk;
+        });
+        child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+          stderr += chunk;
+        });
+        const ended = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+          (resolveEnded, reject) => {
+            child.once('error', reject);
+            child.once('close', (code, signal) => resolveEnded({ code, signal }));
+          },
+        );
+        const runs = (): boolean => child.exitCode === null && child.signalCode === null;
+        /** Whether the condition came to hold while the process ran, within twenty seconds. */
+        const comes = async (condition: () => boolean): Promise<boolean> => {
+          const patience = Date.now() + 20_000;
+          while (!condition() && runs() && Date.now() < patience) await delay(5);
+          return condition();
+        };
+
+        assert.equal(await comes(() => stdout.includes('holding\n')), true, stderr);
+        child.kill('SIGINT');
+        assert.equal(await comes(() => stderr.includes('\n')), true, 'the first signal is answered');
+        child.kill('SIGTERM');
+        child.kill('SIGHUP');
+        child.kill('SIGINT');
+        // Long enough for a signal that still ended the process to have done so.
+        await delay(300);
+        assert.equal(runs(), true, 'no signal ended the process while it held');
+        assert.equal(stderr, `${NOT_INTERRUPTED}\n`, 'the line was said once');
+
+        writeFileSync(gate, '');
+        assert.equal(await comes(() => stdout.includes('let go\n')), true, stderr);
+        child.kill(last);
+        // A process the signal did not end is not waited for longer than this.
+        const outcome = await Promise.race([ended, delay(10_000, 'still running', { ref: false })]);
+        assert.deepEqual(outcome, { code: null, signal: last }, 'the signal ends the process itself');
+        assert.equal(stderr, `${NOT_INTERRUPTED}\n`);
+        assert.equal(stdout, 'holding\nlet go\n');
+      });
+    }
+
+    /**
+     * The deploy command with a program of the test's own in the place of launchctl. The deploy
+     * it runs holds, prints `holding`, asks the service whether it is loaded and prints the answer.
+     */
+    const ASKING = `
+      import { createCommands, main, processWiring, runProgram } from ${JSON.stringify(pathToFileURL(CLI).href)};
+
+      const [stand, starts] = process.argv.slice(2);
+      const wiring = processWiring((command, args, options) => runProgram(stand, [starts, ...args], options));
+      wiring.modules.deploy = async () => ({
+        async deploy(deps) {
+          const letGo = deps.hold();
+          process.stdout.write('holding\\n');
+          process.stdout.write('the service answered: ' + (await deps.service.loaded()) + '\\n');
+          letGo();
+          return { outcome: 'deployed', sha: '0'.repeat(40), version: '0.0.0', started: false };
+        },
+      });
+      const code = await main(
+        {
+          argv: ['deploy'],
+          env: { HOME: process.env.HOME, PATH: process.env.PATH },
+          print: (line) => process.stdout.write(line + '\\n'),
+          printError: (line) => process.stderr.write(line + '\\n'),
+          isTerminal: false,
+          root: process.cwd(),
+          platform: 'darwin',
+        },
+        { deploy: createCommands(wiring).deploy },
+      );
+      process.exit(code);
+    `;
+
+    it('does not lose a call of launchctl to a signal the terminal sends to all its processes: the call is made again', async () => {
+      const dir = scratch();
+      const script = join(dir, 'asking.mjs');
+      writeFileSync(script, ASKING);
+      // What stands in for launchctl notes that it was started and then takes a second to answer.
+      const stand = join(dir, 'launchctl');
+      const starts = join(dir, 'starts');
+      writeFileSync(stand, '#!/bin/sh\necho "$2" >> "$1"\nexec /bin/sleep 1\n');
+      chmodSync(stand, 0o755);
+      // The service of this home runs the release link, so the deploy is handed the service.
+      const definition = plistPath(dir, DEFAULT_SERVICE_LABEL);
+      mkdirSync(dirname(definition), { recursive: true });
+      writeFileSync(
+        definition,
+        launchdPlist({
+          label: DEFAULT_SERVICE_LABEL,
+          node: process.execPath,
+          entry: join(bridgePaths(dir).installDir, 'current', 'src', 'cli.ts'),
+          args: ['run'],
+          workingDirectory: join(bridgePaths(dir).installDir, 'current'),
+          home: dir,
+          path: '/usr/bin:/bin',
+          outputDir: join(bridgePaths(dir).stateDir, 'logs'),
+        }),
+      );
+
+      // The command leads a process group of its own, as it does under a terminal.
+      const child = spawn(process.execPath, [script, stand, starts], {
+        env: { PATH: '/usr/bin:/bin', HOME: dir },
+        cwd: dir,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+      });
+      children.push(child);
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      const ended = new Promise<number | null>((resolveEnded, reject) => {
+        child.once('error', reject);
+        child.once('close', (code) => resolveEnded(code));
+      });
+      const started = (): string => (existsSync(starts) ? readFileSync(starts, 'utf8') : '');
+      // Until the deploy holds and its first call is under way, as long as the command runs.
+      const underWay = (): boolean => started() !== '' && stdout !== '';
+      const patience = Date.now() + 20_000;
+      while (!underWay() && child.exitCode === null && Date.now() < patience) await delay(5);
+      assert.equal(started(), 'print\n', stderr);
+      assert.equal(stdout, 'holding\n');
+      assert.ok(child.pid !== undefined);
+
+      // What a terminal does for Ctrl-C: the signal goes to the command and to what it started.
+      process.kill(-child.pid, 'SIGINT');
+
+      assert.equal(await Promise.race([ended, delay(20_000, 'still running', { ref: false })]), 0, stderr);
+      assert.equal(stdout, 'holding\nthe service answered: true\n');
+      assert.equal(stderr, `${NOT_INTERRUPTED}\n`);
+      assert.equal(started(), 'print\nprint\n', 'the call that the signal ended was made once more');
+    });
+  });
+
   describe('a reader that has gone away: the program ends with its exit code and says nothing on the other output', () => {
     const gone: readonly (readonly [string, 'stdout' | 'stderr', 'stdout' | 'stderr', number])[] = [
       ['--help', 'stdout', 'stderr', 0],
@@ -2656,6 +5082,201 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
       );
     });
     assert.deepEqual(result, { code: 0, stdout: 'imported 0 no exit code\n', stderr: '' });
+  });
+});
+
+describe('runAsProgram, called by an entry file of its own', { timeout: 120_000 }, () => {
+  /**
+   * An entry file in a directory of the test's own: it imports the command line by the address
+   * of its file and runs it as the program, with what `call` hands `runAsProgram`.
+   */
+  const entryOf = (call: string): string => {
+    const file = join(scratch(), 'entry.mjs');
+    writeFileSync(
+      file,
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `import { runAsProgram } from ${JSON.stringify(pathToFileURL(CLI).href)};`,
+        `await runAsProgram(${call});`,
+        "process.stdout.write('the program was not ended\\n');",
+      ].join('\n'),
+    );
+    return file;
+  };
+
+  /** Start an entry file with these arguments and nothing of this process's environment. */
+  const startEntry = (
+    entry: string,
+    args: readonly string[],
+  ): { child: ChildProcess; closed: Promise<number | null> } => {
+    const child = spawn(process.execPath, [entry, ...args], {
+      env: { PATH: '/usr/bin:/bin' },
+      cwd: scratch(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.push(child);
+    const closed = new Promise<number | null>((resolveClosed, reject) => {
+      child.once('error', reject);
+      child.once('close', (code) => resolveClosed(code));
+    });
+    return { child, closed };
+  };
+
+  /** Run an entry file to its end and gather what it printed. */
+  const runEntry = async (
+    entry: string,
+    args: readonly string[],
+  ): Promise<{ code: number | null; stdout: string; stderr: string }> => {
+    const { child, closed } = startEntry(entry, args);
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    return { code: await closed, stdout, stderr };
+  };
+
+  /** A command of the entry in the place of `version`: it says a line on each output and ends with 7. */
+  const REPLACED = `{
+    version: async ({ io, args }) => {
+      io.print('the command of the entry, with ' + args.length + ' arguments');
+      io.printError('said by the command of the entry');
+      return 7;
+    },
+  }`;
+
+  it('ends the process with the exit code of the command, which is the one the entry handed in', async () => {
+    assert.deepEqual(await runEntry(entryOf(REPLACED), ['version']), {
+      code: 7,
+      stdout: 'the command of the entry, with 0 arguments\n',
+      stderr: 'said by the command of the entry\n',
+    });
+  });
+
+  it('runs the real program around the one command that was replaced: the usage, and the exit codes of the command line', async () => {
+    const entry = entryOf(REPLACED);
+    assert.deepEqual(await runEntry(entry, ['--help']), { code: 0, stdout: usage(), stderr: '' });
+    assert.deepEqual(await runEntry(entry, ['nonsense']), { code: 2, stdout: '', stderr: usage() });
+    assert.deepEqual(await runEntry(entry, ['version', '--loud']), { code: 2, stdout: '', stderr: usage() });
+    assert.deepEqual(await runEntry(entry, ['run']), {
+      code: 1,
+      stdout: '',
+      stderr: 'HOME 환경 변수가 없거나 절대 경로가 아닙니다.\n',
+    });
+  });
+
+  it('runs the real commands where the entry hands in none', async () => {
+    assert.deepEqual(await runEntry(entryOf(''), ['version']), {
+      code: 0,
+      stdout: `slack-agent-bridge ${bridgeVersion(REPO)}\n`,
+      stderr: '',
+    });
+  });
+
+  it('runs the command line the entry names in place of the arguments of the process', async () => {
+    assert.deepEqual(
+      await runEntry(entryOf(`${REPLACED}, ['version']`), ['nonsense', 'of', 'the', 'entry']),
+      {
+        code: 7,
+        stdout: 'the command of the entry, with 0 arguments\n',
+        stderr: 'said by the command of the entry\n',
+      },
+    );
+  });
+
+  describe('ends only when everything the command printed on both outputs has left the process, also into a pipe that is read late', () => {
+    const count = 20_000;
+    for (const late of ['stdout', 'stderr'] as const) {
+      const early = late === 'stdout' ? 'stderr' : 'stdout';
+      it(`the ${late} is read last`, async () => {
+        const done = join(scratch(), 'done');
+        // Many times more lines on each output than a pipe and its reader hold between them.
+        const entry = entryOf(`{
+          version: async ({ io }) => {
+            for (let index = 0; index < ${count}; index += 1) {
+              const line = String(index).padStart(6, '0') + ' ' + 'x'.repeat(60);
+              io.print('stdout ' + line);
+              io.printError('stderr ' + line);
+            }
+            writeFileSync(${JSON.stringify(done)}, '');
+            return 3;
+          },
+        }`);
+        const { child, closed } = startEntry(entry, ['version']);
+        let ended = false;
+        closed.then(
+          () => {
+            ended = true;
+          },
+          () => {
+            ended = true;
+          },
+        );
+        const printed = { stdout: '', stderr: '' };
+        for (const name of ['stdout', 'stderr'] as const) {
+          child[name]?.setEncoding('utf8').on('data', (chunk: string) => {
+            printed[name] += chunk;
+          });
+        }
+        // On macOS a pipe takes what fits into it and the rest waits inside the program. So nothing
+        // is read until the command has returned; then one output is read to its end, and the other
+        // only a moment after that. By then the program waits for that output to leave, or has
+        // ended without it. Elsewhere the lines are read as they come.
+        if (process.platform === 'darwin') {
+          child.stdout?.pause();
+          child.stderr?.pause();
+          const patience = Date.now() + 20_000;
+          while (!ended && !existsSync(done) && Date.now() < patience) await delay(2);
+          child[early]?.resume();
+          const whole = (): boolean =>
+            linesOf(printed[early]).length >= count && printed[early].endsWith('\n');
+          while (!ended && !whole() && Date.now() < patience) await delay(2);
+          await Promise.race([closed, delay(300)]);
+          child[late]?.resume();
+        }
+
+        assert.equal(await closed, 3);
+        for (const name of ['stdout', 'stderr'] as const) {
+          const lines = linesOf(printed[name]);
+          assert.equal(lines.length, count, `every line of the ${name} arrived`);
+          assert.equal(lines.at(-1), `${name} ${String(count - 1).padStart(6, '0')} ${'x'.repeat(60)}`);
+          assert.equal(printed[name].endsWith('\n'), true);
+        }
+      });
+    }
+  });
+
+  describe('names an error nothing caught while the command runs, keeps its message to itself and ends the process with 1', () => {
+    const thrown: readonly (readonly [string, string, string])[] = [
+      [
+        'an error that is thrown outside everything the command awaits',
+        `setTimeout(() => {
+          throw new Error(${JSON.stringify(`nobody catches this ${MARKER}`)});
+        }, 0);`,
+        '명령을 끝내지 못했습니다 (Error).\n',
+      ],
+      [
+        'a promise that rejects and that nobody holds',
+        `Promise.reject(new TypeError(${JSON.stringify(`nobody holds this ${MARKER}`)}));`,
+        '명령을 끝내지 못했습니다 (TypeError).\n',
+      ],
+    ];
+    for (const [name, statement, said] of thrown) {
+      it(name, async () => {
+        // The command never comes back: only the error ends the program.
+        const entry = entryOf(`{
+          version: () =>
+            new Promise(() => {
+              ${statement}
+              setTimeout(() => {}, 60_000);
+            }),
+        }`);
+        assert.deepEqual(await runEntry(entry, ['version']), { code: 1, stdout: '', stderr: said });
+      });
+    }
   });
 });
 

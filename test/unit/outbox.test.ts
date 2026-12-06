@@ -913,6 +913,20 @@ describe('outbox unauthorized', SUITE, () => {
     assert.match(only(errors(logger)).message, /does not accept this app/);
   });
 
+  it('logs it once however often an edit of the activity lane is repeated, which follows the pace of edits and not unauthorizedRetryMs', async () => {
+    const { clock, chat, outbox, thread, logger } = rig();
+    const to = thread();
+    const ref = await outbox.activity('session-1', to, card('step 1'));
+    assert.ok(ref !== undefined);
+    for (let failures = 0; failures < 5; failures += 1) chat.failNext('update', failure('unauthorized'));
+    void outbox.activity('session-1', to, card('step 2'));
+    await clock.advanceAndSettle(60_000);
+
+    assert.deepEqual(chat.calls('update').map(at), [0, 3000, 6000, 9000, 12_000, 15_000]);
+    assert.equal(errors(logger).length, 1, 'five refusals, one line');
+    assert.deepEqual(chat.content(ref), cardMessage('step 2'));
+  });
+
   it('logs it as an error also when it is a reaction that the service refuses', async () => {
     const { chat, outbox, thread, logger } = rig();
     const to = thread();
@@ -933,11 +947,12 @@ describe('outbox unauthorized', SUITE, () => {
     outbox.react(message, 'eyes');
     chat.failNext('post', failure('unauthorized'));
     void outbox.post(to, md('one'));
-    await clock.advanceAndSettle(4999);
+    // The edit is the first to be tried again, three seconds after it failed.
+    await clock.advanceAndSettle(2999);
     assert.equal(errors(logger).length, 1, 'three refusals, one line');
 
     await clock.advanceAndSettle(10_000);
-    assert.deepEqual(shown(chat, to), ['step 1', 'one']);
+    assert.deepEqual(shown(chat, to), ['step 2', 'one']);
     chat.failNext('react', failure('unauthorized'));
     outbox.react(message, 'eyes');
     await settle();
@@ -2975,31 +2990,38 @@ describe('outbox activity message', SUITE, () => {
   });
 
   /** What a failed edit leads to, code by code: the right-hand column of the table. */
-  const EDITS: readonly { code: ChatErrorCode; effect: 'skips this state' | 'stops editing' }[] = [
-    { code: 'rate_limited', effect: 'skips this state' },
-    { code: 'unavailable', effect: 'skips this state' },
-    { code: 'unauthorized', effect: 'skips this state' },
-    { code: 'rejected', effect: 'stops editing' },
+  const EDITS: readonly {
+    code: ChatErrorCode;
+    effect: 'edits again' | 'skips this state' | 'stops editing';
+  }[] = [
+    { code: 'rate_limited', effect: 'edits again' },
+    { code: 'unavailable', effect: 'edits again' },
+    { code: 'unauthorized', effect: 'edits again' },
+    { code: 'rejected', effect: 'skips this state' },
     { code: 'gone', effect: 'stops editing' },
   ];
   assert.deepEqual(EDITS.map((row) => row.code).sort(), [...CODES].sort(), 'every code has a row');
 
   for (const row of EDITS) {
-    it(`${row.code}: an edit that fails ${row.effect}`, async () => {
+    const again = row.effect === 'edits again';
+    const goesOn = row.effect !== 'stops editing';
+
+    it(`${row.code}: an edit that fails ${again ? 'is sent again when the pace allows, when no newer state was handed in' : 'is not sent again'}`, async () => {
       const { clock, chat, outbox, thread } = rig();
       const to = thread();
       const ref = await outbox.activity('session-1', to, card('step 1'));
       assert.ok(ref !== undefined);
-      chat.failNext('update', failure(row.code, row.code === 'rate_limited' ? 20_000 : undefined));
-      void outbox.activity('session-1', to, card('step 2'));
-      await clock.advanceAndSettle(1000);
-      const answer = outbox.activity('session-1', to, card('step 3'));
-      await clock.advanceAndSettle(600_000);
+      chat.failNext('update', failure(row.code));
+      const answer = outbox.activity('session-1', to, card('step 2'));
+      await clock.advanceAndSettle(2999);
+      assert.deepEqual(timeline(chat, 'update'), [`0 update step 2 !${row.code}`]);
+      assert.deepEqual(chat.content(ref), cardMessage('step 1'));
 
-      if (row.effect === 'skips this state') {
-        // The state that failed is never sent again; the next one goes when the pace allows.
-        assert.deepEqual(timeline(chat, 'update'), [`0 update step 2 !${row.code}`, '3000 update step 3']);
-        assert.deepEqual(chat.content(ref), cardMessage('step 3'));
+      // No further state is handed in, however long the message is left alone.
+      await clock.advanceAndSettle(3_600_000);
+      if (again) {
+        assert.deepEqual(timeline(chat, 'update'), [`0 update step 2 !${row.code}`, '3000 update step 2']);
+        assert.deepEqual(chat.content(ref), cardMessage('step 2'), 'the message shows the latest state');
       } else {
         assert.deepEqual(timeline(chat, 'update'), [`0 update step 2 !${row.code}`]);
         assert.deepEqual(chat.content(ref), cardMessage('step 1'));
@@ -3007,17 +3029,408 @@ describe('outbox activity message', SUITE, () => {
       assert.deepEqual(await answer, ref, 'the answer stays the same');
       assert.equal(clock.pending(), 0);
     });
+
+    for (const moment of ['while the edit was in flight', 'after the edit had failed'] as const) {
+      it(`${row.code}: an edit that fails is followed by ${goesOn ? 'an edit with the newer state, and its own state is never sent again' : 'no edit'}, when a newer state was handed in ${moment}`, async () => {
+        const { clock, chat, outbox, thread } = rig();
+        const to = thread();
+        const ref = await outbox.activity('session-1', to, card('step 1'));
+        assert.ok(ref !== undefined);
+        // The answer to an edit takes half a second.
+        chat.latencyMs = 500;
+        chat.failNext('update', failure(row.code));
+        void outbox.activity('session-1', to, card('step 2'));
+        await clock.advanceAndSettle(moment === 'while the edit was in flight' ? 100 : 1000);
+        const answer = outbox.activity('session-1', to, card('step 3'));
+        await clock.advanceAndSettle(3_600_000);
+
+        if (goesOn) {
+          assert.deepEqual(timeline(chat, 'update'), [`0 update step 2 !${row.code}`, '3000 update step 3']);
+          assert.deepEqual(chat.content(ref), cardMessage('step 3'));
+        } else {
+          assert.deepEqual(timeline(chat, 'update'), [`0 update step 2 !${row.code}`]);
+          assert.deepEqual(chat.content(ref), cardMessage('step 1'));
+        }
+        assert.deepEqual(await answer, ref, 'the answer stays the same');
+        assert.equal(clock.pending(), 0);
+      });
+    }
   }
 
-  it('does not repeat a state that failed: the message waits for the next one', async () => {
+  for (const code of ['unavailable', 'rate_limited', 'unauthorized'] as const) {
+    it(`shows that a turn waits for the owner although that state was handed in while every call failed as ${code}, once the service works again`, async () => {
+      const clock = new ManualClock();
+      const chat = newChat(clock);
+      const service = serviceInFrontOf(chat);
+      const outbox = createOutbox({
+        chat: service.port,
+        store: new MemoryStore(clock),
+        clock,
+        ids: new CounterIds(),
+        logger: recordingLogger(),
+        options: { unauthorizedRetryMs: 5000 },
+      });
+      const root = chat.userMessage({ channel: CHANNEL });
+      const to = { channel: CHANNEL, threadTs: root.ts };
+      const ref = await outbox.activity('session-1', to, card('working'));
+      assert.ok(ref !== undefined);
+
+      // The service goes down, and the agent asks for the owner: the turn waits, and says so with
+      // a new state and with the card of the request. A turn that waits hands in no further state.
+      service.down = code;
+      void outbox.activity('session-1', to, card('waiting for the owner'));
+      const request = watch(outbox.post(to, cardMessage('the request')));
+      await clock.advanceAndSettle(10_000);
+      assert.deepEqual(shown(chat, to), ['working']);
+      assert.equal(request.done, false);
+      assert.equal(
+        service.refused.filter((method) => method === 'update').length,
+        4,
+        'the edit was tried at 0, 3, 6 and 9 seconds',
+      );
+
+      service.down = undefined;
+      await clock.advanceAndSettle(10_000);
+      assert.equal(request.value?.ok, true);
+      assert.deepEqual(shown(chat, to), ['waiting for the owner', 'the request']);
+      assert.deepEqual(timeline(chat, 'update'), ['12000 update waiting for the owner']);
+      assert.equal(clock.pending(), 0);
+      chat.assertClean();
+    });
+  }
+
+  it('shows that a turn waits for the owner although the chat service had rejected an earlier state of the message', async () => {
+    const { clock, chat, outbox, thread } = rig();
+    const to = thread();
+    const ref = await outbox.activity('session-1', to, card('working'));
+    assert.ok(ref !== undefined);
+    chat.failNext('update', failure('rejected'));
+    void outbox.activity('session-1', to, card('a step the service does not take'));
+    await clock.advanceAndSettle(600_000);
+    assert.deepEqual(timeline(chat, 'update'), ['0 update a step the service does not take !rejected']);
+
+    // Ten minutes later the agent asks for the owner, and the turn hands in no further state.
+    void outbox.activity('session-1', to, card('waiting for the owner'));
+    await clock.advanceAndSettle(3_600_000);
+    assert.deepEqual(timeline(chat, 'update'), [
+      '0 update a step the service does not take !rejected',
+      '600000 update waiting for the owner',
+    ]);
+    assert.deepEqual(chat.message(ref).versions.map(textOf), ['working', 'waiting for the owner']);
+    assert.equal(clock.pending(), 0);
+    chat.assertClean();
+  });
+
+  it('sends the state that follows a rejected one when the pace allows: no request is repeated, so nothing else is waited for', async () => {
+    const { clock, chat, outbox, thread } = rig({
+      activityIntervalMs: 100,
+      activityPerSessionMs: 0,
+      retryMinMs: 400,
+    });
+    const to = thread();
+    await outbox.activity('session-1', to, card('step 1'));
+    chat.failNext('update', failure('rejected'));
+    void outbox.activity('session-1', to, card('step 2'));
+    await clock.advanceAndSettle(50);
+    void outbox.activity('session-1', to, card('step 3'));
+    await clock.advanceAndSettle(10_000);
+    assert.deepEqual(timeline(chat, 'update'), ['0 update step 2 !rejected', '100 update step 3']);
+    assert.equal(clock.pending(), 0);
+  });
+
+  it('logs a state the chat service rejected once for a message until an edit of it gets through, and quotes nothing', async () => {
+    const { clock, chat, outbox, thread, logger } = rig();
+    const to = thread();
+    const other = thread();
+    void outbox.activity('session-1', to, card('step 1'));
+    void outbox.activity('session-2', other, card('other step 1'));
+    await clock.advanceAndSettle(10_000);
+    const refusals = (): LogLine[] =>
+      logger.lines.filter((entry) => entry.message === 'outbox: a state of an activity message was rejected');
+    for (const step of [2, 3, 4]) {
+      chat.failNext('update', failure('rejected'));
+      void outbox.activity('session-1', to, card(`step ${step}`));
+      await clock.advanceAndSettle(10_000);
+    }
+    assert.deepEqual(
+      refusals().map((entry) => [entry.level, entry.fields]),
+      [['warn', { code: 'rejected' }]],
+      'three states rejected one after the other, one line',
+    );
+
+    // An edit of another message that gets through is no edit of this one.
+    void outbox.activity('session-2', other, card('other step 2'));
+    await clock.advanceAndSettle(10_000);
+    chat.failNext('update', failure('rejected'));
+    void outbox.activity('session-1', to, card('step 5'));
+    await clock.advanceAndSettle(10_000);
+    assert.equal(refusals().length, 1, 'no edit of the message got through meanwhile');
+    chat.failNext('update', failure('rejected'));
+    void outbox.activity('session-2', other, card('other step 3'));
+    await clock.advanceAndSettle(10_000);
+    assert.equal(refusals().length, 2, 'each message has a line of its own');
+
+    void outbox.activity('session-1', to, card('step 6'));
+    await clock.advanceAndSettle(10_000);
+    chat.failNext('update', failure('rejected'));
+    void outbox.activity('session-1', to, card('step 7'));
+    await clock.advanceAndSettle(10_000);
+    assert.equal(refusals().length, 3, 'an edit of the message got through in between');
+    assert.deepEqual(shown(chat, to), ['step 6']);
+    assertLogsQuoteNothing(logger, ['step', 'injected']);
+  });
+
+  it('logs once that a message is not edited any more when an edit finds it gone, and quotes nothing', async () => {
+    const { clock, chat, outbox, thread, logger } = rig();
+    const to = thread();
+    await outbox.activity('session-1', to, card('step 1'));
+    chat.failNext('update', failure('gone'));
+    for (const step of [2, 3, 4]) {
+      void outbox.activity('session-1', to, card(`step ${step}`));
+      await clock.advanceAndSettle(10_000);
+    }
+    assert.deepEqual(
+      logger.lines.map((entry) => [entry.level, entry.message, entry.fields]),
+      [['warn', 'outbox: an activity message is not edited any more', { code: 'gone' }]],
+    );
+    assertLogsQuoteNothing(logger, ['step', 'injected']);
+  });
+
+  it('repeats a state that failed at the pace of edits for as long as its edits fail, and shows it once one gets through', async () => {
+    const { clock, chat, outbox, thread } = rig();
+    const to = thread();
+    const ref = await outbox.activity('session-1', to, card('working'));
+    assert.ok(ref !== undefined);
+    // The chat service takes no edit for ten minutes, and the turn hands in no further state.
+    for (let failures = 0; failures < 200; failures += 1) chat.failNext('update', failure('unavailable'));
+    void outbox.activity('session-1', to, card('waiting for the owner'));
+    await clock.advanceAndSettle(599_999);
+    assert.equal(chat.calls('update').length, 200);
+    assert.deepEqual(chat.content(ref), cardMessage('working'));
+
+    await clock.advanceAndSettle(3_600_000);
+    assert.deepEqual(
+      chat.calls('update').map(at),
+      Array.from({ length: 201 }, (_, index) => index * 3000),
+      'one edit every activityIntervalMs, and none after the one that got through',
+    );
+    assert.equal(chat.peakPerMinute('update'), 20);
+    assert.deepEqual(chat.message(ref).versions.map(textOf), ['working', 'waiting for the owner']);
+    assert.equal(clock.pending(), 0);
+    chat.assertClean();
+  });
+
+  it('never starts more than activityPerMinute edits in a minute while the edits of every message fail, and leaves no message out', async () => {
+    const { clock, chat, outbox, thread } = rig({ activityPerSessionMs: 0 });
+    const threads = Array.from({ length: 4 }, () => thread());
+    for (const [index, to] of threads.entries())
+      void outbox.activity(`session-${index}`, to, card(`${index} working`));
+    await clock.advanceAndSettle(3000);
+    // Four messages whose edits are three seconds apart would make eighty edits in a minute.
+    for (let failures = 0; failures < 150; failures += 1) chat.failNext('update', failure('unavailable'));
+    for (const [index, to] of threads.entries())
+      void outbox.activity(`session-${index}`, to, card(`${index} waiting`));
+    await clock.advanceAndSettle(900_000);
+
+    assert.equal(chat.peakPerMinute('update'), 30, 'the edits use the minute and never go beyond it');
+    for (const [index, to] of threads.entries()) {
+      const message = only(chat.thread(to));
+      const starts = chat
+        .calls('update')
+        .filter((call) => call.ref.ts === message.ref.ts)
+        .map(at);
+      assert.ok(starts.length >= 30, `message ${index} was edited ${starts.length} times in five minutes`);
+      for (const [edit, start] of starts.entries()) {
+        if (edit > 0)
+          assert.ok(start - (starts[edit - 1] as number) >= 3000, 'at the distance of its message');
+      }
+      assert.equal(textOf(message.content), `${index} waiting`);
+    }
+    assert.equal(clock.pending(), 0);
+    chat.assertClean();
+  });
+
+  for (const newer of [false, true]) {
+    it(`waits out the delay a rate limit names before the next edit of the message, ${newer ? 'also when a newer state was handed in meanwhile' : 'which carries the same state'}`, async () => {
+      const { clock, chat, outbox, thread } = rig();
+      const to = thread();
+      await outbox.activity('session-1', to, card('step 1'));
+      chat.failNext('update', failure('rate_limited', 20_000));
+      void outbox.activity('session-1', to, card('step 2'));
+      await clock.advanceAndSettle(5000);
+      if (newer) void outbox.activity('session-1', to, card('step 3'));
+      await clock.advanceAndSettle(14_999);
+      assert.deepEqual(timeline(chat, 'update'), ['0 update step 2 !rate_limited']);
+
+      await clock.advanceAndSettle(3_600_000);
+      assert.deepEqual(timeline(chat, 'update'), [
+        '0 update step 2 !rate_limited',
+        `20000 update step ${newer ? 3 : 2}`,
+      ]);
+      assert.equal(clock.pending(), 0);
+    });
+  }
+
+  it('waits for the rate limit of an edit no less than retryMinMs and no more than retryMaxWaitMs', async () => {
+    const { clock, chat, outbox, thread } = rig({
+      activityIntervalMs: 100,
+      activityPerSessionMs: 0,
+      retryMinMs: 400,
+      retryMaxWaitMs: 5000,
+    });
+    const to = thread();
+    await outbox.activity('session-1', to, card('step 1'));
+    chat.failNext('update', failure('rate_limited', 0));
+    chat.failNext('update', failure('rate_limited', 3_600_000));
+    void outbox.activity('session-1', to, card('step 2'));
+    await clock.advanceAndSettle(3_600_000);
+    assert.deepEqual(timeline(chat, 'update'), [
+      '0 update step 2 !rate_limited',
+      '400 update step 2 !rate_limited',
+      '5400 update step 2',
+    ]);
+  });
+
+  it('edits again as after a failure that is unavailable when the failure is no ChatError or names a delay that is no usable time', async () => {
+    const clock = new ManualClock();
+    const chat = newChat(clock);
+    const starts: number[] = [];
+    const rateLimited = (delay: number): Error =>
+      Object.assign(new Error('slow down'), { code: 'rate_limited', retryAfterMs: delay });
+    // An adapter must not report such a delay; the outbox still has to wait a time the clock takes.
+    const thrown: unknown[] = [
+      rateLimited(Number.NaN),
+      rateLimited(-5),
+      rateLimited(Number.POSITIVE_INFINITY),
+      new TypeError('not a chat error'),
+      'a string',
+    ];
+    const strange: ChatPort = {
+      post: (to, message) => chat.post(to, message),
+      update: (ref, message) => {
+        starts.push(clock.now() - CLOCK_EPOCH_MS);
+        if (thrown.length === 0) return chat.update(ref, message);
+        const error = thrown.shift();
+        // The last two are thrown by the call itself instead of rejecting its promise.
+        if (thrown.length < 2) throw error;
+        return Promise.reject(error);
+      },
+      react: (ref, emoji) => chat.react(ref, emoji),
+      upload: (to, shared) => chat.upload(to, shared),
+    };
+    const outbox = createOutbox({
+      chat: strange,
+      store: new MemoryStore(clock),
+      clock,
+      ids: new CounterIds(),
+      logger: recordingLogger(),
+    });
+    const root = chat.userMessage({ channel: CHANNEL });
+    const to = { channel: CHANNEL, threadTs: root.ts };
+    const ref = await outbox.activity('session-1', to, card('step 1'));
+    assert.ok(ref !== undefined);
+    void outbox.activity('session-1', to, card('step 2'));
+    await clock.advanceAndSettle(60_000);
+
+    assert.deepEqual(
+      starts,
+      [0, 3000, 6000, 9000, 12_000, 15_000],
+      'five failures, each followed by an edit',
+    );
+    assert.deepEqual(chat.content(ref), cardMessage('step 2'));
+    assert.equal(clock.pending(), 0);
+  });
+
+  it('takes a delay from a rate limit only: a delay that comes with any other failure of an edit is not waited out', async () => {
+    const clock = new ManualClock();
+    const chat = newChat(clock);
+    const starts: number[] = [];
+    // An adapter names a delay with a rate limit and with nothing else; the outbox does not count on that.
+    const delayed = (code: string | undefined): Error =>
+      Object.assign(new Error('with a delay'), { code, retryAfterMs: 20_000 });
+    const thrown: unknown[] = [delayed('unavailable'), delayed('unauthorized'), delayed(undefined)];
+    const strange: ChatPort = {
+      post: (to, message) => chat.post(to, message),
+      update: (ref, message) => {
+        starts.push(clock.now() - CLOCK_EPOCH_MS);
+        return thrown.length === 0 ? chat.update(ref, message) : Promise.reject(thrown.shift());
+      },
+      react: (ref, emoji) => chat.react(ref, emoji),
+      upload: (to, shared) => chat.upload(to, shared),
+    };
+    const outbox = createOutbox({
+      chat: strange,
+      store: new MemoryStore(clock),
+      clock,
+      ids: new CounterIds(),
+      logger: recordingLogger(),
+    });
+    const root = chat.userMessage({ channel: CHANNEL });
+    const to = { channel: CHANNEL, threadTs: root.ts };
+    const ref = await outbox.activity('session-1', to, card('step 1'));
+    assert.ok(ref !== undefined);
+    void outbox.activity('session-1', to, card('step 2'));
+    await clock.advanceAndSettle(60_000);
+
+    assert.deepEqual(starts, [0, 3000, 6000, 9000], 'three failures, each followed by an edit at the pace');
+    assert.deepEqual(chat.content(ref), cardMessage('step 2'));
+    assert.equal(clock.pending(), 0);
+  });
+
+  it('does not edit a message again sooner than retryMinMs after an edit of it failed in a way that is repeated, however close two edits may be', async () => {
+    const { clock, chat, outbox, thread } = rig({
+      activityIntervalMs: 100,
+      activityPerSessionMs: 0,
+      retryMinMs: 400,
+    });
+    const to = thread();
+    await outbox.activity('session-1', to, card('step 1'));
+    for (const code of ['unavailable', 'rate_limited', 'unauthorized'] as const)
+      chat.failNext('update', failure(code));
+    void outbox.activity('session-1', to, card('step 2'));
+    await clock.advanceAndSettle(100);
+    // A newer state does not go sooner either.
+    void outbox.activity('session-1', to, card('step 3'));
+    await clock.advanceAndSettle(10_000);
+    assert.deepEqual(timeline(chat, 'update'), [
+      '0 update step 2 !unavailable',
+      '400 update step 3 !rate_limited',
+      '800 update step 3 !unauthorized',
+      '1200 update step 3',
+    ]);
+  });
+
+  it('counts retryMinMs from the failure of an edit, and the distance between two edits from its start', async () => {
     const { clock, chat, outbox, thread } = rig();
     const to = thread();
     await outbox.activity('session-1', to, card('step 1'));
+    // The answer takes five seconds, as when a request runs into its timeout.
+    chat.latencyMs = 5000;
     chat.failNext('update', failure('unavailable'));
     void outbox.activity('session-1', to, card('step 2'));
-    await clock.advanceAndSettle(3_600_000);
-    assert.deepEqual(timeline(chat, 'update'), ['0 update step 2 !unavailable']);
-    assert.equal(clock.pending(), 0);
+    await clock.advanceAndSettle(60_000);
+    assert.deepEqual(timeline(chat, 'update'), ['0 update step 2 !unavailable', '6000 update step 2']);
+  });
+
+  it('goes on repeating an edit that keeps failing while other requests get through: such a failure counts against no state', async () => {
+    const { clock, chat, outbox, thread } = rig({ poisonAttempts: 2 });
+    const to = thread();
+    const receipt = chat.userMessage({ channel: CHANNEL });
+    const ref = await outbox.activity('session-1', to, card('step 1'));
+    assert.ok(ref !== undefined);
+    for (let failures = 0; failures < 10; failures += 1) chat.failNext('update', failure('unavailable'));
+    void outbox.activity('session-1', to, card('step 2'));
+    await whileOthersGetThrough(
+      { clock, outbox },
+      receipt,
+      Array.from({ length: 10 }, () => 3000),
+    );
+    assert.equal(chat.calls('react').length, 10);
+    assert.deepEqual(
+      chat.calls('update').map(at),
+      [0, 3000, 6000, 9000, 12_000, 15_000, 18_000, 21_000, 24_000, 27_000, 30_000],
+    );
+    assert.deepEqual(chat.content(ref), cardMessage('step 2'));
   });
 
   for (const code of ['rejected', 'gone'] as const) {
@@ -3490,6 +3903,48 @@ describe('outbox endActivity', SUITE, () => {
     assert.equal(clock.pending(), 0);
   });
 
+  it('sends no edit of the activity lane after the call, also when one had failed and waited to be sent again', async () => {
+    const { clock, chat, outbox, thread } = rig();
+    const to = thread();
+    await outbox.activity('session-1', to, card('step 1'));
+    chat.failNext('update', failure('unavailable'));
+    void outbox.activity('session-1', to, card('step 2'));
+    await clock.advanceAndSettle(500);
+    void outbox.endActivity('session-1', card('finished'));
+    await clock.advanceAndSettle(60_000);
+    assert.deepEqual(timeline(chat), [
+      '0 post step 1',
+      '0 update step 2 !unavailable',
+      '1000 update finished',
+    ]);
+    assert.equal(clock.pending(), 0);
+  });
+
+  it('sends no edit of the activity lane after the call, also when the edit that was in flight then fails', async () => {
+    const { clock, chat, outbox, thread } = rig();
+    chat.latencyMs = 700;
+    const to = thread();
+    void outbox.activity('session-1', to, card('step 1'));
+    await clock.advanceAndSettle(700);
+    chat.failNext('update', failure('unavailable'));
+    void outbox.activity('session-1', to, card('step 2'));
+    await clock.advanceAndSettle(100);
+    void outbox.endActivity('session-1', card('finished'));
+    await clock.advanceAndSettle(600);
+    // The edit came back at 1400 and failed. The last state left at once, and its answer is all that is awaited.
+    assert.deepEqual(timeline(chat), [
+      '0 post step 1',
+      '700 update step 2 !unavailable',
+      '1400 update finished',
+    ]);
+    assert.equal(clock.pending(), 1, 'no edit waits to be sent again');
+
+    await clock.advanceAndSettle(60_000);
+    assert.equal(chat.calls().length, 3);
+    assert.deepEqual(shown(chat, to), ['finished']);
+    chat.assertClean();
+  });
+
   it('waits for an edit that is in flight before it applies the last state', async () => {
     const { clock, chat, outbox, thread } = rig();
     chat.latencyMs = 700;
@@ -3514,17 +3969,20 @@ describe('outbox endActivity', SUITE, () => {
     chat.assertClean();
   });
 
-  it('applies the last state also to a message that is not edited any more', async () => {
-    const { clock, chat, outbox, thread } = rig();
-    const to = thread();
-    await outbox.activity('session-1', to, card('step 1'));
-    chat.failNext('update', failure('rejected'));
-    void outbox.activity('session-1', to, card('step 2'));
-    await clock.advanceAndSettle(5000);
-    void outbox.endActivity('session-1', card('finished'));
-    await clock.advanceAndSettle(10_000);
-    assert.deepEqual(shown(chat, to), ['finished']);
-  });
+  for (const code of ['gone', 'rejected'] as const) {
+    it(`applies the last state also to a message ${code === 'gone' ? 'that is not edited any more' : 'whose latest state was rejected'}`, async () => {
+      const { clock, chat, outbox, thread } = rig();
+      const to = thread();
+      await outbox.activity('session-1', to, card('step 1'));
+      chat.failNext('update', failure(code));
+      void outbox.activity('session-1', to, card('step 2'));
+      await clock.advanceAndSettle(5000);
+      void outbox.endActivity('session-1', card('finished'));
+      await clock.advanceAndSettle(10_000);
+      assert.deepEqual(timeline(chat, 'update'), [`0 update step 2 !${code}`, '5000 update finished']);
+      assert.deepEqual(shown(chat, to), ['finished']);
+    });
+  }
 
   it('repeats the last state like a post for as long as nothing gets through, beyond updateAttempts', async () => {
     const { clock, chat, outbox, store, thread } = rig();
@@ -3977,6 +4435,24 @@ describe('outbox drained', SUITE, () => {
     await clock.advanceAndSettle(10_000);
   });
 
+  it('does not wait for an edit of the activity lane that failed and is sent again, and neither does idle', async () => {
+    const { clock, chat, outbox, thread } = rig();
+    const to = thread();
+    await outbox.activity('session-1', to, card('step 1'));
+    for (let failures = 0; failures < 3; failures += 1) chat.failNext('update', failure('unavailable'));
+    void outbox.activity('session-1', to, card('step 2'));
+    await settle();
+    const drained = watch(outbox.drained());
+    const idle = watch(outbox.idle());
+    await settle();
+    assert.equal(drained.done, true);
+    assert.equal(idle.done, true);
+    assert.equal(clock.pending(), 1, 'the edit waits to be sent again');
+
+    await clock.advanceAndSettle(10_000);
+    assert.deepEqual(shown(chat, to), ['step 2']);
+  });
+
   it('waits for the last state of an activity message that is applied as an edit', async () => {
     const { clock, chat, outbox, store, thread } = rig();
     const to = thread();
@@ -4172,6 +4648,37 @@ describe('outbox stop', SUITE, () => {
     await clock.advanceAndSettle(60_000);
     assert.deepEqual(timeline(chat), ['0 post step 1', '0 update step 2']);
     assert.equal(clock.pending(), 0);
+  });
+
+  it('does not send an edit again that had failed before the stop and waited to be sent again', async () => {
+    const { clock, chat, outbox, thread } = rig();
+    const to = thread();
+    await outbox.activity('session-1', to, card('step 1'));
+    chat.failNext('update', failure('unavailable'));
+    void outbox.activity('session-1', to, card('step 2'));
+    await settle();
+    assert.equal(clock.pending(), 1, 'the edit waits to be sent again');
+
+    outbox.stop();
+    assert.equal(clock.pending(), 0);
+    await clock.advanceAndSettle(3_600_000);
+    assert.deepEqual(timeline(chat), ['0 post step 1', '0 update step 2 !unavailable']);
+  });
+
+  it('does not send an edit again whose failure arrives after the stop', async () => {
+    const { clock, chat, outbox, thread } = rig();
+    const to = thread();
+    await outbox.activity('session-1', to, card('step 1'));
+    chat.latencyMs = 500;
+    chat.failNext('update', failure('unavailable'));
+    void outbox.activity('session-1', to, card('step 2'));
+    await clock.advanceAndSettle(100);
+    outbox.stop();
+    await clock.advanceAndSettle(400);
+    assert.equal(clock.pending(), 0, 'the failure has arrived, and nothing waits for the clock');
+
+    await clock.advanceAndSettle(3_600_000);
+    assert.deepEqual(timeline(chat), ['0 post step 1', '0 update step 2 !unavailable']);
   });
 
   it('does not try a reaction again whose answer arrives after the stop', async () => {
@@ -4614,6 +5121,21 @@ describe('outbox with a clock that is set back', SUITE, () => {
 
     await clock.advanceAndSettle(1);
     assert.deepEqual(timeline(chat), ['0 post step 1', '0 update step 2', '3000 update step 3']);
+  });
+
+  it('sends an edit that failed again one interval after its wait is over, not when the clock has caught up', async () => {
+    const { clock, chat, wall, outbox, to } = corrected();
+    await outbox.activity('session-1', to, card('step 1'));
+    chat.failNext('update', failure('unavailable'));
+    void outbox.activity('session-1', to, card('step 2'));
+    await settle();
+    wall.setBack(3_600_000);
+    // The wait after the failure is over at 1000, and the edit keeps its distance from that moment.
+    await clock.advanceAndSettle(3999);
+    assert.deepEqual(timeline(chat), ['0 post step 1', '0 update step 2 !unavailable']);
+
+    await clock.advanceAndSettle(1);
+    assert.deepEqual(timeline(chat), ['0 post step 1', '0 update step 2 !unavailable', '4000 update step 2']);
   });
 
   it('counts the edits that lie ahead of the clock for one more minute, not for longer', async () => {
@@ -5098,6 +5620,10 @@ describe('outbox activity messages under random load', LONG_SUITE, () => {
     place: { done: boolean; value: MessageRef | undefined };
     /** When the last edit of the activity lane started. */
     editedAt: number | undefined;
+    /** An edit of the activity lane found the message gone: it is not edited any more. */
+    gone: boolean;
+    /** The states of the round that the chat service rejected: none of them is sent again. */
+    rejected: Set<string>;
   };
 
   /** Failures after which the same request is sent again. */
@@ -5110,11 +5636,18 @@ describe('outbox activity messages under random load', LONG_SUITE, () => {
   ];
   /** Failures after which a request is given up. */
   const FOR_GOOD: readonly (() => ChatError)[] = [() => failure('rejected'), () => failure('gone')];
+  /** What every call fails with while the chat service is down for everybody. */
+  const OUTAGES: readonly (() => ChatError)[] = [
+    () => failure('unavailable'),
+    () => failure('rate_limited'),
+    () => failure('rate_limited', 1200),
+    () => failure('unauthorized'),
+  ];
 
   for (let seed = 1; seed <= 30; seed += 1) {
     // Every other run also meets failures that give a request up; in the others every last state has to arrive.
     const givesUp = seed % 2 === 0;
-    it(`sends only the latest card, keeps one message per activity and shows nothing after its last state (seed ${seed})`, async () => {
+    it(`sends only the latest card, shows the latest state whenever it comes to rest, keeps one message per activity and shows nothing after its last state (seed ${seed})`, async () => {
       const next = randomFrom(seed * 104_729);
       const pickFrom = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)] as T;
       const options: OutboxOptions = {
@@ -5151,15 +5684,40 @@ describe('outbox activity messages under random load', LONG_SUITE, () => {
           broken.push(`two edits of ${round.name} started ${clock.now() - round.editedAt} ms apart`);
         }
         round.editedAt = clock.now();
+        if (round.gone) broken.push(`an edit of ${round.name} started after one had found its message gone`);
+        if (round.rejected.has(text)) broken.push(`${text} was sent again after it was rejected`);
+      };
+      /** The chat service is down for everybody until this moment: every post and every edit fails. */
+      let downUntil = 0;
+      /** What a call fails with meanwhile. */
+      let outage: () => ChatError = () => failure('unavailable');
+      /**
+       * A call that starts during an outage fails: one more failure is queued for its method, and
+       * the call takes the first that is queued.
+       */
+      const meetOutage = (method: 'post' | 'update'): void => {
+        if (clock.now() < downUntil) chat.failNext(method, outage());
       };
       const watched: ChatPort = {
         post: (to, message) => {
           starting('post', textOf(message));
+          meetOutage('post');
           return chat.post(to, message);
         },
         update: (ref, message) => {
-          starting('update', textOf(message));
-          return chat.update(ref, message);
+          const text = textOf(message);
+          starting('update', text);
+          meetOutage('update');
+          const call = chat.update(ref, message);
+          const round = roundOf(text);
+          if (round !== undefined && text !== lastStateOf(round)) {
+            void call.catch((error: unknown) => {
+              const code = error instanceof ChatError ? error.code : undefined;
+              if (code === 'gone') round.gone = true;
+              if (code === 'rejected') round.rejected.add(text);
+            });
+          }
+          return call;
         },
         react: (ref, emoji) => chat.react(ref, emoji),
         upload: (to, shared) => chat.upload(to, shared),
@@ -5199,6 +5757,8 @@ describe('outbox activity messages under random load', LONG_SUITE, () => {
             states: 1,
             place: { done: false, value: undefined },
             editedAt: undefined,
+            gone: false,
+            rejected: new Set(),
           };
           rounds.push(started);
           live.set(key, started);
@@ -5213,10 +5773,38 @@ describe('outbox activity messages under random load', LONG_SUITE, () => {
         }
       };
 
+      /**
+       * Lets the clock run until nothing waits for it, as when every turn waits for its owner and
+       * hands in no further state. Every message then has to show the latest state it was handed,
+       * whatever failed on the way, unless the chat service rejected that state or the message is
+       * gone.
+       */
+      const comeToRest = async (): Promise<void> => {
+        for (let turns = 0; turns < 200 && clock.pending() > 0; turns += 1)
+          await clock.advanceAndSettle(5000);
+        assert.equal(clock.pending(), 0, 'everything that could be sent has been sent');
+        for (const round of live.values()) {
+          const ref = round.place.value;
+          if (ref === undefined || round.gone || round.rejected.has(round.latest)) continue;
+          const states = chat
+            .message(ref)
+            .versions.map(textOf)
+            .filter((text) => roundOf(text) === round);
+          const showing = states[states.length - 1];
+          if (showing !== round.latest) {
+            broken.push(`${round.name} shows ${showing} at rest when its latest state is ${round.latest}`);
+          }
+        }
+      };
+
       for (let step = 0; step < 160; step += 1) {
         chat.latencyMs = pickFrom([0, 0, 40, 400, 1300]);
         const roll = next();
-        if (roll < 0.18) {
+        if (roll < 0.03) {
+          // The chat service is down for everybody, for up to half a minute.
+          outage = pickFrom(OUTAGES);
+          downUntil = clock.now() + 2000 + Math.floor(next() * 28_000);
+        } else if (roll < 0.18) {
           const method = pickFrom(['post', 'update', 'update'] as const);
           const injected = givesUp && next() < 0.3 ? pickFrom(FOR_GOOD)() : pickFrom(PASSING)();
           if (injected === 'lost') chat.loseNextAnswer(method);
@@ -5238,12 +5826,15 @@ describe('outbox activity messages under random load', LONG_SUITE, () => {
             );
             pendingAnswers.push(watch(replaced));
           }
-        } else {
+        } else if (roll < 0.96) {
           others += 1;
           pendingAnswers.push(watch(outbox.post(pickFrom(places), md(`notice ${others}`))));
+        } else {
+          await comeToRest();
         }
         await clock.advanceAndSettle(Math.floor(next() * 1500));
       }
+      await comeToRest();
       for (const round of [...live.values()]) end(round);
       const unfinished = (): number => pendingAnswers.filter((answer) => !answer.done).length;
       for (let turns = 0; turns < 200 && unfinished() > 0; turns += 1) await clock.advanceAndSettle(20_000);

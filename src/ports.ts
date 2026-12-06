@@ -221,7 +221,8 @@ export interface AgentDriver {
   /**
    * Start a new session or resume one. Settles within a bounded time. The agent process may
    * start lazily on the first `send`, so a session that cannot be resumed may only say so then,
-   * with a `fatal` event.
+   * with a `fatal` event; so may one whose process does not start in its working directory, or
+   * cannot be started at all.
    */
   open(spec: SessionSpec, host: DriverHost): Promise<AgentSession>;
 }

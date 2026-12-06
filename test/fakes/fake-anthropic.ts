@@ -12,17 +12,29 @@
  * The second half of this file holds what every real-binary test needs next to a fake model:
  * a temporary directory layout, a hermetic base environment, process-table checks and a bench
  * that opens sessions of any `AgentDriver`, collects their events and proves at teardown that no
- * process is left. It knows the ports only, never a concrete driver.
+ * process is left. It knows the ports only, never a concrete driver. At teardown the bench also
+ * clears away what processes of the Claude CLI that ended early have left in the scratch
+ * directory they share (`removeAbandonedProbes`).
  */
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmdirSync,
+  rmSync,
+  unlinkSync,
+} from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 
 import type { BaseEnv } from '../../src/adapters/env.ts';
 import type { AgentEvent, Fence, PermissionDecision, PermissionRequest } from '../../src/core/types.ts';
@@ -494,15 +506,139 @@ export function makeTestDirs(prefix = 'bridge-agent-'): TestDirs {
   return dirs;
 }
 
+/** How long the name of a scratch directory of the Claude CLI gets before it is cut. */
+const SCRATCH_NAME_LIMIT = 200;
+
 /**
- * Remove a test's directories, including the scratch directory the Claude CLI keeps outside every
- * directory a test controls (`/tmp/claude-<uid>/<working directory with dashes>`).
+ * The name of the scratch directory the Claude CLI keeps for a working directory (measured for
+ * Claude Code 2.1.336, whose code says the same): the path with a dash in place of every UTF-16
+ * code unit that is not an ASCII letter or digit. A name of more than 200 characters is cut
+ * there and followed by a dash and a hash of the whole path: the 32-bit sum that takes each code
+ * unit in turn as `31 * sum + unit`, without its sign, in base 36.
+ *
+ * @param realPath The working directory with symbolic links resolved, as the CLI takes it.
  */
-export function removeTestDirs(dirs: TestDirs): void {
-  rmSync(dirs.root, { recursive: true, force: true });
+export function claudeScratchName(realPath: string): string {
+  const name = realPath.replace(/[^a-zA-Z0-9]/g, '-');
+  if (name.length <= SCRATCH_NAME_LIMIT) return name;
+  let sum = 0;
+  for (let index = 0; index < realPath.length; index += 1) {
+    sum = ((sum << 5) - sum + realPath.charCodeAt(index)) | 0;
+  }
+  return `${name.slice(0, SCRATCH_NAME_LIMIT)}-${Math.abs(sum).toString(36)}`;
+}
+
+/**
+ * Where the Claude CLI keeps its scratch directories, one per working directory: a place outside
+ * every directory a test controls, shared by all Claude sessions of the user. Undefined where a
+ * process has no user id.
+ */
+export function claudeScratchRoot(): string | undefined {
   const uid = process.getuid?.();
-  if (uid === undefined) return;
-  rmSync(join(`/tmp/claude-${uid}`, dirs.project.replaceAll('/', '-')), { recursive: true, force: true });
+  return uid === undefined ? undefined : `/tmp/claude-${uid}`;
+}
+
+/**
+ * Remove a test's directories, and with them the scratch directory the Claude CLI keeps for the
+ * working directory of the test (`claudeScratchName`), which it makes when it first runs a
+ * command there (measured). Nothing else below the scratch root is touched: other sessions keep
+ * their directories there.
+ *
+ * One thing of a test therefore stays there on macOS (measured): a process that ends within a
+ * second of its start leaves the directory in which it was trying whether file watching works,
+ * `fswatch-probe-` and twelve hexadecimal digits drawn at random, holding one file of one byte.
+ * A process that lives three seconds longer has removed it itself. The name tells nothing of
+ * the process, so no test can know its own: `removeAbandonedProbes` removes such a directory
+ * once it is certain that nobody uses it.
+ *
+ * @param scratchRoot Where the CLI keeps its scratch directories. Only a test hands in another
+ *   place than `claudeScratchRoot()`.
+ */
+export function removeTestDirs(dirs: TestDirs, scratchRoot: string | undefined = claudeScratchRoot()): void {
+  // Looked up while the working directory is still there: the CLI names its scratch directory
+  // after the real path. A path that is not absolute names none, and must not name the root.
+  const project = isAbsolute(dirs.project) ? realPathOrAsWritten(dirs.project) : undefined;
+  rmSync(dirs.root, { recursive: true, force: true });
+  if (scratchRoot === undefined || project === undefined) return;
+  rmSync(join(scratchRoot, claudeScratchName(project)), { recursive: true, force: true });
+}
+
+function realPathOrAsWritten(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * How long a probe directory must have been left alone before it counts as abandoned. A process
+ * of the Claude CLI that tries whether file watching works writes the file of its directory
+ * again every 100 ms, gives up after five seconds at the latest and then removes the directory
+ * itself (measured; the code of Claude Code 2.1.336 says the same, and a probe that works is
+ * over in less than a second). A minute is twelve times the longest a probe lasts: a file that
+ * was not written for that long belongs to a process that ended before it could remove its
+ * directory, not to one that is slow or was held up for a moment.
+ */
+export const PROBE_ABANDONED_MS = 60_000;
+
+/** The name of a probe directory of the Claude CLI: `fswatch-probe-` and twelve hexadecimal digits. */
+const PROBE_NAME = /^fswatch-probe-[0-9a-f]{12}$/;
+
+/**
+ * Remove the probe directories below the scratch root of the Claude CLI that nobody uses any
+ * more. A process that ends while it tries whether file watching works leaves its directory
+ * there (see `removeTestDirs`), and real-binary tests end many processes that early.
+ *
+ * A probe directory is a directory of that name which holds its one file, `probe`, and nothing
+ * else, or nothing at all (left by a process that ended before it had made the file). It is
+ * removed when the file, or the directory that holds nothing, was last written
+ * `PROBE_ABANDONED_MS` ago or longer. A younger one is never touched: a process of any Claude
+ * session of the user may be using it. Neither is one whose age cannot be told, nor anything
+ * else below the scratch root, whatever its name. What cannot be read or removed stays as it
+ * is, and nothing is thrown.
+ *
+ * @param scratchRoot Where the CLI keeps its scratch directories. Only a test hands in another
+ *   place than `claudeScratchRoot()`.
+ * @param now The time ages are counted from, in epoch milliseconds. With a value that is no
+ *   number, no age can be told.
+ * @returns The names of the directories that were removed.
+ */
+export function removeAbandonedProbes(
+  scratchRoot: string | undefined = claudeScratchRoot(),
+  now: number = Date.now(),
+): string[] {
+  if (scratchRoot === undefined) return [];
+  let names: string[];
+  try {
+    names = readdirSync(scratchRoot);
+  } catch {
+    return [];
+  }
+  const removed: string[] = [];
+  for (const name of names.filter((entry) => PROBE_NAME.test(entry))) {
+    const directory = join(scratchRoot, name);
+    const file = join(directory, 'probe');
+    try {
+      // Looked at by its own name, never through a link that stands under it.
+      if (!lstatSync(directory).isDirectory()) continue;
+      const held = readdirSync(directory);
+      if (held.length > 1 || (held.length === 1 && held[0] !== 'probe')) continue;
+      const written = lstatSync(held.length === 0 ? directory : file);
+      if (held.length === 1 && !written.isFile()) continue;
+      // Only an age that is known to be long enough counts: one that is no number does not.
+      const abandoned = now - written.mtimeMs >= PROBE_ABANDONED_MS;
+      if (!abandoned) continue;
+      // One name at a time, and the directory only once it is empty: nothing that was not
+      // looked at goes with it.
+      if (held.length === 1) unlinkSync(file);
+      rmdirSync(directory);
+      removed.push(name);
+    } catch {
+      // Gone in the meantime, or not to be read or removed: it stays as it is.
+    }
+  }
+  return removed;
 }
 
 /** Fixed search path for agent processes in tests: system directories only. */
@@ -511,6 +647,36 @@ export const TEST_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 /** The allowlisted base environment of a test's agent process. Nothing comes from `process.env`. */
 export function testBaseEnv(dirs: TestDirs): BaseEnv {
   return { path: TEST_PATH, home: dirs.home, tmpdir: realpathSync(tmpdir()) };
+}
+
+/**
+ * Run `git` for a test, in a directory of the test, and return what it printed. Nothing of the
+ * machine goes into what it makes: the search path is `TEST_PATH`, the home directory is the
+ * test's, no configuration of the system or of a user is read, and every commit carries the
+ * same synthetic author and date.
+ * @throws when `git` fails or does not run at all.
+ */
+export function testGit(dirs: TestDirs, cwd: string, args: readonly string[]): string {
+  return execFileSync('git', [...args], {
+    cwd,
+    encoding: 'utf8',
+    timeout: 30_000,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      PATH: TEST_PATH,
+      HOME: dirs.home,
+      LANG: 'C',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_AUTHOR_NAME: 'Test Author',
+      GIT_AUTHOR_EMAIL: 'author@example.com',
+      GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z',
+      GIT_COMMITTER_NAME: 'Test Author',
+      GIT_COMMITTER_EMAIL: 'author@example.com',
+      GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z',
+    },
+  });
 }
 
 // ----------------------------------------------------------------------------- process hygiene
@@ -728,7 +894,10 @@ function collectEvents(session: AgentSession): Pick<RunningSession, 'events' | '
 
 /**
  * Everything one real-binary test starts. `teardown` closes it all and then fails the test when a
- * process it started is still running (after killing it), so no test can leak a process.
+ * process it started is still running (after killing it), so no test can leak a process. It also
+ * removes the directories of the test, and from the scratch directory of the Claude CLI the
+ * probe directories that nobody uses any more, whichever test or run left them
+ * (`removeAbandonedProbes`).
  */
 export class Bench {
   private readonly allDirs: TestDirs[] = [];
@@ -736,6 +905,15 @@ export class Bench {
   private readonly sessions: AgentSession[] = [];
   private readonly timers: NodeJS.Timeout[] = [];
   private readonly watchedGroups = new Set<number>();
+  private readonly scratchRoot: string | undefined;
+
+  /**
+   * @param scratchRoot Where the Claude CLI keeps its scratch directories. Only a test of the
+   *   bench itself hands in another place than `claudeScratchRoot()`.
+   */
+  constructor(scratchRoot: string | undefined = claudeScratchRoot()) {
+    this.scratchRoot = scratchRoot;
+  }
 
   /** A fresh directory layout, removed at teardown. */
   dirs(): TestDirs {
@@ -816,7 +994,8 @@ export class Bench {
     killProcesses(left);
     this.watchedGroups.clear();
     await Promise.all(this.fakes.splice(0).map((fake) => fake.close()));
-    for (const dirs of this.allDirs.splice(0)) removeTestDirs(dirs);
+    for (const dirs of this.allDirs.splice(0)) removeTestDirs(dirs, this.scratchRoot);
+    removeAbandonedProbes(this.scratchRoot);
     assert.deepEqual(
       left.map((row) => `${row.pid} ${row.command.slice(0, 80)}`),
       [],
@@ -899,6 +1078,19 @@ export function commandsRun(): MachineCheck {
 export function sandboxedNoOpRuns(): MachineCheck {
   const commands = commandsRun();
   return commands.ok ? runProbes(SANDBOX_PROBES[process.platform]) : commands;
+}
+
+/**
+ * Whether `git` runs on this machine, found in the system directories that the commands of a
+ * test's agent search first. Where it does not, a test leaves out what needs it.
+ */
+export function gitRuns(): MachineCheck {
+  return runProbes([['git', ['--version']]]);
+}
+
+/** Whether a program of that name is on the search path that agent processes of a test get. */
+export function hasProgram(name: string): boolean {
+  return TEST_PATH.split(':').some((directory) => existsSync(join(directory, name)));
 }
 
 /** Whether the environment says this machine must be able to run every test (CI sets it). */

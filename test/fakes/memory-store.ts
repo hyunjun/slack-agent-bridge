@@ -125,7 +125,14 @@ const sessionSchema = z.strictObject({
   phase: z.enum(['queued', 'starting', 'running', 'waiting_approval', 'idle', 'dormant', 'failed']),
   agentSessionId: z.string().optional(),
   title: z.string(),
-  waiting: z.array(z.strictObject({ id: z.string(), text: z.string(), directives: z.string().optional() })),
+  waiting: z.array(
+    z.strictObject({
+      id: z.string(),
+      text: z.string(),
+      directives: z.string().optional(),
+      continuation: z.literal(true).optional(),
+    }),
+  ),
   controlTs: z.string().optional(),
   activityTs: z.string().optional(),
   turnOpen: z.boolean().optional(),

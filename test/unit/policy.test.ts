@@ -593,6 +593,11 @@ const ROWS: Row[] = [
     ask: ['ask', 'edit-execution-path'],
   },
   {
+    name: 'edit of the local agent instructions',
+    request: request({ kind: 'edit', paths: [`${CWD}/CLAUDE.local.md`] }),
+    ask: ['ask', 'edit-execution-path'],
+  },
+  {
     name: 'edit of a workflow next to an ordinary file',
     request: request({ kind: 'edit', paths: [inside, `${CWD}/.github/workflows/ci.yml`] }),
     ask: ['ask', 'edit-execution-path'],
@@ -600,6 +605,11 @@ const ROWS: Row[] = [
   {
     name: 'edit of nested agent instructions',
     request: request({ kind: 'edit', paths: [`${CWD}/packages/app/AGENTS.md`] }),
+    ask: ['ask', 'edit-execution-path'],
+  },
+  {
+    name: 'edit of nested local agent instructions',
+    request: request({ kind: 'edit', paths: [`${CWD}/packages/app/CLAUDE.local.md`] }),
     ask: ['ask', 'edit-execution-path'],
   },
   {
@@ -642,7 +652,12 @@ const ROWS: Row[] = [
     name: 'edit of a file that only resembles an execution-relevant one',
     request: request({
       kind: 'edit',
-      paths: [`${CWD}/.github/workflows-old/ci.yml`, `${CWD}/CLAUDE.md.bak`],
+      paths: [
+        `${CWD}/.github/workflows-old/ci.yml`,
+        `${CWD}/CLAUDE.md.bak`,
+        `${CWD}/CLAUDE.local.md.bak`,
+        `${CWD}/CLAUDE.local`,
+      ],
     }),
     ask: ['ask', 'edit'],
     auto: ['allow', 'edit-auto'],
@@ -894,6 +909,46 @@ const ROWS: Row[] = [
     request: request({ kind: 'command', command: 'npm test', cwd: '/elsewhere' }),
     ask: ['ask', 'command'],
     auto: ['allow', 'command-auto'],
+  },
+
+  // ------------------------------------------------------------------ 8. command, what it would write
+  // Only the text of a command is judged. What it writes is bounded by the sandbox of the agent,
+  // which closes the execution-relevant entries of the working directory to it: no rule looks there.
+  {
+    name: 'command that appends to the agent instructions',
+    request: request({ kind: 'command', command: 'echo x >> CLAUDE.md' }),
+    ask: ['ask', 'command'],
+    auto: ['allow', 'command-auto'],
+  },
+  {
+    name: 'command that plants a git hook, a workflow and a tool auto-run file',
+    request: request({
+      kind: 'command',
+      command: 'cp evil.sh .husky/pre-commit && cp ci.yml .github/workflows/ci.yml && cp env .envrc',
+    }),
+    ask: ['ask', 'command'],
+    auto: ['allow', 'command-auto'],
+  },
+  {
+    name: 'command that moves the agent instructions away, with the path the driver attached',
+    request: request({ kind: 'command', command: 'mv AGENTS.md old.md', paths: [`${CWD}/AGENTS.md`] }),
+    ask: ['ask', 'command'],
+    auto: ['allow', 'command-auto'],
+  },
+  {
+    name: 'read-only command on the agent instructions',
+    request: request({ kind: 'command', command: 'cat CLAUDE.md .github/workflows/ci.yml' }),
+    ask: ['allow', 'command-read-only'],
+  },
+  {
+    name: 'the same change of the agent instructions as an edit',
+    request: request({ kind: 'edit', paths: [`${CWD}/CLAUDE.md`] }),
+    ask: ['ask', 'edit-execution-path'],
+  },
+  {
+    name: 'the same change of the agent instructions by a command that leaves the sandbox',
+    request: request({ kind: 'command', command: 'echo x >> CLAUDE.md', escalation: true }),
+    ask: ['ask', 'escalation'],
   },
 
   // ------------------------------------------------------------------ paths that cannot be judged

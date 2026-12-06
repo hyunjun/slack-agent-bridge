@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
@@ -19,6 +20,8 @@ import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
 import { afterEach, describe, it } from 'node:test';
 
+import { createProjects } from '../../src/adapters/launch.ts';
+import { createPathIo } from '../../src/adapters/path-io.ts';
 import type { AppTokenAnswer, BotTokenAnswer } from '../../src/adapters/slack-check.ts';
 import { UNREADABLE } from '../../src/adapters/slack-text.ts';
 import type { TerminalInput, TerminalPrompter } from '../../src/adapters/terminal.ts';
@@ -60,6 +63,7 @@ const MANIFEST = { oauth_config: { scopes: { bot: [...SCOPES] } } };
 
 const LINE_SEPARATOR = String.fromCharCode(0x2028);
 const PARAGRAPH_SEPARATOR = String.fromCharCode(0x2029);
+const ZERO_WIDTH_SPACE = String.fromCharCode(0x200b);
 const ESCAPE = String.fromCharCode(27);
 const NUL = String.fromCharCode(0);
 
@@ -139,6 +143,8 @@ type PairCall = {
   expected: { code: string; teamId: string };
   signal: AbortSignal;
   abortedAtCall: boolean;
+  /** What the pairing calls to say that it listens. */
+  listening: () => void;
 };
 
 type Options = {
@@ -176,7 +182,8 @@ const confirmedBot: BotTokenAnswer = { ok: true, teamId: TEAM, botUserId: BOT_US
 
 /**
  * A machine with a scripted person at the terminal and stand-ins for Slack: by default Slack
- * confirms both tokens, and the owner sends the code at once.
+ * confirms both tokens, the pairing listens at once, and the owner sends the code as soon as it
+ * is shown.
  */
 function machine(options: Options): Machine {
   const home = options.home ?? newHome();
@@ -228,9 +235,10 @@ function machine(options: Options): Machine {
       },
     },
     pairingCode: options.pairingCode ?? (() => CODE),
-    pair: async (tokens, expected, signal) => {
-      pairCalls.push({ tokens, expected, signal, abortedAtCall: signal.aborted });
-      if (options.pair !== undefined) return options.pair(tokens, expected, signal);
+    pair: async (tokens, expected, signal, listening) => {
+      pairCalls.push({ tokens, expected, signal, abortedAtCall: signal.aborted, listening });
+      if (options.pair !== undefined) return options.pair(tokens, expected, signal, listening);
+      listening();
       return { userId: OWNER };
     },
     after(ms, fn) {
@@ -255,6 +263,17 @@ function machine(options: Options): Machine {
     pairCalls,
     timers,
   };
+}
+
+/**
+ * Resolves once the pairing of a machine was started. A conversation that never gets that far
+ * fails its test: waited for without a limit, it would keep this file from ever ending.
+ */
+async function pairingStarted(m: Machine): Promise<void> {
+  for (let turns = 0; m.pairCalls.length === 0; turns += 1) {
+    assert.ok(turns < 1000, 'the pairing was never started');
+    await turn();
+  }
 }
 
 /** What a person types on a fresh machine: tokens, machine name, key, region, model, project. */
@@ -314,13 +333,28 @@ function snapshot(root: string): Record<string, string> {
       } else if (stat.isDirectory()) {
         entries[key] = `directory ${mode}`;
         walk(path, `${key}/`);
-      } else {
+      } else if (stat.isFile()) {
         entries[key] = `file ${mode} ${JSON.stringify(readFileSync(path, 'utf8'))}`;
+      } else {
+        // A named pipe has no content to read: whoever opened it would wait for a writer.
+        entries[key] = `no regular file ${mode}`;
       }
     }
   };
   walk(root, '');
   return entries;
+}
+
+/**
+ * What `snapshot` gives of a home once `init` has made sure of its configuration directory: what
+ * was there before, and that directory, closed to everybody but the owner.
+ */
+function withConfigDir(before: Record<string, string>): Record<string, string> {
+  return {
+    ...before,
+    '.config': before['.config'] ?? 'directory 700',
+    '.config/slack-agent-bridge': 'directory 700',
+  };
 }
 
 /** The questions that were asked, each named by the word that tells it from the others. */
@@ -427,16 +461,29 @@ describe('runInit: a fresh machine', () => {
     },
   );
 
-  it('ends with two lines: run doctor, then deploy or service install --dev', LIMIT, async () => {
-    const m = machine({ answers: FRESH });
+  it(
+    'ends with the next steps in the order they are taken: doctor, deploy, service install',
+    LIMIT,
+    async () => {
+      const m = machine({ answers: FRESH });
 
-    await runInit(m.deps);
+      await runInit(m.deps);
 
-    assert.match(m.shown.at(-2) ?? '', /doctor/);
-    assert.match(m.shown.at(-1) ?? '', /deploy/);
-    assert.match(m.shown.at(-1) ?? '', /service install --dev/);
-    assert.equal(m.shown.filter((line) => /doctor|deploy/.test(line)).length, 2);
-  });
+      assert.deepEqual(m.shown.slice(-4), [
+        '다음 단계: doctor 명령으로 이 머신을 점검하세요.',
+        '그다음: deploy 명령으로 릴리스를 만드세요.',
+        '마지막으로: service install 명령으로 서비스를 등록하고 시작하세요.',
+        '릴리스 없이 작업 사본의 코드로 시험해 보려면 service install --dev를 실행하세요.',
+      ]);
+      // `deploy` makes a release and starts nothing on a machine that has no service yet: only
+      // the line of `service install` speaks of a service that is started.
+      const [, deploy, service] = m.shown.slice(-4);
+      assert.equal(/서비스|시작/.test(deploy ?? ''), false);
+      assert.match(service ?? '', /서비스를 등록하고 시작/);
+      // No other line of the conversation names one of the three commands.
+      assert.equal(m.shown.slice(0, -4).filter((line) => /doctor|deploy|service/.test(line)).length, 0);
+    },
+  );
 
   it('shows Korean, one line at a time', LIMIT, async () => {
     const m = machine({ answers: FRESH });
@@ -449,24 +496,39 @@ describe('runInit: a fresh machine', () => {
     }
   });
 
-  it('sets up a home directory that is reached through a link', LIMIT, async () => {
-    const real = newHome();
-    const link = join(newHome(), 'home');
-    symlinkSync(real, link);
-    const m = machine({ home: link, answers: FRESH });
+  it(
+    'sets up a home directory that is reached through a link, with the project at its real path',
+    LIMIT,
+    async () => {
+      const real = newHome();
+      const link = join(newHome(), 'home');
+      symlinkSync(real, link);
+      const m = machine({ home: link, answers: FRESH });
 
-    const result = await runInit(m.deps);
+      const result = await runInit(m.deps);
 
-    assert.equal(result.outcome, 'configured');
-    assert.equal(
-      readFileSync(join(real, '.config', 'slack-agent-bridge', 'config.json'), 'utf8'),
-      configText({}),
-    );
-    assert.equal(modeOf(join(real, 'agent-scratch')), '700');
-    // The daemon is given the same home, and finds the project where `init` made it.
-    const config = readConfigFile(m.files.config, { home: link });
-    assert.equal(config.projects.scratch?.path, join(link, 'agent-scratch'));
-  });
+      assert.equal(result.outcome, 'configured');
+      // The bridge takes no path that goes through a link: `~/agent-scratch` could never be
+      // accepted here, so what Enter stands for is the same directory by its real path.
+      assert.equal(m.asked.at(-1)?.fallback, join(real, 'agent-scratch'));
+      assert.equal(
+        readFileSync(join(real, '.config', 'slack-agent-bridge', 'config.json'), 'utf8'),
+        configText({ path: join(real, 'agent-scratch') }),
+      );
+      assert.equal(modeOf(join(real, 'agent-scratch')), '700');
+      // The daemon is given the same home, and opens the project where `init` made it.
+      const config = readConfigFile(m.files.config, { home: link });
+      const projects = createProjects({
+        config,
+        env: { home: link },
+        io: createPathIo({ home: link }),
+        base: { path: '/usr/bin:/bin', home: link, tmpdir: join(link, 'tmp') },
+        agentSecrets: {},
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+      });
+      assert.deepEqual(projects.open('scratch'), { cwd: join(real, 'agent-scratch') });
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- the real terminal
@@ -552,7 +614,7 @@ describe('runInit: at the terminal', () => {
       prompter.close();
 
       assert.deepEqual(result, { outcome: 'cancelled' });
-      assert.deepEqual(snapshot(m.home), before);
+      assert.deepEqual(snapshot(m.home), withConfigDir(before));
       assert.deepEqual(modes, [true, false, true, false]);
       assert.equal(screen().includes(BOT.slice(0, 6)) || screen().includes(APP.slice(0, 6)), false);
       assert.match(screen(), /입력이 끝나 설정을 중단합니다\.\n설정 파일은 쓰지 않았습니다\.\n$/);
@@ -573,6 +635,15 @@ describe('runInit: step 1, already set up', () => {
         make: (files) => {
           mkdirSync(files.dir, { recursive: true });
           symlinkSync(join(files.dir, 'nowhere'), files.config);
+        },
+      },
+      {
+        // Whether the setup could be written is only looked at for a run that goes on.
+        what: 'a configuration in a directory open to others, beside a directory where slack.env goes',
+        make: (files) => {
+          place(files.config, configText({}));
+          mkdirSync(files.slack);
+          chmodSync(files.dir, 0o755);
         },
       },
     ];
@@ -629,6 +700,295 @@ describe('runInit: step 1, already set up', () => {
       assert.equal(/config\.json\.bak/.test(fresh.shown.join('\n')), false);
     },
   );
+});
+
+describe('runInit: step 1, can it be written', () => {
+  const NOT_WRITTEN = '설정 파일은 쓰지 않았습니다.';
+
+  /** What a home holds at the moment the first question is asked. */
+  function atFirstQuestion(m: Machine): () => Record<string, string> | undefined {
+    const ask = m.deps.prompter.ask;
+    let seen: Record<string, string> | undefined;
+    m.deps.prompter.ask = (question, settings) => {
+      seen ??= snapshot(m.home);
+      return ask(question, settings);
+    };
+    return () => seen;
+  }
+
+  /** Asserts that a run said what is wrong in one line, asked nothing, changed nothing and failed. */
+  function assertStoppedAtOnce(
+    m: Machine,
+    result: InitResult,
+    before: Record<string, string>,
+    says: string | RegExp,
+    what: string,
+  ): void {
+    assert.deepEqual(result, { outcome: 'failed' }, what);
+    assert.deepEqual(m.asked, [], what);
+    assert.equal(m.botCalls.length + m.appCalls.length + m.pairCalls.length, 0, what);
+    assert.deepEqual(snapshot(m.home), before, what);
+    assert.equal(m.shown.length, 2, what);
+    if (typeof says === 'string') assert.equal(m.shown[0], says, what);
+    else assert.match(m.shown[0] ?? '', says, what);
+    assert.equal(m.shown[1], NOT_WRITTEN, what);
+  }
+
+  it(
+    'makes the configuration directory for the owner alone before the first question, and leaves no file in it',
+    LIMIT,
+    async () => {
+      // The input ends at the first question: what stands there then is all that was done.
+      const m = machine({ answers: [] });
+      const seen = atFirstQuestion(m);
+
+      const result = await runInit(m.deps);
+
+      assert.deepEqual(result, { outcome: 'cancelled' });
+      assert.equal(m.asked.length, 1);
+      assert.deepEqual(seen(), {
+        '.config': 'directory 700',
+        '.config/slack-agent-bridge': 'directory 700',
+      });
+      assert.deepEqual(snapshot(m.home), seen());
+    },
+  );
+
+  it(
+    'closes a directory that was open to others, and opens one its owner could not write to, before the first question',
+    LIMIT,
+    async () => {
+      for (const mode of [0o755, 0o500]) {
+        const m = machine({ answers: [] });
+        mkdirSync(m.files.dir, { recursive: true });
+        chmodSync(m.files.dir, mode);
+        const seen = atFirstQuestion(m);
+
+        const result = await runInit(m.deps);
+
+        const label = `mode ${mode.toString(8)}`;
+        assert.deepEqual(result, { outcome: 'cancelled' }, label);
+        assert.equal(seen()?.['.config/slack-agent-bridge'], 'directory 700', label);
+      }
+    },
+  );
+
+  it(
+    'says that the configuration directory cannot be made, asks nothing and ends as failed',
+    LIMIT,
+    async (t) => {
+      const table: readonly { what: string; make(m: Machine): void; code: string; needsLimits?: boolean }[] =
+        [
+          {
+            what: 'a file where a directory above it should be',
+            make: (m) => writeFileSync(join(m.home, '.config'), 'in the way'),
+            code: 'ENOTDIR',
+          },
+          {
+            what: 'a file where the directory should be',
+            make: (m) => {
+              mkdirSync(join(m.home, '.config'));
+              writeFileSync(m.files.dir, 'in the way');
+            },
+            code: 'EEXIST',
+          },
+          {
+            what: 'a directory above it that cannot be written to',
+            make: (m) => mkdirSync(join(m.home, '.config'), { mode: 0o500 }),
+            code: 'EACCES',
+            needsLimits: true,
+          },
+        ];
+      for (const { what, make, code, needsLimits } of table) {
+        // The superuser can write into any directory.
+        if (needsLimits === true && process.getuid?.() === 0) {
+          t.diagnostic(`not checked as the superuser: ${what}`);
+          continue;
+        }
+        const m = machine({ answers: FRESH });
+        make(m);
+        const before = snapshot(m.home);
+
+        const result = await runInit(m.deps);
+
+        const says = `설정 디렉터리(~/.config/slack-agent-bridge)를 소유자 전용으로 만들지 못했습니다 (${code}).`;
+        assertStoppedAtOnce(m, result, before, says, what);
+      }
+    },
+  );
+
+  it(
+    'says that the configuration directory cannot be entered, asks nothing and touches nothing',
+    LIMIT,
+    async (t) => {
+      if (process.getuid?.() === 0) {
+        t.skip('the superuser can enter any directory');
+        return;
+      }
+      // Whether the machine is set up cannot be told there, with `force` or without.
+      for (const force of [false, true]) {
+        const m = machine({ answers: FRESH, force });
+        place(m.files.config, configText({}));
+        const before = snapshot(m.home);
+        chmodSync(m.files.dir, 0o000);
+
+        const result = await runInit(m.deps);
+
+        const label = `force=${force}`;
+        assert.deepEqual(result, { outcome: 'failed' }, label);
+        assert.deepEqual(m.asked, [], label);
+        assert.deepEqual(
+          m.shown,
+          ['설정 디렉터리(~/.config/slack-agent-bridge)에 접근할 수 없습니다 (EACCES).', NOT_WRITTEN],
+          label,
+        );
+        // Not even opened to its owner: what is in it is as it was.
+        assert.equal(modeOf(m.files.dir), '0', label);
+        chmodSync(m.files.dir, 0o700);
+        assert.deepEqual(snapshot(m.home), before, label);
+      }
+    },
+  );
+
+  /** What can stand where a file of the setup goes and is no regular file to whoever reads it. */
+  const NO_REGULAR_FILE: readonly { what: string; put(path: string, m: Machine): void }[] = [
+    { what: 'a directory', put: (path) => mkdirSync(path) },
+    {
+      what: 'a named pipe',
+      put: (path) => {
+        execFileSync('mkfifo', [path], { env: { PATH: '/usr/bin:/bin' } });
+      },
+    },
+    {
+      what: 'a link to a directory',
+      put: (path, m) => {
+        mkdirSync(join(m.home, 'elsewhere'));
+        symlinkSync(join(m.home, 'elsewhere'), path);
+      },
+    },
+    { what: 'a link to a device', put: (path) => symlinkSync('/dev/null', path) },
+    { what: 'a link to itself', put: (path) => symlinkSync(path, path) },
+  ];
+
+  it(
+    'names the place where something stands that is no regular file, asks nothing and ends as failed',
+    LIMIT,
+    async () => {
+      for (const name of ['slack.env', 'agent.env', 'config.json']) {
+        for (const { what, put } of NO_REGULAR_FILE) {
+          // Without `force`, whatever stands where config.json goes is a machine that is set up.
+          const m = machine({ answers: FRESH, force: name === 'config.json' });
+          mkdirSync(m.files.dir, { recursive: true, mode: 0o700 });
+          put(join(m.files.dir, name), m);
+          const before = snapshot(m.home);
+
+          const result = await runInit(m.deps);
+
+          const says = `설정 디렉터리(~/.config/slack-agent-bridge)의 ${name} 자리에 일반 파일이 아닌 것이 있습니다.`;
+          assertStoppedAtOnce(m, result, before, says, `${what} where ${name} goes`);
+        }
+      }
+    },
+  );
+
+  it('names every such place in the one line', LIMIT, async () => {
+    const m = machine({ answers: FRESH, force: true });
+    place(m.files.agent, `AWS_BEARER_TOKEN_BEDROCK=${KEY}\n`);
+    mkdirSync(m.files.config);
+    mkdirSync(m.files.slack);
+    const before = snapshot(m.home);
+
+    const result = await runInit(m.deps);
+
+    assertStoppedAtOnce(
+      m,
+      result,
+      before,
+      '설정 디렉터리(~/.config/slack-agent-bridge)의 slack.env, config.json 자리에 일반 파일이 아닌 것이 있습니다.',
+      'two places',
+    );
+  });
+
+  it(
+    'takes a link to a regular file for that file: kept, the link stays; replaced, only the link gives way',
+    LIMIT,
+    async () => {
+      const stored = `SLACK_BOT_TOKEN=${BOT}\nSLACK_APP_TOKEN=${APP}\n`;
+      for (const keeps of [true, false]) {
+        const m = machine({
+          answers: keeps
+            ? ['y', '', KEY, '', MODEL, '']
+            : ['n', OTHER_BOT, OTHER_APP, '', KEY, '', MODEL, ''],
+        });
+        const elsewhere = join(m.home, 'elsewhere.env');
+        place(elsewhere, stored);
+        mkdirSync(m.files.dir, { recursive: true, mode: 0o700 });
+        symlinkSync(elsewhere, m.files.slack);
+
+        const result = await runInit(m.deps);
+
+        const label = keeps ? 'kept' : 'replaced';
+        assert.equal(result.outcome, 'configured', label);
+        // The daemon reads such a file through its link, and so does the question that offers to keep it.
+        assert.equal(questions(m.asked)[0], 'keep-tokens', label);
+        assert.equal(lstatSync(m.files.slack).isSymbolicLink(), keeps, label);
+        // Nothing is ever written through the link.
+        assert.equal(readFileSync(elsewhere, 'utf8'), stored, label);
+        assert.deepEqual(
+          loadSecrets(m.files.slack),
+          keeps
+            ? { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP }
+            : { SLACK_BOT_TOKEN: OTHER_BOT, SLACK_APP_TOKEN: OTHER_APP },
+          label,
+        );
+      }
+    },
+  );
+
+  it('takes a link that leads nowhere for nothing: the file is written in its place', LIMIT, async () => {
+    for (const name of ['slack.env', 'agent.env']) {
+      const m = machine({ answers: FRESH });
+      mkdirSync(m.files.dir, { recursive: true, mode: 0o700 });
+      symlinkSync(join(m.home, 'nowhere'), join(m.files.dir, name));
+
+      const result = await runInit(m.deps);
+
+      assert.equal(result.outcome, 'configured', name);
+      assert.equal(lstatSync(join(m.files.dir, name)).isFile(), true, name);
+      assert.equal(existsSync(join(m.home, 'nowhere')), false, name);
+    }
+  });
+
+  it(
+    'says that no file can be written into the directory, asks nothing and ends as failed',
+    LIMIT,
+    async () => {
+      const m = machine({ answers: FRESH });
+      // Nothing can be created under the name `init` tries the directory with.
+      mkdirSync(join(m.files.dir, 'init-check.tmp', 'in the way'), { recursive: true, mode: 0o700 });
+      const before = snapshot(m.home);
+
+      const result = await runInit(m.deps);
+
+      assertStoppedAtOnce(
+        m,
+        result,
+        before,
+        /^설정 디렉터리\(~\/\.config\/slack-agent-bridge\)에 파일을 쓸 수 없습니다 \([A-Z_]+\)\.$/,
+        'a name that is taken',
+      );
+    },
+  );
+
+  it('is not stopped by the file that a run that died left behind', LIMIT, async () => {
+    const m = machine({ answers: FRESH });
+    place(join(m.files.dir, 'init-check.tmp'), 'left behind');
+
+    const result = await runInit(m.deps);
+
+    assert.equal(result.outcome, 'configured');
+    assert.deepEqual(readdirSync(m.files.dir).sort(), ['agent.env', 'config.json', 'slack.env']);
+  });
 });
 
 // ----------------------------------------------------------------------------- step 2
@@ -912,7 +1272,7 @@ describe('runInit: step 3, Slack confirms', () => {
     const result = await runInit(m.deps);
 
     assert.deepEqual(result, { outcome: 'failed' });
-    assert.deepEqual(snapshot(m.home), before);
+    assert.deepEqual(snapshot(m.home), withConfigDir(before));
     assert.equal(m.pairCalls.length, 0);
     assert.equal(m.unasked(), 0);
   });
@@ -958,7 +1318,7 @@ describe('runInit: step 3, Slack confirms', () => {
       const result = await runInit(m.deps);
 
       assert.deepEqual(result, { outcome: 'failed' });
-      assert.deepEqual(snapshot(m.home), before);
+      assert.deepEqual(snapshot(m.home), withConfigDir(before));
       const line = m.shown.find((shown) => /chat:write/.test(shown)) ?? '';
       assert.match(line, /chat:write, files:write/);
       assert.match(line, /매니페스트/);
@@ -1046,8 +1406,95 @@ describe('runInit: step 4, the owner', () => {
     },
   );
 
+  it(
+    'says that it connects and how long it waits, and shows the code only once the pairing says that it listens',
+    LIMIT,
+    async () => {
+      let name: (owner: { userId: string }) => void = () => {};
+      const m = machine({
+        answers: FRESH,
+        // A pairing that is still opening its connection when it returns.
+        pair: () =>
+          new Promise((resolve) => {
+            name = resolve;
+          }),
+      });
+
+      const running = runInit(m.deps);
+      await pairingStarted(m);
+      await turn();
+      const whileConnecting = [...m.shown];
+      m.pairCalls[0]?.listening();
+      const onceListening = [...m.shown];
+      name({ userId: OWNER });
+      const result = await running;
+
+      assert.equal(result.outcome, 'configured');
+      assert.deepEqual(whileConnecting.slice(-3), [
+        '이 머신의 소유자를 정합니다.',
+        'Slack에 연결합니다.',
+        '지금부터 5분 동안 페어링 코드를 기다립니다.',
+      ]);
+      assert.equal(
+        whileConnecting.some((line) => line.includes(CODE)),
+        false,
+        'the code was shown before anybody listened',
+      );
+      // The line with the code is all that the pairing's word adds, at the moment it is given.
+      assert.deepEqual(onceListening.slice(whileConnecting.length), [
+        `Slack에서 이 봇에게 DM으로 이 코드를 보내세요: ${CODE}`,
+      ]);
+      assert.equal(PAIRING_TIMEOUT_MS, 5 * 60_000);
+    },
+  );
+
+  it('shows the code once, however often the pairing says that it listens', LIMIT, async () => {
+    const m = machine({
+      answers: FRESH,
+      pair: async (_tokens, _expected, _signal, listening) => {
+        listening();
+        listening();
+        await turn();
+        listening();
+        return { userId: OWNER };
+      },
+    });
+
+    const result = await runInit(m.deps);
+
+    assert.equal(result.outcome, 'configured');
+    assert.equal(m.shown.filter((line) => line.includes(CODE)).length, 1);
+  });
+
+  it('shows no code for a pairing that says that it listens only when it is over', LIMIT, async () => {
+    const m = machine({
+      answers: FRESH,
+      pair: async () => {
+        throw new PairingError('connection');
+      },
+    });
+
+    const result = await runInit(m.deps);
+    const shownAtTheEnd = [...m.shown];
+    // Nobody listens any more: its connection is closed.
+    m.pairCalls[0]?.listening();
+
+    assert.deepEqual(result, { outcome: 'failed' });
+    assert.deepEqual(m.shown, shownAtTheEnd);
+    assert.equal(
+      m.shown.some((line) => line.includes(CODE)),
+      false,
+    );
+  });
+
   it('makes the user who sent the code the owner', LIMIT, async () => {
-    const m = machine({ answers: FRESH, pair: async () => ({ userId: 'W0000000077' }) });
+    const m = machine({
+      answers: FRESH,
+      pair: async (_tokens, _expected, _signal, listening) => {
+        listening();
+        return { userId: 'W0000000077' };
+      },
+    });
 
     await runInit(m.deps);
 
@@ -1068,10 +1515,11 @@ describe('runInit: step 4, the owner', () => {
     let signalWhenFired: boolean | undefined;
     const m = machine({
       answers: FRESH,
-      // The owner never writes: the only thing that happens is that the time runs out.
-      pair: (_tokens, _expected, signal) =>
+      // The pairing listens and the owner never writes: all that happens is that the time runs out.
+      pair: (_tokens, _expected, signal, listening) =>
         new Promise((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(new Error('the pairing was given up')));
+          listening();
           m.timers[0]?.fire();
           signalWhenFired = signal.aborted;
         }),
@@ -1081,7 +1529,7 @@ describe('runInit: step 4, the owner', () => {
     const result = await runInit(m.deps);
 
     assert.deepEqual(result, { outcome: 'failed' });
-    assert.deepEqual(snapshot(m.home), before);
+    assert.deepEqual(snapshot(m.home), withConfigDir(before));
     assert.equal(m.timers[0]?.ms, PAIRING_TIMEOUT_MS);
     assert.equal(signalWhenFired, true, 'the time running out did not fire the signal');
     assert.match(m.shown.join('\n'), /시간 안에 코드가 오지 않았습니다/);
@@ -1089,8 +1537,14 @@ describe('runInit: step 4, the owner', () => {
   });
 
   it('ends as failed when the pairing does not even settle once its signal has fired', LIMIT, async () => {
-    // A pairing that waits for ever, whatever its signal says.
-    const m = machine({ answers: FRESH, pair: () => new Promise(() => {}) });
+    // A pairing that listens and then waits for ever, whatever its signal says.
+    const m = machine({
+      answers: FRESH,
+      pair: (_tokens, _expected, _signal, listening) => {
+        listening();
+        return new Promise(() => {});
+      },
+    });
     const before = snapshot(m.home);
     let result: InitResult | undefined;
 
@@ -1098,7 +1552,7 @@ describe('runInit: step 4, the owner', () => {
       result = value;
       return value;
     });
-    while (m.pairCalls.length === 0) await turn();
+    await pairingStarted(m);
     m.timers[0]?.fire();
     await turn();
     const afterTheSignal = result;
@@ -1110,7 +1564,7 @@ describe('runInit: step 4, the owner', () => {
     assert.equal(m.pairCalls[0]?.signal.aborted, true);
     assert.equal(m.timers.length, 2);
     assert.ok((m.timers[1]?.ms ?? 0) > PAIRING_TIMEOUT_MS, 'the wait for the pairing to settle has no end');
-    assert.deepEqual(snapshot(m.home), before);
+    assert.deepEqual(snapshot(m.home), withConfigDir(before));
     assert.match(m.shown.join('\n'), /시간 안에 코드가 오지 않았습니다/);
     assert.deepEqual(questions(m.asked), ['bot-token', 'app-token']);
   });
@@ -1122,14 +1576,16 @@ describe('runInit: step 4, the owner', () => {
       let rejectLate: (reason: Error) => void = () => {};
       const m = machine({
         answers: FRESH,
-        pair: () =>
-          new Promise((_resolve, reject) => {
+        pair: (_tokens, _expected, _signal, listening) => {
+          listening();
+          return new Promise((_resolve, reject) => {
             rejectLate = reject;
-          }),
+          });
+        },
       });
 
       const running = runInit(m.deps);
-      while (m.pairCalls.length === 0) await turn();
+      await pairingStarted(m);
       // Only the end of the wait: the signal has to fire with it.
       m.timers[1]?.fire();
       const result = await running;
@@ -1142,11 +1598,68 @@ describe('runInit: step 4, the owner', () => {
     },
   );
 
+  it(
+    'ends as failed without a code, and without a word of one, when the pairing does not get to listen in time',
+    LIMIT,
+    async () => {
+      // How a pairing that is still connecting ends when its time is over: it rejects for its
+      // signal, it does not settle at all, or it says that it listens when it is too late.
+      const endings: readonly { what: string; pair: InitDeps['pair']; fires: 0 | 1 }[] = [
+        {
+          what: 'rejects for its signal',
+          pair: (_tokens, _expected, signal) =>
+            new Promise((_resolve, reject) => {
+              signal.addEventListener('abort', () => reject(new PairingError('aborted')));
+            }),
+          fires: 0,
+        },
+        { what: 'never settles', pair: () => new Promise(() => {}), fires: 1 },
+        {
+          what: 'listens too late',
+          pair: (_tokens, _expected, signal, listening) =>
+            new Promise((_resolve, reject) => {
+              signal.addEventListener('abort', () => {
+                listening();
+                reject(new PairingError('aborted'));
+              });
+            }),
+          fires: 0,
+        },
+      ];
+      for (const { what, pair, fires } of endings) {
+        const m = machine({ answers: FRESH, pair });
+        const before = snapshot(m.home);
+
+        const running = runInit(m.deps);
+        await pairingStarted(m);
+        m.timers[fires]?.fire();
+        const result = await running;
+
+        assert.deepEqual(result, { outcome: 'failed' }, what);
+        assert.equal(m.pairCalls[0]?.signal.aborted, true, what);
+        assert.equal(
+          m.shown.some((line) => line.includes(CODE)),
+          false,
+          `a code was shown: ${what}`,
+        );
+        // No code was shown, so none can have failed to come.
+        assert.equal(/시간 안에 코드가 오지 않았습니다/.test(m.shown.join('\n')), false, what);
+        assert.deepEqual(
+          m.shown.slice(-2),
+          ['Slack에 연결해 코드를 받지 못했습니다.', '설정 파일은 쓰지 않았습니다.'],
+          what,
+        );
+        assert.deepEqual(snapshot(m.home), withConfigDir(before), what);
+      }
+    },
+  );
+
   it('takes the owner a pairing still names after its signal has fired', LIMIT, async () => {
     // The code arrived at the moment the time ran out: the pairing finishes with that message.
     const m = machine({
       answers: FRESH,
-      pair: async () => {
+      pair: async (_tokens, _expected, _signal, listening) => {
+        listening();
         m.timers[0]?.fire();
         await turn();
         return { userId: OWNER };
@@ -1161,20 +1674,23 @@ describe('runInit: step 4, the owner', () => {
   });
 
   it(
-    'ends as failed when the pairing is rejected, and says so when somebody was guessing',
+    'ends as failed when the pairing is rejected, says so when somebody was guessing, and shows no code when it failed before it listened',
     LIMIT,
     async () => {
-      const table: readonly { error: unknown; says: RegExp }[] = [
-        { error: new PairingError('wrong_tries'), says: /틀린 코드가 5번/ },
-        { error: new PairingError('connection'), says: /코드를 받지 못했습니다/ },
-        { error: new PairingError('aborted'), says: /코드를 받지 못했습니다/ },
-        { error: new Error(`refused: ${BOT}`), says: /코드를 받지 못했습니다/ },
-        { error: 'not even an error', says: /코드를 받지 못했습니다/ },
+      const table: readonly { error: unknown; listens: boolean; says: RegExp }[] = [
+        // Wrong tries are counted once the pairing listens.
+        { error: new PairingError('wrong_tries'), listens: true, says: /틀린 코드가 5번/ },
+        { error: new PairingError('connection'), listens: false, says: /코드를 받지 못했습니다/ },
+        { error: new PairingError('aborted'), listens: false, says: /코드를 받지 못했습니다/ },
+        { error: new PairingError('aborted'), listens: true, says: /코드를 받지 못했습니다/ },
+        { error: new Error(`refused: ${BOT}`), listens: false, says: /코드를 받지 못했습니다/ },
+        { error: 'not even an error', listens: false, says: /코드를 받지 못했습니다/ },
       ];
-      for (const { error, says } of table) {
+      for (const { error, listens, says } of table) {
         const m = machine({
           answers: FRESH,
-          pair: async () => {
+          pair: async (_tokens, _expected, _signal, listening) => {
+            if (listens) listening();
             throw error;
           },
         });
@@ -1182,10 +1698,66 @@ describe('runInit: step 4, the owner', () => {
 
         const result = await runInit(m.deps);
 
-        assert.deepEqual(result, { outcome: 'failed' }, String(error));
-        assert.deepEqual(snapshot(m.home), before, String(error));
-        assert.match(m.shown.join('\n'), says, String(error));
-        assert.equal(/시간 안에/.test(m.shown.join('\n')), false, String(error));
+        const label = `${String(error)}, ${listens ? 'after' : 'before'} it listened`;
+        assert.deepEqual(result, { outcome: 'failed' }, label);
+        assert.deepEqual(snapshot(m.home), withConfigDir(before), label);
+        assert.match(m.shown.join('\n'), says, label);
+        assert.equal(/시간 안에/.test(m.shown.join('\n')), false, label);
+        assert.equal(m.shown.filter((line) => line.includes(CODE)).length, listens ? 1 : 0, label);
+      }
+    },
+  );
+
+  it(
+    'tells the pairing to stop and ends as failed when the code cannot be shown, whatever the pairing does then',
+    LIMIT,
+    async () => {
+      // What the pairing makes of being told to stop: it closes and rejects, or names an owner.
+      const endings: readonly { what: string; ends(): Promise<{ userId: string }> }[] = [
+        { what: 'rejects', ends: () => Promise.reject(new PairingError('aborted')) },
+        { what: 'names an owner', ends: () => Promise.resolve({ userId: OWNER }) },
+      ];
+      for (const { what, ends } of endings) {
+        let threwIntoThePairing = false;
+        let toldToStop: boolean | undefined;
+        let closed = false;
+        const m = machine({
+          answers: FRESH,
+          pair: async (_tokens, _expected, signal, listening) => {
+            try {
+              listening();
+            } catch {
+              threwIntoThePairing = true;
+            }
+            toldToStop = signal.aborted;
+            // Closing a connection takes a moment.
+            await turn();
+            closed = true;
+            return ends();
+          },
+        });
+        const say = m.deps.prompter.say;
+        m.deps.prompter.say = (line) => {
+          if (line.includes(CODE)) throw new Error(`the terminal is gone, and the token was ${BOT}`);
+          say(line);
+        };
+        const before = snapshot(m.home);
+
+        const result = await runInit(m.deps);
+
+        assert.deepEqual(result, { outcome: 'failed' }, what);
+        assert.equal(threwIntoThePairing, false, `the failure was handed to the pairing: ${what}`);
+        assert.equal(toldToStop, true, `the pairing was not told to stop: ${what}`);
+        assert.equal(closed, true, `init did not wait for the pairing to close: ${what}`);
+        // Nobody may have seen the code: nobody is the owner, and nothing more is asked.
+        assert.deepEqual(questions(m.asked), ['bot-token', 'app-token'], what);
+        assert.equal(m.shown.at(-1), '예상하지 못한 오류로 설정을 중단합니다.', what);
+        assert.deepEqual(snapshot(m.home), withConfigDir(before), what);
+        assert.deepEqual(
+          m.timers.map(({ cancelled }) => cancelled),
+          [true, true],
+          what,
+        );
       }
     },
   );
@@ -1203,7 +1775,7 @@ describe('runInit: step 4, the owner', () => {
     await runInit(paired.deps);
     await runInit(rejected.deps);
     const running = runInit(abandoned.deps);
-    while (abandoned.pairCalls.length === 0) await turn();
+    await pairingStarted(abandoned);
     abandoned.timers[1]?.fire();
     await running;
 
@@ -1245,13 +1817,19 @@ describe('runInit: step 4, the owner', () => {
       OWNER,
     ];
     for (const value of values) {
-      const m = machine({ answers: FRESH, pair: async () => value as { userId: string } });
+      const m = machine({
+        answers: FRESH,
+        pair: async (_tokens, _expected, _signal, listening) => {
+          listening();
+          return value as { userId: string };
+        },
+      });
       const before = snapshot(m.home);
 
       const result = await runInit(m.deps);
 
       assert.deepEqual(result, { outcome: 'failed' }, JSON.stringify(value));
-      assert.deepEqual(snapshot(m.home), before, JSON.stringify(value));
+      assert.deepEqual(snapshot(m.home), withConfigDir(before), JSON.stringify(value));
       // It ends there and then: nobody is asked anything on behalf of an owner that is none.
       assert.deepEqual(questions(m.asked), ['bot-token', 'app-token'], JSON.stringify(value));
       assert.match(m.shown.join('\n'), /코드를 보낸 사용자를 Slack의 답에서 읽지 못했습니다/);
@@ -1280,7 +1858,7 @@ describe('runInit: step 4, the owner', () => {
       assert.deepEqual(result, { outcome: 'failed' }, String(code));
       assert.equal(m.pairCalls.length, 0, String(code));
       assert.equal(m.timers.length, 0, String(code));
-      assert.deepEqual(snapshot(m.home), before, String(code));
+      assert.deepEqual(snapshot(m.home), withConfigDir(before), String(code));
     }
   });
 });
@@ -1325,6 +1903,59 @@ describe('runInit: step 5, machine name', () => {
     assert.equal(count(m.asked, 'machine'), 3);
     assert.equal(readConfigFile(m.files.config, { home: m.home }).machine.name, 'Build Box');
   });
+
+  it(
+    'says of a refused name that it holds a character nobody sees when it does, and the rule of a name otherwise',
+    LIMIT,
+    async () => {
+      const UNSEEN = '이름에 제어 문자나 보이지 않는 문자가 섞여 있습니다.';
+      const RULE = '이름은 40자 이하의 한 줄이고, 공백으로 시작하거나 끝날 수 없습니다.';
+      const chr = (code: number): string => String.fromCodePoint(code);
+      const table: readonly { what: string; typed: string; says: string }[] = [
+        { what: 'a zero-width space left by a paste', typed: `studio${chr(0x200b)}`, says: UNSEEN },
+        {
+          what: 'an emoji made with a joiner',
+          typed: `studio ${chr(0x1f468)}${chr(0x200d)}${chr(0x1f4bb)}`,
+          says: UNSEEN,
+        },
+        { what: 'a soft hyphen', typed: `stu${chr(0xad)}dio`, says: UNSEEN },
+        { what: 'a byte order mark inside', typed: `stu${chr(0xfeff)}dio`, says: UNSEEN },
+        { what: 'a right-to-left override', typed: `studio${chr(0x202e)}gpj`, says: UNSEEN },
+        { what: 'a tab inside', typed: 'two\tparts', says: UNSEEN },
+        { what: 'the escape sequence of an arrow key', typed: `studio${ESCAPE}[D`, says: UNSEEN },
+        { what: 'a line separator inside', typed: `two${LINE_SEPARATOR}lines`, says: UNSEEN },
+        { what: 'a paragraph separator inside', typed: `two${PARAGRAPH_SEPARATOR}lines`, says: UNSEEN },
+        // The line names what the person cannot see, also in a name that breaks the rule in plain sight.
+        {
+          what: 'such a character in a name that is too long',
+          typed: `${'x'.repeat(41)}${chr(0x200b)}`,
+          says: UNSEEN,
+        },
+        { what: 'a name that is too long', typed: 'x'.repeat(41), says: RULE },
+        // An emoji that is made without a joiner holds nothing that is not seen.
+        {
+          what: 'a name that is too long and ends in an emoji',
+          typed: `${'x'.repeat(40)}${chr(0x1f44d)}`,
+          says: RULE,
+        },
+      ];
+      for (const { what, typed, says } of table) {
+        const m = machine({ answers: [BOT, APP, typed, 'Build Box', KEY, '', MODEL, ''] });
+
+        const result = await runInit(m.deps);
+
+        assert.equal(result.outcome, 'configured', what);
+        assert.equal(count(m.asked, 'machine'), 2, what);
+        // One line says why, and it is the only thing said between the two questions for the name.
+        const between = m.shown.slice(
+          m.shown.findIndex((line) => /머신의 이름/.test(line)) + 1,
+          m.shown.findLastIndex((line) => /머신의 이름/.test(line)),
+        );
+        assert.deepEqual(between, [says], what);
+        assert.equal(readConfigFile(m.files.config, { home: m.home }).machine.name, 'Build Box', what);
+      }
+    },
+  );
 
   it('takes no empty name where it has none to offer', LIMIT, async () => {
     const m = machine({ answers: [BOT, APP, '', 'named', KEY, '', MODEL, ''], hostname: '' });
@@ -1490,10 +2121,44 @@ describe('runInit: step 6, Bedrock', () => {
         { key: `line${LINE_SEPARATOR}separator`, region: '', model: '' },
         { key: '   ', region: ' us-east-1', model: 'back\\slash' },
         { key: '', region: 'us-east-1\n', model: 'tab\tbed' },
+        // The terminal cuts white space from the ends of what is typed. Nothing cuts it from what
+        // is imported, and a value that has it is not stored with it.
+        { key: ` ${KEY} `, region: 'us-east-1 ', model: `${MODEL} ` },
+        { key: `${KEY}\t`, region: '\tus-east-1', model: ` ${MODEL}` },
         // A key with a control character can never be used, and one with a NUL reaches no agent.
         { key: `stray${ESCAPE}[D`, region: 'nowhere', model: 'two words' },
         { key: `nul${NUL}inside`, region: 'nowhere', model: 'two words' },
         { key: 'tab\tinside', region: 'nowhere', model: 'two words' },
+        { key: `delete${String.fromCharCode(0x7f)}inside`, region: 'nowhere', model: 'two words' },
+        // Visible ASCII throughout, and still no line of the secrets file gives it back.
+        { key: `"starts-with-one-and-holds-the-'other'`, region: 'nowhere', model: 'two words' },
+        // A key is written in visible ASCII: a space, a character nobody sees and a letter of
+        // another script are not part of one, and such a key works in no agent.
+        { key: `zero${ZERO_WIDTH_SPACE}width`, region: 'nowhere', model: 'two words' },
+        { key: `${String.fromCharCode(0xfeff)}marked`, region: 'nowhere', model: 'two words' },
+        { key: 'two words', region: 'nowhere', model: 'two words' },
+        { key: `selector${String.fromCharCode(0xfe0f)}`, region: 'nowhere', model: 'two words' },
+        {
+          key: `k${String.fromCharCode(0x43e)}y`,
+          region: 'nowhere',
+          model: `test-m${String.fromCharCode(0x43e)}del`,
+        },
+        { key: '', region: 'nowhere', model: `test-model${String.fromCharCode(0xfe0f)}` },
+        // A region or a model id that holds a character nobody sees is refused by the configuration.
+        { key: '', region: `us-east-1${ZERO_WIDTH_SPACE}`, model: `${MODEL}${ZERO_WIDTH_SPACE}` },
+        { key: '', region: `${ZERO_WIDTH_SPACE}us-east-1`, model: `${ZERO_WIDTH_SPACE}${MODEL}` },
+        // A soft hyphen and a word joiner; a byte order mark and a right-to-left override.
+        {
+          key: '',
+          region: `us${String.fromCharCode(0xad)}-east-1`,
+          model: `test${String.fromCharCode(0x2060)}-model`,
+        },
+        {
+          key: '',
+          region: `us-${String.fromCharCode(0xfeff)}east-1`,
+          model: `test${String.fromCharCode(0x202e)}-model`,
+        },
+        { key: '', region: `us-east${LINE_SEPARATOR}-1`, model: `test${PARAGRAPH_SEPARATOR}model` },
         { key: 42, region: ['us-east-1'], model: { id: MODEL } },
         { key: null, region: null, model: null },
       ];
@@ -1576,8 +2241,195 @@ describe('runInit: step 6, Bedrock', () => {
     },
   );
 
+  it(
+    'asks again for a key that holds a space, a character nobody sees or a letter no key has, and stores nothing of it',
+    LIMIT,
+    async () => {
+      const chr = (code: number): string => String.fromCodePoint(code);
+      const SAYS = '키에 공백이나 보이지 않는 문자, 또는 키에 쓰이지 않는 문자가 섞여 있습니다.';
+      const typed = [
+        `${KEY}${ZERO_WIDTH_SPACE}`,
+        `${ZERO_WIDTH_SPACE}${KEY}`,
+        `${KEY.slice(0, 4)}${chr(0xfeff)}${KEY.slice(4)}`,
+        'two words',
+        `${KEY}${chr(0xfe0f)}`,
+        `k${chr(0x43e)}y`,
+        `${KEY}${ESCAPE}[D`,
+      ];
+      for (const answer of typed) {
+        const m = machine({ answers: [BOT, APP, '', answer, KEY, '', MODEL, ''] });
+        const result = await runInit(m.deps);
+        const label = JSON.stringify(answer);
+        assert.equal(result.outcome, 'configured', label);
+        assert.equal(m.shown.filter((line) => line === SAYS).length, 1, label);
+        assert.deepEqual(loadSecrets(m.files.agent), { AWS_BEARER_TOKEN_BEDROCK: KEY }, label);
+      }
+    },
+  );
+
+  it(
+    'says of a refused region or model id that it holds a character nobody sees when it does, and its rule otherwise',
+    LIMIT,
+    async () => {
+      const REGION_UNSEEN = '리전 이름에 제어 문자나 보이지 않는 문자가 섞여 있습니다.';
+      const REGION_RULE = 'us-east-1 같은 AWS 리전 이름이어야 합니다.';
+      const MODEL_UNSEEN = '모델 ID에 보이지 않는 문자나 영문·숫자·기호가 아닌 문자가 섞여 있습니다.';
+      const MODEL_RULE = '모델 ID는 공백, 따옴표, 역슬래시가 없는 한 낱말이어야 합니다.';
+      const chr = (code: number): string => String.fromCodePoint(code);
+      const table: readonly { question: 'region' | 'model'; what: string; typed: string; says: string }[] = [
+        {
+          question: 'model',
+          what: 'a zero-width space left by a paste',
+          typed: `${MODEL}${chr(0x200b)}`,
+          says: MODEL_UNSEEN,
+        },
+        {
+          question: 'model',
+          what: 'a zero-width space in front',
+          typed: `${chr(0x200b)}${MODEL}`,
+          says: MODEL_UNSEEN,
+        },
+        {
+          question: 'model',
+          what: 'a word joiner inside',
+          typed: `test${chr(0x2060)}-model`,
+          says: MODEL_UNSEEN,
+        },
+        { question: 'model', what: 'a soft hyphen', typed: `test${chr(0xad)}model`, says: MODEL_UNSEEN },
+        {
+          question: 'model',
+          what: 'a byte order mark inside',
+          typed: `test${chr(0xfeff)}-model`,
+          says: MODEL_UNSEEN,
+        },
+        {
+          question: 'model',
+          what: 'a right-to-left override',
+          typed: `test${chr(0x202e)}-model`,
+          says: MODEL_UNSEEN,
+        },
+        { question: 'model', what: 'a tab inside', typed: 'test\t-model', says: MODEL_UNSEEN },
+        {
+          question: 'model',
+          what: 'the escape sequence of an arrow key',
+          typed: `${MODEL}${ESCAPE}[D`,
+          says: MODEL_UNSEEN,
+        },
+        {
+          question: 'model',
+          what: 'a line separator inside',
+          typed: `test${LINE_SEPARATOR}model`,
+          says: MODEL_UNSEEN,
+        },
+        {
+          question: 'model',
+          what: 'a paragraph separator inside',
+          typed: `test${PARAGRAPH_SEPARATOR}model`,
+          says: MODEL_UNSEEN,
+        },
+        // The line names what the person cannot see, also in an id that breaks the rule in plain sight.
+        {
+          question: 'model',
+          what: 'such a character in an id of two words',
+          typed: `two words${chr(0x200b)}`,
+          says: MODEL_UNSEEN,
+        },
+        { question: 'model', what: 'two words', typed: 'two words', says: MODEL_RULE },
+        { question: 'model', what: 'a quote', typed: 'quoted"model', says: MODEL_RULE },
+        { question: 'model', what: 'a backslash', typed: 'back\\slash', says: MODEL_RULE },
+        // An id is written in ASCII: whatever else stands in it, seen or not, is named as that.
+        { question: 'model', what: 'a no-break space', typed: `test${chr(0xa0)}model`, says: MODEL_UNSEEN },
+        {
+          question: 'model',
+          what: 'a variation selector',
+          typed: `${MODEL}${chr(0xfe0f)}`,
+          says: MODEL_UNSEEN,
+        },
+        { question: 'model', what: 'a Hangul filler', typed: `test${chr(0x3164)}-model`, says: MODEL_UNSEEN },
+        {
+          question: 'model',
+          what: 'a Cyrillic letter that looks like a Latin one',
+          typed: `test-m${chr(0x43e)}del`,
+          says: MODEL_UNSEEN,
+        },
+        {
+          question: 'region',
+          what: 'a zero-width space left by a paste',
+          typed: `us-east-1${chr(0x200b)}`,
+          says: REGION_UNSEEN,
+        },
+        {
+          question: 'region',
+          what: 'a zero-width space in front',
+          typed: `${chr(0x200b)}us-east-1`,
+          says: REGION_UNSEEN,
+        },
+        { question: 'region', what: 'a soft hyphen', typed: `us${chr(0xad)}-east-1`, says: REGION_UNSEEN },
+        {
+          question: 'region',
+          what: 'a byte order mark inside',
+          typed: `us-${chr(0xfeff)}east-1`,
+          says: REGION_UNSEEN,
+        },
+        {
+          question: 'region',
+          what: 'a left-to-right mark inside',
+          typed: `us-east${chr(0x200e)}-1`,
+          says: REGION_UNSEEN,
+        },
+        { question: 'region', what: 'a tab inside', typed: 'us-east\t-1', says: REGION_UNSEEN },
+        {
+          question: 'region',
+          what: 'the escape sequence of an arrow key',
+          typed: `us-east-1${ESCAPE}[D`,
+          says: REGION_UNSEEN,
+        },
+        {
+          question: 'region',
+          what: 'a line separator inside',
+          typed: `us-east${LINE_SEPARATOR}-1`,
+          says: REGION_UNSEEN,
+        },
+        {
+          question: 'region',
+          what: 'such a character in a name that is no region',
+          typed: `mars${chr(0x200b)}`,
+          says: REGION_UNSEEN,
+        },
+        { question: 'region', what: 'a name that is no region', typed: 'mars', says: REGION_RULE },
+        { question: 'region', what: 'a region in capital letters', typed: 'US-EAST-1', says: REGION_RULE },
+        { question: 'region', what: 'a region with a space inside', typed: 'us east 1', says: REGION_RULE },
+      ];
+      for (const { question, what, typed, says } of table) {
+        const label = `${question}: ${what}`;
+        const answers =
+          question === 'region'
+            ? [BOT, APP, '', KEY, typed, 'ap-northeast-2', MODEL, '']
+            : [BOT, APP, '', KEY, 'ap-northeast-2', typed, MODEL, ''];
+        const m = machine({ answers });
+
+        const result = await runInit(m.deps);
+
+        assert.equal(result.outcome, 'configured', label);
+        assert.equal(count(m.asked, question), 2, label);
+        // One line says why, and it is the only thing said between the two times the question is asked.
+        const asks = question === 'region' ? /AWS 리전:/ : /모델 ID:/;
+        const between = m.shown.slice(
+          m.shown.findIndex((line) => asks.test(line)) + 1,
+          m.shown.findLastIndex((line) => asks.test(line)),
+        );
+        assert.deepEqual(between, [says], label);
+        const { claude } = readConfigFile(m.files.config, { home: m.home }).agents;
+        assert.deepEqual(claude, { model: MODEL, region: 'ap-northeast-2' }, label);
+      }
+    },
+  );
+
   it('refuses at the question a key the secrets file could not give back', LIMIT, async () => {
-    const unstorable = `both "kinds" of 'quote' and a space`;
+    // Written in visible ASCII, as a key is: it starts with one kind of quote and holds the
+    // other, so the file is all that refuses it.
+    const unstorable = `"starts-with-one-and-holds-the-'other'`;
+    assert.equal(secretLine('AWS_BEARER_TOKEN_BEDROCK', unstorable), undefined);
     const m = machine({ answers: [BOT, APP, '', unstorable, KEY, '', MODEL, ''] });
 
     const result = await runInit(m.deps);
@@ -1585,41 +2437,58 @@ describe('runInit: step 6, Bedrock', () => {
     assert.equal(result.outcome, 'configured');
     assert.equal(count(m.asked, 'key'), 2);
     assert.deepEqual(loadSecrets(m.files.agent), { AWS_BEARER_TOKEN_BEDROCK: KEY });
+    // One line says why, and it speaks of the file, not of the characters of a key.
+    const between = m.shown.slice(
+      m.shown.findIndex((line) => /API 키/.test(line)) + 1,
+      m.shown.findLastIndex((line) => /API 키/.test(line)),
+    );
+    assert.deepEqual(between, ['이 값에는 파일에 저장할 수 없는 문자가 있습니다.']);
   });
 
   it('decides which text may become the key that every agent process is handed', LIMIT, async () => {
     // Nothing typed for the key is shown, and nothing judges it before it is stored: what is
     // refused here is all that keeps a key that can never work out of agent.env.
+    const NOT_IN_A_KEY = /^키에 공백이나 보이지 않는 문자, 또는 키에 쓰이지 않는 문자가 섞여 있습니다\.$/;
+    /** The visible ASCII characters, from the first to the last of them. */
+    const VISIBLE = Array.from({ length: 0x7e - 0x21 + 1 }, (_, index) => String.fromCharCode(0x21 + index));
     const table: readonly { what: string; typed: string; refused?: RegExp }[] = [
       { what: 'a key', typed: KEY },
-      { what: 'a key that needs quotes', typed: 'two words' },
+      { what: 'a key that needs quotes', typed: `it's#one$two\\three` },
+      { what: 'every visible ASCII character', typed: VISIBLE.join('') },
       { what: 'nothing', typed: '', refused: /값이 비어 있습니다/ },
       { what: 'a bot token', typed: OTHER_BOT, refused: /Slack 토큰은 Bedrock 키로 쓸 수 없습니다/ },
       { what: 'an app token', typed: OTHER_APP, refused: /Slack 토큰은 Bedrock 키로 쓸 수 없습니다/ },
-      { what: 'an arrow key behind the key', typed: `${KEY}${ESCAPE}[D`, refused: /제어 문자/ },
+      { what: 'an arrow key behind the key', typed: `${KEY}${ESCAPE}[D`, refused: NOT_IN_A_KEY },
       {
         what: 'Ctrl-U between a mistyped key and the key',
         typed: `mistyped${String.fromCharCode(21)}${KEY}`,
-        refused: /제어 문자/,
+        refused: NOT_IN_A_KEY,
       },
-      { what: 'a tab inside', typed: `${KEY.slice(0, 5)}\t${KEY.slice(5)}`, refused: /제어 문자/ },
-      { what: 'a NUL', typed: `${KEY}${NUL}x`, refused: /제어 문자/ },
+      { what: 'a tab inside', typed: `${KEY.slice(0, 5)}\t${KEY.slice(5)}`, refused: NOT_IN_A_KEY },
+      { what: 'a NUL', typed: `${KEY}${NUL}x`, refused: NOT_IN_A_KEY },
+      {
+        what: 'a delete character, the first one behind the visible ones',
+        typed: `${KEY}${String.fromCharCode(0x7f)}x`,
+        refused: NOT_IN_A_KEY,
+      },
       {
         what: 'a control character of the upper range',
         typed: `${KEY}${String.fromCharCode(0x9b)}x`,
-        refused: /제어 문자/,
+        refused: NOT_IN_A_KEY,
       },
+      // A key is written in visible ASCII: a space inside, and whatever lies beyond ASCII, seen
+      // or not, is no part of one.
+      { what: 'two words', typed: 'two words', refused: NOT_IN_A_KEY },
+      { what: 'both kinds of quote and spaces', typed: `both "kinds" of 'quote'`, refused: NOT_IN_A_KEY },
+      { what: 'a line separator', typed: `line${LINE_SEPARATOR}separator`, refused: NOT_IN_A_KEY },
+      { what: 'half of a character', typed: `half${String.fromCharCode(0xd83d)}pair`, refused: NOT_IN_A_KEY },
+      { what: 'a no-break space', typed: `no-break${String.fromCharCode(0xa0)}space`, refused: NOT_IN_A_KEY },
       {
-        what: 'both kinds of quote and a space',
-        typed: `both "kinds" of 'quote'`,
-        refused: /저장할 수 없는 문자/,
+        what: 'Hangul',
+        typed: `${String.fromCharCode(0xd55c)}${String.fromCharCode(0xae00)}`,
+        refused: NOT_IN_A_KEY,
       },
-      { what: 'a line separator', typed: `line${LINE_SEPARATOR}separator`, refused: /저장할 수 없는 문자/ },
-      {
-        what: 'half of a character',
-        typed: `half${String.fromCharCode(0xd83d)}a pair`,
-        refused: /저장할 수 없는 문자/,
-      },
+      { what: 'a zero-width space', typed: `${KEY}${ZERO_WIDTH_SPACE}`, refused: NOT_IN_A_KEY },
     ];
     for (const { what, typed, refused } of table) {
       const m = machine({
@@ -1644,15 +2513,13 @@ describe('runInit: step 6, Bedrock', () => {
 
   it('stores a key that needs quotes so that the daemon reads the same key back', LIMIT, async () => {
     const keys: readonly string[] = [
-      'two words',
-      `it's one`,
-      'say "this" twice',
-      '"starts with a quote',
-      `'starts with the other`,
-      `no-break${String.fromCharCode(0xa0)}space`,
+      `it's-one`,
+      'say"this"twice',
+      '"starts-with-a-quote',
+      `'starts-with-the-other`,
       'a=b#c$d\\e',
       `mixed"quotes'bare`,
-      '한글 키',
+      '#starts-like-a-comment',
     ];
     for (const key of keys) {
       const m = machine({ answers: [BOT, APP, '', key, '', MODEL, ''] });
@@ -1742,22 +2609,113 @@ describe('runInit: step 7, project', () => {
   });
 
   it(
+    'asks again for a project directory whose path holds a character nobody sees, and makes no directory of that name',
+    LIMIT,
+    async () => {
+      const SAYS = '경로에 제어 문자나 보이지 않는 문자가 섞여 있습니다.';
+      const unseen = [
+        ZERO_WIDTH_SPACE,
+        String.fromCharCode(0xfeff),
+        LINE_SEPARATOR,
+        PARAGRAPH_SEPARATOR,
+        ESCAPE,
+      ];
+      for (const character of unseen) {
+        const m = machine({ answers: [...UNTIL_PROJECT, `~/agent${character}-scratch`, ''] });
+        const result = await runInit(m.deps);
+        const label = JSON.stringify(character);
+        assert.equal(result.outcome, 'configured', label);
+        assert.equal(m.shown.filter((line) => line === SAYS).length, 1, label);
+        assert.deepEqual(
+          readdirSync(m.home).filter((name) => name.startsWith('agent')),
+          ['agent-scratch'],
+          label,
+        );
+      }
+    },
+  );
+
+  it(
     'asks again for a directory the bridge refuses, in the words of the bridge, and creates nothing there',
     LIMIT,
     async () => {
-      const table: readonly { answer: string; says: RegExp; mustNotExist?: string }[] = [
+      // The configuration judges a path as it is written, the bridge by where it really is. The
+      // two differ where the home directory is reached through a link: a place the bridge
+      // refuses can be named there by its real path, and the configuration lets it through.
+      const table: readonly {
+        what: string;
+        answer(real: string, above: string): string;
+        says: RegExp;
+        mustNotExist?: string;
+      }[] = [
         {
-          answer: '~/links/keys/new',
+          what: 'below a protected path',
+          answer: (real) => join(real, '.ssh', 'new'),
           says: /보호된 경로는 작업 디렉터리로 쓸 수 없습니다/,
           mustNotExist: '.ssh/new',
         },
-        { answer: '~/links/home', says: /홈 디렉터리나 그 위의 디렉터리는/ },
-        { answer: '~/links/above', says: /홈 디렉터리나 그 위의 디렉터리는/ },
-        { answer: '~/links/conf', says: /브리지의 설정·상태 디렉터리를 포함하는 경로/ },
-        { answer: '~/notes.txt', says: /없거나 디렉터리가 아닙니다/ },
-        { answer: '~/notes.txt/below', says: /디렉터리를 만들지 못했습니다 \(ENOTDIR\)/ },
+        { what: 'the home directory', answer: (real) => real, says: /홈 디렉터리나 그 위의 디렉터리는/ },
+        {
+          what: 'above the home directory',
+          answer: (_real, above) => above,
+          says: /홈 디렉터리나 그 위의 디렉터리는/,
+        },
+        {
+          what: 'around the directories of the bridge',
+          answer: (real) => join(real, '.config'),
+          says: /브리지의 설정·상태 디렉터리를 포함하는 경로/,
+        },
+        { what: 'a file', answer: (real) => join(real, 'notes.txt'), says: /없거나 디렉터리가 아닙니다/ },
+        {
+          what: 'below a file',
+          answer: (real) => join(real, 'notes.txt', 'below'),
+          says: /디렉터리를 만들지 못했습니다 \(ENOTDIR\)/,
+        },
       ];
-      for (const { answer, says, mustNotExist } of table) {
+      for (const { what, answer, says, mustNotExist } of table) {
+        // The real home directory stands in a directory of its own, so that what is above it
+        // is this test's as well.
+        const above = newHome();
+        const real = join(above, 'home');
+        mkdirSync(real);
+        const home = join(newHome(), 'home');
+        symlinkSync(real, home);
+        const m = machine({
+          home,
+          answers: [...UNTIL_PROJECT, answer(real, above), join(real, 'fine')],
+        });
+        mkdirSync(join(real, '.ssh'));
+        writeFileSync(join(real, 'notes.txt'), 'notes\n');
+
+        const result = await runInit(m.deps);
+
+        assert.equal(result.outcome, 'configured', what);
+        assert.equal(count(m.asked, 'project'), 2, what);
+        assert.match(m.shown.join('\n'), says, what);
+        assert.deepEqual(readdirSync(join(real, '.ssh')), [], what);
+        assert.deepEqual(readdirSync(above), ['home'], what);
+        if (mustNotExist !== undefined) assert.equal(existsSync(join(real, mustNotExist)), false, what);
+        assert.equal(readFileSync(join(real, 'notes.txt'), 'utf8'), 'notes\n', what);
+        assert.equal(modeOf(join(real, 'fine')), '700', what);
+      }
+    },
+  );
+
+  it(
+    'asks again for a path that goes through a symbolic link, wherever the link leads, and creates nothing behind it',
+    LIMIT,
+    async () => {
+      const table: readonly { answer: string; mustNotExist?: string }[] = [
+        { answer: '~/links/keys/new', mustNotExist: '.ssh/new' },
+        { answer: '~/links/home' },
+        { answer: '~/links/above' },
+        { answer: '~/links/conf' },
+        { answer: '~/links/plain' },
+        { answer: '~/links/plain/new', mustNotExist: 'plain/new' },
+        { answer: '~/links/nowhere', mustNotExist: 'missing' },
+        { answer: '~/links/nowhere/new', mustNotExist: 'missing' },
+      ];
+      for (const { answer, mustNotExist } of table) {
         // The home directory stands in a directory of its own, so that what is above it is
         // this test's as well.
         const above = newHome();
@@ -1767,22 +2725,78 @@ describe('runInit: step 7, project', () => {
         mkdirSync(join(home, 'links'));
         mkdirSync(join(home, '.ssh'));
         mkdirSync(join(home, '.config'));
+        mkdirSync(join(home, 'plain'));
         symlinkSync(join(home, '.ssh'), join(home, 'links', 'keys'));
         symlinkSync(home, join(home, 'links', 'home'));
         symlinkSync(join(home, '.config'), join(home, 'links', 'conf'));
         symlinkSync(above, join(home, 'links', 'above'));
-        writeFileSync(join(home, 'notes.txt'), 'notes\n');
+        symlinkSync(join(home, 'plain'), join(home, 'links', 'plain'));
+        symlinkSync(join(home, 'missing'), join(home, 'links', 'nowhere'));
 
         const result = await runInit(m.deps);
 
         assert.equal(result.outcome, 'configured', answer);
         assert.equal(count(m.asked, 'project'), 2, answer);
-        assert.match(m.shown.join('\n'), says, answer);
+        assert.equal(
+          m.shown.filter(
+            (line) => line === '프로젝트 디렉터리의 경로가 심볼릭 링크를 거칩니다. 실제 경로를 적어 주세요.',
+          ).length,
+          1,
+          answer,
+        );
         assert.deepEqual(readdirSync(join(home, '.ssh')), [], answer);
+        assert.deepEqual(readdirSync(join(home, 'plain')), [], answer);
         assert.deepEqual(readdirSync(above), ['home'], answer);
         if (mustNotExist !== undefined) assert.equal(existsSync(join(home, mustNotExist)), false, answer);
-        assert.equal(readFileSync(join(home, 'notes.txt'), 'utf8'), 'notes\n', answer);
+        assert.equal(readFileSync(m.files.config, 'utf8'), configText({ path: '~/fine' }), answer);
       }
+    },
+  );
+
+  it(
+    'takes no path that begins with ~ where the home directory is reached through a link',
+    LIMIT,
+    async () => {
+      const real = newHome();
+      const home = join(newHome(), 'home');
+      symlinkSync(real, home);
+      const m = machine({ home, answers: [...UNTIL_PROJECT, '~/work', ''] });
+
+      const result = await runInit(m.deps);
+
+      assert.equal(result.outcome, 'configured');
+      assert.equal(count(m.asked, 'project'), 2);
+      assert.match(m.shown.join('\n'), /프로젝트 디렉터리의 경로가 심볼릭 링크를 거칩니다/);
+      assert.equal(existsSync(join(real, 'work')), false);
+      // Both times the question offered the directory by the path the bridge takes.
+      assert.deepEqual(
+        m.asked.slice(-2).map(({ fallback }) => fallback),
+        [join(real, 'agent-scratch'), join(real, 'agent-scratch')],
+      );
+      const config = readConfigFile(m.files.config, { home });
+      assert.equal(config.projects.scratch?.path, join(real, 'agent-scratch'));
+    },
+  );
+
+  it(
+    'offers ~/agent-scratch also where the bridge takes it by no path, and says why at the answer',
+    LIMIT,
+    async () => {
+      // The home directory is a real place, and a link stands where the default goes.
+      const m = machine({ answers: [...UNTIL_PROJECT, '', '~/fine'] });
+      mkdirSync(join(m.home, 'elsewhere'));
+      symlinkSync(join(m.home, 'elsewhere'), m.files.project);
+
+      const result = await runInit(m.deps);
+
+      assert.equal(result.outcome, 'configured');
+      assert.deepEqual(
+        m.asked.slice(-2).map(({ fallback }) => fallback),
+        ['~/agent-scratch', '~/agent-scratch'],
+      );
+      assert.match(m.shown.join('\n'), /프로젝트 디렉터리의 경로가 심볼릭 링크를 거칩니다/);
+      assert.deepEqual(readdirSync(join(m.home, 'elsewhere')), []);
+      assert.equal(readFileSync(m.files.config, 'utf8'), configText({ path: '~/fine' }));
     },
   );
 
@@ -1814,6 +2828,18 @@ describe('runInit: step 8, write', () => {
 
   const temporaries = (files: Files): string[] =>
     readdirSync(files.dir).filter((name) => name.endsWith('.tmp'));
+
+  /**
+   * A pairing during which something happens to the machine. Step 1 has looked at the
+   * configuration directory by then, so it is step 8 that finds what was done.
+   */
+  const meanwhile =
+    (change: () => void): InitDeps['pair'] =>
+    async (_tokens, _expected, _signal, listening) => {
+      listening();
+      change();
+      return { userId: OWNER };
+    };
 
   it(
     'prepares every file before the first takes its place: one that cannot be prepared changes nothing',
@@ -1852,29 +2878,40 @@ describe('runInit: step 8, write', () => {
   });
 
   it('puts the old configuration back when the first file cannot take its place', LIMIT, async () => {
-    const m = machine({ answers: FRESH, force: true });
+    const m = machine({
+      answers: FRESH,
+      force: true,
+      pair: meanwhile(() => block(m.files.slack)),
+    });
     place(m.files.config, 'the old configuration');
-    block(m.files.slack);
     mkdirSync(m.files.project);
     const before = snapshot(m.home);
 
     const result = await runInit(m.deps);
 
     assert.deepEqual(result, { outcome: 'failed' });
-    assert.deepEqual(snapshot(m.home), before);
+    assert.equal(m.unasked(), 0);
+    assert.match(m.shown.join('\n'), /설정 파일을 쓰지 못했습니다/);
     assert.match(m.shown.at(-1) ?? '', /설정 파일은 쓰지 않았습니다/);
+    // But for what came to stand in the way, the machine is as it was.
+    rmSync(m.files.slack, { recursive: true });
+    assert.deepEqual(snapshot(m.home), before);
   });
 
   it('leaves no config.json beside new secrets when a later file cannot take its place', LIMIT, async () => {
     for (const force of [false, true]) {
-      const m = machine({ answers: FRESH, force });
+      const m = machine({
+        answers: FRESH,
+        force,
+        pair: meanwhile(() => block(m.files.agent)),
+      });
       if (force) place(m.files.config, 'the old configuration');
-      block(m.files.agent);
 
       const result = await runInit(m.deps);
 
       const label = `force=${force}`;
       assert.deepEqual(result, { outcome: 'failed' }, label);
+      assert.equal(m.unasked(), 0, label);
       // The new tokens are in place, so nothing may pass for a finished setup.
       assert.deepEqual(loadSecrets(m.files.slack), { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP }, label);
       assert.equal(existsSync(m.files.config), false, label);
@@ -1910,13 +2947,31 @@ describe('runInit: step 8, write', () => {
     assert.equal(modeOf(m.files.dir), '700');
   });
 
+  it(
+    'writes into a directory only the owner can enter, whatever became of it while the person was answering',
+    LIMIT,
+    async () => {
+      // What step 1 found is minutes old when the files are written.
+      const changes: readonly { what: string; change(files: Files): void }[] = [
+        { what: 'opened to others', change: (files) => chmodSync(files.dir, 0o755) },
+        { what: 'removed', change: (files) => rmSync(files.dir, { recursive: true }) },
+      ];
+      for (const { what, change } of changes) {
+        const m = machine({ answers: FRESH, pair: meanwhile(() => change(m.files)) });
+
+        const result = await runInit(m.deps);
+
+        assert.equal(result.outcome, 'configured', what);
+        assert.equal(modeOf(m.files.dir), '700', what);
+        assert.deepEqual(readdirSync(m.files.dir).sort(), ['agent.env', 'config.json', 'slack.env'], what);
+      }
+    },
+  );
+
   it('does not replace a configuration that appeared while the person was answering', LIMIT, async () => {
     const m = machine({
       answers: FRESH,
-      pair: async () => {
-        place(m.files.config, 'written by another run');
-        return { userId: OWNER };
-      },
+      pair: meanwhile(() => place(m.files.config, 'written by another run')),
     });
 
     const result = await runInit(m.deps);
@@ -1929,7 +2984,7 @@ describe('runInit: step 8, write', () => {
 
 // ----------------------------------------------------------------------------- rules
 
-describe('runInit: nothing is written before the end', () => {
+describe('runInit: no file is written before the end', () => {
   /** A machine that was set up before: every question of the conversation is asked on it. */
   function setUpBefore(m: Machine): void {
     place(m.files.slack, `SLACK_BOT_TOKEN=${BOT}\nSLACK_APP_TOKEN=${APP}\n`);
@@ -1937,21 +2992,25 @@ describe('runInit: nothing is written before the end', () => {
     place(m.files.config, 'the old configuration');
   }
 
-  it('cancels with nothing written when the input ends, at whichever question', LIMIT, async () => {
-    for (let given = 0; given < FRESH.length; given += 1) {
-      const m = machine({ answers: FRESH.slice(0, given) });
-      const before = snapshot(m.home);
+  it(
+    'cancels with no file written when the input ends, at whichever question: only the configuration directory was made',
+    LIMIT,
+    async () => {
+      for (let given = 0; given < FRESH.length; given += 1) {
+        const m = machine({ answers: FRESH.slice(0, given) });
+        const before = snapshot(m.home);
 
-      const result = await runInit(m.deps);
+        const result = await runInit(m.deps);
 
-      assert.deepEqual(result, { outcome: 'cancelled' }, `after ${given} answers`);
-      assert.deepEqual(snapshot(m.home), before, `after ${given} answers`);
-      assert.equal(m.asked.length, given + 1, `after ${given} answers`);
-      assert.match(m.shown.at(-1) ?? '', /설정 파일은 쓰지 않았습니다/);
-    }
-  });
+        assert.deepEqual(result, { outcome: 'cancelled' }, `after ${given} answers`);
+        assert.deepEqual(snapshot(m.home), withConfigDir(before), `after ${given} answers`);
+        assert.equal(m.asked.length, given + 1, `after ${given} answers`);
+        assert.match(m.shown.at(-1) ?? '', /설정 파일은 쓰지 않았습니다/);
+      }
+    },
+  );
 
-  it('cancels with nothing written at the questions of a machine that was set up before', LIMIT, async () => {
+  it('cancels with nothing changed at the questions of a machine that was set up before', LIMIT, async () => {
     // Keep the tokens? no. Tokens. Retry? yes. Name. Keep the credential? no. Key, region, model, project.
     const answers = ['n', OTHER_BOT, OTHER_APP, 'y', '', 'n', KEY, '', MODEL, ''];
     const full = machine({ answers, force: true, bot: [{ ok: false, problem: 'unreachable' }] });
@@ -1983,13 +3042,15 @@ describe('runInit: nothing is written before the end', () => {
 
     assert.deepEqual(result, { outcome: 'cancelled' });
     assert.equal(questions(m.asked).at(-1), 'import');
-    assert.deepEqual(snapshot(m.home), before);
+    assert.deepEqual(snapshot(m.home), withConfigDir(before));
   });
 
-  it('asks a question at most ASK_LIMIT times, then ends as failed with nothing written', LIMIT, async () => {
+  it('asks a question at most ASK_LIMIT times, then ends as failed with no file written', LIMIT, async () => {
     assert.equal(ASK_LIMIT, 3);
     const unreachable: BotTokenAnswer = { ok: false, problem: 'unreachable' };
     const refused: BotTokenAnswer = { ok: false, problem: 'refused', code: 'invalid_auth' };
+    const pastedRegion = `us-east-1${ZERO_WIDTH_SPACE}`;
+    const pastedModel = `${MODEL}${ZERO_WIDTH_SPACE}`;
     const table: readonly {
       question: string;
       answers: readonly string[];
@@ -2030,6 +3091,9 @@ describe('runInit: nothing is written before the end', () => {
       { question: 'key', answers: [BOT, APP, '', '', '', ''] },
       { question: 'region', answers: [BOT, APP, '', KEY, 'mars', 'us_east_1', 'US-EAST-1'] },
       { question: 'model', answers: [BOT, APP, '', KEY, '', 'two words', 'a"b', 'c\\d'] },
+      // An answer that holds a character nobody sees is pasted again as it is: each time counts.
+      { question: 'region', answers: [BOT, APP, '', KEY, pastedRegion, pastedRegion, pastedRegion] },
+      { question: 'model', answers: [BOT, APP, '', KEY, '', pastedModel, pastedModel, pastedModel] },
       { question: 'project', answers: [BOT, APP, '', KEY, '', MODEL, 'relative', '~', '~/.ssh'] },
     ];
     for (const row of table) {
@@ -2050,7 +3114,7 @@ describe('runInit: nothing is written before the end', () => {
       assert.equal(count(m.asked, row.question), ASK_LIMIT, label);
       assert.equal(questions(m.asked).at(-1), row.question, label);
       assert.equal(m.unasked(), 0, label);
-      assert.deepEqual(snapshot(m.home), before, label);
+      assert.deepEqual(snapshot(m.home), withConfigDir(before), label);
       assert.match(m.shown.join('\n'), /같은 질문을 3번 넘게 물을 수 없어/, label);
     }
   });
@@ -2167,7 +3231,7 @@ describe('runInit: a token or a key in the wrong place', () => {
     const result = await runInit(m.deps);
 
     assert.deepEqual(result, { outcome: 'failed' });
-    assert.deepEqual(snapshot(m.home), before);
+    assert.deepEqual(snapshot(m.home), withConfigDir(before));
     assert.match(m.shown.join('\n'), /토큰이나 키와 같은 값이 있어 쓰지 않았습니다/);
     assert.equal(m.unasked(), 0);
   });
@@ -2293,6 +3357,13 @@ describe('runInit: secrets', () => {
       outcome: 'failed',
     },
     {
+      what: 'the key pasted with a character nobody sees where the region and the model are asked',
+      options: {
+        answers: [BOT, APP, '', KEY, `${KEY}${ZERO_WIDTH_SPACE}`, '', `${ZERO_WIDTH_SPACE}${KEY}`, MODEL, ''],
+      },
+      outcome: 'configured',
+    },
+    {
       what: 'a question asked too often',
       options: { answers: [BOT, APP, '', KEY, 'mars', 'mars', 'mars'] },
       outcome: 'failed',
@@ -2306,8 +3377,39 @@ describe('runInit: secrets', () => {
     {
       what: 'files that cannot be put in their places',
       options: { answers: FRESH },
+      // The directory comes to stand in the way while the person is answering.
       prepare: (m) => {
-        mkdirSync(join(m.files.agent, 'in the way'), { recursive: true });
+        const pair = m.deps.pair;
+        m.deps.pair = (...given) => {
+          mkdirSync(join(m.files.agent, 'in the way'), { recursive: true });
+          return pair(...given);
+        };
+      },
+      outcome: 'failed',
+    },
+    {
+      what: 'a setup that cannot be written, which is found before the first question',
+      options: { answers: FRESH },
+      prepare: (m) => {
+        mkdirSync(join(m.files.slack, 'in the way'), { recursive: true });
+      },
+      outcome: 'failed',
+    },
+    {
+      what: 'a configuration directory that cannot be made',
+      options: { answers: FRESH },
+      prepare: (m) => writeFileSync(join(m.home, '.config'), `${BOT} ${APP} ${KEY}`),
+      outcome: 'failed',
+    },
+    {
+      what: 'a pairing code that cannot be shown',
+      options: { answers: FRESH },
+      prepare: (m) => {
+        const say = m.deps.prompter.say;
+        m.deps.prompter.say = (line) => {
+          if (line.includes(CODE)) throw loud('the terminal is gone');
+          say(line);
+        };
       },
       outcome: 'failed',
     },
@@ -2517,6 +3619,55 @@ describe('importClaudeSettings', () => {
     const directory = newHome();
     mkdirSync(join(directory, '.claude', 'settings.json'), { recursive: true });
     assert.deepEqual(importClaudeSettings(directory), {});
+  });
+
+  /** What can stand in the place of the settings file and never gives its content, or never stops giving it. */
+  const ENDLESS: readonly (readonly [name: string, put: (path: string) => void])[] = [
+    [
+      'a named pipe',
+      (path) => {
+        execFileSync('mkfifo', [path], { env: { PATH: '/usr/bin:/bin' } });
+      },
+    ],
+    ['a link to a device that never ends', (path) => symlinkSync('/dev/zero', path)],
+  ];
+
+  /**
+   * What the settings of a home give, asked in a process of its own with a time limit. A reader
+   * that waits for the file ends with that process, and the test fails instead of holding the
+   * suite for ever.
+   */
+  function importElsewhere(home: string): unknown {
+    const script = [
+      `import { importClaudeSettings } from ${JSON.stringify(new URL('../../src/init.ts', import.meta.url).href)};`,
+      'const [home] = process.argv.slice(1);',
+      'process.stdout.write(JSON.stringify({ found: importClaudeSettings(home) }));',
+    ].join('\n');
+    const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script, home], {
+      env: { PATH: '/usr/bin:/bin' },
+      encoding: 'utf8',
+      timeout: 20_000,
+      killSignal: 'SIGKILL',
+    });
+    return JSON.parse(output);
+  }
+
+  for (const [name, put] of ENDLESS) {
+    it(
+      `does not wait for ${name} in the place of the settings file, and gives an empty object`,
+      LIMIT,
+      () => {
+        const home = newHome();
+        mkdirSync(join(home, '.claude'));
+        put(join(home, '.claude', 'settings.json'));
+        assert.deepEqual(importElsewhere(home), { found: {} });
+      },
+    );
+  }
+
+  it('reads the settings file in a process of its own as it reads it here', LIMIT, () => {
+    const home = withSettings(JSON.stringify({ env: { AWS_REGION: 'eu-west-1', ANTHROPIC_MODEL: MODEL } }));
+    assert.deepEqual(importElsewhere(home), { found: { region: 'eu-west-1', model: MODEL } });
   });
 
   it('reads a file that starts with a byte order mark', LIMIT, () => {

@@ -10,43 +10,88 @@
  *
  * # The conversation, in order
  *
- * 1. **Already set up?** When `config.json` exists and `force` is not set, `init` says so, changes
- *    nothing and ends as `already_configured`. With `force` the old file is kept beside the new
- *    one as `config.json.bak` when the new one is written.
+ * 1. **Already set up? Can it be written?** When `config.json` exists and `force` is not set,
+ *    `init` says so, changes nothing and ends as `already_configured`. With `force` the old file
+ *    is kept beside the new one as `config.json.bak` when the new one is written.
+ *    A run that goes on makes sure now, before the first question, of what step 8 needs in order
+ *    to write: the configuration directory exists or is made, and is closed to everybody but the
+ *    owner; a file can be created in it, and is removed again; and where `slack.env`, `agent.env`
+ *    and `config.json` go, nothing stands that is no regular file. That is judged as the reader
+ *    of the file finds it: a directory, a named pipe, a device and a link to one of them are no
+ *    regular file; a link to a regular file is that file, and a link that leads nowhere is
+ *    nothing. When one of these does not hold, `init` says which, asks nothing and ends as
+ *    `failed`. It does the same, and touches nothing, when the directory cannot even be looked
+ *    into for `config.json`.
  * 2. **Slack tokens.** When `slack.env` can be read (`loadSecrets`) and holds both tokens in
- *    their shapes, the person is asked whether to keep them (default yes). Otherwise, or on a no,
- *    both are asked for without echo. A token of the wrong shape (`tokenShape`) is asked for again.
+ *    their shapes, the person is asked whether to keep them (default yes); kept, the file is left
+ *    untouched (step 8). Otherwise, or on a no, both are asked for without echo. A token of the
+ *    wrong shape (`tokenShape`) is asked for again.
  * 3. **Slack confirms.** `askBotToken` and `askAppToken`. A token Slack refuses is asked for
- *    again; when Slack cannot be reached the person may try again or give up. A bot token that
- *    lacks a scope of the manifest ends `init` as `failed`: the line names the missing scopes and
- *    says to install the app again from the manifest. The workspace is the one the bot token
- *    belongs to.
- * 4. **The owner.** `init` shows a pairing code (`deps.pairingCode()`) and asks the person to send
- *    it to the bot as a direct message. `deps.pair` resolves with the user who did. That user is
- *    the owner: the only person this machine will ever obey. No answer within
- *    `PAIRING_TIMEOUT_MS` ends `init` as `failed`.
+ *    again; when Slack cannot be reached the person may try again or give up. Giving up ends
+ *    `init` as `failed`, not as `cancelled`: the input has not ended. A bot token that lacks a
+ *    scope of the manifest ends `init` as `failed`: the line names the missing scopes and says to
+ *    install the app again from the manifest. The workspace is the one the bot token belongs to.
+ * 4. **The owner.** `init` says that it connects to Slack and how long it will wait, and starts
+ *    the pairing (`deps.pair`) with a fresh code (`deps.pairingCode()`). Only when the pairing
+ *    says that it listens (it calls `listening`) does `init` show the code and ask the person to
+ *    send it to the bot as a direct message: a code that is shown earlier can be sent before
+ *    anybody would see it. The code is shown once, and neither after the pairing was told to stop
+ *    nor after it has ended. A pairing that fails before it listens shows no code at all, and
+ *    `init` then says that it could not connect for the code, not that a code failed to come.
+ *    `deps.pair` resolves with the user who sent the code. That user is the owner: the only
+ *    person this machine will ever obey.
+ *    The pairing has `PAIRING_TIMEOUT_MS` from its start, the time it takes to connect included.
+ *    When that time is over, the pairing is told to stop (its signal fires) and `init` waits for
+ *    it to close its connection, but no longer than `PAIRING_CLOSE_MS`; then `init` ends as
+ *    `failed`. A pairing that still names an owner while it closes has paired: the code arrived
+ *    at the last moment.
  * 5. **Machine name.** Asked with a default made from `deps.hostname`: its first label, in small
- *    letters, at most 40 characters. An answer the configuration would refuse is asked for again.
+ *    letters, at most 40 characters. An answer the configuration would refuse is asked for again,
+ *    and a line says the rule of a name. When the answer holds a character the person does not
+ *    see as a part of it (a control character, a zero-width space left by a paste, the joiner
+ *    inside some emoji), the line says that instead: the rule would not tell them what is wrong.
  * 6. **Bedrock.** When `agent.env` can be read and holds a Bedrock credential, the person is asked
- *    whether to keep it (default yes). Otherwise, when `deps.importClaude` is given, the person is
- *    asked whether to take the values of their own Claude Code setup (default no), and on a yes
- *    what it returns is used for whatever it names. What is still missing is asked for: the key
- *    without echo, the region (default `us-east-1`), the model id. Region and model must pass the
- *    rules of the configuration and are asked for again when they do not.
+ *    whether to keep it (default yes); kept, the file is left untouched (step 8). A credential is
+ *    what `doctor` takes for one: the Bedrock key, or an access key together with its secret. On
+ *    a no the key is asked for, and the import is not offered. When `agent.env` holds no
+ *    credential and `deps.importClaude` is given, the person is asked whether to take the values
+ *    of their own Claude Code setup (default no), and on a yes what it returns is used for
+ *    whatever it names. What is still missing is asked for: the key without echo, the region
+ *    (default `us-east-1`), the model id. Region and model must pass the rules of the
+ *    configuration and are asked for again when they do not, and a line says the rule. When the
+ *    answer holds a character the person does not see as a part of it, the line says that
+ *    instead, as for the machine name (step 5); for a model id, which is written in ASCII, that
+ *    is every character beyond it. Imported, a region or a model id that holds such a character
+ *    is treated as missing, like every value the configuration refuses. A key is written in
+ *    visible ASCII characters: one that holds anything else (a space inside, a control character,
+ *    a zero-width space a paste brought along, a letter of another script) is no key: typed, it
+ *    is refused at the question with a line that says so; imported, it is treated as missing.
  * 7. **Project.** The directory of the first project, alias `scratch`, default `~/agent-scratch`.
- *    It is created (owner only) when it does not exist. A directory the bridge would refuse as a
- *    working directory is asked for again.
+ *    It is created (owner only) when it does not exist. A path that holds a character the person
+ *    does not see is asked for again before anything is made, with a line that says so. A
+ *    directory the bridge would refuse as a working directory is asked for again, with the
+ *    bridge's own sentence for the reason. The bridge takes no path that goes through a symbolic
+ *    link, so on a machine whose home directory is reached through one the default is the same
+ *    directory by its real path.
  * 8. **Write.** The configuration is checked with `parseConfig` exactly as the daemon will read
  *    it. Only then are the files written, each as a whole (a temporary file renamed over the
  *    target): the secrets files first, `config.json` last, so that a half-finished setup is never
- *    taken for a finished one.
- * 9. **Next steps.** Two lines: run `doctor`, then `deploy` (or `service install --dev`).
+ *    taken for a finished one. `slack.env` is not written when the two tokens of the conversation
+ *    are the ones it holds, and `agent.env` is not written when its credential was kept: such a
+ *    file is left untouched, with its other lines, its comments and its mode. `files` of the
+ *    result holds the paths of the files that were written, in the order they took their places;
+ *    a file that was left untouched and the backup of step 1 are not among them.
+ * 9. **Next steps.** Four lines, in the order the commands are run: `doctor`; then `deploy`,
+ *    which makes the release; then `service install`, which registers the service and starts it;
+ *    and, for trying things out from the working copy, `service install --dev`.
  *
  * # Rules
  *
- * - Nothing is written before step 8, except the project directory of step 7.
+ * - Before step 8 `init` does two things to the disk and no more: in step 1 it makes the
+ *   configuration directory, closes it to everybody but the owner and leaves no file in it, and
+ *   in step 7 it makes the project directory. No file of the setup is written before step 8.
  * - A question is asked at most `ASK_LIMIT` times; after that `init` ends as `failed`. Input that
- *   ends (the prompter rejects) ends `init` as `cancelled`. In both cases nothing was written.
+ *   ends (the prompter rejects) ends `init` as `cancelled`. In both cases no file was written.
  * - Secrets never appear in a line `init` shows, in an error, or in `config.json`. A token or key
  *   is never echoed back, not even in part. Identifiers of the workspace and of the owner are
  *   written to `config.json` and are not shown either.
@@ -57,17 +102,30 @@
  *
  * # Pairing (`pairWithOwner`)
  *
- * The real `deps.pair`. It connects to Slack with the two tokens (`createSlackAdapter`), and
- * resolves with the sender of the first message that
+ * The real `deps.pair`. It connects to Slack with the two tokens (`createSlackAdapter`), calls
+ * `listening` once the connection is open, and resolves with the sender of the first message
+ * that
  * - is a direct message to the bot (`channelType` `im`), written by a person (no bot, no
  *   subtype), in the workspace of the bot token, and
  * - whose text, without surrounding whitespace, is exactly the code.
  *
  * It then marks that message with a reaction, closes the connection and resolves. A direct
- * message with another text counts as a wrong try; after `PAIRING_WRONG_LIMIT` wrong tries it
- * closes the connection and rejects, because somebody is guessing. Messages anywhere else are
- * ignored. It rejects when its signal fires, when Slack refuses the tokens, and when the
- * connection cannot be opened. Whatever happens, no connection is left open.
+ * message of a person with another text is a wrong try; after `PAIRING_WRONG_LIMIT` wrong tries
+ * it closes the connection and rejects, because somebody is guessing. Wrong tries are counted by
+ * message: one that Slack delivers a second time is the same try. Every other message neither
+ * pairs nor counts: one of a bot or an app, an edit, a deletion, a file, one of another
+ * workspace, one in a channel. It rejects when its signal fires, when Slack refuses the tokens,
+ * and when the connection cannot be opened; a pairing that ends before its connection is open
+ * has not called `listening`. Whatever happens, no connection is left open.
+ *
+ * # The person's own Claude Code setup (`importClaudeSettings`)
+ *
+ * The real `deps.importClaude`. It returns the Bedrock key, the region and the model that the
+ * `env` of `<home>/.claude/settings.json` names, each only when it is non-empty text of one line.
+ * A file that is missing, unreadable or of another shape gives nothing; what stands in its place
+ * and is no regular file is unreadable, and is not waited for. A home that is no absolute path
+ * gives nothing either, and nothing is read for it: no file is looked for relative to the
+ * directory the program happens to run in. It never throws.
  */
 
 import {
@@ -78,9 +136,9 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -92,12 +150,20 @@ import { createSlackAdapter, SLACK_ERROR_CODES } from './adapters/slack.ts';
 import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './adapters/slack-check.ts';
 import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
 import type { Config } from './config.ts';
-import { bridgePaths, ConfigError, loadSecrets, parseConfig } from './config.ts';
+import {
+  bridgePaths,
+  ConfigError,
+  isCredentialText,
+  loadSecrets,
+  parseConfig,
+  readRegularFile,
+} from './config.ts';
 import type { PathIo } from './core/paths.ts';
+import { canonicalize, expandHome } from './core/paths.ts';
 import type { Inbound, MessageRef } from './core/types.ts';
 import type { Logger } from './ports.ts';
 
-/** How long `init` waits for the pairing message. */
+/** How long a pairing has from its start: to open its connection, and for the pairing message to arrive. */
 export const PAIRING_TIMEOUT_MS = 5 * 60_000;
 
 /** How many direct messages with a wrong code end the pairing. */
@@ -137,11 +203,15 @@ export type InitDeps = {
   };
   /** A fresh pairing code: `PAIRING_CODE_DIGITS` decimal digits from a cryptographic source. */
   pairingCode(): string;
-  /** Waits for the owner. See "Pairing" in the header. */
+  /**
+   * Waits for the owner. See "Pairing" in the header. It calls `listening` once, when its
+   * connection is open and a message would be seen, and not at all when it fails before that.
+   */
   pair(
     tokens: { botToken: string; appToken: string },
     expected: { code: string; teamId: string },
     signal: AbortSignal,
+    listening: () => void,
   ): Promise<{ userId: string }>;
   /**
    * Reads the Bedrock values of the person's own Claude Code setup. Only called after the person
@@ -152,6 +222,10 @@ export type InitDeps = {
   after(ms: number, fn: () => void): () => void;
 };
 
+/**
+ * How the conversation ended. `files` are the paths of the files that were written, in the order
+ * they took their places: a file whose values were kept is not among them (step 8 of the header).
+ */
 export type InitResult =
   | { outcome: 'configured'; files: string[] }
   | { outcome: 'already_configured' }
@@ -170,6 +244,8 @@ const PROJECT_DEFAULT = '~/agent-scratch';
 const REGION_DEFAULT = 'us-east-1';
 /** How much of the host name's first label is offered as the machine name. */
 const MACHINE_NAME_LENGTH = 40;
+/** The configuration directory as a line names it: its place below anybody's home directory. */
+const CONFIG_DIR_SHOWN = '~/.config/slack-agent-bridge';
 
 type TokenKind = 'bot' | 'app';
 
@@ -188,8 +264,9 @@ function inBrackets(code: string | undefined): string {
 /**
  * Every line and question of the conversation. None is built from an answer, a token, a key or
  * an identifier of the workspace or of a person: beyond its own words a line names only scopes
- * of the manifest, error codes the bridge knows, file names and the pairing code. The one line
- * that is not written here is the bridge's own sentence about a directory it refuses to work in.
+ * of the manifest, error codes the bridge knows, file names, the configuration directory by its
+ * place below a home directory, and the pairing code. The one line that is not written here is
+ * the bridge's own sentence about a directory it refuses to work in.
  */
 const SAY = {
   unexpected: '예상하지 못한 오류로 설정을 중단합니다.',
@@ -204,6 +281,15 @@ const SAY = {
 
   alreadyConfigured: '이 머신은 이미 설정되어 있습니다.',
   useForce: '다시 설정하려면 init --force를 실행하세요.',
+
+  noAccess: (code: string | undefined): string =>
+    `설정 디렉터리(${CONFIG_DIR_SHOWN})에 접근할 수 없습니다${inBrackets(code)}.`,
+  noConfigDir: (code: string | undefined): string =>
+    `설정 디렉터리(${CONFIG_DIR_SHOWN})를 소유자 전용으로 만들지 못했습니다${inBrackets(code)}.`,
+  inTheWay: (names: readonly string[]): string =>
+    `설정 디렉터리(${CONFIG_DIR_SHOWN})의 ${names.join(', ')} 자리에 일반 파일이 아닌 것이 있습니다.`,
+  notWritable: (code: string | undefined): string =>
+    `설정 디렉터리(${CONFIG_DIR_SHOWN})에 파일을 쓸 수 없습니다${inBrackets(code)}.`,
 
   keepTokens: 'slack.env에 있는 Slack 토큰을 그대로 쓸까요? (y/n)',
   token: (kind: TokenKind): string =>
@@ -225,8 +311,9 @@ const SAY = {
 
   noCode: '페어링 코드를 만들지 못했습니다.',
   pairing: '이 머신의 소유자를 정합니다.',
+  connecting: 'Slack에 연결합니다.',
+  waiting: `지금부터 ${Math.round(PAIRING_TIMEOUT_MS / 60_000)}분 동안 페어링 코드를 기다립니다.`,
   sendCode: (code: string): string => `Slack에서 이 봇에게 DM으로 이 코드를 보내세요: ${code}`,
-  waiting: `메시지를 ${Math.round(PAIRING_TIMEOUT_MS / 60_000)}분 동안 기다립니다.`,
   noMessage: '시간 안에 코드가 오지 않았습니다.',
   wrongCodes: `틀린 코드가 ${PAIRING_WRONG_LIMIT}번 와서 페어링을 중단했습니다.`,
   notPaired: 'Slack에 연결해 코드를 받지 못했습니다.',
@@ -235,6 +322,7 @@ const SAY = {
 
   machine: '이 머신의 이름:',
   machineRule: `이름은 ${MACHINE_NAME_LENGTH}자 이하의 한 줄이고, 공백으로 시작하거나 끝날 수 없습니다.`,
+  machineUnseen: '이름에 제어 문자나 보이지 않는 문자가 섞여 있습니다.',
 
   keepCredential: 'agent.env에 있는 Bedrock 자격증명을 그대로 쓸까요? (y/n)',
   importClaude: 'Claude Code 설정에 있는 Bedrock 값을 가져올까요? (y/n)',
@@ -244,14 +332,17 @@ const SAY = {
       : `Claude Code 설정에서 가져왔습니다: ${names.join(', ')}`,
   key: 'Bedrock API 키 (입력은 화면에 보이지 않습니다):',
   notAKey: 'Slack 토큰은 Bedrock 키로 쓸 수 없습니다.',
-  controlInKey: '키에 보이지 않는 제어 문자가 섞여 있습니다.',
+  notInAKey: '키에 공백이나 보이지 않는 문자, 또는 키에 쓰이지 않는 문자가 섞여 있습니다.',
   region: 'AWS 리전:',
   regionRule: 'us-east-1 같은 AWS 리전 이름이어야 합니다.',
+  regionUnseen: '리전 이름에 제어 문자나 보이지 않는 문자가 섞여 있습니다.',
   model: 'Bedrock 모델 ID:',
   modelRule: '모델 ID는 공백, 따옴표, 역슬래시가 없는 한 낱말이어야 합니다.',
+  modelUnseen: '모델 ID에 보이지 않는 문자나 영문·숫자·기호가 아닌 문자가 섞여 있습니다.',
 
   project: `첫 프로젝트(${PROJECT_ALIAS})의 디렉터리:`,
   pathRule: '절대 경로나 ~/로 시작하는 경로여야 하고, 홈 디렉터리와 보호된 경로는 쓸 수 없습니다.',
+  pathUnseen: '경로에 제어 문자나 보이지 않는 문자가 섞여 있습니다.',
   notCreated: (code: string | undefined): string => `디렉터리를 만들지 못했습니다${inBrackets(code)}.`,
   created: '프로젝트 디렉터리를 만들었습니다.',
 
@@ -263,7 +354,9 @@ const SAY = {
   written: (names: readonly string[]): string => `설정 파일을 썼습니다: ${names.join(', ')}`,
   backedUp: '이전 설정은 config.json.bak으로 남겼습니다.',
   nextDoctor: '다음 단계: doctor 명령으로 이 머신을 점검하세요.',
-  nextDeploy: '그다음: deploy 명령으로 서비스를 올리세요 (시험해 보려면 service install --dev).',
+  nextDeploy: '그다음: deploy 명령으로 릴리스를 만드세요.',
+  nextService: '마지막으로: service install 명령으로 서비스를 등록하고 시작하세요.',
+  nextDev: '릴리스 없이 작업 사본의 코드로 시험해 보려면 service install --dev를 실행하세요.',
 } as const;
 
 // ----------------------------------------------------------------------------- steps and questions
@@ -513,6 +606,61 @@ function storedCredential(file: string): string[] | undefined {
   return named.length === 0 ? undefined : named;
 }
 
+// ----------------------------------------------------------------------------- step 1: can it be written
+
+/** The file the configuration directory is tried with. It holds nothing and does not stay. */
+const PROBE_FILE = 'init-check.tmp';
+
+/**
+ * Whether something that is no regular file stands where a file of the setup goes, as whoever
+ * reads that file finds it: a directory, a named pipe, a device, or a link that leads to one. A
+ * link to a regular file is that file, and a link that leads nowhere is nothing.
+ */
+function occupied(path: string): boolean {
+  try {
+    const stat = statSync(path, { throwIfNoEntry: false });
+    return stat !== undefined && !stat.isFile();
+  } catch {
+    // What stands there cannot even be looked at: it is no file anybody could read.
+    return true;
+  }
+}
+
+/**
+ * Makes sure, before anything is asked, of what step 8 needs in order to write. The directory
+ * is made and closed the way step 8 does it, so that what would stop the writing after the
+ * whole conversation stops it here.
+ *
+ * @returns Whether the setup can be written. When it cannot, one line has said what is wrong.
+ */
+function writable(talk: Talk): boolean {
+  const { files } = talk;
+  try {
+    mkdirSync(files.dir, { recursive: true, mode: 0o700 });
+    chmodSync(files.dir, 0o700);
+  } catch (error) {
+    say(talk, SAY.noConfigDir(systemCode(error)));
+    return false;
+  }
+  const blocked = [files.slack, files.agent, files.config].filter(occupied);
+  if (blocked.length > 0) {
+    say(talk, SAY.inTheWay(blocked.map(fileName)));
+    return false;
+  }
+  const probe = join(files.dir, PROBE_FILE);
+  try {
+    // A run that died may have left its file behind.
+    rmSync(probe, { force: true });
+    closeSync(openSync(probe, 'wx', 0o600));
+    rmSync(probe, { force: true });
+  } catch (error) {
+    removeQuietly(probe);
+    say(talk, SAY.notWritable(systemCode(error)));
+    return false;
+  }
+  return true;
+}
+
 // ----------------------------------------------------------------------------- step 2: Slack tokens
 
 function askToken(talk: Talk, kind: TokenKind): Promise<Step<string>> {
@@ -671,13 +819,30 @@ async function owner(talk: Talk, tokens: Tokens, teamId: string): Promise<Step<s
     return stop('failed');
   }
   say(talk, SAY.pairing);
-  say(talk, SAY.sendCode(code));
+  say(talk, SAY.connecting);
   say(talk, SAY.waiting);
   const waiting = new AbortController();
   let timedOut = false;
   const expire = (): void => {
     timedOut = true;
     waiting.abort();
+  };
+  // The code is shown when the pairing says that it listens: once, and neither after the pairing
+  // was told to stop nor after it has ended. Sent while nobody listens, it would be seen by nobody.
+  let shown = false;
+  let over = false;
+  // What showing the code failed with. The pairing is not handed it: it is told to stop, and the
+  // failure is thrown on from here once the pairing has ended.
+  let unshown: { error: unknown } | undefined;
+  const listening = (): void => {
+    if (shown || over || waiting.signal.aborted) return;
+    shown = true;
+    try {
+      say(talk, SAY.sendCode(code));
+    } catch (error) {
+      unshown = { error };
+      waiting.abort();
+    }
   };
   // No answer in time ends `init`, whatever `pair` does: one that has not settled for its signal
   // after the time it gets to close its connection is not waited for any longer.
@@ -697,19 +862,28 @@ async function owner(talk: Talk, tokens: Tokens, teamId: string): Promise<Step<s
       // When the time runs out, `pair` rejects for its signal and has closed its connection by
       // then: the wait ends with it, and nothing is left open behind `init`.
       paired = await Promise.race([
-        talk.deps.pair({ botToken: tokens.bot, appToken: tokens.app }, { code, teamId }, waiting.signal),
+        talk.deps.pair(
+          { botToken: tokens.bot, appToken: tokens.app },
+          { code, teamId },
+          waiting.signal,
+          listening,
+        ),
         abandoned,
       ]);
     } catch (error) {
+      if (unshown !== undefined) throw unshown.error;
       const guessing = error instanceof PairingError && error.reason === 'wrong_tries';
-      say(talk, timedOut ? SAY.noMessage : guessing ? SAY.wrongCodes : SAY.notPaired);
+      // Only a code that was shown can have failed to come in time.
+      say(talk, timedOut && shown ? SAY.noMessage : guessing ? SAY.wrongCodes : SAY.notPaired);
       return stop('failed');
     }
   } finally {
+    over = true;
     for (const cancel of cancels) cancel();
   }
+  if (unshown !== undefined) throw unshown.error;
   if (paired === NOT_SETTLED) {
-    say(talk, SAY.noMessage);
+    say(talk, shown ? SAY.noMessage : SAY.notPaired);
     return stop('failed');
   }
   const userId: unknown =
@@ -734,6 +908,18 @@ function suggestedName(talk: Talk): string | undefined {
   return usable ? label : undefined;
 }
 
+/**
+ * A character the person does not see as a part of what they typed or pasted: a control
+ * character, a format character (a zero-width space, the joiner inside some emoji, a mark that
+ * turns the direction of the text), a line or paragraph separator. The configuration takes none
+ * of them in a name, a region or a model id: there this only chooses the sentence for an answer
+ * that was refused, and whether an answer is taken is asked of the configuration alone. For the
+ * path of the first project it is a rule of `init`'s own (step 7 of the header): of these the
+ * configuration refuses only a control character in a path, and `init` makes the directory it
+ * is told.
+ */
+const UNSEEN_CHARACTER = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+
 function machineName(talk: Talk): Promise<Step<string>> {
   const suggested = suggestedName(talk);
   return question(talk, {
@@ -742,7 +928,9 @@ function machineName(talk: Talk): Promise<Step<string>> {
     ...(suggested === undefined ? {} : { default: suggested }),
     check: (answer) => {
       if (isSecret(talk, answer)) return refuse(SAY.secretHere);
-      return refuses(talk.home, 'machine', answer) ? refuse(SAY.machineRule) : accept(answer);
+      if (!refuses(talk.home, 'machine', answer)) return accept(answer);
+      // The rule of a name says nothing to a person who cannot see what breaks it.
+      return refuse(UNSEEN_CHARACTER.test(answer) ? SAY.machineUnseen : SAY.machineRule);
     },
   });
 }
@@ -750,22 +938,30 @@ function machineName(talk: Talk): Promise<Step<string>> {
 // ----------------------------------------------------------------------------- step 6: Bedrock
 
 /**
- * A control character. None is part of a key: in what was typed it is a key pressed by the way
- * (an arrow key, Ctrl-U), unseen because nothing typed for a key is shown, and in a file it
- * stands by mistake. Nothing else judges a key before it is stored, and a key with such a
- * character works in no agent. With a NUL it cannot even be handed to one: no environment
- * variable holds a NUL.
+ * A character no key holds: anything but a visible ASCII character. In what was typed it is a
+ * key pressed by the way (an arrow key, Ctrl-U) or something a paste brought along (a space, a
+ * zero-width space, a byte order mark), unseen because nothing typed for a key is shown, and in
+ * a file it stands by mistake. Nothing else judges a key before it is stored, and a key with
+ * such a character works in no agent. With a NUL it cannot even be handed to one: no
+ * environment variable holds a NUL.
  */
-const CONTROL_CHARACTER = /\p{Cc}/u;
+const NOT_IN_A_KEY = /[^\x21-\x7E]/;
 
 /**
- * Whether a text can be the Bedrock key of `agent.env`: not blank, without a control character,
- * a value the file can hold, and no Slack token. What that file holds is handed to every agent
- * process, so a Slack token pasted into the wrong question must not end up there.
+ * A character an id of Amazon Bedrock does not hold and the person may not see: anything but a
+ * space and the visible ASCII characters. This only chooses the sentence for an id that was
+ * refused: whether an id is taken is asked of the configuration alone.
+ */
+const NOT_IN_AN_ID = /[^\x20-\x7E]/;
+
+/**
+ * Whether a text can be the Bedrock key of `agent.env`: visible ASCII characters only, a value
+ * the file can hold, and no Slack token. What that file holds is handed to every agent process,
+ * so a Slack token pasted into the wrong question must not end up there.
  */
 function isKey(value: unknown): value is string {
-  if (typeof value !== 'string' || value.trim() === '' || tokenShape(value) !== 'other') return false;
-  return !CONTROL_CHARACTER.test(value) && secretLine(BEDROCK_KEY, value) !== undefined;
+  if (typeof value !== 'string' || value === '' || tokenShape(value) !== 'other') return false;
+  return isCredentialText(value) && secretLine(BEDROCK_KEY, value) !== undefined;
 }
 
 /**
@@ -800,8 +996,8 @@ function importedValues(talk: Talk): { key?: string; region?: string; model?: st
 type Bedrock = { key: string | undefined; region: string; model: string };
 
 /**
- * Step 6. The header offers the import "otherwise", which is read as: when `agent.env` holds no
- * credential. A person who declines to keep the credential that is there is asked for the key.
+ * Step 6. The import is offered only where `agent.env` holds no credential: a person who
+ * declines to keep the credential that is there is asked for the key.
  */
 async function bedrock(talk: Talk): Promise<Step<Bedrock>> {
   let kept = false;
@@ -835,7 +1031,7 @@ async function bedrock(talk: Talk): Promise<Step<Bedrock>> {
       check: (answer) => {
         if (answer === '') return refuse(SAY.empty);
         if (tokenShape(answer) !== 'other') return refuse(SAY.notAKey);
-        if (CONTROL_CHARACTER.test(answer)) return refuse(SAY.controlInKey);
+        if (NOT_IN_A_KEY.test(answer)) return refuse(SAY.notInAKey);
         return isKey(answer) ? accept(answer) : refuse(SAY.unstorable);
       },
     });
@@ -852,7 +1048,9 @@ async function bedrock(talk: Talk): Promise<Step<Bedrock>> {
       default: REGION_DEFAULT,
       check: (answer) => {
         if (isSecret(talk, answer)) return refuse(SAY.secretHere);
-        return refuses(talk.home, 'region', answer) ? refuse(SAY.regionRule) : accept(answer);
+        if (!refuses(talk.home, 'region', answer)) return accept(answer);
+        // The rule of a region says nothing to a person who cannot see what breaks it.
+        return refuse(UNSEEN_CHARACTER.test(answer) ? SAY.regionUnseen : SAY.regionRule);
       },
     });
     if (!asked.ok) return asked;
@@ -866,7 +1064,9 @@ async function bedrock(talk: Talk): Promise<Step<Bedrock>> {
       text: SAY.model,
       check: (answer) => {
         if (isSecret(talk, answer)) return refuse(SAY.secretHere);
-        return refuses(talk.home, 'model', answer) ? refuse(SAY.modelRule) : accept(answer);
+        if (!refuses(talk.home, 'model', answer)) return accept(answer);
+        // The rule of a model id says nothing to a person who cannot see what breaks it.
+        return refuse(NOT_IN_AN_ID.test(answer) ? SAY.modelUnseen : SAY.modelRule);
       },
     });
     if (!asked.ok) return asked;
@@ -912,23 +1112,56 @@ function openProject(
 }
 
 /**
- * Step 7. An answer passes three checks, in this order, and nothing is created before the first
- * two have passed: the rules of the configuration for a project path; the bridge's rule for a
- * working directory, asked of the place as if the directory stood there already; and, once the
- * directory exists, that same rule again on what is really there.
+ * The directory that is offered for the first project: `PROJECT_DEFAULT`, or the same directory
+ * by its real path where the bridge would not take `PROJECT_DEFAULT` and would take that. The
+ * bridge takes no path that goes through a symbolic link, so on a machine whose home directory
+ * is reached through one, no path that begins with `~` can be accepted.
+ *
+ * @param taken Whether the configuration and the bridge would take a path, were a directory there.
+ */
+function offeredProject(home: string, io: PathIo, taken: (path: string) => boolean): string {
+  if (taken(PROJECT_DEFAULT)) return PROJECT_DEFAULT;
+  let real: string;
+  try {
+    real = expandHome(PROJECT_DEFAULT, canonicalize(home, io));
+  } catch {
+    // A home directory that cannot be resolved has no other spelling to offer.
+    return PROJECT_DEFAULT;
+  }
+  return taken(real) ? real : PROJECT_DEFAULT;
+}
+
+/**
+ * Step 7. An answer that holds a character nobody sees (`UNSEEN_CHARACTER`) is asked for again
+ * before the place it names is looked at. Every other answer passes three checks, in this
+ * order, and nothing is created before the first two have passed: the rules of the
+ * configuration for a project path; the bridge's rule for a working directory, asked of the
+ * place as if the directory stood there already; and, once the directory exists, that same rule
+ * again on what is really there.
  *
  * @returns The path as the person wrote it, which is how `config.json` holds it.
  */
 async function projectDirectory(talk: Talk, values: Omit<ConfigValues, 'path'>): Promise<Step<string>> {
   const { home } = talk;
   const io = createPathIo({ home });
+  const taken = (path: string): boolean => {
+    try {
+      openProject(parseConfig(configJson({ ...values, path }), { home }), home, io, () => true);
+      return true;
+    } catch (error) {
+      if (error instanceof ConfigError || error instanceof LaunchError) return false;
+      throw error;
+    }
+  };
   let created = false;
   const asked = await question(talk, {
     id: 'project',
     text: SAY.project,
-    default: PROJECT_DEFAULT,
+    default: offeredProject(home, io, taken),
     check: (answer) => {
       if (isSecret(talk, answer)) return refuse(SAY.secretHere);
+      // Asked before anything is made: a directory under a name nobody can read would stay behind.
+      if (UNSEEN_CHARACTER.test(answer)) return refuse(SAY.pathUnseen);
       let config: Config;
       try {
         config = parseConfig(configJson({ ...values, path: answer }), { home });
@@ -1147,6 +1380,8 @@ function write(talk: Talk, answers: Answers): InitResult {
   if (backedUp) say(talk, SAY.backedUp);
   say(talk, SAY.nextDoctor);
   say(talk, SAY.nextDeploy);
+  say(talk, SAY.nextService);
+  say(talk, SAY.nextDev);
   return { outcome: 'configured', files: written };
 }
 
@@ -1189,10 +1424,23 @@ async function converse(deps: InitDeps): Promise<InitResult> {
     asked: new Map(),
     keys: new Set(),
   };
-  if (exists(talk.files.config) && !deps.force) {
+  let configured: boolean;
+  try {
+    configured = exists(talk.files.config);
+  } catch (error) {
+    // Whether the machine is set up cannot be told, so nothing is touched.
+    say(talk, SAY.noAccess(systemCode(error)));
+    say(talk, SAY.nothingWritten);
+    return { outcome: 'failed' };
+  }
+  if (configured && !deps.force) {
     say(talk, SAY.alreadyConfigured);
     say(talk, SAY.useForce);
     return { outcome: 'already_configured' };
+  }
+  if (!writable(talk)) {
+    say(talk, SAY.nothingWritten);
+    return { outcome: 'failed' };
   }
   const answers = await ask(talk);
   if (!answers.ok) {
@@ -1224,6 +1472,8 @@ export type PairingOptions = {
   /** The workspace the bot token belongs to. */
   teamId: string;
   signal: AbortSignal;
+  /** Called once, when the connection is open and a direct message to the bot would be seen. */
+  listening: () => void;
   /** Base URL of the Web API; tests point it at a local stand-in. */
   slackApiUrl?: string;
 };
@@ -1300,16 +1550,20 @@ export function judgePairingMessage(
   return { is: 'owner', userId: inbound.userId, message: inbound.ref };
 }
 
-/** How a pairing ends. */
-type PairingEnd = { owner: string; message: MessageRef } | { failure: PairingFailure };
+/** How a pairing ends: with an owner, without one, or over what `listening` threw. */
+type PairingEnd = { owner: string; message: MessageRef } | { failure: PairingFailure } | { thrown: unknown };
 
 /**
  * Wait for the owner's pairing message. See "Pairing" in the header.
  *
+ * - `listening` is called once, when the adapter's `start()` has resolved for the expected
+ *   workspace: from then on a direct message to the bot is seen. It is not called for a pairing
+ *   that ends before that, nor once the signal has fired. What it throws ends the pairing: the
+ *   connection is closed and the pairing rejects with that very error, which is the caller's own.
  * - Which message pairs, which counts as a wrong try and which is ignored: `judgePairingMessage`.
  *   Wrong tries are counted by message (`ref`): one that Slack delivers a second time is one try.
- * - It rejects with a `PairingError` that names the reason, never with what Slack or a client
- *   said. Two things are refused before anything is sent: a code that is not
+ * - Otherwise it rejects with a `PairingError` that names the reason, never with what Slack or a
+ *   client said. Two things are refused before anything is sent: a code that is not
  *   `PAIRING_CODE_DIGITS` decimal digits (a `TypeError`), and what `createSlackAdapter` refuses
  *   (an empty token, an address that would carry the tokens unencrypted), with its own error.
  * - Slack naming another workspace for the bot token than `teamId` ends it as `connection`.
@@ -1319,7 +1573,7 @@ type PairingEnd = { owner: string; message: MessageRef } | { failure: PairingFai
  * - The reaction is a courtesy to the person: when it cannot be added, the pairing still holds.
  */
 export async function pairWithOwner(options: PairingOptions): Promise<{ userId: string }> {
-  const { code, teamId, signal } = options;
+  const { code, teamId, signal, listening } = options;
   if (typeof code !== 'string' || !PAIRING_CODE.test(code)) {
     throw new TypeError(`a pairing code is ${PAIRING_CODE_DIGITS} decimal digits`);
   }
@@ -1364,7 +1618,16 @@ export async function pairWithOwner(options: PairingOptions): Promise<{ userId: 
   try {
     adapter.start().then(
       (who) => {
-        if (who.teamId !== teamId) decide({ failure: 'connection' });
+        if (who.teamId !== teamId) {
+          decide({ failure: 'connection' });
+        } else if (!signal.aborted) {
+          // Said before the first message is judged: whoever is told can send the code at once.
+          try {
+            listening();
+          } catch (error) {
+            decide({ thrown: error });
+          }
+        }
         announce(who);
       },
       () => {
@@ -1378,6 +1641,7 @@ export async function pairWithOwner(options: PairingOptions): Promise<{ userId: 
     await new Promise<void>((resolve) => {
       setImmediate(resolve);
     });
+    if ('thrown' in end) throw end.thrown;
     if ('failure' in end) throw new PairingError(end.failure);
     await adapter.chat.react(end.message, PAIRING_REACTION).catch(() => {});
     return { userId: end.owner };
@@ -1392,13 +1656,15 @@ export async function pairWithOwner(options: PairingOptions): Promise<{ userId: 
  * `env.AWS_REGION`, `env.ANTHROPIC_MODEL` of `<home>/.claude/settings.json`), each only when it is
  * non-empty text of one line. A file that is missing, unreadable or of another shape gives an
  * empty object, and so does a home directory that is no absolute path: nothing is read relative
- * to the directory the program happens to run in. Never throws, and reads nothing else.
+ * to the directory the program happens to run in. What stands in the place of the file and is no
+ * regular file (a named pipe, a device, a socket) is unreadable: it is not waited for, and nothing
+ * is read from it. Never throws, and reads nothing else.
  */
 export function importClaudeSettings(home: string): { key?: string; region?: string; model?: string } {
   const values: { key?: string; region?: string; model?: string } = {};
   try {
     if (typeof home !== 'string' || !home.startsWith('/')) return {};
-    const text = readFileSync(join(home, '.claude', 'settings.json'), 'utf8');
+    const text = readRegularFile(join(home, '.claude', 'settings.json'));
     const settings: unknown = JSON.parse(text.replace(/^\uFEFF/, ''));
     const env: unknown = isRecord(settings) && Object.hasOwn(settings, 'env') ? settings.env : undefined;
     if (!isRecord(env)) return {};

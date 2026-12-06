@@ -8,7 +8,7 @@ import { after, describe, it } from 'node:test';
 
 import { askAppToken, askBotToken } from '../../src/adapters/slack-check.ts';
 import { loadSecrets, readConfigFile } from '../../src/config.ts';
-import type { PairingFailure, PairingOptions, Prompter } from '../../src/init.ts';
+import type { InitResult, PairingFailure, PairingOptions, Prompter } from '../../src/init.ts';
 import {
   PAIRING_CODE_DIGITS,
   PAIRING_REACTION,
@@ -65,6 +65,8 @@ type Pairing = {
   result: Promise<{ userId: string }>;
   /** How the promise stands right now. */
   state(): 'pending' | 'resolved' | 'rejected';
+  /** How often the pairing has said that it listens. */
+  listened(): number;
   /** Fires the signal the pairing was started with. */
   abort(): void;
   /**
@@ -120,14 +122,21 @@ async function pair(
   const fake = await new FakeSlack().start();
   setup.prepare?.(fake);
   const giveUp = new AbortController();
+  let listened = 0;
+  const { listening, ...given } = options;
   const result = pairWithOwner({
     botToken: BOT_TOKEN,
     appToken: APP_TOKEN,
     code: CODE,
     teamId: IDS.team,
     signal: giveUp.signal,
+    // Counted first, and then handed to the test that has something to do at that moment.
+    listening: () => {
+      listened += 1;
+      listening?.();
+    },
     slackApiUrl: fake.apiUrl,
-    ...options,
+    ...given,
   });
   let state: 'pending' | 'resolved' | 'rejected' = 'pending';
   result.then(
@@ -153,6 +162,7 @@ async function pair(
     fake,
     result,
     state: () => state,
+    listened: () => listened,
     abort: () => giveUp.abort(),
     deliver: (event, envelope = {}) =>
       fake.waitForAck(fake.sendEnvelope('events_api', { ...eventCallback(event), ...envelope })),
@@ -192,6 +202,13 @@ function reactions(fake: FakeSlack): unknown[] {
     .map(({ params, tokenKind }) => [params.channel, params.timestamp, params.name, tokenKind]);
 }
 
+/** A fake Slack that opens the connection and does not say hello until the test tells it to. */
+const withoutHello = {
+  prepare: (fake: FakeSlack): void => {
+    fake.helloOnConnect = false;
+  },
+};
+
 // ----------------------------------------------------------------------------- the owner
 
 describe('pairWithOwner: the code from a person', () => {
@@ -210,6 +227,7 @@ describe('pairWithOwner: the code from a person', () => {
       assert.deepEqual(reactions(pairing.fake), [[IDS.dm, event.ts, 'white_check_mark', 'bot']]);
       assert.equal(PAIRING_REACTION, 'white_check_mark');
       assert.ok(acknowledged !== undefined, 'the message that paired was never acknowledged');
+      assert.equal(pairing.listened(), 1);
       await assertClosed(pairing.fake);
       assert.equal(pairing.fake.connections.length, 1);
       assert.deepEqual(
@@ -324,6 +342,111 @@ describe('pairWithOwner: the code from a person', () => {
 
       assert.deepEqual(await pairing.result, { userId: IDS.owner });
       await assertClosed(pairing.fake);
+    },
+  );
+});
+
+// ----------------------------------------------------------------------------- listening
+
+describe('pairWithOwner: saying that it listens', () => {
+  it('says so once, when Slack has said hello to its connection and not before', LIMIT, async (t) => {
+    let heard: () => void = () => {};
+    const listens = new Promise<void>((resolve) => {
+      heard = resolve;
+    });
+    const pairing = await pair(t, { listening: heard }, withoutHello);
+
+    // The connection is open, and Slack has not said hello yet.
+    await pairing.fake.barrier();
+    await turn();
+    const beforeHello = pairing.listened();
+    pairing.fake.sendHello();
+    const said = await settles(listens, 5000);
+    await pairing.deliver(userMessage(CODE));
+
+    assert.equal(beforeHello, 0, 'the pairing said that it listens before Slack had said hello');
+    assert.equal(said, true, 'the pairing never said that it listens');
+    assert.deepEqual(await pairing.result, { userId: IDS.owner });
+    assert.equal(pairing.listened(), 1);
+    await assertClosed(pairing.fake);
+  });
+
+  it('takes the code that is sent at the very moment it says that it listens', LIMIT, async (t) => {
+    const event = userMessage(CODE);
+    let slack: FakeSlack | undefined;
+    let envelopeId: string | undefined;
+    const pairing = await pair(
+      t,
+      {
+        // Whoever is told that the pairing listens sends the code at once.
+        listening: () => {
+          envelopeId = slack?.sendEnvelope('events_api', eventCallback(event));
+        },
+      },
+      {
+        prepare: (fake) => {
+          slack = fake;
+        },
+      },
+    );
+
+    assert.deepEqual(await pairing.result, { userId: IDS.owner });
+    assert.ok(envelopeId !== undefined, 'the code was never sent');
+    assert.ok(
+      (await pairing.fake.waitForAck(envelopeId)) !== undefined,
+      'the message was never acknowledged',
+    );
+    assert.deepEqual(reactions(pairing.fake), [[IDS.dm, event.ts, PAIRING_REACTION, 'bot']]);
+    assert.equal(pairing.listened(), 1);
+    await assertClosed(pairing.fake);
+  });
+
+  it(
+    'does not say so once its signal has fired, also when Slack says hello at that moment',
+    LIMIT,
+    async (t) => {
+      // The hello and the end of the pairing race each other: whichever comes first, a pairing
+      // that was given up must not ask anybody for a code.
+      for (let round = 0; round < 10; round += 1) {
+        const pairing = await pair(t, {}, withoutHello);
+        await turn();
+
+        pairing.abort();
+        pairing.fake.sendHello();
+
+        await assertFailed(pairing, 'aborted');
+        await assertClosed(pairing.fake);
+        await pairing.fake.barrier();
+        assert.equal(pairing.listened(), 0, `round ${round}`);
+      }
+    },
+  );
+
+  it(
+    'ends over what listening throws: it closes the connection and rejects with that very error',
+    LIMIT,
+    async (t) => {
+      const failure = new Error('the caller could not go on');
+      const pairing = await pair(t, {
+        listening: () => {
+          throw failure;
+        },
+      });
+
+      const error = await pairing.result.then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+
+      assert.equal(error, failure);
+      assert.equal(pairing.listened(), 1);
+      assert.deepEqual(reactions(pairing.fake), []);
+      await assertClosed(pairing.fake);
+      // The connection is gone: a code that comes now makes nobody the owner.
+      assert.throws(
+        () => pairing.fake.sendEnvelope('events_api', eventCallback(userMessage(CODE))),
+        /no open connection/,
+      );
     },
   );
 });
@@ -493,6 +616,7 @@ describe('pairWithOwner: the signal', () => {
     await pairing.fake.barrier();
     assert.equal(pairing.fake.requests.length, 0);
     assert.equal(pairing.fake.connections.length, 0);
+    assert.equal(pairing.listened(), 0);
   });
 
   it(
@@ -520,6 +644,7 @@ describe('pairWithOwner: the signal', () => {
       assert.ok(asked !== undefined, 'the pairing never asked about the bot token');
       assert.equal(pairing.fake.calls('apps.connections.open').length, 0);
       assert.equal(pairing.fake.connections.length, 0);
+      assert.equal(pairing.listened(), 0);
     },
   );
 
@@ -541,6 +666,7 @@ describe('pairWithOwner: the signal', () => {
     assert.equal(stillWaiting, 'pending');
     assert.ok(took < 8000, `the pairing took ${Math.round(took)}ms to give up`);
     assert.equal(pairing.fake.connections.length, 0);
+    assert.equal(pairing.listened(), 0);
   });
 });
 
@@ -557,6 +683,7 @@ describe('pairWithOwner: tokens and connection', () => {
     await assertFailed(pairing, 'connection');
     assert.equal(pairing.fake.connections.length, 0);
     assert.equal(pairing.fake.calls('apps.connections.open').length, 0);
+    assert.equal(pairing.listened(), 0);
   });
 
   it('rejects when Slack refuses the app-level token, and opens no connection', LIMIT, async (t) => {
@@ -570,6 +697,7 @@ describe('pairWithOwner: tokens and connection', () => {
       pairing.fake.calls('apps.connections.open').map(({ tokenKind }) => tokenKind),
       ['other'],
     );
+    assert.equal(pairing.listened(), 0);
   });
 
   it('rejects and closes the connection when Slack does not say who the bot is', LIMIT, async (t) => {
@@ -584,6 +712,7 @@ describe('pairWithOwner: tokens and connection', () => {
 
     await assertFailed(pairing, 'connection');
     await assertClosed(pairing.fake);
+    assert.equal(pairing.listened(), 0);
   });
 
   it(
@@ -595,15 +724,10 @@ describe('pairWithOwner: tokens and connection', () => {
       await assertFailed(pairing, 'connection');
       await assertClosed(pairing.fake);
       assert.deepEqual(reactions(pairing.fake), []);
+      // Its connection was open, and no message there could have paired: it never listened.
+      assert.equal(pairing.listened(), 0);
     },
   );
-
-  /** A fake Slack that opens the connection and does not say hello until the test tells it to. */
-  const withoutHello = {
-    prepare: (fake: FakeSlack): void => {
-      fake.helloOnConnect = false;
-    },
-  };
 
   it('takes the code that arrives before Slack has said who the bot is', LIMIT, async (t) => {
     const pairing = await pair(t, {}, withoutHello);
@@ -660,6 +784,7 @@ describe('pairWithOwner: refused before anything is sent', () => {
         12_345_678,
         undefined,
       ];
+      let listened = 0;
       for (const code of codes) {
         const options: PairingOptions = {
           botToken: BOT_TOKEN,
@@ -667,6 +792,9 @@ describe('pairWithOwner: refused before anything is sent', () => {
           code: code as string,
           teamId: IDS.team,
           signal: new AbortController().signal,
+          listening: () => {
+            listened += 1;
+          },
           slackApiUrl: fake.apiUrl,
         };
         await assert.rejects(pairWithOwner(options), TypeError, String(code));
@@ -674,6 +802,7 @@ describe('pairWithOwner: refused before anything is sent', () => {
       await fake.barrier();
       assert.equal(fake.requests.length, 0);
       assert.equal(fake.connections.length, 0);
+      assert.equal(listened, 0);
     } finally {
       await fake.stop();
     }
@@ -685,7 +814,15 @@ describe('pairWithOwner: refused before anything is sent', () => {
     async () => {
       const fake = await new FakeSlack().start();
       try {
-        const base = { code: CODE, teamId: IDS.team, signal: new AbortController().signal };
+        let listened = 0;
+        const base = {
+          code: CODE,
+          teamId: IDS.team,
+          signal: new AbortController().signal,
+          listening: (): void => {
+            listened += 1;
+          },
+        };
         const refused: readonly PairingOptions[] = [
           { ...base, botToken: '', appToken: APP_TOKEN, slackApiUrl: fake.apiUrl },
           { ...base, botToken: BOT_TOKEN, appToken: '', slackApiUrl: fake.apiUrl },
@@ -702,6 +839,7 @@ describe('pairWithOwner: refused before anything is sent', () => {
         }
         await fake.barrier();
         assert.equal(fake.requests.length, 0);
+        assert.equal(listened, 0);
       } finally {
         await fake.stop();
       }
@@ -712,69 +850,94 @@ describe('pairWithOwner: refused before anything is sent', () => {
 // ----------------------------------------------------------------------------- the whole conversation
 
 describe('runInit: against Slack', () => {
+  const KEY = ['not', 'a', 'real', 'bedrock', 'key'].join('-');
+
+  type Conversation = {
+    fake: FakeSlack;
+    home: string;
+    /** Every line and question that was shown, in order. */
+    shown: string[];
+    /** The message with the code, as the person sent it. */
+    event: Event;
+    /** How many connections were open when the code appeared; undefined while it has not. */
+    openWhenShown(): number | undefined;
+    result: Promise<InitResult>;
+  };
+
+  /**
+   * `init` on a machine whose person types the answers of a fresh setup, reads the pairing code
+   * off the terminal and sends it to the bot at the moment it appears there.
+   */
+  async function conversation(
+    t: TestContext,
+    prepare: (fake: FakeSlack) => void = () => {},
+  ): Promise<Conversation> {
+    const fake = await new FakeSlack().start();
+    prepare(fake);
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-init-pairing-')));
+    t.after(async () => {
+      const closed = await fake.waitForNoConnections();
+      await fake.stop();
+      rmSync(home, { recursive: true, force: true });
+      assert.equal(closed, true, 'a connection was still open after init had ended');
+    });
+    const manifest: unknown = JSON.parse(
+      readFileSync(join(import.meta.dirname, '..', '..', 'manifest', 'slack-app.json'), 'utf8'),
+    );
+    // Slack names the scopes of a token in a header of its answer.
+    fake.handle('auth.test', () => ({
+      headers: { 'x-oauth-scopes': 'chat:write,files:write,im:history,reactions:write' },
+      json: { ok: true, team_id: IDS.team, user_id: IDS.botUser, bot_id: IDS.bot },
+    }));
+    // Both tokens, Enter for the name, the key, Enter for the region, the model, Enter for the project.
+    const typed = [BOT_TOKEN, APP_TOKEN, '', KEY, '', 'test-model', ''];
+    const shown: string[] = [];
+    const event = userMessage(CODE);
+    let openWhenShown: number | undefined;
+    const prompter: Prompter = {
+      say: (line) => {
+        shown.push(line);
+        if (!line.includes(CODE)) return;
+        openWhenShown = fake.openConnections().length;
+        fake.sendEnvelope('events_api', eventCallback(event));
+      },
+      ask: async (question, options = {}) => {
+        shown.push(question);
+        const answer = typed.shift();
+        if (answer === undefined) throw new Error('the input ended');
+        return answer === '' && options.default !== undefined ? options.default : answer;
+      },
+    };
+
+    const result = runInit({
+      home,
+      prompter,
+      hostname: 'studio.local',
+      manifest,
+      force: false,
+      slack: {
+        askBotToken: (token) => askBotToken(token, { slackApiUrl: fake.apiUrl }),
+        askAppToken: (token) => askAppToken(token, { slackApiUrl: fake.apiUrl }),
+      },
+      pairingCode: () => CODE,
+      pair: (tokens, expected, signal, listening) =>
+        pairWithOwner({ ...tokens, ...expected, signal, listening, slackApiUrl: fake.apiUrl }),
+      after: (ms, fn) => {
+        const timer = setTimeout(fn, ms);
+        return () => clearTimeout(timer);
+      },
+    });
+    return { fake, home, shown, event, openWhenShown: () => openWhenShown, result };
+  }
+
   it(
     'sets a machine up: Slack confirms both tokens, and whoever sends the code becomes the owner',
     LIMIT,
     async (t) => {
-      const fake = await new FakeSlack().start();
-      const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-init-pairing-')));
-      t.after(async () => {
-        const closed = await fake.waitForNoConnections();
-        await fake.stop();
-        rmSync(home, { recursive: true, force: true });
-        assert.equal(closed, true, 'a connection was still open after init had ended');
-      });
-      const manifest: unknown = JSON.parse(
-        readFileSync(join(import.meta.dirname, '..', '..', 'manifest', 'slack-app.json'), 'utf8'),
-      );
-      // Slack names the scopes of a token in a header of its answer.
-      fake.handle('auth.test', () => ({
-        headers: { 'x-oauth-scopes': 'chat:write,files:write,im:history,reactions:write' },
-        json: { ok: true, team_id: IDS.team, user_id: IDS.botUser, bot_id: IDS.bot },
-      }));
-      const key = ['not', 'a', 'real', 'bedrock', 'key'].join('-');
-      // Both tokens, Enter for the name, the key, Enter for the region, the model, Enter for the project.
-      const typed = [BOT_TOKEN, APP_TOKEN, '', key, '', 'test-model', ''];
-      const shown: string[] = [];
-      const prompter: Prompter = {
-        say: (line) => {
-          shown.push(line);
-        },
-        ask: async (question, options = {}) => {
-          shown.push(question);
-          const answer = typed.shift();
-          if (answer === undefined) throw new Error('the input ended');
-          return answer === '' && options.default !== undefined ? options.default : answer;
-        },
-      };
-      const event = userMessage(CODE);
-
-      const result = await runInit({
-        home,
-        prompter,
-        hostname: 'studio.local',
-        manifest,
-        force: false,
-        slack: {
-          askBotToken: (token) => askBotToken(token, { slackApiUrl: fake.apiUrl }),
-          askAppToken: (token) => askAppToken(token, { slackApiUrl: fake.apiUrl }),
-        },
-        pairingCode: () => CODE,
-        pair: (tokens, expected, signal) => {
-          // The person reads the code off the terminal and sends it once the bot is listening.
-          void fake.waitForConnections(1).then(() => {
-            fake.sendEnvelope('events_api', eventCallback({ ...event, text: expected.code }));
-          });
-          return pairWithOwner({ ...tokens, ...expected, signal, slackApiUrl: fake.apiUrl });
-        },
-        after: (ms, fn) => {
-          const timer = setTimeout(fn, ms);
-          return () => clearTimeout(timer);
-        },
-      });
+      const { fake, home, shown, event, openWhenShown, result } = await conversation(t);
 
       const dir = join(home, '.config', 'slack-agent-bridge');
-      assert.deepEqual(result, {
+      assert.deepEqual(await result, {
         outcome: 'configured',
         files: [join(dir, 'slack.env'), join(dir, 'agent.env'), join(dir, 'config.json')],
       });
@@ -785,7 +948,9 @@ describe('runInit: against Slack', () => {
         SLACK_BOT_TOKEN: BOT_TOKEN,
         SLACK_APP_TOKEN: APP_TOKEN,
       });
-      assert.deepEqual(loadSecrets(join(dir, 'agent.env')), { AWS_BEARER_TOKEN_BEDROCK: key });
+      assert.deepEqual(loadSecrets(join(dir, 'agent.env')), { AWS_BEARER_TOKEN_BEDROCK: KEY });
+      // The code was sent the moment it was shown, and somebody was listening by then.
+      assert.equal(openWhenShown(), 1);
       assert.deepEqual(reactions(fake), [[IDS.dm, event.ts, PAIRING_REACTION, 'bot']]);
       // Asked once for each token, then connected once to wait for the owner.
       assert.deepEqual(
@@ -795,8 +960,35 @@ describe('runInit: against Slack', () => {
       assert.equal(fake.connections.length, 1);
       for (const line of shown) {
         assert.equal(line.includes(IDS.owner) || line.includes(IDS.team), false, line);
-        assert.equal(line.includes(BOT_TOKEN) || line.includes(APP_TOKEN) || line.includes(key), false, line);
+        assert.equal(line.includes(BOT_TOKEN) || line.includes(APP_TOKEN) || line.includes(KEY), false, line);
       }
     },
   );
+
+  it('shows the code only once Slack has said hello to the connection of the pairing', LIMIT, async (t) => {
+    const { fake, home, shown, openWhenShown, result } = await conversation(t, withoutHello.prepare);
+
+    // The pairing has opened its connection, and Slack has not said hello yet.
+    const connected = await fake.waitForConnections(1);
+    await fake.barrier();
+    await turn();
+    const beforeHello = [...shown];
+    if (connected) fake.sendHello();
+    const outcome = (await result).outcome;
+
+    assert.equal(connected, true, 'the pairing never opened a connection');
+    assert.equal(
+      beforeHello.some((line) => line.includes(CODE)),
+      false,
+      'the code was shown before anybody listened',
+    );
+    assert.deepEqual(beforeHello.slice(-2), [
+      'Slack에 연결합니다.',
+      '지금부터 5분 동안 페어링 코드를 기다립니다.',
+    ]);
+    assert.equal(outcome, 'configured');
+    assert.equal(openWhenShown(), 1);
+    const config = readConfigFile(join(home, '.config', 'slack-agent-bridge', 'config.json'), { home });
+    assert.equal(config.slack.ownerUserId, IDS.owner);
+  });
 });

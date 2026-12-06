@@ -14,25 +14,49 @@
  * file another process may be creating at the same moment), readable by the owner only, holding
  * `{ pid, bootId, startedAt }` as JSON.
  *
- * - A lock is LIVE when it can be read, names the boot the machine is in now (`host.bootId()`)
- *   and a process that exists (`host.isAlive`), and that process is not this one.
+ * - A lock is LIVE when it names a process that exists (`host.isAlive`) and is not this one,
+ *   unless its boot shows that the process ended with it: the lock names a boot, the machine
+ *   tells which boot it is in (`host.bootId()`), and the two differ. A lock that names no boot
+ *   (it was written while the boot could not be told) is therefore live while its process
+ *   exists, and so is every lock while the boot of the machine cannot be told. Taking such a
+ *   lock for left over would start a second daemon next to a running one.
  * - A live lock means another daemon runs: `runDaemon` prints one line that says so with the
- *   process id, touches nothing else and resolves with `EXIT.alreadyRunning`.
- * - Any other lock is left over from a daemon that died (unreadable, of an earlier boot, of a
- *   process that is gone): it is removed and taken. When the boot of the machine cannot be told,
- *   a lock whose process exists counts as live.
+ *   process id, touches nothing else and resolves with `EXIT.alreadyRunning`. A daemon that is
+ *   taking the lock at this moment (it is inside the guard, see `takeLock`) counts as one that
+ *   runs.
+ * - Any other lock is left over from a daemon that died (a text that names no process, a lock
+ *   of an earlier boot, of a process that is gone, or with the id of this very process, which
+ *   an earlier process had): it is removed and taken.
  * - The lock is removed when `runDaemon` resolves, whatever the exit code, but only if it is
  *   still this daemon's own.
- * - When the lock cannot be taken for another reason (the state directory cannot be created or
- *   written), one line says so and the result is `EXIT.failed`.
+ * - The lock cannot be taken when what is under its name says nothing about a daemon: the system
+ *   does not let this process read it, or it is no regular file of a lock's size (a directory, a
+ *   pipe, a device, a file of more than `LOCK_BYTES`). No daemon left that, so it is not removed.
+ *   The same holds when the state directory cannot be created or written. One line says so and
+ *   the result is `EXIT.failed`.
+ *
+ * `runningDaemon` judges the lock by these rules for a command that must not run beside the
+ * daemon, and takes nothing.
  *
  * # Running
  *
- * 1. `startApp(options.app)`. When it rejects (the configuration or a secrets file cannot be
- *    used), the message of the error is printed and the result is `EXIT.failed`. Those messages
- *    name files, lines and fields and never hold the content of a secrets file.
+ * 1. `startApp(options.app)`. When it rejects (the configuration, a secrets file, the log or the
+ *    state file cannot be used), the message of the error is printed, line by line, and the result is
+ *    `EXIT.failed`. Most of these messages are one line. Two have a line for each problem: a
+ *    configuration that cannot be used (`invalid configuration in <file>:`, and below it one
+ *    indented line for each key with a problem), and a state file that is no snapshot of this
+ *    version (what is wrong, and below it where). The messages name files, keys and the numbers
+ *    of lines. Beyond that none repeats what a file holds: no value of the configuration,
+ *    nothing that stands on a line of a secrets file, and of the state file no value but the
+ *    number of the layout a newer version wrote it in. Where the configuration gives a project
+ *    a directory that lies in a protected path or around one, the line names the protected
+ *    path, as the list of the bridge has it (`protectedPaths`). A start that fails over the
+ *    state file had written the health file, which says `failed` from then on.
  * 2. When `app.ready` rejects, the bridge is stopped (`app.stop()`) and the result is
- *    `EXIT.failed`. Nothing is printed beyond one line: the bridge's own log has the reason.
+ *    `EXIT.failed`. Nothing is printed beyond one line: the bridge's own log has the reason. A
+ *    `ready` that rejects after a stop has begun changes nothing, neither the result nor what is
+ *    printed: closing the connection makes a start that is under way reject, and what began the
+ *    stop has decided the result.
  * 3. A signal (`SIGTERM`, `SIGINT`, `SIGHUP`) at any time after the lock is taken stops the
  *    bridge: `app.stop()` once, then `EXIT.ok`. Further signals while it stops change nothing. A
  *    signal that arrives before `startApp` has resolved is remembered and acted on as soon as
@@ -43,10 +67,17 @@
  *    message is never printed: nothing has struck the secrets out of it.
  * 5. A stop that has not finished after `STOP_DEADLINE_MS` is given up: the result is
  *    `EXIT.failed`. (`startApp` kills agents itself well before that; this is the backstop for a
- *    stop that hangs.) A second uncaught error while stopping also ends the wait at once.
+ *    stop that hangs.) A second uncaught error also ends the wait at once. The errors are counted
+ *    over the whole run: one that arrives while the bridge is stopping ends the wait unless it is
+ *    the first of the run, wherever the earlier ones arrived (before there was an app, as what
+ *    began the stop, or during it).
  *
- * `runDaemon` never rejects. Everything it prints is one line of English without a secret, a
- * token, an identifier of the workspace or a person, or a path outside the bridge's directories.
+ * `runDaemon` never rejects. What it prints is English, without a secret, a token or an
+ * identifier of the workspace or a person. It says each thing in one line, with one exception:
+ * the message of a start that fails (1. above) is printed line by line and can have a line for
+ * each problem. Of what a file holds, those lines repeat no more than is said there. They are
+ * also the only lines with a path in them: the files of the bridge they name, and a protected
+ * path a project collides with, which can lie outside the bridge's directories.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -186,6 +217,69 @@ function messageLines(error: unknown): string[] {
 
 type Lock = { held: true; release(): void } | { held: false; pid: number };
 
+/** What the name of the guard adds to the name of the lock. */
+const GUARD_SUFFIX = '.guard';
+
+/**
+ * What is under a name: its text, undefined when nothing is there, and the empty text for a
+ * link that leads nowhere, which is there although reading it finds nothing.
+ * @throws when the system will not let it be read, and when it is no file of a lock's size:
+ *   that says nothing about the lock.
+ */
+function readLock(path: string): string | undefined {
+  for (let round = 0; round < LOCK_ROUNDS; round += 1) {
+    let descriptor: number;
+    try {
+      // Opened without waiting: a pipe under the name would keep a plain read waiting for ever.
+      descriptor = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    } catch (error) {
+      if (codeOf(error) !== 'ENOENT') throw error;
+      const entry = lstatSync(path, { throwIfNoEntry: false });
+      if (entry === undefined) return undefined;
+      if (entry.isSymbolicLink()) return '';
+      // A file has appeared since the read found none: another daemon's lock. Read it.
+      continue;
+    }
+    try {
+      const entry = fstatSync(descriptor);
+      if (entry.isDirectory()) throw refusal('EISDIR');
+      // A pipe or a device has no end to read up to.
+      if (!entry.isFile()) throw refusal('ENOTSUP');
+      if (entry.size > LOCK_BYTES) throw refusal('EFBIG');
+      return readFileSync(descriptor, 'utf8');
+    } finally {
+      closeSync(descriptor);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The process a lock names when the lock is live for the process of `host`. A left-over lock
+ * names none.
+ * @param bootId The boot the machine is in, or undefined when that cannot be told.
+ */
+function liveOwnerOf(
+  content: string,
+  host: Pick<DaemonHost, 'pid' | 'isAlive'>,
+  bootId: string | undefined,
+): number | undefined {
+  let lock: unknown;
+  try {
+    lock = JSON.parse(content);
+  } catch {
+    return undefined;
+  }
+  if (typeof lock !== 'object' || lock === null) return undefined;
+  const { pid, bootId: boot } = lock as { pid?: unknown; bootId?: unknown };
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1 || pid === host.pid) {
+    return undefined;
+  }
+  // Two boots that are both known and differ: the process the lock names ended with its boot.
+  if (typeof boot === 'string' && boot !== '' && bootId !== undefined && boot !== bootId) return undefined;
+  return host.isAlive(pid) ? pid : undefined;
+}
+
 /**
  * Take the lock of a state directory for the process of `host`, by the rules under "One daemon
  * per account" in the header.
@@ -206,17 +300,9 @@ type Lock = { held: true; release(): void } | { held: false; pid: number };
  *   in it is there. The entry of a daemon that died inside the guard has a name of its own, so
  *   removing it can never remove the entry of a daemon that took the guard meanwhile.
  *
- * Readings of the header where it leaves a choice:
- * - A lock can be read when the process it names can be read. Its boot only ever shows that a
- *   lock is left over: when the lock names a boot and the machine is in another one. A lock
- *   that names no boot (it was written while the boot could not be told) or whose boot cannot
- *   be read is judged like any lock while the boot cannot be told: it is live when its process
- *   exists. Taking it for left over would start a second daemon next to a running one.
- * - A daemon that is inside the guard at this moment is taking the lock: it counts as a daemon
- *   that runs.
- * - A lock the system will not let this process read, or something under the lock's name that
- *   is no file of a lock's size (a directory, a pipe, a device, a file far larger), was left by
- *   no daemon and says nothing about one: the lock cannot be taken.
+ * Where the header leaves a choice:
+ * - A lock names a process when its text is JSON that holds a whole number above zero as `pid`,
+ *   and a boot when it holds a text that is not empty as `bootId`.
  * - A host whose process id is no process id cannot take the lock: a lock that names no process
  *   is one every other daemon takes for left over, so it would keep nobody out.
  *
@@ -228,69 +314,19 @@ function takeLock(stateDir: string, host: DaemonHost, bootId: string | undefined
     throw new TypeError('the host names no process id');
   }
   const file = join(stateDir, LOCK_FILE);
-  const guard = `${file}.guard`;
+  const guard = `${file}${GUARD_SUFFIX}`;
   const text = `${JSON.stringify({
     pid: host.pid,
     bootId: bootId ?? null,
     startedAt: new Date().toISOString(),
   })}\n`;
 
-  /**
-   * What is under a name: its text, undefined when nothing is there, and the empty text for a
-   * link that leads nowhere, which is there although reading it finds nothing.
-   * @throws when the system will not let it be read, and when it is no file of a lock's size:
-   *   that says nothing about the lock.
-   */
-  const read = (path: string): string | undefined => {
-    for (let round = 0; round < LOCK_ROUNDS; round += 1) {
-      let descriptor: number;
-      try {
-        // Opened without waiting: a pipe under the name would keep a plain read waiting for ever.
-        descriptor = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
-      } catch (error) {
-        if (codeOf(error) !== 'ENOENT') throw error;
-        const entry = lstatSync(path, { throwIfNoEntry: false });
-        if (entry === undefined) return undefined;
-        if (entry.isSymbolicLink()) return '';
-        // A file has appeared since the read found none: another daemon's lock. Read it.
-        continue;
-      }
-      try {
-        const entry = fstatSync(descriptor);
-        if (entry.isDirectory()) throw refusal('EISDIR');
-        // A pipe or a device has no end to read up to.
-        if (!entry.isFile()) throw refusal('ENOTSUP');
-        if (entry.size > LOCK_BYTES) throw refusal('EFBIG');
-        return readFileSync(descriptor, 'utf8');
-      } finally {
-        closeSync(descriptor);
-      }
-    }
-    return undefined;
-  };
-
-  /** The process a lock names when the lock is live. A left-over lock names none. */
-  const liveOwner = (content: string): number | undefined => {
-    let lock: unknown;
-    try {
-      lock = JSON.parse(content);
-    } catch {
-      return undefined;
-    }
-    if (typeof lock !== 'object' || lock === null) return undefined;
-    const { pid, bootId: boot } = lock as { pid?: unknown; bootId?: unknown };
-    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1 || pid === host.pid) {
-      return undefined;
-    }
-    // Two boots that are both known and differ: the process the lock names ended with its boot.
-    if (typeof boot === 'string' && boot !== '' && bootId !== undefined && boot !== bootId) return undefined;
-    return host.isAlive(pid) ? pid : undefined;
-  };
+  const liveOwner = (content: string): number | undefined => liveOwnerOf(content, host, bootId);
 
   const release = (): void => {
     try {
       // Only the text this daemon wrote is its own; another daemon's lock under the name stays.
-      if (read(file) === text) rmSync(file, { force: true });
+      if (readLock(file) === text) rmSync(file, { force: true });
     } catch {
       // Gone, or not to be read: not this daemon's to remove.
     }
@@ -343,7 +379,7 @@ function takeLock(stateDir: string, host: DaemonHost, bootId: string | undefined
             if (codeOf(gone) !== 'ENOENT') throw gone;
           }
           for (const name of names) {
-            const pid = liveOwner(read(join(guard, name)) ?? '');
+            const pid = liveOwner(readLock(join(guard, name)) ?? '');
             if (pid !== undefined) return { held: false, pid };
             // Left by a daemon that died inside the guard.
             rmSync(join(guard, name), { force: true });
@@ -369,12 +405,12 @@ function takeLock(stateDir: string, host: DaemonHost, bootId: string | undefined
 
   for (let round = 0; round < LOCK_ROUNDS; round += 1) {
     // A live lock is left exactly as it was found: nothing is written, not even the guard.
-    const found = read(file);
+    const found = readLock(file);
     const owner = found === undefined ? undefined : liveOwner(found);
     if (owner !== undefined) return { held: false, pid: owner };
 
     const lock = insideGuard(() => {
-      const content = read(file);
+      const content = readLock(file);
       if (content !== undefined) {
         const pid = liveOwner(content);
         if (pid !== undefined) return { held: false, pid };
@@ -390,13 +426,52 @@ function takeLock(stateDir: string, host: DaemonHost, bootId: string | undefined
 }
 
 /** The boot the machine is in, or undefined when the host cannot tell or tells no short text. */
-async function bootOf(host: DaemonHost): Promise<string | undefined> {
+async function bootOf(host: Pick<DaemonHost, 'bootId'>): Promise<string | undefined> {
   try {
     const id: unknown = await host.bootId();
     return typeof id === 'string' && id !== '' && id.length <= BOOT_ID_LENGTH ? id : undefined;
   } catch {
     return undefined;
   }
+}
+
+/**
+ * The daemon of an account that runs now, for a command that must not run beside it. The lock
+ * is judged by the rules under "One daemon per account" in the header and is not taken: nothing
+ * is written, removed or created, not even the guard or the state directory. A daemon that
+ * starts a moment later is therefore not kept out.
+ *
+ * @param home Home directory of the account: the state directory is below it.
+ * @param host The process that asks. It is no daemon, so a lock with its id is left over.
+ * @returns The process id a live lock names, or that of a daemon that is inside the guard at
+ *   this moment; undefined when no daemon runs.
+ * @throws when what is under the name of the lock or of the guard says nothing about a daemon
+ *   (see the header): whether one runs cannot be told then.
+ */
+export async function runningDaemon(
+  home: string,
+  host: Pick<DaemonHost, 'pid' | 'isAlive' | 'bootId'>,
+): Promise<number | undefined> {
+  const file = join(bridgePaths(home).stateDir, LOCK_FILE);
+  const guard = `${file}${GUARD_SUFFIX}`;
+  const bootId = await bootOf(host);
+  const liveOwner = (content: string | undefined): number | undefined =>
+    content === undefined ? undefined : liveOwnerOf(content, host, bootId);
+
+  const owner = liveOwner(readLock(file));
+  if (owner !== undefined) return owner;
+  let names: string[];
+  try {
+    names = readdirSync(guard);
+  } catch (error) {
+    if (codeOf(error) !== 'ENOENT') throw error;
+    return undefined;
+  }
+  for (const name of names) {
+    const pid = liveOwner(readLock(join(guard, name)));
+    if (pid !== undefined) return pid;
+  }
+  return undefined;
 }
 
 // ----------------------------------------------------------------------------- running

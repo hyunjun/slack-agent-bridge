@@ -5,13 +5,16 @@
 이벤트를 둘 중 한쪽에만 보내기 때문입니다.
 
 1. <https://api.slack.com/apps> 에서 **Create New App → From a manifest**를 고르고 워크스페이스를 선택합니다.
-2. [`manifest/slack-app.json`](../manifest/slack-app.json) 내용을 붙여 넣습니다. 두 곳의 `machine-name`을
-   머신 이름으로 바꿉니다. 봇 표시 이름(`display_name`)은 21자 이하여야 합니다.
+2. [`manifest/slack-app.json`](../manifest/slack-app.json) 내용을 붙여 넣고, 붙여 넣은 글에서 두 곳의 `machine-name`을
+   머신 이름으로 바꿉니다. 저장소의 파일은 고치지 않습니다(작업 사본에 변경이 있으면 `deploy`가 거절합니다).
+   앱 이름(`name`)은 35자, 봇 표시 이름(`display_name`)은 80자까지입니다. Slack은 표시 이름에서 봇의 사용자 이름을
+   만들면서 21자에서 자르므로, `agent-`를 포함해 21자를 넘는 이름은 줄여 쓰는 편이 알아보기 쉽습니다.
 3. **Install to Workspace**로 설치한 뒤 **OAuth & Permissions**에서 Bot User OAuth Token(`xoxb-`로 시작)을 확인합니다.
 4. **Basic Information → App-Level Tokens → Generate Token and Scopes**에서 `connections:write` 범위로
    토큰(`xapp-`로 시작)을 만듭니다.
-5. 두 토큰을 그 머신의 `~/.config/slack-agent-bridge/slack.env`에 저장하고 권한을 `600`으로 둡니다.
-   셸 히스토리에 남지 않도록 `export`나 `echo` 대신 편집기로 작성합니다.
+5. 그 머신에서 `node src/cli.ts init`을 실행하면 두 토큰을 묻고(입력은 화면에 보이지 않습니다)
+   `~/.config/slack-agent-bridge/slack.env`에 저장합니다. 직접 만들 때는 셸 히스토리에 남지 않도록
+   `export`나 `echo` 대신 편집기로 작성하고 권한을 `600`으로 둡니다.
 
    ```
    SLACK_BOT_TOKEN=...

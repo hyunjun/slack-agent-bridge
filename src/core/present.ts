@@ -22,6 +22,7 @@ import {
   answerCutNote,
   approvalCard,
   approvalResolved,
+  cancelledBeforeStart,
   cardMessage,
   controlCard,
   diedCard,
@@ -76,8 +77,11 @@ export type Outbound =
       durable: boolean;
       fallback: Outgoing[];
     }
-  /** Replace a message that was posted before. */
-  | { op: 'update'; ref: MessageRef; message: Outgoing }
+  /**
+   * Replace a message that was posted before. `durable` keeps the replacement across a restart
+   * until it is applied.
+   */
+  | { op: 'update'; ref: MessageRef; message: Outgoing; durable: boolean }
   /** Show this card as the activity message. */
   | { op: 'activity'; card: Card }
   /** Make this card the last state of the activity message. */
@@ -127,18 +131,39 @@ export function isChatEffect(effect: SessionEffect): effect is ChatEffect {
  *     the card that says so as the last message, and nothing stands in the thread twice.
  *     Characters missing from the start are said in a message of their own in front
  *     (`answerCutNote`), which then carries the mention. An empty answer is `no_answer`.
- *   - `daily_cap`: `notices.dailyCapReached`, with the session and the number of messages that
- *     stay waiting when `kept` counts at least one. A `kept` that is no number, or that rounds
- *     to less than one, counts none.
- *   - `retracted`: `notices.retracted`, with the number of other waiting messages that were
- *     dropped with the message (`dropped`).
+ *   - `stopped`: `stoppedCard` with the reason, the number of messages of the owner that stay
+ *     behind (`undelivered`) and what the stop took with it: the waiting messages of the owner
+ *     it dropped (`dropped`) and the messages the agent may not have read (`unread`). Nothing
+ *     for the reason `thread_gone`, which `render.ts` has no words for: such a thread is told
+ *     nothing.
+ *   - `cancelled_before_start`: `cancelledBeforeStart`, with the number of other waiting
+ *     messages that went with the task (`dropped`).
+ *   - `agent_died`: `diedCard` with the text of the driver, whether the conversation is lost
+ *     (`lost`), the number of messages of the owner that stay behind (`undelivered`), of
+ *     messages the agent may not have read (`unread`) and of waiting messages of the owner that
+ *     a stop of the owner took back before the agent had ended (`dropped`).
+ *   - `daily_cap`: `notices.dailyCapReached`, with the session and the number of messages of
+ *     the owner that stay waiting when `kept` counts at least one. A `kept` that is no number,
+ *     or that rounds to less than one, counts none.
+ *   - `retracted`: `notices.retracted`, with the number of other waiting messages of the owner
+ *     that were dropped with the message (`dropped`).
+ *   - `waiting_dropped`: `notices.waitingDropped`, with the number of waiting messages of the
+ *     owner that the stop took back (`count`).
  *   - every other `Saying`: the card of the same name in `render.ts`.
- * - `redraw_control`: an update of the control card at `record.controlTs`; nothing when the
- *   record does not know the place.
- * - `approval_outcome`: an update at each of `refs` with `approvalResolved`.
+ * - `redraw_control`: a durable update of the control card at `record.controlTs`; nothing when
+ *   the record does not know the place. The session redraws the card in the answer of `reduce`
+ *   that holds the record with its mode, and no run that finds that record draws the card again
+ *   by itself: a redraw that is not kept across a restart would leave the card showing a mode
+ *   the session does not have, and offering the switch to the one it has.
+ * - `approval_outcome`: a durable update at each of `refs` with `approvalResolved`. The session
+ *   decides an approval once, and no run that finds its record decided replaces its card: a
+ *   replacement that is not kept across a restart would leave the card with its buttons, and
+ *   with its mention, until somebody pressed one of them.
  * - `activity`: `activityCard` from the stage, the turn (its steps and totals, its note, and
- *   `elapsedMs` of `turn.ts` for the time), the place in the queue and the time waited so far;
- *   while the session is being stopped the card says so and has no buttons.
+ *   `elapsedMs` of `turn.ts` for the time) and the place in the queue. The card shows the time
+ *   of a running turn only: a session that waits (in the queue, for its agent, for the owner)
+ *   or is being stopped shows none, because nothing draws its card again as time passes. While
+ *   the session is being stopped the card says so and has no buttons.
  * - `activity_done`: `finishedActivity(finished)`, or `endedActivity(ended)` for an activity that
  *   ended without a turn.
  *
@@ -174,9 +199,10 @@ export function present(effect: ChatEffect, state: SessionState, ctx: PresentCon
 }
 
 /**
- * What `sessions.ts` says in a thread when it settles a session after a restart: the turn that
- * was running was cut (`cut`), and `undelivered` messages were accepted and not carried out.
- * Offers the continue button. Mentions the owner.
+ * What `sessions.ts` says in a thread when it settles a session after a restart: a turn was cut
+ * (`cut`), and `undelivered` messages of the owner were accepted and not carried out. A turn was
+ * cut when it was running as the bridge went away, and also when it was over by then and the
+ * owner was never told how it ended. Offers the continue button. Mentions the owner.
  */
 export function restartNotice(
   state: SessionState,
@@ -292,19 +318,33 @@ function cardOf(
     case 'stopped':
       return what.reason === 'thread_gone'
         ? undefined
-        : stoppedCard(what.reason, sessionId, what.undelivered);
+        : stoppedCard(what.reason, sessionId, what.undelivered, {
+            dropped: what.dropped,
+            unread: what.unread,
+          });
+    case 'cancelled_before_start':
+      return cancelledBeforeStart(what.dropped);
     case 'agent_died':
-      return diedCard(what.message, sessionId, { lost: what.lost, undelivered: what.undelivered });
+      return diedCard(what.message, sessionId, {
+        lost: what.lost,
+        undelivered: what.undelivered,
+        unread: what.unread,
+        dropped: what.dropped,
+      });
     case 'open_failed':
       return openFailedCard(what.message, sessionId, what.undelivered);
     case 'cannot_continue':
       return notices.cannotContinue(sessionId, what.undelivered);
+    case 'nothing_to_continue':
+      return notices.nothingToContinue();
     case 'fresh_start':
       return notices.freshStart();
     case 'busy':
       return notices.busy();
     case 'nothing_running':
       return notices.nothingRunning();
+    case 'waiting_dropped':
+      return notices.waitingDropped(what.count);
     case 'mode_changed':
       return notices.modeChanged(what.mode, appliesTo(what.mode, state));
     case 'mode_is':
@@ -389,14 +429,17 @@ function approvalAsked(
   return [attachment === undefined ? post : { ...post, durable: false, attachment }];
 }
 
-/** The line that says how an approval ended, in place of its card, at every place that is known. */
+/**
+ * The line that says how an approval ended, in place of its card, at every place that is known.
+ * Durable at each of them: a run that finds an approval decided replaces no card for it.
+ */
 function outcomeShown(effect: Extract<ChatEffect, { type: 'approval_outcome' }>): Outbound[] {
   const outbounds: Outbound[] = [];
   for (const ref of Array.isArray(effect.refs) ? effect.refs : []) {
     const place = placeOf(ref);
     if (place === undefined) continue;
     const card = approvalResolved(effect.state, effect.summary, effect.rule);
-    outbounds.push({ op: 'update', ref: place, message: cardMessage(card) });
+    outbounds.push({ op: 'update', ref: place, message: cardMessage(card), durable: true });
   }
   return outbounds;
 }
@@ -507,11 +550,16 @@ function answerSaid(
 
 // ----------------------------------------------------------------------------- the control card
 
-/** The control card as the state is now, in place of the one that was posted; nothing when its place is not known. */
+/**
+ * The control card as the state is now, in place of the one that was posted; nothing when its
+ * place is not known. Durable: a run that finds the record with its mode draws no card for it,
+ * so the redraw that came with that record is kept until it is applied.
+ */
 function controlRedrawn(state: SessionState, ctx: PresentContext): Outbound[] {
   const place = placeOf({ channel: state.record.thread.channel, ts: state.record.controlTs });
   if (place === undefined) return [];
-  return [{ op: 'update', ref: place, message: cardMessage(controlCard(sessionView(state, ctx))) }];
+  const message = cardMessage(controlCard(sessionView(state, ctx)));
+  return [{ op: 'update', ref: place, message, durable: true }];
 }
 
 // ----------------------------------------------------------------------------- the activity message
@@ -532,8 +580,8 @@ const ACTIVITY_PHASE: Readonly<Partial<Record<Stage, ActivityView['phase']>>> = 
  * The activity message as the state is now. Nothing when the state shows none: its `activity`
  * flag is off, or its stage is one that has no turn and waits for none.
  *
- * The time is the turn's, waits included, and without a turn the time the session has waited
- * since it was queued or began to open.
+ * The time is the turn's, waits included, and the card shows it while the turn runs. A session
+ * without a turn has no time to show: how long it has waited is kept nowhere.
  */
 function activityShown(state: SessionState, ctx: PresentContext): Outbound[] {
   const phase = Object.hasOwn(ACTIVITY_PHASE, state.stage) ? ACTIVITY_PHASE[state.stage] : undefined;
@@ -544,7 +592,7 @@ function activityShown(state: SessionState, ctx: PresentContext): Outbound[] {
     mode: record.mode,
     phase,
     steps: turn?.steps ?? [],
-    elapsedMs: turn === undefined ? waitedMs(state.since, ctx.now) : elapsedMs(turn, ctx.now),
+    elapsedMs: turn === undefined ? 0 : elapsedMs(turn, ctx.now),
     stopping: state.stage === 'closing' || state.stopping !== undefined,
     autoAvailable: ctx.autoAvailable === true,
     ...(turn === undefined ? {} : { totals: turn.totals }),
@@ -552,14 +600,6 @@ function activityShown(state: SessionState, ctx: PresentContext): Outbound[] {
     ...(state.queuePosition === undefined ? {} : { queuedPosition: state.queuePosition }),
   };
   return [{ op: 'activity', card: activityCard(view) }];
-}
-
-/**
- * Milliseconds the session has waited by `now`; zero when it is not known since when. The card
- * shows a time below zero, and one that is no number, as none.
- */
-function waitedMs(since: number | undefined, now: number): number {
-  return since === undefined ? 0 : now - since;
 }
 
 /**

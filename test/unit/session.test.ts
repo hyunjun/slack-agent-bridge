@@ -303,15 +303,23 @@ const PHASES: Readonly<Record<Stage, SessionPhase>> = {
  */
 function untidy(state: SessionState): string | undefined {
   const { stage, turn, approvals } = state;
-  const waits = stage === 'queued' || stage === 'opening';
   if (state.record.phase !== PHASES[stage]) return `phase ${state.record.phase} in stage ${stage}`;
-  if ((state.since !== undefined) !== waits) return `since is ${state.since} in stage ${stage}`;
   if (state.queuePosition !== undefined && stage !== 'queued')
     return `a place in the queue in stage ${stage}`;
   if (state.stopping !== undefined && stage !== 'opening' && stage !== 'closing') {
     return `a stop under way in stage ${stage}`;
   }
+  const dropped = state.stopping?.dropped ?? 0;
+  if (!(Number.isSafeInteger(dropped) && dropped >= 0)) return `a stop that dropped ${dropped} messages`;
   if (state.died !== undefined && stage !== 'closing') return `a dead agent in stage ${stage}`;
+  // Messages are left unread by a turn that was cut, from its end until the agent has ended.
+  if (state.unread !== undefined) {
+    if (stage !== 'closing' || turn !== undefined) return `unread messages in stage ${stage}`;
+    if (!(Number.isSafeInteger(state.unread) && state.unread >= 1)) return `${state.unread} unread messages`;
+  }
+  if (turn !== undefined && !(Number.isSafeInteger(turn.handed) && turn.handed >= 0)) {
+    return `a turn that was handed ${turn.handed} messages`;
+  }
   if (state.forgotten !== undefined && stage !== 'closing') return `a forgotten id in stage ${stage}`;
   if (state.capped !== undefined && stage !== 'closing')
     return `a cap that closed the agent in stage ${stage}`;
@@ -792,6 +800,29 @@ describe('initialState', () => {
     assert.equal(state.stage, 'dormant');
     assert.equal(state.record.phase, 'dormant');
   });
+
+  it('keeps a record that a previous run left at work as it is, for the runner to settle before the state is used', () => {
+    // What a previous run can leave behind: a busy phase, an activity message that is still
+    // open, an open turn.
+    const left: Partial<SessionRecord>[] = [
+      { phase: 'running' },
+      { phase: 'idle', activityTs: ACTIVITY_TS },
+      { phase: 'idle', turnOpen: true },
+      { phase: 'idle', activityTs: ACTIVITY_TS, turnOpen: true },
+    ];
+    for (const over of left) {
+      const record = frozen(recordOf(over));
+      const state = initialState(record);
+      assert.equal(state.record, record, JSON.stringify(over));
+      assert.equal(state.stage, 'dormant', JSON.stringify(over));
+    }
+    // A session at rest owes the end of no turn: a state whose record says otherwise is none the
+    // rules work on, and `invariantProblem` says so.
+    assert.equal(
+      invariantProblem(initialState(recordOf({ phase: 'idle', turnOpen: true }))),
+      'in stage dormant the record says that a turn is open',
+    );
+  });
 });
 
 // ----------------------------------------------------------------------------- invariantProblem
@@ -880,7 +911,10 @@ const SLOTS: readonly SessionState['slot'][] = ['none', 'requested', 'held'];
 const AGENTS: readonly SessionState['agent'][] = ['none', 'opening', 'open', 'closing'];
 const YES_NO = [true, false] as const;
 
-/** What a state is made of, as far as the table of stages looks at it. */
+/**
+ * What a state is made of, as far as the table of stages looks at it, and whether its record says
+ * that a turn is open (`turnOpen`).
+ */
 type Makeup = {
   stage: Stage;
   slot: SessionState['slot'];
@@ -889,12 +923,16 @@ type Makeup = {
   approval: boolean;
   waiting: boolean;
   activity: boolean;
+  turnOpen: boolean;
 };
 
 function stateOf(makeup: Makeup): SessionState {
   const open = openApproval(waiting());
   return {
-    record: recordOf({ waiting: makeup.waiting ? [message('m-1')] : [] }),
+    record: recordOf({
+      waiting: makeup.waiting ? [message('m-1')] : [],
+      ...(makeup.turnOpen ? { turnOpen: true } : {}),
+    }),
     stage: makeup.stage,
     agent: makeup.agent,
     slot: makeup.slot,
@@ -905,7 +943,11 @@ function stateOf(makeup: Makeup): SessionState {
   };
 }
 
-/** The first column of the table that `makeup` breaks, in the order of the columns. */
+/**
+ * The first column of the table that `makeup` breaks, in the order of the columns. Behind the
+ * columns comes what the header says of `record.turnOpen`: a turn in progress always has the
+ * mark, and a stage that has no turn never has it.
+ */
 function brokenColumn(makeup: Makeup): string | undefined {
   const row = TABLE_OF_STAGES[makeup.stage];
   if (makeup.slot !== row.slot) return 'slot';
@@ -915,6 +957,8 @@ function brokenColumn(makeup: Makeup): string | undefined {
   if (row.waiting !== 'any' && makeup.waiting !== (row.waiting === 'at least one')) return 'waiting';
   const shown = row.activity === 'shown' || (row.activity === 'with the turn' && makeup.turn);
   if (makeup.activity !== shown) return 'activity';
+  if (makeup.turn && !makeup.turnOpen) return 'the record does not say that a turn is open';
+  if (row.turn === 'no' && makeup.turnOpen) return 'the record says that a turn is open';
   return undefined;
 }
 
@@ -927,7 +971,7 @@ describe('invariantProblem', () => {
     }
   });
 
-  it('holds exactly for what the table of stages allows, and names the first column that is broken', () => {
+  it('holds exactly for what the table of stages allows and the mark of an open turn fits, and names the first column that is broken', () => {
     let held = 0;
     for (const stage of STAGES) {
       for (const slot of SLOTS) {
@@ -936,23 +980,26 @@ describe('invariantProblem', () => {
             for (const approval of YES_NO) {
               for (const messageWaits of YES_NO) {
                 for (const activity of YES_NO) {
-                  const makeup = {
-                    stage,
-                    slot,
-                    agent: agentIs,
-                    turn,
-                    approval,
-                    waiting: messageWaits,
-                    activity,
-                  };
-                  const problem = invariantProblem(stateOf(makeup));
-                  const column = brokenColumn(makeup);
-                  const label = JSON.stringify(makeup);
-                  if (column === undefined) {
-                    assert.equal(problem, undefined, label);
-                    held += 1;
-                  } else {
-                    assert.match(problem ?? '', new RegExp(`in stage ${stage} .*${column}`), label);
+                  for (const turnOpen of YES_NO) {
+                    const makeup = {
+                      stage,
+                      slot,
+                      agent: agentIs,
+                      turn,
+                      approval,
+                      waiting: messageWaits,
+                      activity,
+                      turnOpen,
+                    };
+                    const problem = invariantProblem(stateOf(makeup));
+                    const column = brokenColumn(makeup);
+                    const label = JSON.stringify(makeup);
+                    if (column === undefined) {
+                      assert.equal(problem, undefined, label);
+                      held += 1;
+                    } else {
+                      assert.match(problem ?? '', new RegExp(`in stage ${stage} .*${column}`), label);
+                    }
                   }
                 }
               }
@@ -961,8 +1008,111 @@ describe('invariantProblem', () => {
         }
       }
     }
-    // One state per stage, two where a column says "any", four for closing (turn and waiting).
-    assert.equal(held, 1 + 2 + 1 + 1 + 1 + 4 + 2 + 2);
+    // One state per stage, two where a column says "any". Closing has six: with a turn in
+    // progress the record says that one is open (waiting or not), and without one it says so or
+    // not (waiting or not), because the end of a turn that is over can still be owed there.
+    assert.equal(held, 1 + 2 + 1 + 1 + 1 + 6 + 2 + 2);
+  });
+
+  it('takes the mark of an open turn for broken where it is anything but true', () => {
+    // Absent, never false: also while the agent closes, where the end of a turn that is over
+    // is owed or not.
+    for (const build of [stopping, () => played(stopping(), turnEnd('interrupted')), running, dormant]) {
+      const { state } = build();
+      for (const mark of [false, null, 0, 1, 'true']) {
+        const marked = { ...state, record: { ...state.record, turnOpen: untyped<boolean>(mark) } };
+        assert.equal(
+          invariantProblem(marked),
+          `in stage ${state.stage} the mark of an open turn is neither true nor absent`,
+          `${state.stage}, ${JSON.stringify(mark)}`,
+        );
+      }
+    }
+  });
+
+  it('names the mark of an open turn that does not fit the turn: one in progress has it, a stage without a turn has none', () => {
+    for (const build of [running, waiting, stopping]) {
+      const { state } = build();
+      const { turnOpen: _mark, ...unmarked } = state.record;
+      assert.equal(
+        invariantProblem({ ...state, record: unmarked }),
+        `in stage ${state.stage} the record does not say that a turn is open`,
+      );
+    }
+    for (const build of [dormant, queued, opening, idle, failed]) {
+      const { state } = build();
+      assert.equal(
+        invariantProblem({ ...state, record: { ...state.record, turnOpen: true } }),
+        `in stage ${state.stage} the record says that a turn is open`,
+      );
+    }
+    // While the agent closes, the end of a turn that is over is owed or not: both are states of the table.
+    const owed = played(stopping(), turnEnd('interrupted')).state;
+    assert.equal(owed.turn, undefined);
+    assert.equal(owed.record.turnOpen, true);
+    assert.equal(invariantProblem(owed), undefined);
+    const { turnOpen: _told, ...told } = owed.record;
+    assert.equal(invariantProblem({ ...owed, record: told }), undefined);
+  });
+
+  it('names what breaks the rules about the continue message: more than one that waits, one that is not the first, one in a record that knows no agent session id, one where the conversation is lost', () => {
+    const continues: OwnerMessage = { id: 'msg-1', text: CONTINUE_TEXT, continuation: true };
+    const again: OwnerMessage = { ...continues, id: 'msg-2' };
+    const withWaiting = (state: SessionState, waiting: OwnerMessage[]): SessionState => ({
+      ...state,
+      record: { ...state.record, waiting },
+    });
+    const resting = new Play(recordOf({ agentSessionId: AGENT_SESSION })).state;
+
+    // Where it may wait: in front of the messages of the owner, in a record that knows a conversation.
+    const holds: [where: string, state: SessionState][] = [
+      ['at rest', withWaiting(resting, [continues])],
+      ['at rest, with messages behind it', withWaiting(resting, [continues, message('m-2'), message('m-3')])],
+      [
+        'waiting for a slot',
+        withWaiting(queued({ record: { agentSessionId: AGENT_SESSION } }).state, [continues]),
+      ],
+      [
+        'while the agent is opened',
+        withWaiting(opening({ record: { agentSessionId: AGENT_SESSION } }).state, [continues]),
+      ],
+      ['while the agent closes', withWaiting(closing().state, [continues, message('m-2')])],
+    ];
+    for (const [where, state] of holds) assert.equal(invariantProblem(state), undefined, where);
+
+    const { agentSessionId: _known, ...unknown } = resting.record;
+    const lost = failed().state;
+    assert.equal(lost.record.agentSessionId, AGENT_SESSION);
+    const broken: [problem: string, state: SessionState][] = [
+      ['more than one waiting message is the continue message', withWaiting(resting, [continues, again])],
+      [
+        'more than one waiting message is the continue message',
+        withWaiting(resting, [continues, message('m-2'), again]),
+      ],
+      [
+        'the continue message is not the first of the waiting messages',
+        withWaiting(resting, [message('m-2'), continues]),
+      ],
+      [
+        'the continue message waits and the record knows no agent session id',
+        { ...resting, record: { ...unknown, waiting: [continues] } },
+      ],
+      ['the continue message waits for a conversation that is lost', withWaiting(lost, [continues])],
+      [
+        'the continue message waits for a conversation that is lost',
+        withWaiting(lost, [continues, message('m-2')]),
+      ],
+    ];
+    for (const [problem, state] of broken) {
+      assert.equal(invariantProblem(state), `in stage ${state.stage} ${problem}`);
+    }
+
+    // Only `true` is the mark: a message with anything else under that name is one of the owner.
+    for (const mark of [false, null, 0, 1, 'true']) {
+      const odd = { ...message('m-2'), continuation: untyped<true>(mark) };
+      const state = withWaiting(lost, [message('m-1'), odd, { ...odd, id: 'm-3' }]);
+      assert.equal(invariantProblem(state), undefined, JSON.stringify(mark));
+    }
   });
 
   it('names what is no state at all, and never throws', () => {
@@ -1072,329 +1222,340 @@ type Kind = keyof typeof INPUTS;
 const KINDS = Object.keys(INPUTS) as Kind[];
 
 /**
- * What every input does in every example state: the stage afterwards, and the effects in order
- * (`words`). The examples are in `EXAMPLES`; `waiting` is the stage `waiting_approval`, and
- * `closing` and `stopping` are the two ways into the stage `closing`.
+ * The stage of `state`, and behind it `turn open` where its record says that the owner is owed
+ * the end of a turn. The mark is true or absent: anything else is spelled out, and fits no cell.
+ */
+function stageAndMark(state: SessionState): string {
+  const { record, stage } = state;
+  if (!('turnOpen' in record)) return stage;
+  return record.turnOpen === true ? `${stage}, turn open` : `${stage}, turnOpen ${String(record.turnOpen)}`;
+}
+
+/**
+ * What every input does in every example state: the stage afterwards, behind it `turn open`
+ * where the record then says that the owner is owed the end of a turn (`stageAndMark`), and the
+ * effects in order (`words`). The examples are in `EXAMPLES`; `waiting` is the stage
+ * `waiting_approval`, and `closing` and `stopping` are the two ways into the stage `closing`.
  */
 const TABLE: Readonly<Record<Kind, Readonly<Record<Example, string>>>> = {
   begin: {
     dormant: 'queued: say:control slot_request activity',
     queued: 'queued: log:warn',
     opening: 'opening: log:warn',
-    running: 'running: log:warn agent_send',
-    waiting: 'running: log:warn decide:superseded start:turn activity start:tick',
-    idle: 'running: log:warn agent_send activity start:turn start:tick stop:idle',
+    running: 'running, turn open: log:warn agent_send',
+    waiting: 'running, turn open: log:warn decide:superseded start:turn activity start:tick',
+    idle: 'running, turn open: log:warn agent_send activity start:turn start:tick stop:idle',
     closing: 'closing: log:warn',
-    stopping: 'closing: log:warn',
+    stopping: 'closing, turn open: log:warn',
     failed: 'failed: log:warn say:cannot_continue',
   },
   message: {
     dormant: 'queued: slot_request activity',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: agent_send',
-    waiting: 'running: decide:superseded start:turn activity start:tick',
-    idle: 'running: agent_send activity start:turn start:tick stop:idle',
+    running: 'running, turn open: agent_send',
+    waiting: 'running, turn open: decide:superseded start:turn activity start:tick',
+    idle: 'running, turn open: agent_send activity start:turn start:tick stop:idle',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: say:cannot_continue',
   },
   retract: {
     dormant: 'dormant: -',
     queued: 'dormant: say:retracted slot_release done:cancelled stop:tick',
     opening: 'opening: say:retracted',
-    running: 'running: -',
-    waiting: 'waiting_approval: -',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: -',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   'stop owner': {
     dormant: 'dormant: say:nothing_running',
-    queued: 'dormant: slot_release done:cancelled stop:tick say:stopped',
+    queued: 'dormant: slot_release done:cancelled stop:tick say:cancelled_before_start',
     opening: 'opening: -',
-    running: 'closing: agent_stop stop:turn activity',
-    waiting: 'closing: decide:cancelled agent_stop stop:turn activity',
+    running: 'closing, turn open: agent_stop stop:turn activity',
+    waiting: 'closing, turn open: decide:cancelled agent_stop stop:turn activity',
     idle: 'idle: say:nothing_running',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: say:nothing_running',
   },
   'stop shutdown': {
     dormant: 'dormant: -',
     queued: 'dormant: slot_release done:interrupted stop:tick say:stopped',
     opening: 'opening: -',
-    running: 'closing: agent_stop stop:turn activity',
-    waiting: 'closing: decide:cancelled agent_stop stop:turn activity',
+    running: 'closing, turn open: agent_stop stop:turn activity',
+    waiting: 'closing, turn open: decide:cancelled agent_stop stop:turn activity',
     idle: 'closing: agent_close',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   'stop timeout': {
     dormant: 'dormant: -',
     queued: 'dormant: slot_release done:interrupted stop:tick say:stopped',
     opening: 'opening: -',
-    running: 'closing: agent_stop stop:turn activity',
-    waiting: 'closing: decide:cancelled agent_stop stop:turn activity',
+    running: 'closing, turn open: agent_stop stop:turn activity',
+    waiting: 'closing, turn open: decide:cancelled agent_stop stop:turn activity',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   'stop approval_expired': {
     dormant: 'dormant: -',
     queued: 'dormant: slot_release done:interrupted stop:tick say:stopped',
     opening: 'opening: -',
-    running: 'closing: agent_stop stop:turn activity',
-    waiting: 'closing: decide:cancelled agent_stop stop:turn activity',
+    running: 'closing, turn open: agent_stop stop:turn activity',
+    waiting: 'closing, turn open: decide:cancelled agent_stop stop:turn activity',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   'stop thread_gone': {
     dormant: 'dormant: -',
     queued: 'dormant: slot_release done:interrupted stop:tick',
     opening: 'opening: -',
-    running: 'closing: agent_stop stop:turn activity',
-    waiting: 'closing: decide:cancelled agent_stop stop:turn activity',
+    running: 'closing, turn open: agent_stop stop:turn activity',
+    waiting: 'closing, turn open: decide:cancelled agent_stop stop:turn activity',
     idle: 'closing: agent_close',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   set_mode: {
     dormant: 'dormant: say:mode_changed',
     queued: 'queued: redraw_control activity say:mode_changed',
     opening: 'opening: redraw_control activity say:mode_changed',
-    running: 'running: agent_set_mode redraw_control activity say:mode_changed',
+    running: 'running, turn open: agent_set_mode redraw_control activity say:mode_changed',
     waiting:
-      'running: agent_set_mode redraw_control activity decide:allowed start:turn activity start:tick say:mode_changed',
+      'running, turn open: agent_set_mode redraw_control activity decide:allowed start:turn activity start:tick say:mode_changed',
     idle: 'idle: agent_set_mode redraw_control say:mode_changed',
     closing: 'closing: redraw_control say:mode_changed',
-    stopping: 'closing: redraw_control activity say:mode_changed',
+    stopping: 'closing, turn open: redraw_control activity say:mode_changed',
     failed: 'failed: redraw_control say:mode_changed',
   },
   approval_click: {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'running: decide:approved start:turn activity start:tick',
+    running: 'running, turn open: -',
+    waiting: 'running, turn open: decide:approved start:turn activity start:tick',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   resume: {
-    dormant: 'queued: slot_request activity',
+    dormant: 'dormant: say:nothing_to_continue',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'waiting_approval: -',
-    idle: 'running: agent_send activity start:turn start:tick stop:idle',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: -',
+    idle: 'running, turn open: agent_send activity start:turn start:tick stop:idle',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: say:cannot_continue',
   },
   fresh: {
     dormant: 'dormant: say:fresh_start',
     queued: 'queued: say:busy',
     opening: 'opening: say:busy',
-    running: 'running: say:busy',
-    waiting: 'waiting_approval: say:busy',
+    running: 'running, turn open: say:busy',
+    waiting: 'waiting_approval, turn open: say:busy',
     idle: 'closing: agent_close say:fresh_start',
-    closing: 'closing: -',
-    stopping: 'closing: -',
+    closing: 'closing: say:fresh_start',
+    stopping: 'closing, turn open: say:fresh_start',
     failed: 'dormant: say:fresh_start',
   },
   'slot granted': {
     dormant: 'dormant: slot_release',
     queued: 'opening: agent_open activity',
     opening: 'opening: slot_release',
-    running: 'running: slot_release',
-    waiting: 'waiting_approval: slot_release',
+    running: 'running, turn open: slot_release',
+    waiting: 'waiting_approval, turn open: slot_release',
     idle: 'idle: slot_release',
     closing: 'closing: slot_release',
-    stopping: 'closing: slot_release',
+    stopping: 'closing, turn open: slot_release',
     failed: 'failed: slot_release',
   },
   'slot not granted': {
     dormant: 'dormant: -',
     queued: 'queued: activity',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'waiting_approval: -',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: -',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   evict: {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'waiting_approval: -',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: -',
     idle: 'closing: agent_close',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   'timer idle': {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'waiting_approval: -',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: -',
     idle: 'closing: agent_close',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   'timer turn': {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'closing: agent_stop stop:turn activity',
-    waiting: 'waiting_approval: -',
+    running: 'closing, turn open: agent_stop stop:turn activity',
+    waiting: 'waiting_approval, turn open: -',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   'timer tick': {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: activity start:tick',
-    waiting: 'waiting_approval: -',
+    running: 'running, turn open: activity start:tick',
+    waiting: 'waiting_approval, turn open: -',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   'timer remind': {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'waiting_approval: say:approval_reminder',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: say:approval_reminder',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   'timer expire': {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'closing: decide:expired agent_stop stop:turn activity',
+    running: 'running, turn open: -',
+    waiting: 'closing, turn open: decide:expired agent_stop stop:turn activity',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   wake: {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: say:offline_gap',
-    waiting: 'waiting_approval: say:offline_gap',
+    running: 'running, turn open: say:offline_gap',
+    waiting: 'waiting_approval, turn open: say:offline_gap',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: say:offline_gap',
+    stopping: 'closing, turn open: say:offline_gap',
     failed: 'failed: -',
   },
   groups: {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'waiting_approval: -',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: -',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   opened: {
     dormant: 'dormant: log:warn',
     queued: 'queued: log:warn',
-    opening: 'running: agent_set_mode agent_send activity start:turn start:tick',
-    running: 'running: log:warn',
-    waiting: 'waiting_approval: log:warn',
+    opening: 'running, turn open: agent_set_mode agent_send activity start:turn start:tick',
+    running: 'running, turn open: log:warn',
+    waiting: 'waiting_approval, turn open: log:warn',
     idle: 'idle: log:warn',
     closing: 'closing: log:warn',
-    stopping: 'closing: log:warn',
+    stopping: 'closing, turn open: log:warn',
     failed: 'failed: log:warn',
   },
   open_failed: {
     dormant: 'dormant: log:warn',
     queued: 'queued: log:warn',
     opening: 'dormant: done:failed stop:tick slot_release say:open_failed',
-    running: 'running: log:warn',
-    waiting: 'waiting_approval: log:warn',
+    running: 'running, turn open: log:warn',
+    waiting: 'waiting_approval, turn open: log:warn',
     idle: 'idle: log:warn',
     closing: 'closing: log:warn',
-    stopping: 'closing: log:warn',
+    stopping: 'closing, turn open: log:warn',
     failed: 'failed: log:warn',
   },
   'agent session': {
     dormant: 'dormant: log:warn',
     queued: 'queued: log:warn',
     opening: 'opening: log:warn',
-    running: 'running: -',
-    waiting: 'waiting_approval: -',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: -',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: log:warn',
   },
   'agent turn_start': {
     dormant: 'dormant: log:warn',
     queued: 'queued: log:warn',
     opening: 'opening: log:warn',
-    running: 'running: -',
-    waiting: 'waiting_approval: -',
-    idle: 'running: stop:idle start:turn start:tick activity',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: -',
+    idle: 'running, turn open: stop:idle start:turn start:tick activity',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: log:warn',
   },
   'agent text': {
     dormant: 'dormant: log:warn',
     queued: 'queued: log:warn',
     opening: 'opening: log:warn',
-    running: 'running: activity',
-    waiting: 'waiting_approval: activity',
-    idle: 'running: stop:idle start:turn start:tick activity',
+    running: 'running, turn open: activity',
+    waiting: 'waiting_approval, turn open: activity',
+    idle: 'running, turn open: stop:idle start:turn start:tick activity',
     closing: 'closing: -',
-    stopping: 'closing: activity',
+    stopping: 'closing, turn open: activity',
     failed: 'failed: log:warn',
   },
   'agent step': {
     dormant: 'dormant: log:warn',
     queued: 'queued: log:warn',
     opening: 'opening: log:warn',
-    running: 'running: activity',
-    waiting: 'waiting_approval: activity',
-    idle: 'running: stop:idle start:turn start:tick activity',
+    running: 'running, turn open: activity',
+    waiting: 'waiting_approval, turn open: activity',
+    idle: 'running, turn open: stop:idle start:turn start:tick activity',
     closing: 'closing: -',
-    stopping: 'closing: activity',
+    stopping: 'closing, turn open: activity',
     failed: 'failed: log:warn',
   },
   'agent usage': {
     dormant: 'dormant: usage log:warn',
     queued: 'queued: usage log:warn',
     opening: 'opening: usage log:warn',
-    running: 'running: usage',
-    waiting: 'waiting_approval: usage',
+    running: 'running, turn open: usage',
+    waiting: 'waiting_approval, turn open: usage',
     idle: 'idle: usage',
     closing: 'closing: usage',
-    stopping: 'closing: usage',
+    stopping: 'closing, turn open: usage',
     failed: 'failed: usage log:warn',
   },
   'agent turn_end': {
@@ -1405,26 +1566,27 @@ const TABLE: Readonly<Record<Kind, Readonly<Record<Example, string>>>> = {
     waiting: 'idle: decide:cancelled done:completed stop:tick stop:turn say:no_answer start:idle',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: done:completed stop:tick stop:turn',
+    stopping: 'closing, turn open: done:completed stop:tick stop:turn',
     failed: 'failed: log:warn',
   },
   'agent fatal': {
     dormant: 'dormant: log:warn',
     queued: 'queued: log:warn',
     opening: 'opening: log:warn',
-    running: 'closing: done:failed stop:tick',
-    waiting: 'closing: decide:cancelled done:failed stop:tick',
+    running: 'closing, turn open: done:failed stop:tick',
+    waiting: 'closing, turn open: decide:cancelled done:failed stop:tick',
     idle: 'closing: -',
     closing: 'closing: -',
-    stopping: 'closing: done:failed stop:tick',
+    stopping: 'closing, turn open: done:failed stop:tick',
     failed: 'failed: log:warn',
   },
   agent_ended: {
     dormant: 'dormant: log:warn',
     queued: 'queued: log:warn',
     opening: 'opening: log:warn',
-    running: 'dormant: done:interrupted stop:tick stop:idle stop:turn slot_release',
-    waiting: 'dormant: decide:cancelled done:interrupted stop:tick stop:idle stop:turn slot_release',
+    running: 'dormant: done:interrupted stop:tick stop:idle stop:turn say:agent_died slot_release',
+    waiting:
+      'dormant: decide:cancelled done:interrupted stop:tick stop:idle stop:turn say:agent_died slot_release',
     idle: 'dormant: stop:idle stop:turn stop:tick slot_release',
     closing: 'dormant: stop:idle stop:turn stop:tick slot_release',
     stopping: 'dormant: done:interrupted stop:tick stop:idle stop:turn say:stopped slot_release',
@@ -1434,77 +1596,77 @@ const TABLE: Readonly<Record<Kind, Readonly<Record<Example, string>>>> = {
     dormant: 'dormant: permit:deny log:info',
     queued: 'queued: permit:deny log:info',
     opening: 'opening: permit:deny log:info',
-    running: 'waiting_approval: put:pending say:approval stop:turn activity',
-    waiting: 'waiting_approval: put:pending say:approval',
+    running: 'waiting_approval, turn open: put:pending say:approval stop:turn activity',
+    waiting: 'waiting_approval, turn open: put:pending say:approval',
     idle: 'idle: permit:deny log:info',
     closing: 'closing: permit:deny log:info',
-    stopping: 'closing: permit:deny log:info',
+    stopping: 'closing, turn open: permit:deny log:info',
     failed: 'failed: permit:deny log:info',
   },
   permission_void: {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'running: decide:cancelled start:turn activity start:tick',
+    running: 'running, turn open: -',
+    waiting: 'running, turn open: decide:cancelled start:turn activity start:tick',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   send_failed: {
     dormant: 'dormant: say:send_again',
     queued: 'queued: say:send_again',
     opening: 'opening: say:send_again',
-    running: 'running: say:send_again',
-    waiting: 'waiting_approval: say:send_again',
+    running: 'running, turn open: say:send_again',
+    waiting: 'waiting_approval, turn open: say:send_again',
     idle: 'idle: say:send_again',
     closing: 'closing: say:send_again',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: say:send_again',
   },
   mode_applied: {
     dormant: 'dormant: -',
     queued: 'queued: redraw_control',
     opening: 'opening: redraw_control',
-    running: 'running: redraw_control',
-    waiting: 'waiting_approval: redraw_control',
+    running: 'running, turn open: redraw_control',
+    waiting: 'waiting_approval, turn open: redraw_control',
     idle: 'idle: redraw_control',
     closing: 'closing: redraw_control',
-    stopping: 'closing: redraw_control',
+    stopping: 'closing, turn open: redraw_control',
     failed: 'failed: redraw_control',
   },
   posted: {
     dormant: 'dormant: redraw_control',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'waiting_approval: -',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: -',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   post_failed: {
     dormant: 'dormant: -',
     queued: 'queued: -',
     opening: 'opening: -',
-    running: 'running: -',
-    waiting: 'running: decide:cancelled say:approval_unshowable start:turn activity start:tick',
+    running: 'running, turn open: -',
+    waiting: 'running, turn open: decide:cancelled say:approval_unshowable start:turn activity start:tick',
     idle: 'idle: -',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
   thread_gone: {
     dormant: 'dormant: -',
     queued: 'dormant: slot_release done:interrupted stop:tick',
     opening: 'opening: -',
-    running: 'closing: agent_stop stop:turn activity',
-    waiting: 'closing: decide:cancelled agent_stop stop:turn activity',
+    running: 'closing, turn open: agent_stop stop:turn activity',
+    waiting: 'closing, turn open: decide:cancelled agent_stop stop:turn activity',
     idle: 'closing: agent_close',
     closing: 'closing: -',
-    stopping: 'closing: -',
+    stopping: 'closing, turn open: -',
     failed: 'failed: -',
   },
 };
@@ -1562,7 +1724,7 @@ describe('every input in every stage', () => {
       for (const example of EXAMPLE_NAMES) {
         const row = TABLE[kind]?.[example];
         assert.equal(typeof row, 'string', `${kind} in ${example} has no expectation`);
-        assert.match(row, /^\w+: \S/, `${kind} in ${example}`);
+        assert.match(row, /^\w+(, turn open)?: \S/, `${kind} in ${example}`);
       }
       assert.deepEqual(Object.keys(TABLE[kind]).sort(), [...EXAMPLE_NAMES].sort(), kind);
     }
@@ -1596,16 +1758,33 @@ describe('every input in every stage', () => {
   });
 
   for (const kind of KINDS) {
-    it(`${kind}: the stage afterwards and the effects, in every example state`, () => {
+    it(`${kind}: the stage afterwards, whether the end of a turn is owed then, and the effects, in every example state`, () => {
       const actual: Record<string, string> = {};
       for (const example of EXAMPLE_NAMES) {
         const play = EXAMPLES[example]();
         const effects = play.send(INPUTS[kind](play));
-        actual[example] = `${play.stage}: ${words(effects)}`;
+        actual[example] = `${stageAndMark(play.state)}: ${words(effects)}`;
       }
       assert.deepEqual(actual, TABLE[kind]);
     });
   }
+
+  it('begins from example states that owe the end of a turn exactly where one is in progress', () => {
+    const marks = Object.fromEntries(
+      EXAMPLE_NAMES.map((name) => [name, stageAndMark(EXAMPLES[name]().state)]),
+    );
+    assert.deepEqual(marks, {
+      dormant: 'dormant',
+      queued: 'queued',
+      opening: 'opening',
+      running: 'running, turn open',
+      waiting: 'waiting_approval, turn open',
+      idle: 'idle',
+      closing: 'closing',
+      stopping: 'closing, turn open',
+      failed: 'failed',
+    });
+  });
 });
 
 // ----------------------------------------------------------------------------- deciding an approval
@@ -2382,6 +2561,7 @@ describe('a click on an approval', () => {
 /**
  * The decision table of `set_mode`: the mode of the record, the mode asked for, whether automatic
  * mode is available and whether the switch is announced; then what is said and the mode afterwards.
+ * The control card is redrawn in every row, also where the mode stays as it is.
  */
 const SWITCHES: readonly [
   from: Mode,
@@ -2420,12 +2600,16 @@ describe('set_mode', () => {
         assert.deepEqual([effect.durable, effect.mention], [false, false]);
       assert.equal(play.state.record.mode, after);
       const switched = from !== after;
+      // A mode that stays as it is changes nothing for the agent or the activity message. The
+      // control card is redrawn all the same, in front of what is said.
       assert.equal(
         words(effects.filter((effect) => effect.type !== 'say')),
-        switched ? 'agent_set_mode redraw_control activity' : '-',
+        switched ? 'agent_set_mode redraw_control activity' : 'redraw_control',
       );
       if (switched)
         assert.deepEqual(of(effects, 'agent_set_mode'), [{ type: 'agent_set_mode', mode: after }]);
+      else assert.deepEqual(effects[0], { type: 'redraw_control' });
+      assert.deepEqual(play.state.controlDrawn, { mode: after });
     });
   }
 
@@ -2545,6 +2729,114 @@ describe('set_mode', () => {
       assert.equal(play.state.record.mode, 'auto', example);
     }
     assert.deepEqual(actual, expected);
+  });
+
+  it('redraws the control card where one is posted when the mode stays as it is, in every example state, and changes nothing else', () => {
+    // What the owner asks for, with the button of the card and with the command: the mode the
+    // session has, and automatic mode on a machine that has none.
+    const asks: [how: string, input: SessionInput, autoAvailable: boolean, word: Saying | undefined][] = [
+      ['the mode the session has, with the button', setMode('ask', false), true, undefined],
+      [
+        'the mode the session has, with the command',
+        setMode('ask', true),
+        true,
+        { kind: 'mode_is', mode: 'ask' },
+      ],
+      [
+        'automatic mode where there is none, with the button',
+        setMode('auto', false),
+        false,
+        { kind: 'auto_unavailable' },
+      ],
+      [
+        'automatic mode where there is none, with the command',
+        setMode('auto', true),
+        false,
+        { kind: 'auto_unavailable' },
+      ],
+    ];
+    for (const [how, input, autoAvailable, word] of asks) {
+      for (const example of EXAMPLE_NAMES) {
+        const play = EXAMPLES[example]();
+        play.autoAvailable = autoAvailable;
+        const before = play.state;
+        const posted = before.record.controlTs !== undefined;
+        const label = `${how}, in ${example}`;
+        // Only a session that has just been created has no card: every other example has one.
+        assert.equal(posted, example !== 'dormant', label);
+        // The card is drawn again where it stands, in front of what is said.
+        assert.deepEqual(
+          play.send(input),
+          [
+            ...(posted ? [{ type: 'redraw_control' }] : []),
+            ...(word === undefined ? [] : [{ type: 'say', what: word, durable: false, mention: false }]),
+          ],
+          label,
+        );
+        // The mode, the agent, the activity message and what waits are what they were.
+        assert.deepEqual(play.state, before, label);
+        assert.deepEqual(play.state.controlDrawn, posted ? { mode: 'ask' } : undefined, label);
+      }
+    }
+  });
+
+  it('puts a control card right that shows another mode than the session has: the click on its button and the command both draw it again', () => {
+    // A session in automatic mode, as a later run reads it from the store. Its card stands in
+    // the thread; should it still show approval mode, its button asks for the mode the session
+    // has, and so does the owner who types the command.
+    const read = (): Play =>
+      new Play(recordOf({ mode: 'auto', agentSessionId: AGENT_SESSION, controlTs: CONTROL_TS }));
+    const clicked = read();
+    assert.deepEqual(clicked.send(setMode('auto', false)), [{ type: 'redraw_control' }]);
+    const typed = read();
+    assert.deepEqual(typed.send(setMode('auto', true)), [
+      { type: 'redraw_control' },
+      { type: 'say', what: { kind: 'mode_is', mode: 'auto' }, durable: false, mention: false },
+    ]);
+    for (const play of [clicked, typed]) {
+      assert.equal(play.state.record.mode, 'auto');
+      assert.deepEqual(play.state.controlDrawn, { mode: 'auto' });
+      assert.equal(play.stage, 'dormant');
+    }
+    // So it is for the card of a session that a machine without automatic mode runs in approval
+    // mode: the button of a card that still shows automatic mode asks for approval mode.
+    const without = new Play(recordOf({ mode: 'ask', controlTs: CONTROL_TS }));
+    without.autoAvailable = false;
+    assert.deepEqual(without.send(setMode('ask', false)), [{ type: 'redraw_control' }]);
+  });
+
+  it('draws no card again whose place the record does not know: the card that is on its way was drawn with the mode the session has', () => {
+    const play = dormant();
+    play.send(begin());
+    assert.equal(play.state.record.controlTs, undefined);
+    assert.deepEqual(play.send(setMode('ask', false)), []);
+    assert.deepEqual(play.send(setMode('ask', true)), [
+      { type: 'say', what: { kind: 'mode_is', mode: 'ask' }, durable: false, mention: false },
+    ]);
+    // The card arrives as it was said, which is as the session is: nothing is drawn again.
+    assert.deepEqual(play.send({ type: 'posted', slot: 'control', ref: ref(CONTROL_TS) }), []);
+    assert.deepEqual(play.send(setMode('ask', false)), [{ type: 'redraw_control' }]);
+  });
+
+  it('is the one input that redraws the control card for a mode that stays as it is: the approve-and-automatic button and the retraction of a first message leave the card as it is', () => {
+    // A request that automatic mode still asks about stays open through the switch, with the
+    // button it was posted with. Pressed in automatic mode, the button approves and switches nothing.
+    const play = waiting({}, 'WebFetch');
+    play.send(setMode('auto'));
+    assert.equal(play.stage, 'waiting_approval');
+    assert.equal(openApproval(play).record.offers.includes('approve_auto'), true);
+    const effects = play.send(click(approvalId(play), 'approve_auto'));
+    assert.equal(words(effects), 'decide:approved start:turn activity start:tick');
+    assert.equal(play.state.record.mode, 'auto');
+
+    // The first message of a task in approval mode is taken back: the mode has nowhere to go back to.
+    const queuedNow = queued();
+    assert.equal(queuedNow.state.record.controlTs, CONTROL_TS);
+    assert.equal(
+      words(queuedNow.send(retract('m-1'))),
+      'say:retracted slot_release done:cancelled stop:tick',
+    );
+    assert.equal(queuedNow.state.record.mode, 'ask');
   });
 
   it('forgets when the mode before took effect, and remembers what the agent reports for the new one', () => {
@@ -2667,6 +2959,27 @@ const SAID: readonly [
   ['stopped', 'a turn the owner stopped has ended', () => stopping().send(ended), true, false],
   [
     'stopped',
+    'the owner stops a task that waits for a slot to go on with its conversation',
+    () => played(new Play(recordOf({ agentSessionId: AGENT_SESSION })), reply('m-2')).send(stop('owner')),
+    true,
+    false,
+  ],
+  [
+    'cancelled_before_start',
+    'the owner stops a task that waits for a slot and has not begun',
+    () => queued().send(stop('owner')),
+    true,
+    false,
+  ],
+  [
+    'cancelled_before_start',
+    'the owner stops a task whose agent is being opened for the first time, and the agent has ended',
+    () => opening().play(stop('owner'), opened, ended),
+    true,
+    false,
+  ],
+  [
+    'stopped',
     'a turn a shutdown stopped has ended',
     () => running().play(stop('shutdown'), ended),
     true,
@@ -2696,6 +3009,13 @@ const SAID: readonly [
   ],
   ['agent_died', 'the agent died and has ended', () => running().play(fatal(true), ended), true, true],
   [
+    'agent_died',
+    'the stream of an agent ends in the middle of a turn that nothing had stopped',
+    () => running().send(ended),
+    true,
+    true,
+  ],
+  [
     'open_failed',
     'the agent cannot be opened',
     () => opening().send({ type: 'open_failed', message: 'no such binary' }),
@@ -2704,14 +3024,56 @@ const SAID: readonly [
   ],
   [
     'cannot_continue',
-    'a reply in a conversation that is lost',
+    'a reply in a conversation that is lost, which is kept',
     () => failed().send(reply('m-2')),
+    true,
+    false,
+  ],
+  [
+    'cannot_continue',
+    'a continue in a conversation that is lost and keeps a message',
+    () => played(failed(), reply('m-2')).send(resume),
+    true,
+    false,
+  ],
+  [
+    'cannot_continue',
+    'a continue in a conversation that is lost and keeps no message',
+    () => failed().send(resume),
+    false,
+    false,
+  ],
+  [
+    'nothing_to_continue',
+    'a continue in a session that knows no conversation and keeps no message',
+    () => dormant().send(resume),
+    false,
+    false,
+  ],
+  [
+    'nothing_to_continue',
+    'a continue while the agent of a conversation the owner dropped is closing',
+    () => played(idle(), fresh).send(resume),
     false,
     false,
   ],
   ['fresh_start', 'the owner starts afresh', () => idle().send(fresh), false, false],
   ['busy', 'the owner starts afresh while a turn runs', () => running().send(fresh), false, false],
   ['nothing_running', 'the owner stops what is not running', () => idle().send(stop('owner')), false, false],
+  [
+    'nothing_running',
+    'the owner stops a session at rest in which nothing waits',
+    () => dormant().send(stop('owner')),
+    false,
+    false,
+  ],
+  [
+    'waiting_dropped',
+    'the owner stops a session at rest in which messages wait',
+    () => resting('m-1', 'm-2').send(stop('owner')),
+    true,
+    false,
+  ],
   [
     'mode_changed',
     'the owner switches the mode with the command',
@@ -2735,11 +3097,33 @@ const SAID: readonly [
   ],
   [
     'daily_cap',
-    'a message on a day whose cap is used up',
+    'a message on a day whose cap is used up, which is kept',
     () => {
       const play = idle();
       play.tokensToday = LIMITS.dailyTokenCap;
       return play.send(reply('m-2'));
+    },
+    true,
+    false,
+  ],
+  [
+    'daily_cap',
+    'a continue on a day whose cap is used up, in a session that keeps a message',
+    () => {
+      const play = resting('m-1');
+      play.tokensToday = LIMITS.dailyTokenCap;
+      return play.send(resume);
+    },
+    true,
+    false,
+  ],
+  [
+    'daily_cap',
+    'a continue on a day whose cap is used up, in a session that keeps no message',
+    () => {
+      const play = idle();
+      play.tokensToday = LIMITS.dailyTokenCap;
+      return play.send(resume);
     },
     false,
     false,
@@ -2795,12 +3179,15 @@ const SAYINGS: Readonly<Record<Saying['kind'], true>> = {
   no_answer: true,
   turn_failed: true,
   stopped: true,
+  cancelled_before_start: true,
   agent_died: true,
   open_failed: true,
   cannot_continue: true,
+  nothing_to_continue: true,
   fresh_start: true,
   busy: true,
   nothing_running: true,
+  waiting_dropped: true,
   mode_changed: true,
   mode_is: true,
   auto_unavailable: true,
@@ -3101,9 +3488,14 @@ const ANSWERS: readonly Answer[] = [
 /**
  * What has become of a message. It waits until an agent gets it or it is taken back: with a
  * retraction or a stop of the owner, or with a thread that is gone. One that answers a request
- * never waits.
+ * never waits. The continue message alone can also go with the conversation it was made for.
  */
-type Fate = 'waiting' | 'handed to an agent' | 'used as an answer' | 'taken back';
+type Fate =
+  | 'waiting'
+  | 'handed to an agent'
+  | 'used as an answer'
+  | 'taken back'
+  | 'gone with its conversation';
 
 /** One generated sequence: the session, the dice, the policy as it is at the moment, and what was asked. */
 type World = {
@@ -3120,12 +3512,41 @@ type World = {
   messages: string[];
   /** The mode the agent that is open was last told; undefined when it was told none. */
   told?: Mode;
+  /**
+   * Whether the agent that was opened last was opened to go on with a conversation: its
+   * `agent_open` named an agent session id to resume. Undefined before the first agent.
+   */
+  resumes?: boolean;
   /** What has become of every message the session took, by its id. */
   fates: Map<string, Fate>;
   /** The id of every message that waited when the owner took back the message its task began with. */
   withdrawn: Set<string>;
   /** A stop of the owner that nothing has answered yet. */
   owed: boolean;
+  /** A stop of the owner took a message of the owner back, and nothing has answered it yet. */
+  tookBack: boolean;
+  /** The owner started afresh while the agent the session has was closing, or closed it by starting afresh. */
+  afresh: boolean;
+  /**
+   * The mode the control card was last drawn with: where it was said, and where it was redrawn.
+   * A card the record was read with shows the mode of that record. Undefined while there is none.
+   */
+  shown?: Mode;
+  /** A turn has begun, and the owner has not been told how it ended. */
+  turnOwed: boolean;
+  /** A stop of the owner came while the session was on its way to an agent or its agent was closing. */
+  ownerStopped: boolean;
+  /** The waiting messages that stops of the owner took back on that way. */
+  taken: number;
+  /** A stop found a turn in progress. */
+  cut: boolean;
+  /**
+   * The messages that were handed to the agent while the turn ran that is in progress, or that
+   * was cut and whose end the owner has not been told.
+   */
+  handed: number;
+  /** How many of them came with the hand-over that began that turn, behind its first message. */
+  behindFirst: number;
   serial: number;
 };
 
@@ -3153,6 +3574,15 @@ function worldOf(seed: number): World {
     fates: new Map(record.waiting.map((waits) => [waits.id, 'waiting'])),
     withdrawn: new Set(),
     owed: false,
+    tookBack: false,
+    afresh: false,
+    ...(record.controlTs === undefined ? {} : { shown: record.mode }),
+    turnOwed: false,
+    ownerStopped: false,
+    taken: 0,
+    cut: false,
+    handed: 0,
+    behindFirst: 0,
     serial: 0,
   };
   play.policy = (mode, request) => {
@@ -3344,6 +3774,8 @@ function anyInput(world: World): SessionInput {
   return roll.pick<() => SessionInput>([
     () => ({ type: 'begin', message: firstIn(world) }),
     () => ({ type: 'message', message: messageIn(world) }),
+    // A message of the owner that is handed in with the mark of the continue message.
+    () => ({ type: roll.pick(['begin', 'message']), message: { ...messageIn(world), continuation: true } }),
     () => ({ type: 'retract', messageId: someMessage(world) }),
     () => stop(roll.pick(REASONS)),
     () => setMode(roll.pick(MODES), roll.chance(0.5)),
@@ -3397,6 +3829,7 @@ function likelyInput(world: World): SessionInput {
   const some = (...makers: (() => SessionInput)[]): SessionInput => roll.pick(makers)();
   const messageNow = (): SessionInput => ({ type: 'message', message: messageIn(world) });
   const unposted = play.state.approvals.find((open) => open.postedAt === undefined);
+  const continueWaits = play.state.record.waiting.some(marked);
   switch (play.stage) {
     case 'dormant':
       return some(
@@ -3404,6 +3837,8 @@ function likelyInput(world: World): SessionInput {
         messageNow,
         messageNow,
         () => resume,
+        // Where the continue message waits, the owner now and then stops in place of going on.
+        ...(continueWaits ? [() => stop('owner')] : []),
       );
     case 'queued':
       return some(
@@ -3471,6 +3906,8 @@ function likelyInput(world: World): SessionInput {
         () => resume,
         () => fresh,
         () => stop(roll.pick(REASONS)),
+        // Where the continue message waits, the agent now and then dies in a way that loses the conversation.
+        ...(continueWaits ? [() => fatal(false, textIn('a death'))] : []),
       );
     case 'failed':
       return some(
@@ -3500,7 +3937,18 @@ type Property =
   | 'cap'
   | 'withdrawn'
   | 'rules'
-  | 'stops';
+  | 'stops'
+  | 'dropped'
+  | 'turns'
+  | 'taken'
+  | 'unread'
+  | 'unbegun'
+  | 'continued'
+  | 'resumed'
+  | 'kept'
+  | 'gone'
+  | 'onward'
+  | 'header';
 
 /**
  * Whether an allow is one the guarantee permits: the first reason why it is not.
@@ -3585,12 +4033,48 @@ function beganWith(messages: readonly OwnerMessage[]): boolean {
   return messages.some((waits) => waits.directives !== undefined);
 }
 
+/** Whether a message carries the mark of the continue message. */
+function marked(waits: OwnerMessage): boolean {
+  return waits.continuation === true;
+}
+
+/** The messages of the owner among `waiting`: every one but the continue message. */
+function owned(waiting: readonly OwnerMessage[]): OwnerMessage[] {
+  return waiting.filter((waits) => !marked(waits));
+}
+
+/**
+ * Whether an input makes the session forget its conversation: a `fresh` in a stage that forgets
+ * the agent session id, which is every stage that does not answer it with `busy`.
+ */
+function forgetsConversation(step: Step): boolean {
+  const { input, before } = step;
+  if (input.type !== 'fresh') return false;
+  return ['idle', 'dormant', 'failed', 'closing'].includes(before.stage);
+}
+
+/**
+ * Whether an input makes the session take its conversation for lost: a `fatal` event that is not
+ * resumable, of an agent the session has, while the record knows an agent session id and neither
+ * a stop nor an earlier death is remembered.
+ */
+function losesConversation(step: Step): boolean {
+  const { input, before } = step;
+  if (input.type !== 'agent' || input.event?.type !== 'fatal' || input.event.resumable !== false)
+    return false;
+  const hasAgent = before.agent === 'open' || before.agent === 'closing';
+  const known = before.record.agentSessionId !== undefined;
+  return hasAgent && known && before.stopping === undefined && before.died === undefined;
+}
+
 /**
  * On no day is a message lost, whatever the cap of the day does. A message the owner sends waits,
  * is handed to the agent or answers a request: on no day is it refused. A message that waits
  * leaves the list only for the agent, or because the owner took it back: with a retraction of
  * that message or of the one its task began with, with a stop, or with the thread. No message
- * reaches an agent twice, and none that left the list waits again.
+ * reaches an agent twice, and none that left the list waits again. The continue message alone
+ * leaves the list one more way: with its conversation, where the owner drops that
+ * (`forgetsConversation`) or a death loses it (`losesConversation`).
  */
 function unaccounted(world: World, step: Step, fail: (property: Property, problem: string) => void): void {
   const { input, before, after, effects } = step;
@@ -3620,14 +4104,20 @@ function unaccounted(world: World, step: Step, fail: (property: Property, proble
   const stopped =
     input.type === 'thread_gone' ||
     (input.type === 'stop' && (input.reason === 'owner' || input.reason === 'thread_gone')) ||
-    (input.type === 'agent_ended' && before.stopping?.reason === 'thread_gone');
+    ((input.type === 'agent_ended' || input.type === 'open_failed') &&
+      before.stopping?.reason === 'thread_gone');
   const retracted = input.type === 'retract' ? retractedBy(before.record.waiting, input.messageId) : [];
+  const conversationGoes = forgetsConversation(step) || losesConversation(step);
   for (const waited of before.record.waiting) {
     if (waitsNow.has(waited.id) || handed.includes(waited.id)) continue;
     const takenBack = stopped || (says('retracted') && (retracted.includes(waited) || beganWith(retracted)));
     if (takenBack) world.fates.set(waited.id, 'taken back');
+    else if (marked(waited) && conversationGoes) world.fates.set(waited.id, 'gone with its conversation');
     else fail('messages', `message ${waited.id} left the waiting list without a reason`);
   }
+  // Where the conversation goes, the continue message does not stay behind without it.
+  if (conversationGoes && after.record.waiting.some(marked))
+    fail('messages', `the continue message waits on after its conversation went (${input.type})`);
   for (const waits of after.record.waiting) {
     const fate = world.fates.get(waits.id) ?? 'waiting';
     if (fate !== 'waiting') fail('messages', `message ${waits.id} waits after it was ${fate}`);
@@ -3654,13 +4144,16 @@ function lost(world: World): string | undefined {
  * or a `resume` for a session at rest, for an agent that is idle and for one the cap closes,
  * and where an agent has opened. What waits afterwards is what waited, in its order, and behind
  * it the message of the owner that would have started a turn: a continue, and an agent that has
- * opened, add nothing. The word counts what waits, and no turn starts with it. It is kept across
- * a restart and mentions the owner exactly where nobody asked just now: where an agent has
- * opened for a task that was queued.
+ * opened, add nothing. The word counts the messages of the owner that wait, which leaves the
+ * continue message out, and no turn starts with it. It is kept across a restart exactly where it
+ * counts at least one message, whoever asked: a message that waits is not left with its receipt
+ * alone. It mentions the owner exactly where nobody asked just now: where an agent has opened
+ * for a task that was queued.
  */
 function miscounted(step: Step, fail: (property: Property, problem: string) => void): void {
   const { input, before, after, effects } = step;
   const waits = after.record.waiting.map((message) => message.id);
+  const own = owned(after.record.waiting).length;
   const brought = input.type === 'begin' || input.type === 'message' ? [input.message?.id] : [];
   const kept = [...before.record.waiting.map((message) => message.id), ...brought];
   const unasked = input.type === 'opened';
@@ -3670,10 +4163,14 @@ function miscounted(step: Step, fail: (property: Property, problem: string) => v
     if (effect.what.kind !== 'daily_cap') continue;
     if (!(asked && held) && !(unasked && before.stage === 'opening'))
       fail('cap', `the cap was said after ${input.type} in ${before.stage}, where no turn would start`);
-    if (effect.what.kept !== waits.length)
-      fail('cap', `the cap was said with ${effect.what.kept} messages kept where ${waits.length} wait`);
-    if (effect.durable !== unasked || effect.mention !== unasked)
+    if (effect.what.kept !== own)
+      fail('cap', `the cap was said with ${effect.what.kept} messages kept where ${own} of the owner wait`);
+    if (effect.mention !== unasked)
       fail('cap', `the cap was said after ${input.type} as if ${unasked ? 'somebody' : 'nobody'} had asked`);
+    if (effect.durable !== own > 0) {
+      const how = effect.durable ? 'to be kept across a restart' : 'not to be kept across a restart';
+      fail('cap', `the cap was said ${how} after ${input.type}, with ${own} messages of the owner kept`);
+    }
     if (waits.join() !== kept.join())
       fail('cap', `the cap was said after ${input.type}, and [${waits.join()}] wait, not [${kept.join()}]`);
     const starts = effects.some(
@@ -3686,9 +4183,9 @@ function miscounted(step: Step, fail: (property: Property, problem: string) => v
 
 /**
  * Taking back the message a session began with takes the start of the task back: nothing waits
- * afterwards, the word says how many other messages went with it, the mode is `ask`, and none of
- * them is ever handed to an agent. Any other retraction takes its message alone, and leaves the
- * others and the mode as they are.
+ * afterwards, the word says how many other messages of the owner went with it, the mode is
+ * `ask`, and none of them is ever handed to an agent. Any other retraction takes its message
+ * alone, and leaves the others and the mode as they are.
  */
 function unwithdrawn(world: World, step: Step, fail: (property: Property, problem: string) => void): void {
   const { input, before, after, effects } = step;
@@ -3706,7 +4203,7 @@ function unwithdrawn(world: World, step: Step, fail: (property: Property, proble
   const told = of(effects, 'say').flatMap((effect) =>
     effect.what.kind === 'retracted' ? [effect.what.dropped] : [],
   );
-  const dropped = start ? others.length : 0;
+  const dropped = start ? owned(others).length : 0;
   if (told.length !== 1 || told[0] !== dropped) {
     fail('withdrawn', `a retraction that dropped ${dropped} other messages said ${JSON.stringify(told)}`);
   }
@@ -3754,26 +4251,454 @@ function misruled(step: Step, fail: (property: Property, problem: string) => voi
 
 /**
  * A stop of the owner is answered: at once where nothing has to end first, and otherwise by the
- * time the session has no agent any more. The answer is that the task stopped, that nothing was
- * running, or that the agent died. A shutdown and a thread that is gone speak for themselves, or
- * not at all: a stop of the owner that meets one of them is owed no answer of its own.
+ * time the session has no agent any more. The answer is that the task stopped, that it was
+ * cancelled before it began, that nothing was running, that the messages which waited were
+ * taken back, or that the agent died. A shutdown and a thread that is gone speak for themselves,
+ * or not at all: a stop of the owner that meets one of them is owed no answer of its own, unless
+ * it took a message of the owner back. That message had its receipt, so such a stop is answered
+ * also where it meets a shutdown: only in a thread that is gone it goes without an answer.
  */
 function unanswered(world: World, step: Step, fail: (property: Property, problem: string) => void): void {
   const { input, before, after, effects } = step;
-  const overruled = (reason: StopReason | undefined): boolean =>
-    reason === 'shutdown' || reason === 'thread_gone';
-  if (input.type === 'stop' && input.reason === 'owner' && !overruled(before.stopping?.reason))
-    world.owed = true;
-  if (input.type === 'thread_gone' || (input.type === 'stop' && overruled(input.reason))) world.owed = false;
+  const under = before.stopping?.reason;
+  const gone = input.type === 'thread_gone' || (input.type === 'stop' && input.reason === 'thread_gone');
+  if (input.type === 'stop' && input.reason === 'owner' && under !== 'thread_gone') {
+    if (under !== 'shutdown') world.owed = true;
+    if (owned(after.record.waiting).length < owned(before.record.waiting).length) world.tookBack = true;
+  }
+  if (gone || (input.type === 'stop' && input.reason === 'shutdown')) world.owed = false;
+  if (gone) world.tookBack = false;
   const answers = of(effects, 'say').some(
     (effect) =>
       effect.what.kind === 'stopped' ||
+      effect.what.kind === 'cancelled_before_start' ||
       effect.what.kind === 'nothing_running' ||
+      effect.what.kind === 'waiting_dropped' ||
       effect.what.kind === 'agent_died',
   );
-  if (answers) world.owed = false;
+  if (answers) {
+    world.owed = false;
+    world.tookBack = false;
+  }
   if (world.owed && after.agent === 'none')
     fail('stops', `a stop of the owner got no answer (${input.type} in ${before.stage})`);
+  if (world.tookBack && after.agent === 'none') {
+    fail(
+      'stops',
+      `a stop of the owner that took a message of the owner back got no answer (${input.type} in ${before.stage})`,
+    );
+  }
+}
+
+/**
+ * A stop of the owner that finds a session at rest takes back everything that waits, and says
+ * what it took from the owner: that the messages of the owner which waited were dropped, and
+ * how many, or that nothing was running where none of the owner waited. So "nothing is running"
+ * is never the answer to an input that dropped a message of the owner, and the word about
+ * messages that were dropped counts exactly the owner's that left the list, is kept across a
+ * restart and mentions nobody. The continue message goes with the others and is not counted.
+ */
+function passedOver(step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, after, effects } = step;
+  const waited = owned(before.record.waiting).length;
+  const left = waited - owned(after.record.waiting).length;
+  const atRest = before.stage === 'dormant' || before.stage === 'failed';
+  const says = of(effects, 'say');
+  if (input.type === 'stop' && input.reason === 'owner' && atRest) {
+    const expected: Saying =
+      waited > 0 ? { kind: 'waiting_dropped', count: waited } : { kind: 'nothing_running' };
+    const told = says.map((effect) => effect.what);
+    if (JSON.stringify(told) !== JSON.stringify([expected]) || after.record.waiting.length > 0) {
+      const where = `a stop of the owner in ${before.stage} with ${waited} messages of the owner waiting`;
+      fail(
+        'dropped',
+        `${where} said ${JSON.stringify(told)} and left ${after.record.waiting.length} waiting`,
+      );
+    }
+  }
+  for (const effect of says) {
+    if (effect.what.kind === 'nothing_running' && left > 0)
+      fail('dropped', `${left} messages were dropped, and the owner was told that nothing is running`);
+    if (effect.what.kind !== 'waiting_dropped') continue;
+    if (effect.what.count !== left || left < 1)
+      fail('dropped', `${left} messages were dropped, and the word about it counts ${effect.what.count}`);
+    if (!effect.durable || effect.mention)
+      fail(
+        'dropped',
+        'the word about messages that were dropped is not kept across a restart, or mentions the owner',
+      );
+    if (!(input.type === 'stop' && input.reason === 'owner' && atRest))
+      fail('dropped', `messages were said to be dropped after ${input.type} in ${before.stage}`);
+  }
+}
+
+/** The sayings that tell the owner how a turn ended. */
+const ENDS_A_TURN: readonly Saying['kind'][] = [
+  'answer',
+  'no_answer',
+  'turn_failed',
+  'stopped',
+  'agent_died',
+];
+
+/** The stages that have no turn. */
+const WITHOUT_A_TURN: readonly Stage[] = ['queued', 'opening', 'idle', 'dormant', 'failed'];
+
+/**
+ * How the mark of an open turn (`record.turnOpen`) came and went with one input, as the model
+ * beside the state has it. A turn begins where the state has a turn it did not have, or one in
+ * place of the turn that ended with the same input. The owner is told how a turn ended with one
+ * of the five words. Where neither happens and the session comes to rest, nothing is said: the
+ * thread is gone. An agent that ended in the middle of a turn has died, and that is a word.
+ */
+function turnOf(step: Step): {
+  began: 'handed over' | 'begun by the agent' | 'behind the turn before' | undefined;
+  told: Saying['kind'][];
+  silent: 'the thread is gone' | undefined;
+} {
+  const { input, before, after, effects } = step;
+  const ended = of(effects, 'activity_done').some((effect) => effect.finished !== undefined);
+  const turnBegan = after.turn !== undefined && (before.turn === undefined || ended);
+  const told = of(effects, 'say')
+    .map((effect) => effect.what.kind)
+    .filter((kind) => ENDS_A_TURN.includes(kind));
+  const rests = after.stage === 'dormant' || after.stage === 'failed';
+  const agentEnded = input.type === 'agent_ended' && rests && told.length === 0;
+  return {
+    began: !turnBegan
+      ? undefined
+      : ended
+        ? 'behind the turn before'
+        : of(effects, 'agent_send').length > 0
+          ? 'handed over'
+          : 'begun by the agent',
+    told,
+    silent: agentEnded && before.stopping?.reason === 'thread_gone' ? 'the thread is gone' : undefined,
+  };
+}
+
+/**
+ * The record says that a turn is open exactly while the owner is owed the end of one: from the
+ * input that begins a turn to the one that tells the owner how it ended, and never in a session
+ * at rest. The mark is true or absent, and no stage without a turn has it. Where it goes, the
+ * same input said one of the words that end a turn, or brought the session to rest in a thread
+ * that is gone, where nothing is said.
+ */
+function misowed(world: World, step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, after } = step;
+  const { began, told, silent } = turnOf(step);
+  const rests = after.stage === 'dormant' || after.stage === 'failed';
+  const where = `${input.type} in ${before.stage}`;
+  if (told.length > 0 || rests) world.turnOwed = false;
+  // A turn that begins behind the word about the one before is owed from here on.
+  if (began !== undefined) world.turnOwed = true;
+  const mark = after.record.turnOpen;
+  if ('turnOpen' in after.record && mark !== true)
+    fail('turns', `the mark of an open turn is ${String(mark)}, neither true nor absent (${where})`);
+  if ((mark === true) !== world.turnOwed) {
+    const says = mark === true ? 'says' : 'does not say';
+    const owed = world.turnOwed ? 'owed' : 'not owed';
+    fail('turns', `the record ${says} that a turn is open, and the end of one is ${owed} (${where})`);
+  }
+  if (mark !== undefined && WITHOUT_A_TURN.includes(after.stage))
+    fail('turns', `the record says that a turn is open in ${after.stage}, which has none (${where})`);
+  if (before.record.turnOpen === true && mark !== true && told.length === 0 && silent === undefined)
+    fail('turns', `the mark of an open turn went without a word (${where})`);
+}
+
+/** Whether a turn ended by itself: it completed, failed or reached a limit of the agent. */
+function byItself(outcome: unknown): boolean {
+  return outcome === 'completed' || outcome === 'failed' || outcome === 'limit';
+}
+
+/**
+ * What a stop and a death take with them is said when the agent has ended, as the model beside
+ * the state counts it.
+ *
+ * The waiting messages of the owner that stops of the owner took back while the session was on
+ * its way to an agent, or its agent was closing: `stopped` names them all (`dropped`), whatever
+ * the reason of the stop is by then, and `cancelled_before_start` all but the first. So does
+ * `agent_died`, where the agent had died before the stop came: the death is the word that is
+ * said then. The continue message goes with them and is not counted.
+ *
+ * The messages that were handed to the agent while a turn ran, after the one that began it (the
+ * later messages of a hand-over are among them): a turn that nothing stops and that ends by
+ * itself took them or announces them, and the count starts again. A turn that is cut leaves it open, and `stopped` and `agent_died` name them
+ * (`unread`). A turn that is being stopped was cut however it ends, also where it ends by itself
+ * all the same: the interrupt drops what the agent had not taken in, and no end tells.
+ *
+ * A stop of the owner says `cancelled_before_start` exactly where nothing is left to continue:
+ * it cut no turn, no message stays behind, and the record knows no conversation.
+ */
+function mistaken(world: World, step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, after, effects } = step;
+  const where = `${input.type} in ${before.stage}`;
+  const onItsWay = before.stage === 'queued' || before.stage === 'opening' || before.stage === 'closing';
+  if (input.type === 'stop' && input.reason === 'owner' && onItsWay) {
+    world.ownerStopped = true;
+    world.taken += owned(before.record.waiting).length;
+  }
+  const stops = input.type === 'stop' || input.type === 'thread_gone' || input.type === 'timer';
+  if (stops && before.turn !== undefined && before.stage !== 'closing' && after.stage === 'closing') {
+    world.cut = true;
+  }
+  // A turn begins. The first message of a hand-over begins it, and the others reach the agent
+  // while it runs; a turn the agent begins by itself was handed nothing.
+  if (before.turn === undefined && after.turn !== undefined) {
+    world.handed = Math.max(0, of(effects, 'agent_send').length - 1);
+    world.behindFirst = world.handed;
+  }
+  const brings = input.type === 'begin' || input.type === 'message';
+  if (brings && before.stage === 'running' && of(effects, 'agent_send').length > 0) world.handed += 1;
+  // Only a turn that no stop had found in progress took what it was handed, or announces it.
+  const endsTurn = input.type === 'agent' && input.event?.type === 'turn_end' && before.turn !== undefined;
+  if (endsTurn && before.stage !== 'closing') {
+    world.handed = 0;
+    world.behindFirst = 0;
+  }
+
+  const nothingLeft =
+    !world.cut &&
+    after.record.agentSessionId === undefined &&
+    (after.record.waiting.length === 0 || after.stage === 'queued');
+  for (const effect of of(effects, 'say')) {
+    const what = effect.what;
+    if ((what.kind === 'stopped' || what.kind === 'agent_died') && what.unread !== world.handed) {
+      fail(
+        'unread',
+        `${what.kind} names ${what.unread} messages the agent may not have read, and the turn that was cut had been handed ${world.handed} (${where})`,
+      );
+    }
+    if ((what.kind === 'stopped' || what.kind === 'agent_died') && what.dropped !== world.taken) {
+      fail(
+        'taken',
+        `${what.kind} names ${what.dropped} messages as dropped, and the owner took back ${world.taken} (${where})`,
+      );
+    }
+    if (what.kind === 'cancelled_before_start') {
+      if (what.dropped !== Math.max(0, world.taken - 1)) {
+        fail(
+          'taken',
+          `a task was cancelled with ${what.dropped} other messages, and the owner took back ${world.taken} in all (${where})`,
+        );
+      }
+      if (!world.ownerStopped || !nothingLeft) {
+        fail('unbegun', `a task was said to be cancelled before it began where it was not (${where})`);
+      }
+    }
+    if (what.kind === 'stopped' && what.reason === 'owner' && nothingLeft) {
+      fail(
+        'unbegun',
+        `a stop of the owner that left nothing to continue said that the task stopped (${where})`,
+      );
+    }
+  }
+  if (after.agent === 'none') {
+    world.ownerStopped = false;
+    world.taken = 0;
+    world.cut = false;
+    world.handed = 0;
+  }
+}
+
+/** Whether a message says what the continue button sends. No message of a generated sequence has its text. */
+function saysContinue(waits: OwnerMessage): boolean {
+  return waits.text === CONTINUE_TEXT;
+}
+
+/**
+ * A continue that has nothing to continue starts nothing. Where the record knows no conversation
+ * and no message waits, a continue for an agent that is idle, for a session at rest and for one
+ * whose agent closes says so and does nothing else, on any day: the word is its only effect,
+ * nothing waits afterwards and the stage is what it was. The word is said nowhere else, is not
+ * kept across a restart and mentions nobody. So the continue message is made only by a continue,
+ * and only for a session whose record knows a conversation at that moment. It is the one message
+ * that carries the mark: every message that waits or is handed to an agent carries the mark
+ * exactly when it says what the continue button sends.
+ */
+function uncontinued(step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, after, effects } = step;
+  const where = `${input.type} in ${before.stage}`;
+  const acts = before.stage === 'idle' || before.stage === 'dormant' || before.stage === 'closing';
+  const nothing = before.record.agentSessionId === undefined && before.record.waiting.length === 0;
+  const said = of(effects, 'say').filter((effect) => effect.what.kind === 'nothing_to_continue');
+  if (input.type === 'resume' && acts && nothing) {
+    if (said.length !== 1 || effects.length !== 1)
+      fail(
+        'continued',
+        `a continue that has nothing to continue had the effects ${words(effects)} (${where})`,
+      );
+    if (said.some((effect) => effect.durable || effect.mention))
+      fail('continued', `the word about nothing to continue is kept or mentions the owner (${where})`);
+    if (after.stage !== before.stage || after.record.waiting.length > 0 || after.turn !== before.turn)
+      fail('continued', `a continue that has nothing to continue started something (${where})`);
+  } else if (said.length > 0) {
+    fail('continued', `nothing to continue was said where there is something, or no continue (${where})`);
+  }
+  const waited = new Set(before.record.waiting.map((waits) => waits.id));
+  const held = [...after.record.waiting, ...of(effects, 'agent_send').map((effect) => effect.message)];
+  const made = held.filter((waits) => marked(waits) && !waited.has(waits.id));
+  if (made.length > 0 && !(input.type === 'resume' && before.record.agentSessionId !== undefined)) {
+    fail(
+      'continued',
+      `the message of the continue button was made with no conversation to continue (${where})`,
+    );
+  }
+  if (held.some((waits) => marked(waits) !== saysContinue(waits)))
+    fail(
+      'continued',
+      `a message carries the mark of the continue message and is not it, or the other way (${where})`,
+    );
+}
+
+/**
+ * The continue message is never all an agent is told of a task. What this checks, input by
+ * input: where the `agent_send` effects of one input hand over the continue message (it is then
+ * the first of them, and often the only one), the agent they go to goes on with a conversation
+ * the record knows. For an agent that has just opened (the input is `opened`), that means: the
+ * `agent_open` effect that opened it named an agent session id to resume, which the model notes
+ * when that effect is given. For an agent that was open before the input (a `resume` for an idle
+ * agent), it means: the record knew an agent session id before the input.
+ */
+function unresumed(world: World, step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, effects } = step;
+  for (const effect of of(effects, 'agent_open')) world.resumes = effect.resume !== undefined;
+  const handed = of(effects, 'agent_send').map((effect) => effect.message);
+  const place = handed.findIndex(marked);
+  if (place === -1) return;
+  const where = `${input.type} in ${before.stage}`;
+  if (place !== 0) fail('resumed', `the continue message was handed over behind another message (${where})`);
+  const goesOn =
+    input.type === 'opened' ? world.resumes === true : before.record.agentSessionId !== undefined;
+  if (!goesOn) {
+    const alone = handed.length === 1 ? 'and nothing else' : `and ${handed.length - 1} other messages`;
+    fail(
+      'resumed',
+      `an agent that resumes no conversation was handed the continue message ${alone} (${where})`,
+    );
+  }
+}
+
+/**
+ * A word that tells the owner of messages the session keeps for later counts exactly the
+ * messages of the owner that stay behind it, which leaves the continue message out, and is kept
+ * across a restart wherever it counts at least one: a message that has its receipt and waits is
+ * never left without the word that says so. Where the session goes on with what waits by
+ * itself, after a stop and after a death, nothing stays behind and the word counts none.
+ * `cannot_continue` is kept for nothing else. (The cap of the day has its numbers checked by
+ * `miscounted`.)
+ */
+function unkept(step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, after, effects } = step;
+  const where = `${input.type} in ${before.stage}`;
+  for (const effect of of(effects, 'say')) {
+    const what = effect.what;
+    if (!('undelivered' in what)) continue;
+    // A stop and a death after which the session goes on with what waits by itself leave nothing behind.
+    const goesOn = (what.kind === 'stopped' || what.kind === 'agent_died') && after.stage === 'queued';
+    const behind = goesOn ? 0 : owned(after.record.waiting).length;
+    if (what.undelivered !== behind) {
+      fail('kept', `${what.kind} counts ${what.undelivered} messages, and ${behind} stay behind (${where})`);
+    }
+    if (what.undelivered >= 1 && !effect.durable) {
+      fail('kept', `${what.kind} names messages that are kept and is not kept across a restart (${where})`);
+    }
+    if (what.kind === 'cannot_continue' && effect.durable !== what.undelivered >= 1) {
+      fail('kept', `cannot_continue is kept across a restart with no message to keep it for (${where})`);
+    }
+  }
+}
+
+/**
+ * A session that comes to rest in a thread that is gone keeps no message: nobody could be told
+ * that it waits, and a record that holds one is never removed.
+ */
+function lingering(step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, after } = step;
+  const gone =
+    input.type === 'thread_gone' ||
+    (input.type === 'stop' && input.reason === 'thread_gone') ||
+    before.stopping?.reason === 'thread_gone';
+  const rests = after.stage === 'dormant' || after.stage === 'failed';
+  if (gone && rests && after.record.waiting.length > 0) {
+    fail(
+      'gone',
+      `${after.record.waiting.length} messages wait in a session at rest whose thread is gone (${input.type} in ${before.stage})`,
+    );
+  }
+}
+
+/**
+ * How an agent came to end, as far as that decides what becomes of the messages that wait: by
+ * dying or not, with or without a start afresh of the owner for it, and with what else keeps
+ * them behind.
+ */
+function endOf(world: World, before: SessionState): { died: boolean; keeps: boolean; how: string } {
+  const reason = before.stopping?.reason;
+  // An agent that ends in the middle of a turn that nothing had stopped has died as well.
+  const died = before.died !== undefined || (before.turn !== undefined && before.stopping === undefined);
+  const also =
+    reason === 'thread_gone'
+      ? ', a thread that is gone'
+      : reason === 'shutdown'
+        ? ', a shutdown'
+        : before.capped === true
+          ? ', the cap of the day'
+          : '';
+  return {
+    died,
+    keeps: (died && !world.afresh) || also !== '',
+    how: `${died ? 'a death' : 'no death'}${world.afresh ? ', a start afresh' : ''}${also}`,
+  };
+}
+
+/**
+ * When its agent has ended, a session goes on by itself exactly where messages wait and nothing
+ * keeps them behind for the owner: no shutdown, no thread that is gone, no cap of the day that
+ * closed the agent, and no death of the agent. A death keeps nothing behind where the owner
+ * started afresh while that agent was closing, or closed it by starting afresh: that is the
+ * owner's word to go on. The start afresh is what the model beside the state remembers; the
+ * rest is what the state held when the agent ended.
+ */
+function stranded(world: World, step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, after, effects } = step;
+  // The agent before has ended: what the owner said while it closed was said of that agent.
+  if (before.agent === 'none') world.afresh = false;
+  if (input.type === 'fresh' && (before.stage === 'idle' || before.stage === 'closing')) world.afresh = true;
+  if (input.type !== 'agent_ended' || (before.agent !== 'open' && before.agent !== 'closing')) return;
+  const { keeps, how } = endOf(world, before);
+  const goesOn = before.record.waiting.length > 0 && !keeps;
+  const asks = of(effects, 'slot_request').length > 0;
+  if (asks !== goesOn || (after.stage === 'queued') !== goesOn) {
+    const does = asks ? 'asks for a slot' : 'asks for no slot';
+    const waits = before.record.waiting.length;
+    fail('onward', `after ${how} with ${waits} messages waiting the session ${does} and is ${after.stage}`);
+  }
+}
+
+/**
+ * The control card shows the mode the session has. It is drawn with the mode of the moment
+ * where it is said and where it is redrawn, so whenever the record knows the place of the card,
+ * the mode it was last drawn with is the mode of the record: no input changes the mode of a
+ * card that stands without drawing it again, and a card that was on its way is drawn again
+ * when its place is told. And a `set_mode` that names a mode draws the card again wherever its
+ * place is known, whether or not the mode changes: that is what puts a card right that shows
+ * another mode than the session has.
+ */
+function misdrawn(world: World, step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, after, effects } = step;
+  const where = `${input.type} in ${before.stage}`;
+  const redrawn = of(effects, 'redraw_control').length;
+  const said = of(effects, 'say').some((effect) => effect.what.kind === 'control');
+  if (said || redrawn > 0) world.shown = after.record.mode;
+  if (after.record.controlTs !== undefined && world.shown !== after.record.mode) {
+    fail('header', `the control card shows ${world.shown}, and the mode is ${after.record.mode} (${where})`);
+  }
+  const names = input.type === 'set_mode' && (input.mode === 'ask' || input.mode === 'auto');
+  if (names && redrawn !== (before.record.controlTs === undefined ? 0 : 1)) {
+    const placed = before.record.controlTs === undefined ? 'has no place' : 'stands in the thread';
+    fail('header', `a set_mode drew the control card ${redrawn} times where the card ${placed} (${where})`);
+  }
 }
 
 /** What one input of a generated sequence has to answer for, beyond what every play checks. */
@@ -3791,6 +4716,15 @@ function audit(
   unwithdrawn(world, step, fail);
   misruled(step, fail);
   unanswered(world, step, fail);
+  passedOver(step, fail);
+  misowed(world, step, fail);
+  mistaken(world, step, fail);
+  uncontinued(step, fail);
+  unresumed(world, step, fail);
+  unkept(step, fail);
+  lingering(step, fail);
+  stranded(world, step, fail);
+  misdrawn(world, step, fail);
   for (const effect of of(effects, 'log')) {
     if (JSON.stringify(effect).includes(MARK))
       fail('logs', `a log line quotes text that came in: ${JSON.stringify(effect)}`);
@@ -3854,7 +4788,10 @@ type Seen = {
   decided: Set<ApprovalState>;
   /** The states of the decided records that name a rule. */
   ruled: Set<ApprovalState>;
-  /** How the cap of the day was said: whether somebody had asked, and whether messages were kept. */
+  /**
+   * How the cap of the day was said: whether somebody had asked, whether messages were kept, and
+   * whether the word is kept across a restart.
+   */
   capped: Set<string>;
   /** Where a message of the owner was kept because the cap of the day was used up: the input and the stage. */
   held: Set<string>;
@@ -3862,13 +4799,79 @@ type Seen = {
   retracted: Set<string>;
   /** How many messages reached an agent in a session whose owner had taken the start of a task back before. */
   afterWithdrawal: number;
+  /** Where a stop of the owner found a session at rest: the stage, and whether messages waited in it. */
+  stoppedAtRest: Set<string>;
+  /**
+   * What became of the mark of an open turn: how the turn began, with which word or on which
+   * silent way to rest the mark went, and what a record reads like that is stored as `idle`
+   * while the end of a turn is owed.
+   */
+  marks: Set<string>;
+  /**
+   * What a stop and a death took with them, as their words said it: messages that were dropped,
+   * messages that may be unread, a task that had not begun. Beside it, whether the word about a
+   * conversation that is lost was kept across a restart, and where a thread that is gone met a
+   * message that waited.
+   */
+  taken: Set<string>;
+  /**
+   * Where a continue found nothing to continue: the stage, and whether the cap of the day was
+   * used up. Beside it, how often a continue that had something to continue went on with it.
+   */
+  nothing: Set<string>;
+  continued: number;
+  /**
+   * What became of the continue message: how often an agent was handed it alone, and with
+   * messages of the owner behind it; where it went without being handed over, and with what;
+   * and the words that named a number of messages while it waited, or as it went.
+   */
+  handedAlone: number;
+  handedAhead: number;
+  went: Set<string>;
+  uncounted: Set<string>;
   ended: Set<string>;
+  /**
+   * How an agent came to end and what became of the session: by dying or not, with or without
+   * a start afresh of the owner for it, with what else keeps messages behind, whether messages
+   * waited, and the stage afterwards.
+   */
+  left: Set<string>;
+  /**
+   * Where the owner asked for a mode and the mode stayed as it is: for the mode the session has
+   * or for automatic mode where there is none, and with or without a control card to redraw.
+   */
+  asked: Set<string>;
   inputs: number;
 };
 
-/** What one input showed of the cap of the day and of what the owner takes back. */
+/**
+ * What one input showed of the cap of the day, of what the owner takes back, of a continue and
+ * of the mark of an open turn.
+ */
 function witnessed(seen: Seen, world: World, step: Step): void {
-  const { input, before, effects } = step;
+  const { input, before, after, effects } = step;
+  if (
+    input.type === 'stop' &&
+    input.reason === 'owner' &&
+    (before.stage === 'dormant' || before.stage === 'failed')
+  ) {
+    const waits = before.record.waiting;
+    const what =
+      owned(waits).length > 0 ? 'messages' : waits.length > 0 ? 'the continue message alone' : 'nothing';
+    seen.stoppedAtRest.add(`${before.stage}, ${what} waiting`);
+  }
+  const { began, told, silent } = turnOf(step);
+  if (began !== undefined) seen.marks.add(`set: ${began}`);
+  if (before.record.turnOpen === true) {
+    for (const kind of told)
+      seen.marks.add(`removed with ${kind}${began === undefined ? '' : ', and set again'}`);
+    if (silent !== undefined) seen.marks.add(`removed without a word: ${silent}`);
+  }
+  if (after.record.phase === 'idle' && after.record.turnOpen === true) {
+    const turn = after.turn === undefined ? 'the turn over' : 'the turn in progress';
+    const place = after.record.activityTs === undefined ? 'no place' : 'the place';
+    seen.marks.add(`stored as idle with a turn open: ${turn}, ${place} of an activity message`);
+  }
   const capSaid = of(effects, 'say').some((effect) => effect.what.kind === 'daily_cap');
   if (capSaid && (input.type === 'begin' || input.type === 'message')) {
     seen.held.add(`${input.type} in ${before.stage}`);
@@ -3881,6 +4884,102 @@ function witnessed(seen: Seen, world: World, step: Step): void {
     if (before.record.mode === 'auto') seen.retracted.add('the first message of a task in automatic mode');
   }
   if (world.withdrawn.size > 0) seen.afterWithdrawal += of(effects, 'agent_send').length;
+  for (const effect of of(effects, 'say')) {
+    const what = effect.what;
+    if (what.kind === 'stopped') {
+      if (what.dropped > 0) seen.taken.add(`stopped for ${what.reason}, with messages dropped`);
+      if (what.unread > 0) seen.taken.add(`stopped for ${what.reason}, with messages unread`);
+      // The one thing a shutdown says of a session whose turn it did not cut and in which nothing waits.
+      const quiet = before.stopping?.cutTurn === false && after.record.waiting.length === 0;
+      if (what.reason === 'shutdown' && what.dropped > 0 && quiet)
+        seen.taken.add(`a shutdown that cut no turn and left nothing waiting, when ${input.type}`);
+    }
+    if ((what.kind === 'stopped' || what.kind === 'agent_died') && world.behindFirst > 0) {
+      // The messages behind the first of a hand-over are named with the ones that came later.
+      const named = what.unread === world.behindFirst ? 'they alone' : 'they and later ones';
+      seen.taken.add(`a turn that began with several messages was cut, ${named} unread`);
+    }
+    if (what.kind === 'cancelled_before_start') {
+      const others = what.dropped > 0 ? 'with other messages' : 'alone';
+      seen.taken.add(`cancelled before the start ${others}, when ${input.type} in ${before.stage}`);
+    }
+    if (what.kind === 'agent_died') {
+      const how = before.died === undefined ? 'without a fatal event' : 'after a fatal event';
+      seen.taken.add(`died ${how}${what.unread > 0 ? ', with messages unread' : ''}`);
+      if (what.dropped > 0) seen.taken.add(`died ${how}, with messages dropped`);
+    }
+    if (what.kind === 'cannot_continue') {
+      seen.taken.add(`cannot continue, ${effect.durable ? 'durable' : 'not durable'}`);
+    }
+    if (what.kind === 'nothing_to_continue') {
+      const { tokensToday, limits } = world.play;
+      const day = tokensToday < limits.dailyTokenCap ? 'a day like any other' : 'a day whose cap is used up';
+      seen.nothing.add(`${before.stage}, on ${day}`);
+    }
+  }
+  if (input.type === 'agent_ended' && (before.agent === 'open' || before.agent === 'closing')) {
+    const waits = before.record.waiting.length > 0 ? 'messages waiting' : 'nothing waiting';
+    seen.left.add(`${endOf(world, before).how}, ${waits}: ${after.stage}`);
+  }
+  const names = input.type === 'set_mode' && (input.mode === 'ask' || input.mode === 'auto');
+  if (names && after.record.mode === before.record.mode) {
+    const why =
+      before.record.mode === input.mode ? 'the mode the session has' : 'automatic mode where there is none';
+    const card = before.record.controlTs === undefined ? 'no control card' : 'a control card';
+    seen.asked.add(`${why}, ${card}`);
+  }
+  // A continue that goes on: it asks for a slot, hands something over, or leaves its message waiting.
+  if (input.type === 'resume') {
+    const goesOn =
+      of(effects, 'slot_request').length > 0 ||
+      of(effects, 'agent_send').length > 0 ||
+      after.record.waiting.length > before.record.waiting.length;
+    if (goesOn) seen.continued += 1;
+  }
+  // The continue message: handed to an agent, or gone another way, and the numbers said beside it.
+  const handedOver = of(effects, 'agent_send').map((effect) => effect.message);
+  if (handedOver.some(marked)) {
+    if (handedOver.length === 1) seen.handedAlone += 1;
+    else seen.handedAhead += 1;
+  } else if (before.record.waiting.some(marked) && !after.record.waiting.some(marked)) {
+    const how = forgetsConversation(step)
+      ? 'with the conversation the owner dropped'
+      : losesConversation(step)
+        ? 'with the conversation a death lost'
+        : input.type === 'stop' && input.reason === 'owner'
+          ? 'with a stop of the owner'
+          : input.type === 'retract'
+            ? 'with a retraction'
+            : 'with a thread that is gone';
+    seen.went.add(`${how}, in ${before.stage}`);
+    for (const effect of of(effects, 'say')) seen.uncounted.add(`${effect.what.kind}, as it went ${how}`);
+  }
+  if (after.record.waiting.some(marked)) {
+    for (const effect of of(effects, 'say')) {
+      const { what } = effect;
+      if (!('undelivered' in what) && what.kind !== 'daily_cap') continue;
+      const alone = owned(after.record.waiting).length === 0 ? 'alone' : 'with messages of the owner';
+      seen.uncounted.add(`${what.kind}, while it waits ${alone}`);
+    }
+  }
+  const turnEnd = input.type === 'agent' && input.event?.type === 'turn_end' ? input.event : undefined;
+  if (turnEnd !== undefined && before.stage === 'closing' && (before.turn?.handed ?? 0) > 0) {
+    const how = !byItself(turnEnd.outcome)
+      ? 'was ended by the interrupt'
+      : turnEnd.more === true
+        ? 'ended by itself and announced another turn'
+        : 'ended by itself and announced no other turn';
+    seen.taken.add(`a turn that had been handed messages was being stopped and ${how}`);
+  }
+  if (
+    input.type === 'open_failed' &&
+    before.stopping?.reason === 'thread_gone' &&
+    before.record.waiting.length > 0
+  ) {
+    seen.taken.add('an open failed in a thread that is gone, with a message waiting');
+  }
+  // The words about the turn are said: what its hand-over brought is done with.
+  if (after.agent === 'none') world.behindFirst = 0;
 }
 
 /** Play every sequence once and collect the first failure of every property, and what was seen. */
@@ -3896,7 +4995,18 @@ function playSequences(): { failures: Map<Property, string>; seen: Seen } {
     held: new Set(),
     retracted: new Set(),
     afterWithdrawal: 0,
+    stoppedAtRest: new Set(),
+    marks: new Set(),
+    taken: new Set(),
+    nothing: new Set(),
+    continued: 0,
+    handedAlone: 0,
+    handedAhead: 0,
+    went: new Set(),
+    uncounted: new Set(),
     ended: new Set(),
+    left: new Set(),
+    asked: new Set(),
     inputs: 0,
   };
   for (let seed = 1; seed <= SEQUENCES; seed += 1) {
@@ -3929,8 +5039,9 @@ function playSequences(): { failures: Map<Property, string>; seen: Seen } {
         seen.effects.add(effect.type);
         if (effect.type === 'say') seen.sayings.add(effect.what.kind);
         if (effect.type === 'say' && effect.what.kind === 'daily_cap') {
-          const asked = effect.durable ? 'unasked' : 'asked';
-          seen.capped.add(`${asked}, ${effect.what.kept > 0 ? 'some' : 'none'} kept`);
+          const asked = effect.mention ? 'unasked' : 'asked';
+          const kept = effect.what.kept > 0 ? 'some' : 'none';
+          seen.capped.add(`${asked}, ${kept} kept, ${effect.durable ? 'durable' : 'not durable'}`);
         }
         if (effect.type === 'put_approval') seen.decided.add(effect.record.state);
         if (effect.type === 'put_approval' && effect.record.rule !== undefined)
@@ -4011,11 +5122,11 @@ describe('any sequence of inputs, in any order', { timeout: 120_000 }, () => {
     assert.equal(failure('mode'), undefined);
   });
 
-  it('loses no message on any day: each is handed to an agent once, answers a request, is taken back by the owner or with its thread, or still waits', () => {
+  it('loses no message on any day: each is handed to an agent once, answers a request, is taken back by the owner or with its thread, or still waits, and only the continue message goes with its conversation', () => {
     assert.equal(failure('messages'), undefined);
   });
 
-  it('says the cap of the day only where a turn would have started, with the number of messages that wait, the one that asked for a turn among them, and calls the owner only where nobody asked', () => {
+  it('says the cap of the day only where a turn would have started, with the number of messages of the owner that wait, the one that asked for a turn among them, keeps the word across a restart wherever a message of the owner is kept, and calls the owner only where nobody asked', () => {
     assert.equal(failure('cap'), undefined);
   });
 
@@ -4027,8 +5138,52 @@ describe('any sequence of inputs, in any order', { timeout: 120_000 }, () => {
     assert.equal(failure('rules'), undefined);
   });
 
-  it('answers every stop of the owner, unless a shutdown or a lost thread speaks for it', () => {
+  it('answers every stop of the owner, unless a shutdown or a lost thread speaks for it, and one that took a message of the owner back also where it meets a shutdown', () => {
     assert.equal(failure('stops'), undefined);
+  });
+
+  it('tells the owner how many messages of the owner a stop took back from a session at rest, and that nothing is running only where the stop took none of them', () => {
+    assert.equal(failure('dropped'), undefined);
+  });
+
+  it('marks a turn as open in the record from the input that begins it to the one that tells the owner how it ended, never at rest, and removes the mark only with that word or at rest in a thread that is gone', () => {
+    assert.equal(failure('turns'), undefined);
+  });
+
+  it('says with a stop how many waiting messages of the owner the owner took back on the way, all but the first where the task had not begun, and all of them with the death of an agent that had died before the stop came', () => {
+    assert.equal(failure('taken'), undefined);
+  });
+
+  it('names the messages that were handed to an agent while a turn ran as unread exactly where that turn was cut: with the stop, and with the death of the agent', () => {
+    assert.equal(failure('unread'), undefined);
+  });
+
+  it('says that a task was cancelled before it began exactly where a stop of the owner left nothing to continue: no turn cut, no message behind, no conversation', () => {
+    assert.equal(failure('unbegun'), undefined);
+  });
+
+  it('starts nothing for a continue that has nothing to continue and says so, there and nowhere else, and makes the continue message, the one message that carries the mark, only for a session whose record knows a conversation', () => {
+    assert.equal(failure('continued'), undefined);
+  });
+
+  it('hands the continue message, in front of whatever else it hands over, only to an agent that goes on with a conversation the record knows: one that was opened to resume it, or one that was open with it', () => {
+    assert.equal(failure('resumed'), undefined);
+  });
+
+  it('counts in every word about messages that are kept exactly the messages of the owner that stay behind, and keeps the word across a restart wherever it counts one', () => {
+    assert.equal(failure('kept'), undefined);
+  });
+
+  it('leaves no message waiting in a session that comes to rest in a thread that is gone', () => {
+    assert.equal(failure('gone'), undefined);
+  });
+
+  it('goes on by itself when its agent has ended exactly where messages wait and nothing keeps them behind: a shutdown, a lost thread, the cap of the day that closed the agent, or the death of an agent for which the owner did not start afresh', () => {
+    assert.equal(failure('onward'), undefined);
+  });
+
+  it('draws the control card with the mode the session has: no mode changes without a redraw of a card that stands, a card that was on its way is drawn again when its place is told, and every set_mode that names a mode redraws the card, also where the mode stays as it is', () => {
+    assert.equal(failure('header'), undefined);
   });
 
   it('has effects that fit the state: the activity message, and no call on an agent the session does not have', () => {
@@ -4071,9 +5226,15 @@ describe('any sequence of inputs, in any order', { timeout: 120_000 }, () => {
       'superseded',
     ]);
     // Both decisions the policy makes for an open approval, and the cap of the day said both to
-    // an owner who asked and to one who did not.
+    // an owner who asked and to one who did not, durably wherever it kept a message of the owner:
+    // where an agent opened for the continue message alone, it kept none.
     assert.deepEqual([...seen.ruled].sort(), ['allowed', 'denied']);
-    assert.deepEqual([...seen.capped].sort(), ['asked, none kept', 'asked, some kept', 'unasked, some kept']);
+    assert.deepEqual([...seen.capped].sort(), [
+      'asked, none kept, not durable',
+      'asked, some kept, durable',
+      'unasked, none kept, not durable',
+      'unasked, some kept, durable',
+    ]);
     for (const end of [
       'cancelled',
       'interrupted',
@@ -4104,6 +5265,173 @@ describe('any sequence of inputs, in any order', { timeout: 120_000 }, () => {
     // The sessions went on afterwards: that nothing of a withdrawn start reached an agent means
     // little unless other messages did.
     assert.equal(seen.afterWithdrawal >= 1000, true, `${seen.afterWithdrawal} messages reached an agent`);
+  });
+
+  it('meets every way a stop and a death take messages with them, and every place where the word about kept messages is durable or not', () => {
+    run ??= playSequences();
+    const { seen } = run;
+    for (const met of [
+      'cancelled before the start alone, when stop in queued',
+      'cancelled before the start with other messages, when stop in queued',
+      'cancelled before the start alone, when open_failed in opening',
+      'cancelled before the start with other messages, when open_failed in opening',
+      'cancelled before the start alone, when agent_ended in closing',
+      'cancelled before the start with other messages, when agent_ended in closing',
+      'stopped for owner, with messages dropped',
+      'stopped for shutdown, with messages dropped',
+      'stopped for timeout, with messages dropped',
+      'stopped for approval_expired, with messages dropped',
+      'stopped for owner, with messages unread',
+      'stopped for shutdown, with messages unread',
+      'stopped for timeout, with messages unread',
+      'stopped for approval_expired, with messages unread',
+      'a turn that began with several messages was cut, they alone unread',
+      'a turn that began with several messages was cut, they and later ones unread',
+      'a turn that had been handed messages was being stopped and was ended by the interrupt',
+      'a turn that had been handed messages was being stopped and ended by itself and announced no other turn',
+      'a turn that had been handed messages was being stopped and ended by itself and announced another turn',
+      'died after a fatal event',
+      'died after a fatal event, with messages unread',
+      'died after a fatal event, with messages dropped',
+      'died without a fatal event',
+      'died without a fatal event, with messages unread',
+      'cannot continue, durable',
+      'cannot continue, not durable',
+      'an open failed in a thread that is gone, with a message waiting',
+    ]) {
+      assert.equal(seen.taken.has(met), true, `the sequences met: ${met}`);
+    }
+    // An end without a fatal event is a death only where no stop was under way: no stop of the
+    // owner can have taken anything back before it.
+    assert.equal(seen.taken.has('died without a fatal event, with messages dropped'), false);
+  });
+
+  it('meets a continue that has nothing to continue wherever a continue acts, on a day like any other and on one whose cap is used up, beside continues that go on', () => {
+    run ??= playSequences();
+    const { seen } = run;
+    for (const stage of ['idle', 'dormant', 'closing']) {
+      for (const day of ['a day like any other', 'a day whose cap is used up']) {
+        const where = `${stage}, on ${day}`;
+        assert.equal(seen.nothing.has(where), true, `a continue found nothing to continue: ${where}`);
+      }
+    }
+    assert.equal(seen.nothing.size, 6);
+    // That nothing starts for such a continue means little unless other continues start something.
+    assert.equal(seen.continued >= 1000, true, `${seen.continued} continues went on`);
+  });
+
+  it('meets the continue message handed to an agent alone and in front of messages of the owner, every way it goes without being handed over, and every word that names a number beside it', () => {
+    run ??= playSequences();
+    const { seen } = run;
+    // That no agent begins a conversation with it means little unless agents are handed it.
+    assert.equal(seen.handedAlone >= 300, true, `${seen.handedAlone} agents were handed it alone`);
+    assert.equal(seen.handedAhead >= 100, true, `${seen.handedAhead} agents were handed it with more`);
+    for (const how of [
+      'with the conversation the owner dropped, in dormant',
+      'with the conversation the owner dropped, in closing',
+      'with the conversation a death lost, in closing',
+      'with a stop of the owner, in dormant',
+      'with a stop of the owner, in queued',
+      'with a stop of the owner, in opening',
+      'with a stop of the owner, in closing',
+      'with a thread that is gone, in dormant',
+      'with a thread that is gone, in closing',
+    ]) {
+      assert.equal(seen.went.has(how), true, `the continue message went ${how}`);
+    }
+    // It never waits where a conversation is lost, so it never goes from there.
+    assert.deepEqual(
+      [...seen.went].filter((how) => how.endsWith('in failed')),
+      [],
+    );
+    for (const said of [
+      'stopped, while it waits alone',
+      'stopped, while it waits with messages of the owner',
+      'agent_died, while it waits alone',
+      'agent_died, while it waits with messages of the owner',
+      'open_failed, while it waits alone',
+      'open_failed, while it waits with messages of the owner',
+      'daily_cap, while it waits alone',
+      'daily_cap, while it waits with messages of the owner',
+      'stopped, as it went with a stop of the owner',
+      'waiting_dropped, as it went with a stop of the owner',
+      'nothing_running, as it went with a stop of the owner',
+      'fresh_start, as it went with the conversation the owner dropped',
+    ]) {
+      assert.equal(seen.uncounted.has(said), true, `a word that names a number was said: ${said}`);
+    }
+    // In a conversation that is lost no continue message waits, so that word never stands beside one.
+    assert.deepEqual(
+      [...seen.uncounted].filter((said) => said.startsWith('cannot_continue')),
+      [],
+    );
+  });
+
+  it('meets an agent that ended after a death with and without a start afresh of the owner for it, a shutdown that has nothing to say but what the owner took back, and a set_mode for a mode that stays as it is, with and without a control card', () => {
+    run ??= playSequences();
+    const { seen } = run;
+    for (const met of [
+      'no death, messages waiting: queued',
+      'no death, a start afresh, messages waiting: queued',
+      'a death, messages waiting: dormant',
+      'a death, messages waiting: failed',
+      'a death, a start afresh, messages waiting: queued',
+      'a death, a start afresh, nothing waiting: dormant',
+      'a death, a start afresh, a shutdown, messages waiting: dormant',
+      'a death, a start afresh, the cap of the day, messages waiting: dormant',
+      'a death, a start afresh, a thread that is gone, messages waiting: dormant',
+    ]) {
+      assert.equal(seen.left.has(met), true, `an agent ended after ${met}`);
+    }
+    // A conversation the owner dropped is none that a death can lose.
+    assert.deepEqual(
+      [...seen.left].filter((met) => met.includes('a start afresh') && met.endsWith(': failed')),
+      [],
+    );
+    for (const when of ['agent_ended', 'open_failed']) {
+      const met = `a shutdown that cut no turn and left nothing waiting, when ${when}`;
+      assert.equal(seen.taken.has(met), true, `the owner was told what a stop had taken back by ${met}`);
+    }
+    assert.deepEqual([...seen.asked].sort(), [
+      'automatic mode where there is none, a control card',
+      'automatic mode where there is none, no control card',
+      'the mode the session has, a control card',
+      'the mode the session has, no control card',
+    ]);
+  });
+
+  it('meets a stop of the owner at rest with and without messages waiting, and every way the mark of an open turn comes and goes', () => {
+    run ??= playSequences();
+    const { seen } = run;
+    for (const where of [
+      'dormant, messages waiting',
+      'failed, messages waiting',
+      'dormant, nothing waiting',
+      'dormant, the continue message alone waiting',
+    ]) {
+      assert.equal(
+        seen.stoppedAtRest.has(where),
+        true,
+        `a stop of the owner found a session at rest: ${where}`,
+      );
+    }
+    assert.deepEqual([...seen.marks].sort(), [
+      'removed with agent_died',
+      'removed with answer',
+      'removed with answer, and set again',
+      'removed with no_answer',
+      'removed with no_answer, and set again',
+      'removed with stopped',
+      'removed with turn_failed',
+      'removed with turn_failed, and set again',
+      'removed without a word: the thread is gone',
+      'set: begun by the agent',
+      'set: behind the turn before',
+      'set: handed over',
+      'stored as idle with a turn open: the turn in progress, no place of an activity message',
+      'stored as idle with a turn open: the turn in progress, the place of an activity message',
+      'stored as idle with a turn open: the turn over, no place of an activity message',
+    ]);
   });
 });
 
@@ -4139,9 +5467,10 @@ describe('scenarios the design review found', () => {
     assert.deepEqual(sent(handed), ['m-1', 'm-2', 'm-3']);
     assert.deepEqual(waitingIds(play), []);
 
-    // The turn began with the hand-over: the next message finds it, and joins it.
+    // The turn began with the hand-over: the first message began it, and the two behind it
+    // reached the agent while it runs. The next message finds the turn, and joins it.
     assert.equal(play.stage, 'running');
-    assert.deepEqual(play.state.turn, startTurn(play.now));
+    assert.deepEqual(play.state.turn, { ...startTurn(play.now), handed: 2 });
     const joined = play.send(reply('m-4'));
     assert.equal(words(joined), 'agent_send');
     assert.deepEqual(sent(joined), ['m-4']);
@@ -4167,7 +5496,7 @@ describe('scenarios the design review found', () => {
     const stopped = handOver();
     assert.equal(words(stopped.send(stop('owner'))), 'agent_stop stop:turn activity');
     assert.equal(stopped.stage, 'closing');
-    assert.deepEqual(stopped.state.stopping, { reason: 'owner', cutTurn: true });
+    assert.deepEqual(stopped.state.stopping, { reason: 'owner', cutTurn: true, dropped: 0 });
 
     // An eviction is for an agent that is idle. This one has a turn: it stays.
     const evicted = handOver();
@@ -4188,7 +5517,7 @@ describe('scenarios the design review found', () => {
     assert.deepEqual(play.send(stop('owner')), []);
     assert.deepEqual(play.state, once);
     assert.deepEqual(play.send(stop('timeout')), []);
-    assert.deepEqual(play.state.stopping, { reason: 'owner', cutTurn: true });
+    assert.deepEqual(play.state.stopping, { reason: 'owner', cutTurn: true, dropped: 0 });
     const end = play.play(turnEnd('interrupted'), ended);
     assert.equal(
       words(end),
@@ -4199,7 +5528,7 @@ describe('scenarios the design review found', () => {
       [
         {
           type: 'say',
-          what: { kind: 'stopped', reason: 'owner', undelivered: 0 },
+          what: { kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 0, unread: 0 },
           durable: true,
           mention: false,
         },
@@ -4215,18 +5544,22 @@ describe('scenarios the design review found', () => {
     const play = opening();
     play.send(reply('m-2'));
     assert.deepEqual(play.send(stop('owner')), []);
-    assert.deepEqual(play.state.stopping, { reason: 'owner', cutTurn: false });
-    // The owner took the task back, and with it what was waiting.
+    // The owner took the task back, and with it what was waiting: the stop remembers how much.
+    assert.deepEqual(play.state.stopping, { reason: 'owner', cutTurn: false, dropped: 2 });
     assert.deepEqual(waitingIds(play), []);
     assert.equal(play.stage, 'opening');
 
     assert.equal(words(play.send(opened)), 'agent_close done:cancelled stop:tick');
     assert.equal(play.stage, 'closing');
-    assert.equal(words(play.send(ended)), 'stop:idle stop:turn stop:tick say:stopped slot_release');
-    assert.deepEqual(sayOf(play.effects, 'stopped').what, {
-      kind: 'stopped',
-      reason: 'owner',
-      undelivered: 0,
+    // Nothing of the task ever reached an agent: it was cancelled before it began, with the
+    // reply that waited behind its first message.
+    assert.equal(
+      words(play.send(ended)),
+      'stop:idle stop:turn stop:tick say:cancelled_before_start slot_release',
+    );
+    assert.deepEqual(sayOf(play.effects, 'cancelled_before_start').what, {
+      kind: 'cancelled_before_start',
+      dropped: 1,
     });
     assert.equal(play.stage, 'dormant');
     assert.equal(play.state.stopping, undefined);
@@ -4239,12 +5572,27 @@ describe('scenarios the design review found', () => {
     const play = opening();
     play.send(stop('owner'));
     const effects = play.send({ type: 'open_failed', message: 'no such binary' });
-    // The owner is told what was asked for, a stop, and not that something failed.
-    assert.equal(words(effects), 'done:cancelled stop:tick slot_release say:stopped');
-    assert.deepEqual(sayOf(effects, 'stopped').what, { kind: 'stopped', reason: 'owner', undelivered: 0 });
+    // The owner is told what was asked for, the task taken back, and not that something failed.
+    assert.equal(words(effects), 'done:cancelled stop:tick slot_release say:cancelled_before_start');
+    assert.deepEqual(sayOf(effects, 'cancelled_before_start').what, {
+      kind: 'cancelled_before_start',
+      dropped: 0,
+    });
     assert.equal(play.stage, 'dormant');
     assert.equal(play.state.stopping, undefined);
-    assert.equal(play.state.since, undefined);
+
+    // A task that goes on with a conversation is told that it stopped, and what the stop dropped.
+    const again = new Play(recordOf({ agentSessionId: AGENT_SESSION }));
+    again.play(reply('m-2'), granted, reply('m-3'), stop('owner'));
+    const stopped = again.send({ type: 'open_failed', message: 'no such binary' });
+    assert.equal(words(stopped), 'done:cancelled stop:tick slot_release say:stopped');
+    assert.deepEqual(sayOf(stopped, 'stopped').what, {
+      kind: 'stopped',
+      reason: 'owner',
+      undelivered: 0,
+      dropped: 2,
+      unread: 0,
+    });
 
     // A shutdown keeps the message, and says that it is still there.
     const shutdown = opening();
@@ -4254,7 +5602,7 @@ describe('scenarios the design review found', () => {
     assert.equal(words(down), 'done:interrupted stop:tick slot_release say:stopped');
     assert.deepEqual(sayOf(down, 'stopped'), {
       type: 'say',
-      what: { kind: 'stopped', reason: 'shutdown', undelivered: 1 },
+      what: { kind: 'stopped', reason: 'shutdown', undelivered: 1, dropped: 0, unread: 0 },
       durable: true,
       mention: true,
     });
@@ -4289,7 +5637,13 @@ describe('scenarios the design review found', () => {
       words(effects),
       'stop:idle stop:turn stop:tick say:stopped slot_release slot_request activity',
     );
-    assert.deepEqual(sayOf(effects, 'stopped').what, { kind: 'stopped', reason: 'owner', undelivered: 0 });
+    assert.deepEqual(sayOf(effects, 'stopped').what, {
+      kind: 'stopped',
+      reason: 'owner',
+      undelivered: 0,
+      dropped: 0,
+      unread: 0,
+    });
     assert.equal(play.stage, 'queued');
     assert.deepEqual(waitingIds(play), ['m-2']);
     assert.equal(play.state.stopping, undefined);
@@ -4306,7 +5660,13 @@ describe('scenarios the design review found', () => {
     play.send(reply('m-2'));
     const effects = play.send(ended);
     assert.equal(words(effects), 'done:interrupted stop:tick stop:idle stop:turn say:stopped slot_release');
-    assert.deepEqual(sayOf(effects, 'stopped').what, { kind: 'stopped', reason: 'shutdown', undelivered: 1 });
+    assert.deepEqual(sayOf(effects, 'stopped').what, {
+      kind: 'stopped',
+      reason: 'shutdown',
+      undelivered: 1,
+      dropped: 0,
+      unread: 0,
+    });
     assert.equal(play.stage, 'dormant');
     assert.deepEqual(waitingIds(play), ['m-2']);
   });
@@ -4324,7 +5684,9 @@ describe('scenarios the design review found', () => {
     });
     assert.equal(play.stage, 'closing');
     // The stop is still told when the agent has ended.
-    assert.deepEqual(said(play.send(ended)), [{ kind: 'stopped', reason: 'owner', undelivered: 0 }]);
+    assert.deepEqual(said(play.send(ended)), [
+      { kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 0, unread: 0 },
+    ]);
 
     // A turn that did not complete says nothing here: the stop says it all.
     for (const end of [
@@ -4345,7 +5707,9 @@ describe('scenarios the design review found', () => {
       assert.equal(words(died), 'done:failed stop:tick');
       assert.equal(play.state.died, undefined);
       const effects = play.send(ended);
-      assert.deepEqual(said(effects), [{ kind: 'stopped', reason: 'owner', undelivered: 0 }]);
+      assert.deepEqual(said(effects), [
+        { kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 0, unread: 0 },
+      ]);
       assert.equal(play.stage, 'dormant');
     }
   });
@@ -4358,6 +5722,8 @@ describe('scenarios the design review found', () => {
       message: 'the first word',
       lost: false,
       undelivered: 0,
+      unread: 0,
+      dropped: 0,
     });
   });
 
@@ -4378,7 +5744,14 @@ describe('scenarios the design review found', () => {
     assert.equal(words(effects), 'stop:idle stop:turn stop:tick say:agent_died slot_release');
     assert.deepEqual(sayOf(effects, 'agent_died'), {
       type: 'say',
-      what: { kind: 'agent_died', message: 'the process exited with code 1', lost: false, undelivered: 1 },
+      what: {
+        kind: 'agent_died',
+        message: 'the process exited with code 1',
+        lost: false,
+        undelivered: 1,
+        unread: 0,
+        dropped: 0,
+      },
       durable: true,
       mention: true,
     });
@@ -4405,6 +5778,8 @@ describe('scenarios the design review found', () => {
       message: 'the transcript is gone',
       lost: true,
       undelivered: 1,
+      unread: 0,
+      dropped: 0,
     });
     assert.equal(play.stage, 'failed');
     assert.equal(play.state.record.phase, 'failed');
@@ -4480,7 +5855,7 @@ describe('scenarios the design review found', () => {
     assert.deepEqual(decisions(expired), ['expired']);
     assert.deepEqual(answers(expired), [[false, denyMessage({ why: 'expired' })]]);
     assert.equal(expired.stage, 'closing');
-    assert.deepEqual(expired.state.stopping, { reason: 'approval_expired', cutTurn: true });
+    assert.deepEqual(expired.state.stopping, { reason: 'approval_expired', cutTurn: true, dropped: 0 });
     assert.deepEqual(waitingIds(expired), ['m-2']);
   });
 
@@ -4862,7 +6237,7 @@ describe('scenarios the design review found', () => {
     assert.deepEqual(play.send(fire('turn')), [{ type: 'timer', name: 'turn', ms: MINUTE }]);
     play.pass(MINUTE);
     assert.equal(words(play.send(fire('turn'))), 'agent_stop stop:turn activity');
-    assert.deepEqual(play.state.stopping, { reason: 'timeout', cutTurn: true });
+    assert.deepEqual(play.state.stopping, { reason: 'timeout', cutTurn: true, dropped: 0 });
   });
 
   it('wake during an approval', () => {
@@ -4919,6 +6294,47 @@ describe('scenarios the design review found', () => {
     assert.equal(words(effects), 'outcome:cancelled put:cancelled');
     assert.deepEqual(only(of(effects, 'approval_outcome'), 'outcome').refs, [ref(CARD_TS)]);
     assert.deepEqual(play.state.decidedEarly, []);
+  });
+
+  it('posted arriving after the agent has ended still replaces the card of an approval that was decided before, wherever the session stands by then', () => {
+    // What decided the request while its card was on its way, what came after, and where the
+    // session stands when the card arrives.
+    const ways: [how: string, inputs: SessionInput[], stage: Stage][] = [
+      ['a shutdown, and the agent has ended', [stop('shutdown'), turnEnd('interrupted'), ended], 'dormant'],
+      ['a stop of the owner, and the agent has ended', [stop('owner'), ended], 'dormant'],
+      ['a stop of the owner, and a reply waits for its slot', [stop('owner'), reply('m-2'), ended], 'queued'],
+      [
+        'a stop of the owner, and the next agent is being opened',
+        [stop('owner'), reply('m-2'), ended, granted],
+        'opening',
+      ],
+      [
+        'a stop of the owner, and the next turn runs',
+        [stop('owner'), reply('m-2'), ended, granted, opened],
+        'running',
+      ],
+      ['a death that lost the conversation', [fatal(false), ended], 'failed'],
+      ['a death, and the owner dropped the conversation', [fatal(false), fresh, ended], 'dormant'],
+    ];
+    for (const [how, inputs, stage] of ways) {
+      const play = running();
+      play.send(ask(requestOf('Bash')));
+      const open = openApproval(play);
+      play.play(...inputs);
+      assert.equal(play.stage, stage, how);
+      assert.equal(play.state.decidedEarly.length, 1, how);
+      // The card arrives with buttons that decide nothing any more: it is replaced, and its
+      // place is stored with the decided record.
+      const effects = play.send(posted(open.record.id));
+      assert.equal(words(effects), 'outcome:cancelled put:cancelled', how);
+      assert.deepEqual(only(of(effects, 'approval_outcome'), 'outcome').refs, [ref(CARD_TS)], how);
+      const stored = only(of(effects, 'put_approval'), 'record').record;
+      assert.deepEqual([stored.state, stored.message], ['cancelled', ref(CARD_TS)], how);
+      assert.deepEqual(play.state.decidedEarly, [], how);
+      assert.equal(play.stage, stage, how);
+      // Once: a second word about the same place changes nothing.
+      assert.deepEqual(play.send(posted(open.record.id)), [], how);
+    }
   });
 
   it('posted arriving after the policy refused the approval names the rule on the card and in the record', () => {
@@ -5118,7 +6534,6 @@ describe('scenarios the design review found', () => {
     assert.equal(play.stage, 'dormant');
     assert.equal(play.state.slot, 'none');
     assert.deepEqual(waitingIds(play), []);
-    assert.equal(play.state.since, undefined);
     // A slot that was granted meanwhile is given back, and no agent is opened for nothing.
     assert.deepEqual(play.send(granted), [{ type: 'slot_release' }]);
     assert.equal(play.stage, 'dormant');
@@ -5300,13 +6715,15 @@ describe('scenarios the design review found', () => {
     assert.equal(play.stage, 'dormant');
 
     // The owner replies on the same day. The reply is taken, so it is kept: the word counts it
-    // with the message that waited, and offers to continue with both.
+    // with the message that waited, and offers to continue with both. The owner is there, so
+    // nobody is mentioned; the word is kept across a restart all the same, because the reply
+    // has its receipt and nothing else would say that it waits.
     const replied = play.send(reply('m-2'));
     assert.deepEqual(replied, [
       {
         type: 'say',
         what: { kind: 'daily_cap', usedTokens: cap, capTokens: cap, kept: 2 },
-        durable: false,
+        durable: true,
         mention: false,
       },
     ]);
@@ -5320,7 +6737,7 @@ describe('scenarios the design review found', () => {
     assert.deepEqual(sent(play.send(opened)), ['m-1', 'm-2']);
     assert.deepEqual(waitingIds(play), []);
     // Once: the turn ends, and a later continue sends what the button says and nothing again.
-    play.play(text('done'), completed);
+    play.play(announced, text('done'), completed);
     assert.deepEqual(sent(play.send(resume)), [`${MESSAGE_ID_PREFIX}-1`]);
     assert.deepEqual(sent(play.effects), ['m-1', 'm-2', `${MESSAGE_ID_PREFIX}-1`]);
 
@@ -5379,9 +6796,9 @@ describe('scenarios the design review found', () => {
     assert.equal(told.kept, 2);
 
     // Pressed on the same day, while the agent closes and when it has ended: the same word with
-    // the same number and nothing else, for an owner who is there. What waits is neither added
-    // to nor handed over.
-    const again = [{ type: 'say', what: told, durable: false, mention: false }];
+    // the same number and nothing else, for an owner who is there, and kept across a restart
+    // because it names messages that wait. What waits is neither added to nor handed over.
+    const again = [{ type: 'say', what: told, durable: true, mention: false }];
     assert.deepEqual(play.send(resume), again);
     play.send(ended);
     assert.deepEqual(play.send(resume), again);
@@ -5408,7 +6825,7 @@ describe('scenarios the design review found', () => {
     // They are handed over once: a press during the turn does nothing, and one after it sends
     // what the button says, not the messages again.
     assert.deepEqual(play.send(resume), []);
-    play.play(text('done'), completed);
+    play.play(announced, text('done'), completed);
     assert.deepEqual(sent(play.send(resume)), [`${MESSAGE_ID_PREFIX}-1`]);
     assert.deepEqual(sent(play.effects), ['m-1', 'm-2', `${MESSAGE_ID_PREFIX}-1`]);
   });
@@ -5513,15 +6930,18 @@ describe('scenarios the design review found', () => {
       ['a start afresh', () => played(idle(), fresh)],
       ['a stop of the owner', stopping],
     ];
-    // What the owner sends meanwhile, and what waits for the next agent because of it.
-    const sends: [what: string, input: SessionInput, waits: string[]][] = [
-      ['a message', reply('m-2'), ['m-2']],
-      ['a continue', resume, [`${MESSAGE_ID_PREFIX}-1`]],
+    // What the owner sends meanwhile, what waits for the next agent because of it, and how many
+    // messages of the owner that is: the continue message is none.
+    const sends: [what: string, input: SessionInput, waits: string[], kept: number][] = [
+      ['a message', reply('m-2'), ['m-2'], 1],
+      ['a continue', resume, [`${MESSAGE_ID_PREFIX}-1`], 0],
     ];
     for (const [how, build] of ways) {
-      for (const [what, input, waits] of sends) {
+      for (const [what, input, waits, kept] of sends) {
         const label: string = `${what} while ${how} closes the agent`;
         const play = build();
+        // A continue goes on with a conversation. Where the owner dropped it, see below.
+        if (input.type === 'resume' && play.state.record.agentSessionId === undefined) continue;
         play.tokensToday = cap;
         // The session is on its way to its next agent, as one that is queued: what the owner
         // sends only joins what waits for that agent, and nothing is said of the cap.
@@ -5537,15 +6957,16 @@ describe('scenarios the design review found', () => {
           false,
           label,
         );
-        // The cap is looked at when the next agent has opened, where nobody asked just now.
+        // The cap is looked at when the next agent has opened, where nobody asked just now. The
+        // word counts the messages of the owner that wait, and is kept across a restart for them.
         play.send(granted);
         const effects = play.send(opened);
         assert.deepEqual(
           sayOf(effects, 'daily_cap'),
           {
             type: 'say',
-            what: { kind: 'daily_cap', usedTokens: cap, capTokens: cap, kept: 1 },
-            durable: true,
+            what: { kind: 'daily_cap', usedTokens: cap, capTokens: cap, kept },
+            durable: kept > 0,
             mention: true,
           },
           label,
@@ -5557,6 +6978,16 @@ describe('scenarios the design review found', () => {
       }
     }
 
+    // A continue while a start afresh closes the agent has nothing to continue: the owner dropped
+    // the conversation, and nothing waits. It says so, on this day as on any other; no message of
+    // the button waits for the next agent, and the session rests when this one has ended.
+    const dropped = played(idle(), fresh);
+    dropped.tokensToday = cap;
+    assert.deepEqual(said(dropped.send(resume)), [{ kind: 'nothing_to_continue' }]);
+    assert.deepEqual(waitingIds(dropped), []);
+    assert.equal(words(dropped.send(ended)), 'stop:idle stop:turn stop:tick slot_release');
+    assert.equal(dropped.stage, 'dormant');
+
     // When the cap is not used up by the time the next agent has opened, the turn starts.
     const lifted = closing();
     lifted.tokensToday = cap;
@@ -5565,29 +6996,40 @@ describe('scenarios the design review found', () => {
     assert.deepEqual(sent(lifted.send(opened)), ['m-2']);
   });
 
-  it('a stop of the owner takes back what waits in a session at rest, also what the cap of the day kept there', () => {
+  it('a stop of the owner takes back what waits in a session at rest, also what the cap of the day kept there, and says how many messages that was', () => {
     // The cap of the day kept a task from starting: it rests with its first message and a reply.
     const kept = dormant();
     kept.tokensToday = LIMITS.dailyTokenCap;
     kept.play(begin(), reply('m-2'));
     assert.deepEqual(waitingIds(kept), ['m-1', 'm-2']);
-    // Nothing is running, and the owner is told so. What waited is taken back with the stop.
-    assert.deepEqual(said(kept.send(stop('owner'))), [{ kind: 'nothing_running' }]);
+    // What waited is taken back with the stop, and the owner is told that, and how many: "nothing
+    // is running" alone would pass over a whole task.
+    assert.deepEqual(kept.send(stop('owner')), [
+      { type: 'say', what: { kind: 'waiting_dropped', count: 2 }, durable: true, mention: false },
+    ]);
     assert.deepEqual(waitingIds(kept), []);
     assert.equal(kept.stage, 'dormant');
-    // Nothing of it is handed over when the owner continues on a later day: the button sends
-    // what it says.
+    // A second stop finds nothing to take back, and says that nothing is running.
+    assert.deepEqual(kept.send(stop('owner')), [
+      { type: 'say', what: { kind: 'nothing_running' }, durable: false, mention: false },
+    ]);
+    // The task never reached an agent, and nothing of it waits any more: a continue on a later
+    // day finds nothing to continue, and starts nothing.
     kept.tokensToday = 0;
-    kept.play(resume, granted);
-    assert.deepEqual(sent(kept.send(opened)), [`${MESSAGE_ID_PREFIX}-1`]);
-    assert.deepEqual(sent(kept.effects), [`${MESSAGE_ID_PREFIX}-1`]);
+    assert.deepEqual(kept.send(resume), [
+      { type: 'say', what: { kind: 'nothing_to_continue' }, durable: false, mention: false },
+    ]);
+    assert.equal(kept.stage, 'dormant');
+    assert.deepEqual(of(kept.effects, 'slot_request'), []);
+    assert.deepEqual(sent(kept.effects), []);
 
     // So it is in a conversation that is lost.
     const lost = played(failed(), reply('m-2'));
     assert.deepEqual(waitingIds(lost), ['m-2']);
-    assert.deepEqual(said(lost.send(stop('owner'))), [{ kind: 'nothing_running' }]);
+    assert.deepEqual(said(lost.send(stop('owner'))), [{ kind: 'waiting_dropped', count: 1 }]);
     assert.deepEqual(waitingIds(lost), []);
     assert.equal(lost.stage, 'failed');
+    assert.deepEqual(said(lost.send(stop('owner'))), [{ kind: 'nothing_running' }]);
 
     // A shutdown takes nothing back: what waits at rest stays as it is, and nothing is said.
     const down = dormant();
@@ -5623,6 +7065,8 @@ describe('scenarios the design review found', () => {
         .map((effect) => {
           assert.deepEqual([effect.durable, effect.mention], [true, true], example);
           const what = effect.what;
+          // A shutdown takes nothing back, and here no turn had been handed a message meanwhile.
+          if (what.kind === 'stopped') assert.deepEqual([what.dropped, what.unread], [0, 0], example);
           return what.kind === 'stopped' ? `stopped ${what.reason} ${what.undelivered}` : what.kind;
         });
       assert.deepEqual(told, expected, example);
@@ -5648,23 +7092,31 @@ describe('scenarios the design review found', () => {
     const play = stopping();
     play.send(reply('m-2'));
     assert.deepEqual(play.send(stop('shutdown')), []);
-    assert.deepEqual(play.state.stopping, { reason: 'shutdown', cutTurn: true });
+    assert.deepEqual(play.state.stopping, { reason: 'shutdown', cutTurn: true, dropped: 0 });
     assert.deepEqual(waitingIds(play), ['m-2']);
     assert.deepEqual(play.send(stop('timeout')), []);
-    assert.deepEqual(play.state.stopping, { reason: 'shutdown', cutTurn: true });
+    assert.deepEqual(play.state.stopping, { reason: 'shutdown', cutTurn: true, dropped: 0 });
     const effects = play.send(ended);
-    assert.deepEqual(sayOf(effects, 'stopped').what, { kind: 'stopped', reason: 'shutdown', undelivered: 1 });
+    assert.deepEqual(sayOf(effects, 'stopped').what, {
+      kind: 'stopped',
+      reason: 'shutdown',
+      undelivered: 1,
+      dropped: 0,
+      unread: 0,
+    });
     assert.equal(play.stage, 'dormant');
 
     // A shutdown is remembered also where nothing was being stopped: the agent was closing anyway.
     const evicted = closing();
     evicted.send(reply('m-2'));
     evicted.send(stop('shutdown'));
-    assert.deepEqual(evicted.state.stopping, { reason: 'shutdown', cutTurn: false });
+    assert.deepEqual(evicted.state.stopping, { reason: 'shutdown', cutTurn: false, dropped: 0 });
     assert.deepEqual(sayOf(evicted.send(ended), 'stopped').what, {
       kind: 'stopped',
       reason: 'shutdown',
       undelivered: 1,
+      dropped: 0,
+      unread: 0,
     });
     assert.equal(evicted.stage, 'dormant');
   });
@@ -5674,15 +7126,17 @@ describe('scenarios the design review found', () => {
     const play = closing();
     play.send(reply('m-2'));
     assert.deepEqual(play.send(stop('owner')), []);
-    // Nothing is done to the agent, which is closing already. The stop is remembered all the same.
-    assert.deepEqual(play.state.stopping, { reason: 'owner', cutTurn: false });
+    // Nothing is done to the agent, which is closing already. The stop is remembered all the
+    // same, with the reply it took back.
+    assert.deepEqual(play.state.stopping, { reason: 'owner', cutTurn: false, dropped: 1 });
     assert.deepEqual(waitingIds(play), []);
     const effects = play.send(ended);
-    // The owner took the reply back with the stop, and hears that the stop was carried out.
+    // The owner took the reply back with the stop, and hears that the stop was carried out and
+    // what went with it.
     assert.equal(words(effects), 'stop:idle stop:turn stop:tick say:stopped slot_release');
     assert.deepEqual(sayOf(effects, 'stopped'), {
       type: 'say',
-      what: { kind: 'stopped', reason: 'owner', undelivered: 0 },
+      what: { kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 1, unread: 0 },
       durable: true,
       mention: false,
     });
@@ -5701,7 +7155,10 @@ describe('scenarios the design review found', () => {
         },
         'stopped',
       ],
-      ['a start afresh', () => played(idle(), fresh), 'stopped'],
+      // The conversation was forgotten, and no agent knows of what comes next: nothing is left
+      // that continuing could go on with.
+      ['a start afresh', () => played(idle(), fresh), 'cancelled_before_start'],
+      // The task had not begun when the cap of the day closed its agent.
       [
         'the cap of the day',
         () => {
@@ -5709,7 +7166,7 @@ describe('scenarios the design review found', () => {
           capped.tokensToday = LIMITS.dailyTokenCap;
           return played(capped, opened);
         },
-        'stopped',
+        'cancelled_before_start',
       ],
       // The death is what ended the agent, and it is what the owner hears of.
       ['the death of the agent', () => played(running(), fatal(true)), 'agent_died'],
@@ -5718,8 +7175,9 @@ describe('scenarios the design review found', () => {
       const closingNow = build();
       assert.equal(closingNow.stage, 'closing', how);
       assert.equal(closingNow.state.stopping, undefined, how);
+      const waited = closingNow.state.record.waiting.length;
       assert.deepEqual(closingNow.send(stop('owner')), [], how);
-      assert.deepEqual(closingNow.state.stopping, { reason: 'owner', cutTurn: false }, how);
+      assert.deepEqual(closingNow.state.stopping, { reason: 'owner', cutTurn: false, dropped: waited }, how);
       assert.deepEqual(waitingIds(closingNow), [], how);
       assert.deepEqual(
         of(closingNow.send(ended), 'say').map((effect) => effect.what.kind),
@@ -5748,19 +7206,24 @@ describe('scenarios the design review found', () => {
     const timed = running();
     timed.pass(LIMITS.turnTimeoutMs);
     timed.send(fire('turn'));
-    assert.deepEqual(timed.state.stopping, { reason: 'timeout', cutTurn: true });
+    assert.deepEqual(timed.state.stopping, { reason: 'timeout', cutTurn: true, dropped: 0 });
     assert.deepEqual(timed.send(stop('owner')), []);
-    assert.deepEqual(timed.state.stopping, { reason: 'timeout', cutTurn: true });
-    assert.deepEqual(said(timed.send(ended)), [{ kind: 'stopped', reason: 'timeout', undelivered: 0 }]);
+    assert.deepEqual(timed.state.stopping, { reason: 'timeout', cutTurn: true, dropped: 0 });
+    assert.deepEqual(said(timed.send(ended)), [
+      { kind: 'stopped', reason: 'timeout', undelivered: 0, dropped: 0, unread: 0 },
+    ]);
 
     // A shutdown that found the agent closing is not replaced either. The owner still takes back what waits.
     const down = closing();
     down.play(reply('m-2'), stop('shutdown'));
     assert.deepEqual(down.send(stop('owner')), []);
-    assert.deepEqual(down.state.stopping, { reason: 'shutdown', cutTurn: false });
+    assert.deepEqual(down.state.stopping, { reason: 'shutdown', cutTurn: false, dropped: 1 });
     assert.deepEqual(waitingIds(down), []);
-    // No turn was cut and nothing waits any more: the shutdown has nothing to tell.
-    assert.deepEqual(said(down.send(ended)), []);
+    // No turn was cut and nothing waits any more, but the owner took a reply back: the shutdown
+    // says so, and the stop of the owner has its answer.
+    assert.deepEqual(said(down.send(ended)), [
+      { kind: 'stopped', reason: 'shutdown', undelivered: 0, dropped: 1, unread: 0 },
+    ]);
     assert.equal(down.stage, 'dormant');
   });
 
@@ -5781,31 +7244,36 @@ describe('scenarios the design review found', () => {
     for (const [first, second, remembered] of rows) {
       const play = opening();
       play.play(stop(first), stop(second));
+      // The first message waited: the first stop of the owner took it back, whatever came before or after.
+      const dropped = first === 'owner' || (first === 'shutdown' && second === 'owner') ? 1 : 0;
       assert.deepEqual(
         play.state.stopping,
-        { reason: remembered, cutTurn: false },
+        { reason: remembered, cutTurn: false, dropped },
         `${first}, then ${second}`,
       );
       assert.equal(play.stage, 'opening');
     }
 
-    // The owner stops, then the bridge shuts down: what the owner took back stays taken back,
-    // and the shutdown, which cut no turn and leaves nothing waiting, has nothing to tell.
+    // The owner stops, then the bridge shuts down: what the owner took back stays taken back.
+    // The shutdown cut no turn and leaves nothing waiting, and says all the same that it stopped
+    // the task, with the message the owner took back: that is the answer to the owner's stop.
+    const taken: Saying = { kind: 'stopped', reason: 'shutdown', undelivered: 0, dropped: 1, unread: 0 };
     const overtaken = opening();
     overtaken.play(stop('owner'), stop('shutdown'));
     assert.deepEqual(waitingIds(overtaken), []);
     assert.equal(words(overtaken.send(opened)), 'agent_close done:interrupted stop:tick');
-    assert.equal(words(overtaken.send(ended)), 'stop:idle stop:turn stop:tick slot_release');
+    const end = overtaken.send(ended);
+    assert.equal(words(end), 'stop:idle stop:turn stop:tick say:stopped slot_release');
+    assert.deepEqual(said(end), [taken]);
     assert.equal(overtaken.stage, 'dormant');
 
-    // The other way round the owner's stop still takes back what waits.
+    // The other way round the owner's stop still takes back what waits, and is answered the same.
     const down = opening();
     down.play(stop('shutdown'), stop('owner'));
     assert.deepEqual(waitingIds(down), []);
-    assert.equal(
-      words(down.send({ type: 'open_failed', message: 'no such binary' })),
-      'done:interrupted stop:tick slot_release',
-    );
+    const refused = down.send({ type: 'open_failed', message: 'no such binary' });
+    assert.equal(words(refused), 'done:interrupted stop:tick slot_release say:stopped');
+    assert.deepEqual(said(refused), [taken]);
     assert.equal(down.stage, 'dormant');
   });
 
@@ -5815,32 +7283,23 @@ describe('scenarios the design review found', () => {
     const down = running();
     down.play(fatal(true), stop('shutdown'));
     assert.deepEqual(down.state.died, { message: 'the process exited', lost: false });
-    assert.deepEqual(down.state.stopping, { reason: 'shutdown', cutTurn: false });
+    assert.deepEqual(down.state.stopping, { reason: 'shutdown', cutTurn: false, dropped: 0 });
     assert.deepEqual(of(down.send(ended), 'say'), [
-      {
-        type: 'say',
-        what: { kind: 'agent_died', message: 'the process exited', lost: false, undelivered: 0 },
-        durable: true,
-        mention: true,
-      },
+      { type: 'say', what: diedOf('the process exited'), durable: true, mention: true },
     ]);
     assert.equal(down.stage, 'dormant');
 
     // With a reply waiting, the death names it, and the shutdown does not say it a second time.
     const waits = running();
     waits.play(fatal(true), reply('m-2'), stop('shutdown'));
-    assert.deepEqual(said(waits.send(ended)), [
-      { kind: 'agent_died', message: 'the process exited', lost: false, undelivered: 1 },
-    ]);
+    assert.deepEqual(said(waits.send(ended)), [{ ...diedOf('the process exited'), undelivered: 1 }]);
     assert.deepEqual(waitingIds(waits), ['m-2']);
     assert.equal(waits.stage, 'dormant');
 
     // A conversation that is lost stays lost, whatever stop follows.
     const lost = running();
     lost.play(fatal(false, 'the transcript is gone'), stop('shutdown'));
-    assert.deepEqual(said(lost.send(ended)), [
-      { kind: 'agent_died', message: 'the transcript is gone', lost: true, undelivered: 0 },
-    ]);
+    assert.deepEqual(said(lost.send(ended)), [{ ...diedOf('the transcript is gone'), lost: true }]);
     assert.equal(lost.stage, 'failed');
 
     // In a thread that is gone nobody is there to be told, and nothing stays behind.
@@ -5849,6 +7308,73 @@ describe('scenarios the design review found', () => {
     assert.deepEqual(said(gone.send(ended)), []);
     assert.deepEqual(waitingIds(gone), []);
     assert.equal(gone.stage, 'dormant');
+  });
+
+  it('a stop of the owner after the agent died', () => {
+    // The agent dies during a turn. Two replies arrive before the agent has ended, and wait; then
+    // the owner stops. Nothing is done to the agent, which is going already, and the stop takes
+    // the replies back.
+    const play = running();
+    play.play(fatal(true), reply('m-2'), reply('m-3'));
+    assert.deepEqual(play.send(stop('owner')), []);
+    assert.deepEqual(play.state.stopping, { reason: 'owner', cutTurn: false, dropped: 2 });
+    assert.deepEqual(waitingIds(play), []);
+    // The death is what ended the agent, and it is the one word that is said: it names what the
+    // stop took back, so that no reply the owner has a receipt for goes without a word.
+    const effects = play.send(ended);
+    assert.equal(words(effects), 'stop:idle stop:turn stop:tick say:agent_died slot_release');
+    assert.deepEqual(sayOf(effects, 'agent_died'), {
+      type: 'say',
+      what: { ...diedOf('the process exited'), dropped: 2 },
+      durable: true,
+      mention: true,
+    });
+    assert.equal(play.stage, 'dormant');
+    assert.equal(play.state.stopping, undefined);
+
+    // Counted over every stop of the owner until the agent has ended, beside the reply that
+    // arrives behind the last of them and stays.
+    const twice = running();
+    twice.play(fatal(true), reply('m-2'), stop('owner'), reply('m-3'), reply('m-4'), stop('owner'));
+    twice.send(reply('m-5'));
+    assert.deepEqual(said(twice.send(ended)), [
+      { ...diedOf('the process exited'), undelivered: 1, dropped: 3 },
+    ]);
+    assert.deepEqual(waitingIds(twice), ['m-5']);
+
+    // Beside the messages the agent may not have read: the turn had been handed one while it ran.
+    const handed = handedTurn(1);
+    handed.play(fatal(true), reply('m-2'), stop('owner'));
+    assert.deepEqual(said(handed.send(ended)), [{ ...diedOf('the process exited'), unread: 1, dropped: 1 }]);
+
+    // A shutdown that overtakes the stop of the owner leaves what the owner took back taken back,
+    // and the death names it all the same.
+    const down = running();
+    down.play(fatal(true), reply('m-2'), stop('owner'), stop('shutdown'));
+    assert.deepEqual(down.state.stopping, { reason: 'shutdown', cutTurn: false, dropped: 1 });
+    assert.deepEqual(said(down.send(ended)), [{ ...diedOf('the process exited'), dropped: 1 }]);
+
+    // So it is where the conversation is lost.
+    const lost = running();
+    lost.play(fatal(false, 'the transcript is gone'), reply('m-2'), stop('owner'));
+    assert.deepEqual(said(lost.send(ended)), [
+      { ...diedOf('the transcript is gone'), lost: true, dropped: 1 },
+    ]);
+    assert.equal(lost.stage, 'failed');
+
+    // A stop that takes nothing back adds nothing to the word: one of the owner that finds
+    // nothing waiting, and a shutdown, which leaves what waits where it is.
+    const empty = running();
+    empty.play(fatal(true), stop('owner'));
+    assert.deepEqual(said(empty.send(ended)), [diedOf('the process exited')]);
+    const kept = running();
+    kept.play(fatal(true), reply('m-2'), stop('shutdown'));
+    assert.deepEqual(said(kept.send(ended)), [{ ...diedOf('the process exited'), undelivered: 1 }]);
+
+    // In a thread that is gone nothing is said of what the owner had taken back either.
+    const gone = running();
+    gone.play(fatal(true), reply('m-2'), stop('owner'), threadGone);
+    assert.deepEqual(said(gone.send(ended)), []);
   });
 
   it('thread_gone in every stage', () => {
@@ -5944,7 +7470,7 @@ describe('a session whose timers fire when they are due', { timeout: 60_000 }, (
     play.send(turnEnd('interrupted'));
     assert.deepEqual(sayOf(play.send(ended), 'stopped'), {
       type: 'say',
-      what: { kind: 'stopped', reason: 'timeout', undelivered: 0 },
+      what: { kind: 'stopped', reason: 'timeout', undelivered: 0, dropped: 0, unread: 0 },
       durable: true,
       mention: true,
     });
@@ -5982,7 +7508,7 @@ describe('a session whose timers fire when they are due', { timeout: 60_000 }, (
     assert.equal(play.stage, 'running');
     play.pass(1);
     assert.equal(play.stage, 'closing');
-    assert.deepEqual(play.state.stopping, { reason: 'timeout', cutTurn: true });
+    assert.deepEqual(play.state.stopping, { reason: 'timeout', cutTurn: true, dropped: 0 });
   });
 
   it('reminds the owner of an approval once, and stops the turn when nobody decides in time', () => {
@@ -6001,6 +7527,8 @@ describe('a session whose timers fire when they are due', { timeout: 60_000 }, (
       kind: 'stopped',
       reason: 'approval_expired',
       undelivered: 0,
+      dropped: 0,
+      unread: 0,
     });
   });
 
@@ -6063,13 +7591,21 @@ function cappedClosing(): Play {
   return play;
 }
 
+/** A reply came for the idle agent of a conversation on a day whose cap is used up: it waits, and the agent is being closed. */
+function cappedIdle(): Play {
+  const play = idle();
+  play.tokensToday = LIMITS.dailyTokenCap;
+  play.send(reply('m-2'));
+  return play;
+}
+
 /**
  * Every place where the cap of the day is said: the session, and the input that would have
  * started a turn. Then what holds afterwards: the message that was kept for it (`-`: the input
  * brought none); the messages that wait, in their order, which are the ones the word counts as
  * kept; the stage (`closing`: the cap closes the agent, and the session rests when it has
- * ended); and whether nobody asked just now: only then is the word kept across a restart, and
- * only then does it mention the owner.
+ * ended); and whether nobody asked just now: only then does the word mention the owner. It is
+ * kept across a restart wherever it counts at least one message, whoever asked.
  */
 const CAPPED: readonly [
   where: string,
@@ -6091,7 +7627,7 @@ const CAPPED: readonly [
     'dormant',
     false,
   ],
-  ['a continue at rest with nothing waiting', () => resting(), resume, '-', [], 'dormant', false],
+  ['a continue of a conversation at rest with nothing waiting', known, resume, '-', [], 'dormant', false],
   [
     'a continue at rest with two messages waiting',
     () => resting('m-1', 'm-2'),
@@ -6123,8 +7659,8 @@ const CAPPED: readonly [
   ],
   ['a continue while the cap closes the agent', cappedClosing, resume, '-', ['m-1', 'm-2'], 'closing', false],
   [
-    'a continue while the cap closes an agent whose messages the owner took back',
-    () => played(cappedClosing(), retract('m-1')),
+    'a continue of a conversation while the cap closes its agent, whose message the owner took back',
+    () => played(cappedIdle(), retract('m-2')),
     resume,
     '-',
     [],
@@ -6137,7 +7673,10 @@ describe('the cap of the day', () => {
   for (const [where, build, input, keeps, waits, stage, unasked] of CAPPED) {
     const kept = keeps === '-' ? 'no message is kept' : `${keeps} is kept`;
     const counted = waits.length === 1 ? '1 message waits' : `${waits.length} messages wait`;
-    const how = unasked ? 'durable, mentions the owner' : 'not durable, mentions nobody';
+    // The word is kept across a restart for the sake of the messages it counts, and mentions an
+    // owner who did not ask.
+    const durable = waits.length > 0;
+    const how = `${durable ? 'durable' : 'not durable'}, ${unasked ? 'mentions the owner' : 'mentions nobody'}`;
     it(`${where}: ${kept}, ${counted} and the word says so, no turn starts; ${how}`, () => {
       const cap = LIMITS.dailyTokenCap;
       const play = build();
@@ -6148,7 +7687,7 @@ describe('the cap of the day', () => {
       assert.deepEqual(sayOf(effects, 'daily_cap'), {
         type: 'say',
         what: { kind: 'daily_cap', usedTokens: cap + 5, capTokens: cap, kept: waits.length },
-        durable: unasked,
+        durable,
         mention: unasked,
       });
       // What waited still waits, in its order. A message of the owner joins it, behind it and as
@@ -6237,7 +7776,6 @@ describe('begin', () => {
       slot: 'requested',
       approvals: [],
       activity: true,
-      since: play.now,
       controlDrawn: { mode: 'ask' },
       decidedEarly: [],
     });
@@ -6285,9 +7823,9 @@ describe('the hand-over', () => {
     ]);
     assert.equal(play.stage, 'running');
     assert.equal(play.state.agent, 'open');
-    assert.deepEqual(play.state.turn, startTurn(play.now));
+    // The first message begins the turn, and the one behind it reaches the agent while it runs.
+    assert.deepEqual(play.state.turn, { ...startTurn(play.now), handed: 1 });
     assert.deepEqual(play.state.record.waiting, []);
-    assert.equal(play.state.since, undefined);
   });
 
   it('opens the agent with the conversation the record knows, and without one when it knows none', () => {
@@ -6307,6 +7845,518 @@ describe('the hand-over', () => {
     const play = running();
     const effects = play.send(completed);
     assert.deepEqual(of(effects, 'timer').at(-1), { type: 'timer', name: 'idle', ms: LIMITS.idleCloseMs });
+  });
+});
+
+/**
+ * What one input leaves behind, as a word of a line: the stage, `turn open` where the record
+ * then says that the owner is owed the end of a turn (`stageAndMark`), and what the input said,
+ * a stop with its reason.
+ */
+function leftBy(play: Play, input: SessionInput): string {
+  const kinds = said(play.send(input)).map((saying) =>
+    saying.kind === 'stopped' ? `stopped:${saying.reason}` : saying.kind,
+  );
+  return kinds.length === 0
+    ? stageAndMark(play.state)
+    : `${stageAndMark(play.state)} says ${kinds.join(' ')}`;
+}
+
+/** `inputs` applied one after the other, as a line: what is `leftBy` each of them. */
+function lineOf(play: Play, ...inputs: SessionInput[]): string {
+  return inputs.map((input) => leftBy(play, input)).join(' > ');
+}
+
+/**
+ * A stop for `reason` and what the agent does about it, as a line: an agent that was opening
+ * opens, and one that is closing ends.
+ */
+function lineOfStop(play: Play, reason: StopReason): string {
+  const parts = [leftBy(play, stop(reason))];
+  if (play.state.agent === 'opening') parts.push(leftBy(play, opened));
+  if (play.state.agent === 'closing') parts.push(leftBy(play, ended));
+  return parts.join(' > ');
+}
+
+/**
+ * Every reason of a stop in every example state, with what the agent does about it (`lineOfStop`):
+ * where the session is after each input, whether the end of a turn is owed then, and what is
+ * said. A stop that cuts a turn leaves its end owed until the agent has ended; the word that is
+ * said then takes the mark away, and so does the rest of a session whose thread is gone.
+ */
+const STOPS: Readonly<Record<StopReason, Readonly<Record<Example, string>>>> = {
+  owner: {
+    dormant: 'dormant says nothing_running',
+    // The first message of the task had not reached an agent: the stop cancels what had not begun.
+    queued: 'dormant says cancelled_before_start',
+    opening: 'opening > closing > dormant says cancelled_before_start',
+    running: 'closing, turn open > dormant says stopped:owner',
+    waiting: 'closing, turn open > dormant says stopped:owner',
+    idle: 'idle says nothing_running',
+    closing: 'closing > dormant says stopped:owner',
+    stopping: 'closing, turn open > dormant says stopped:owner',
+    failed: 'failed says nothing_running',
+  },
+  shutdown: {
+    dormant: 'dormant',
+    queued: 'dormant says stopped:shutdown',
+    opening: 'opening > closing > dormant says stopped:shutdown',
+    running: 'closing, turn open > dormant says stopped:shutdown',
+    waiting: 'closing, turn open > dormant says stopped:shutdown',
+    idle: 'closing > dormant',
+    closing: 'closing > dormant',
+    stopping: 'closing, turn open > dormant says stopped:shutdown',
+    failed: 'failed',
+  },
+  // The reasons of a timer belong to a turn in progress. Handed in elsewhere, they stop a session
+  // that waits for a slot or for its agent like any stop, and the one whose agent was opening
+  // goes on with what waits once that agent has ended.
+  timeout: {
+    dormant: 'dormant',
+    queued: 'dormant says stopped:timeout',
+    opening: 'opening > closing > queued says stopped:timeout',
+    running: 'closing, turn open > dormant says stopped:timeout',
+    waiting: 'closing, turn open > dormant says stopped:timeout',
+    idle: 'idle',
+    closing: 'closing > dormant',
+    stopping: 'closing, turn open > dormant says stopped:owner',
+    failed: 'failed',
+  },
+  approval_expired: {
+    dormant: 'dormant',
+    queued: 'dormant says stopped:approval_expired',
+    opening: 'opening > closing > queued says stopped:approval_expired',
+    running: 'closing, turn open > dormant says stopped:approval_expired',
+    waiting: 'closing, turn open > dormant says stopped:approval_expired',
+    idle: 'idle',
+    closing: 'closing > dormant',
+    stopping: 'closing, turn open > dormant says stopped:owner',
+    failed: 'failed',
+  },
+  thread_gone: {
+    dormant: 'dormant',
+    queued: 'dormant',
+    opening: 'opening > closing > dormant',
+    running: 'closing, turn open > dormant',
+    waiting: 'closing, turn open > dormant',
+    idle: 'closing > dormant',
+    closing: 'closing > dormant',
+    stopping: 'closing, turn open > dormant',
+    failed: 'failed',
+  },
+};
+
+/**
+ * Every way an agent ends, in every example state: what the agent does last, and then the same
+ * line as for a stop. Where the session has no agent, nothing of it changes anything.
+ */
+const AGENT_ENDS: readonly [
+  how: string,
+  last: () => SessionInput[],
+  lines: Readonly<Record<Example, string>>,
+][] = [
+  [
+    'its stream of events ends',
+    () => [ended],
+    {
+      dormant: 'dormant',
+      queued: 'queued',
+      opening: 'opening',
+      // Nothing stopped the turn and no fatal event ended it: the agent died all the same.
+      running: 'dormant says agent_died',
+      waiting: 'dormant says agent_died',
+      idle: 'dormant',
+      closing: 'dormant',
+      stopping: 'dormant says stopped:owner',
+      failed: 'failed',
+    },
+  ],
+  [
+    'it dies in a way that can be resumed, and then its stream ends',
+    () => [fatal(true), ended],
+    {
+      dormant: 'dormant > dormant',
+      queued: 'queued > queued',
+      opening: 'opening > opening',
+      running: 'closing, turn open > dormant says agent_died',
+      waiting: 'closing, turn open > dormant says agent_died',
+      idle: 'closing > dormant says agent_died',
+      closing: 'closing > dormant says agent_died',
+      stopping: 'closing, turn open > dormant says stopped:owner',
+      failed: 'failed > failed',
+    },
+  ],
+  [
+    'it dies in a way that cannot be resumed, and then its stream ends',
+    () => [fatal(false), ended],
+    {
+      dormant: 'dormant > dormant',
+      queued: 'queued > queued',
+      opening: 'opening > opening',
+      running: 'closing, turn open > failed says agent_died',
+      waiting: 'closing, turn open > failed says agent_died',
+      idle: 'closing > failed says agent_died',
+      closing: 'closing > failed says agent_died',
+      stopping: 'closing, turn open > dormant says stopped:owner',
+      failed: 'failed > failed',
+    },
+  ],
+  [
+    'its turn ends interrupted, and then its stream ends',
+    () => [turnEnd('interrupted'), ended],
+    {
+      dormant: 'dormant > dormant',
+      queued: 'queued > queued',
+      opening: 'opening > opening',
+      running: 'idle says turn_failed > dormant',
+      waiting: 'idle says turn_failed > dormant',
+      idle: 'idle > dormant',
+      closing: 'closing > dormant',
+      stopping: 'closing, turn open > dormant says stopped:owner',
+      failed: 'failed > failed',
+    },
+  ],
+  [
+    'its turn completes without an answer, and then its stream ends',
+    () => [completed, ended],
+    {
+      dormant: 'dormant > dormant',
+      queued: 'queued > queued',
+      opening: 'opening > opening',
+      running: 'idle says no_answer > dormant',
+      waiting: 'idle says no_answer > dormant',
+      idle: 'idle > dormant',
+      closing: 'closing > dormant',
+      // A turn that is being stopped and wrote nothing says nothing: its end stays owed to the stop.
+      stopping: 'closing, turn open > dormant says stopped:owner',
+      failed: 'failed > failed',
+    },
+  ],
+  [
+    'its turn writes an answer and completes, and then its stream ends',
+    () => [text('done'), completed, ended],
+    {
+      dormant: 'dormant > dormant > dormant',
+      queued: 'queued > queued > queued',
+      opening: 'opening > opening > opening',
+      running: 'running, turn open > idle says answer > dormant',
+      waiting: 'waiting_approval, turn open > idle says answer > dormant',
+      // The text begins a turn of the agent's own.
+      idle: 'running, turn open > idle says answer > dormant',
+      closing: 'closing > closing > dormant',
+      // The answer is how the turn ended: nothing is owed from there on, and the stop is still told.
+      stopping: 'closing, turn open > closing says answer > dormant says stopped:owner',
+      failed: 'failed > failed > failed',
+    },
+  ],
+];
+
+/**
+ * A session that owes a word only the end of its agent says, at the moment the process could go
+ * away: how it came there, the place of the activity message its record then names, what the
+ * agent still does when the process lives on, and the word that is said then.
+ */
+const OWED: readonly [
+  how: string,
+  build: () => Play,
+  activityTs: string | undefined,
+  rest: SessionInput[],
+  word: Saying,
+][] = [
+  [
+    'the owner stops a turn whose activity message has no place yet',
+    () => played(idle(), reply('m-2'), stop('owner')),
+    undefined,
+    [turnEnd('interrupted'), ended],
+    { kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 0, unread: 0 },
+  ],
+  [
+    'a shutdown stops a turn whose activity message has no place yet',
+    () => played(idle(), reply('m-2'), stop('shutdown')),
+    undefined,
+    [turnEnd('interrupted'), ended],
+    { kind: 'stopped', reason: 'shutdown', undelivered: 0, dropped: 0, unread: 0 },
+  ],
+  [
+    'a shutdown stops a turn, the interrupt ends it, and the agent has not ended',
+    () => played(running(), stop('shutdown'), turnEnd('interrupted')),
+    undefined,
+    [ended],
+    { kind: 'stopped', reason: 'shutdown', undelivered: 0, dropped: 0, unread: 0 },
+  ],
+  [
+    'the owner stops a turn that is still in progress',
+    () => played(running(), stop('owner')),
+    ACTIVITY_TS,
+    [turnEnd('interrupted'), ended],
+    { kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 0, unread: 0 },
+  ],
+  [
+    'the owner stops a turn, the interrupt ends it, and the agent has not ended',
+    () => played(running(), stop('owner'), turnEnd('interrupted')),
+    undefined,
+    [ended],
+    { kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 0, unread: 0 },
+  ],
+  [
+    'the agent dies during a turn, and its stream of events has not ended',
+    () => played(running(), fatal(true)),
+    undefined,
+    [ended],
+    diedOf('the process exited'),
+  ],
+];
+
+/**
+ * A session whose agent is closing with the turn over and its end still owed: how it came there,
+ * and what the end of the agent leaves behind after an input of `kind` (as `leftBy` writes it).
+ * The line names no open turn: the word is said, and the mark is gone with it.
+ */
+const OWING: readonly [how: string, build: () => Play, end: (kind: Kind) => string][] = [
+  [
+    'the owner stopped the turn and the interrupt ended it',
+    () => played(stopping(), turnEnd('interrupted')),
+    // Only a shutdown takes the place of the owner's reason. What the owner sent meanwhile, a
+    // continue included, is carried out behind the word: the session asks for a slot again.
+    (kind) =>
+      kind === 'stop shutdown'
+        ? 'dormant says stopped:shutdown'
+        : kind === 'begin' || kind === 'message' || kind === 'resume'
+          ? 'queued says stopped:owner'
+          : 'dormant says stopped:owner',
+  ],
+  [
+    'the agent died during the turn in a way that can be resumed',
+    () => played(running(), fatal(true)),
+    () => 'dormant says agent_died',
+  ],
+  [
+    'the agent died during the turn in a way that cannot be resumed',
+    () => played(running(), fatal(false)),
+    // The conversation is lost, unless the owner drops it meanwhile: then none is left to be lost.
+    (kind) => (kind === 'fresh' ? 'dormant says agent_died' : 'failed says agent_died'),
+  ],
+];
+
+describe('the end of a turn that the owner is owed', () => {
+  it('is marked in the record with the effects that hand the messages over', () => {
+    const builds: [how: string, build: () => Play, input: SessionInput][] = [
+      ['the agent has opened for a queued task', opening, opened],
+      ['a reply to an agent that is idle', idle, reply('m-2')],
+      ['a continue for an agent that is idle', idle, resume],
+    ];
+    for (const [how, build, input] of builds) {
+      const play = build();
+      assert.equal('turnOpen' in play.state.record, false, how);
+      // One answer of `reduce`: the runner writes the record with what begins the turn.
+      const { state, effects } = reduce(play.state, input, play.ctx());
+      assert.equal(of(effects, 'agent_send').length, 1, how);
+      assert.equal(state.record.turnOpen, true, how);
+      assert.deepEqual(state.turn, startTurn(play.now), how);
+      assert.equal(state.stage, 'running', how);
+    }
+  });
+
+  it('is marked where the agent begins a turn by itself', () => {
+    const events: AgentEvent[] = [
+      { type: 'turn_start' },
+      { type: 'text', text: 'working on it' },
+      { type: 'step', id: 'tool-1', phase: 'start', label: 'Read a.ts' },
+      { type: 'turn_end', outcome: 'completed', more: true },
+    ];
+    for (const event of events) {
+      const play = idle();
+      assert.equal('turnOpen' in play.state.record, false, event.type);
+      const { state, effects } = reduce(play.state, agent(event), play.ctx());
+      assert.equal(words(effects), 'stop:idle start:turn start:tick activity', event.type);
+      assert.equal(state.record.turnOpen, true, event.type);
+      assert.equal(state.stage, 'running', event.type);
+    }
+  });
+
+  it('is settled in the record that comes with the word about how the turn ended: the mark is gone from it', () => {
+    const ends: [how: string, inputs: SessionInput[], word: Saying['kind']][] = [
+      ['the turn completes with an answer', [text('done'), completed], 'answer'],
+      ['the turn completes without one', [completed], 'no_answer'],
+      ['the turn fails', [turnEnd('failed', { error: { class: 'server', message: 'no' } })], 'turn_failed'],
+      ['the turn is interrupted', [turnEnd('interrupted')], 'turn_failed'],
+      ['the turn reaches a limit of the agent', [turnEnd('limit')], 'turn_failed'],
+    ];
+    for (const build of [running, waiting]) {
+      for (const [how, inputs, word] of ends) {
+        const play = played(build(), ...inputs.slice(0, -1));
+        assert.equal(play.state.record.turnOpen, true, how);
+        // One answer of `reduce`: the durable message and the record that owes nothing are one write.
+        const { state, effects } = reduce(play.state, inputs.at(-1) as SessionInput, play.ctx());
+        assert.equal(sayOf(effects, word).durable, true, how);
+        assert.equal('turnOpen' in state.record, false, how);
+        assert.equal(state.stage, 'idle', how);
+      }
+    }
+  });
+
+  it('is told like the end of any turn where the next turn follows at once, and the mark is then that of the next', () => {
+    const ends: [input: SessionInput, word: Saying['kind']][] = [
+      [turnEnd('completed', { more: true }), 'no_answer'],
+      [turnEnd('failed', { more: true }), 'turn_failed'],
+    ];
+    for (const [input, word] of ends) {
+      const play = running();
+      play.pass(MINUTE);
+      const effects = play.send(input);
+      assert.equal(sayOf(effects, word).durable, true, word);
+      assert.equal(play.stage, 'running', word);
+      assert.deepEqual(play.state.turn, startTurn(play.now), word);
+      assert.equal(play.state.record.turnOpen, true, word);
+      // The next turn is owed an end of its own, and gets it.
+      assert.equal(leftBy(play, completed), 'idle says no_answer', word);
+    }
+  });
+
+  for (const reason of REASONS) {
+    it(`stop for the reason ${reason}, in every example state: what is said, and the mark goes with the word or with the rest of the session`, () => {
+      const actual = Object.fromEntries(
+        EXAMPLE_NAMES.map((example) => [example, lineOfStop(EXAMPLES[example](), reason)]),
+      );
+      assert.deepEqual(actual, STOPS[reason]);
+    });
+  }
+
+  for (const [how, last, lines] of AGENT_ENDS) {
+    it(`an agent ends, ${how}, in every example state: what is said, and the mark goes with the word or with the rest of the session`, () => {
+      const actual = Object.fromEntries(
+        EXAMPLE_NAMES.map((example) => [example, lineOf(EXAMPLES[example](), ...last())]),
+      );
+      assert.deepEqual(actual, lines);
+    });
+  }
+
+  it('is owed by no session that a stop or the end of its agent has brought to an end, in any line of the two tables', () => {
+    const lines = [...Object.values(STOPS), ...AGENT_ENDS.map((row) => row[2])].flatMap((row) =>
+      Object.values(row),
+    );
+    assert.equal(lines.length, (REASONS.length + AGENT_ENDS.length) * EXAMPLE_NAMES.length);
+    // Every line ends where no agent is at work or closing: at rest, idle, or on the way to an agent.
+    for (const all of lines) {
+      const last = all.split(' > ').at(-1) ?? '';
+      assert.match(last, /^(dormant|failed|idle|queued|opening)( says .+)?$/, all);
+    }
+  });
+
+  for (const [how, build, activityTs, rest, word] of OWED) {
+    const place = activityTs === undefined ? 'without the place' : 'with the place';
+    it(`${how}: the record reads idle with a turn open, ${place} of an activity message, until the agent has ended and the owner is told`, () => {
+      const play = build();
+      assert.equal(play.stage, 'closing');
+      // The record as the store holds it should the process go away now. Without the mark it is
+      // the record of a session whose agent is closed between turns, which owes nobody a word.
+      const stored = play.state.record;
+      assert.deepEqual(
+        stored,
+        recordOf({
+          phase: 'idle',
+          agentSessionId: AGENT_SESSION,
+          controlTs: CONTROL_TS,
+          turnOpen: true,
+          ...(activityTs === undefined ? {} : { activityTs }),
+        }),
+      );
+      if (activityTs === undefined) {
+        const { turnOpen: _mark, ...unmarked } = stored;
+        assert.deepEqual(unmarked, closing().state.record);
+      }
+
+      // The process lives on: every record on the way still says that a turn is open, and the
+      // one that comes with the word does not.
+      for (const input of rest.slice(0, -1)) {
+        assert.deepEqual(said(play.send(input)), []);
+        assert.deepEqual([play.state.record.phase, play.state.record.turnOpen], ['idle', true]);
+        assert.equal(play.state.record.activityTs, undefined);
+      }
+      const { state, effects } = reduce(play.state, rest.at(-1) as SessionInput, play.ctx());
+      assert.deepEqual(
+        of(effects, 'say').map((effect) => [effect.what, effect.durable]),
+        [[word, true]],
+      );
+      assert.equal('turnOpen' in state.record, false);
+      assert.equal(state.stage, 'dormant');
+      assert.equal(invariantProblem(state), undefined);
+    });
+  }
+
+  it('is not owed for a turn that completed with an answer while the session was being stopped', () => {
+    const play = stopping();
+    play.send(text('It was done before the stop arrived.'));
+    const { state, effects } = reduce(play.state, completed, play.ctx());
+    assert.equal(sayOf(effects, 'answer').durable, true);
+    // The agent is still closing, and the record reads idle: the owner has the answer, and
+    // nothing in the record asks a later run to speak of a turn that was cut.
+    assert.equal(state.stage, 'closing');
+    assert.equal(state.record.phase, 'idle');
+    assert.equal('turnOpen' in state.record, false);
+    assert.equal(state.record.activityTs, undefined);
+  });
+
+  it('stays owed for a turn that ended while the session was being stopped and said nothing', () => {
+    for (const end of [completed, turnEnd('interrupted'), turnEnd('failed'), fatal(true), fatal(false)]) {
+      const play = stopping();
+      assert.deepEqual(said(play.send(end)), []);
+      assert.equal(play.state.turn, undefined);
+      assert.equal(stageAndMark(play.state), 'closing, turn open');
+    }
+  });
+
+  for (const [how, build, end] of OWING) {
+    it(`stays owed whatever arrives while the agent closes, where ${how}: the mark goes when the agent has ended, with the word, or without one in a thread that is gone`, () => {
+      for (const kind of KINDS) {
+        const play = build();
+        // A retraction finds a message to take back.
+        if (kind === 'retract') play.send(reply('m-2'));
+        assert.equal(play.state.turn, undefined, kind);
+        assert.equal(stageAndMark(play.state), 'closing, turn open', kind);
+        if (kind !== 'agent_ended') {
+          // Whatever the input says, it is none of the words about the end of a turn.
+          const told = said(play.send(INPUTS[kind](play))).filter((saying) =>
+            ENDS_A_TURN.includes(saying.kind),
+          );
+          assert.deepEqual(told, [], kind);
+          assert.equal(stageAndMark(play.state), 'closing, turn open', kind);
+        }
+        // In a thread that is gone nobody is told, and the session rests where it would have.
+        const gone = kind === 'stop thread_gone' || kind === 'thread_gone';
+        assert.equal(leftBy(play, ended), gone ? end(kind).replace(/ says .*$/, '') : end(kind), kind);
+        assert.equal(invariantProblem(play.state), undefined, kind);
+      }
+    });
+  }
+
+  it('goes without a word only where the session comes to rest in a thread that is gone', () => {
+    // The thread is gone: nobody is there to be told, whenever it went.
+    const gone: [how: string, build: () => Play][] = [
+      ['during the turn', () => played(running(), threadGone)],
+      ['while the turn was being stopped', () => played(stopping(), threadGone)],
+      [
+        'after the turn was stopped and had ended',
+        () => played(stopping(), turnEnd('interrupted'), threadGone),
+      ],
+      ['after the agent died', () => played(running(), fatal(true), threadGone)],
+    ];
+    for (const [how, build] of gone) {
+      const play = build();
+      assert.equal(stageAndMark(play.state), 'closing, turn open', how);
+      assert.deepEqual(said(play.send(ended)), [], how);
+      assert.equal(stageAndMark(play.state), 'dormant', how);
+    }
+    // An agent that ended in the middle of a turn that nothing had stopped is told as dead: the
+    // mark goes with that word.
+    for (const build of [running, waiting]) {
+      const play = build();
+      assert.deepEqual(
+        said(play.send(ended)).map((saying) => saying.kind),
+        ['agent_died'],
+      );
+      assert.equal(stageAndMark(play.state), 'dormant');
+    }
   });
 });
 
@@ -6335,19 +8385,22 @@ describe('the slot', () => {
     assert.equal(play.state.queuePosition, undefined);
   });
 
-  it('counts the time shown while it waits from when it began to wait, and again from when the agent is opened', () => {
-    const play = dormant();
-    play.pass(MINUTE);
-    play.send(begin());
-    assert.equal(play.state.since, play.now);
-    play.pass(MINUTE);
-    play.send({ type: 'slot', granted: false, position: 2 });
-    assert.equal(play.state.since, play.now - MINUTE);
-    play.send(granted);
-    assert.equal(play.state.since, play.now);
-    play.pass(SECOND);
-    play.send(opened);
-    assert.equal(play.state.since, undefined);
+  it('keeps no time of the wait: a session that waits is the same however long it has waited', () => {
+    // The message of a waiting session shows no time, so the state holds none that could go stale.
+    const waited = (ms: number): Play => {
+      const play = dormant();
+      play.send(begin());
+      play.pass(ms);
+      play.send({ type: 'slot', granted: false, position: 2 });
+      return play;
+    };
+    const [soon, late] = [waited(SECOND), waited(60 * MINUTE)];
+    assert.deepEqual(soon.state, late.state);
+    soon.send(granted);
+    late.pass(MINUTE);
+    late.send(granted);
+    assert.equal(soon.stage, 'opening');
+    assert.deepEqual(soon.state, late.state);
   });
 
   it('gives back a slot that is granted to a session that does not wait for one', () => {
@@ -6361,17 +8414,59 @@ describe('the slot', () => {
   });
 });
 
+/**
+ * Ways a session comes to have nothing to continue where a continue acts: its record knows no
+ * conversation, and no message waits in it. How it came there, and the stage it is in then.
+ * Every card with the continue button can be pressed in one of them.
+ */
+const NOTHING_TO_CONTINUE: readonly [where: string, build: () => Play, stage: Stage][] = [
+  [
+    'a task whose first turn a restart cut before its agent had announced a conversation, as the next start settles it',
+    () => new Play(recordOf({ controlTs: CONTROL_TS })),
+    'dormant',
+  ],
+  [
+    'a task whose first turn the owner stopped before its agent had announced a conversation',
+    () => played(opening(), opened, stop('owner'), ended),
+    'dormant',
+  ],
+  [
+    'a task whose agent died in its first turn before it had announced a conversation',
+    () => played(opening(), opened, fatal(true), ended),
+    'dormant',
+  ],
+  ['a task the owner stopped while it waited for a slot', () => played(queued(), stop('owner')), 'dormant'],
+  ['a task whose first message the owner took back', () => played(queued(), retract('m-1')), 'dormant'],
+  ['a conversation the owner dropped', () => played(known(), fresh), 'dormant'],
+  [
+    'an agent that opened after the owner took every message back',
+    () => played(opening(), retract('m-1'), opened),
+    'idle',
+  ],
+  ['a conversation the owner dropped, while its agent closes', () => played(idle(), fresh), 'closing'],
+  [
+    'a task the cap of the day kept from starting and the owner then took back, while its agent closes',
+    () => played(cappedClosing(), retract('m-1')),
+    'closing',
+  ],
+];
+
 describe('resume', () => {
-  it('sends what the continue button says, as a message with an id of its own', () => {
+  it('sends what the continue button says, as a message with an id of its own and the mark of the continue message', () => {
     const play = idle();
     const effects = play.send(resume);
-    const continued = { id: `${MESSAGE_ID_PREFIX}-1`, text: CONTINUE_TEXT };
+    const continued = { id: `${MESSAGE_ID_PREFIX}-1`, text: CONTINUE_TEXT, continuation: true };
     assert.deepEqual(effects[0], { type: 'agent_send', message: continued });
     assert.equal(words(effects), 'agent_send activity start:turn start:tick stop:idle');
 
-    const resting = dormant();
+    // At rest the message waits for the agent that resumes the conversation the record knows.
+    const resting = known();
     assert.equal(words(resting.send(resume)), 'slot_request activity');
     assert.deepEqual(resting.state.record.waiting, [continued]);
+    assert.deepEqual(of(resting.send(granted), 'agent_open'), [
+      { type: 'agent_open', resume: AGENT_SESSION },
+    ]);
+    assert.deepEqual(sent(resting.send(opened)), [continued.id]);
   });
 
   it('adds nothing when messages are already waiting: they are what continues', () => {
@@ -6381,10 +8476,165 @@ describe('resume', () => {
     assert.equal(play.stage, 'queued');
   });
 
+  for (const [where, build, stage] of NOTHING_TO_CONTINUE) {
+    it(`starts nothing where there is nothing to continue, and says so: ${where}`, () => {
+      const play = build();
+      assert.equal(play.stage, stage);
+      assert.equal(play.state.record.agentSessionId, undefined);
+      assert.deepEqual(waitingIds(play), []);
+      const before = play.state;
+      const from = play.steps.length;
+      play.pass(MINUTE);
+      // The word is all there is: a short answer to what the owner just did, which mentions nobody.
+      assert.deepEqual(play.send(resume), [
+        { type: 'say', what: { kind: 'nothing_to_continue' }, durable: false, mention: false },
+      ]);
+      // No message of the button was made, no slot is asked for and no agent is opened.
+      assert.deepEqual(play.state, { ...before, record: { ...before.record, activeAt: play.now } });
+      assert.equal(play.ids.next(MESSAGE_ID_PREFIX), `${MESSAGE_ID_PREFIX}-1`, 'no id went to a message');
+      // A second press is answered the same.
+      assert.deepEqual(said(play.send(resume)), [{ kind: 'nothing_to_continue' }]);
+      // Neither does anything start when an agent that was closing has ended.
+      if (play.state.agent === 'closing') {
+        assert.equal(words(play.send(ended)), 'stop:idle stop:turn stop:tick slot_release');
+        assert.equal(play.stage, 'dormant');
+      }
+      const since = play.steps.slice(from).flatMap((step) => step.effects);
+      assert.deepEqual(since.filter((effect) => effect.type.startsWith('agent_')).map(word), []);
+      assert.deepEqual(of(since, 'slot_request'), []);
+    });
+
+    it(`says that there is nothing to continue on a day whose cap is used up as well, in place of the cap: ${where}`, () => {
+      const play = build();
+      play.tokensToday = LIMITS.dailyTokenCap + 5;
+      assert.deepEqual(said(play.send(resume)), [{ kind: 'nothing_to_continue' }]);
+      assert.equal(play.stage, stage);
+      assert.deepEqual(waitingIds(play), []);
+    });
+
+    it(`starts the task with a message that arrives afterwards, which is all its agent is handed: ${where}`, () => {
+      const play = build();
+      // A day whose cap is not used up, also where the cap of an earlier day had closed the agent.
+      play.tokensToday = 0;
+      const from = play.steps.length;
+      play.play(resume, reply('m-9'));
+      if (play.state.agent === 'closing') play.send(ended);
+      if (play.stage === 'queued') play.play(granted, opened);
+      const since = play.steps.slice(from).flatMap((step) => step.effects);
+      assert.equal(play.stage, 'running');
+      assert.deepEqual(sent(since), ['m-9']);
+      // An agent that is opened for it resumes nothing: the message begins a conversation.
+      for (const open of of(since, 'agent_open')) assert.equal('resume' in open, false);
+    });
+  }
+
+  it('continues wherever something is left to continue: a conversation the record knows, or a message that waits', () => {
+    // A message waits in a session that knows no conversation: it carries the task, and is what continues.
+    const waits = resting('m-1');
+    assert.equal(waits.state.record.agentSessionId, undefined);
+    assert.equal(words(waits.send(resume)), 'slot_request activity');
+    assert.deepEqual(waitingIds(waits), ['m-1']);
+    assert.deepEqual(of(waits.send(granted), 'agent_open'), [{ type: 'agent_open' }]);
+    assert.deepEqual(sent(waits.send(opened)), ['m-1']);
+
+    // So it is while the agent closes: the message that waits goes on by itself when it has ended.
+    const closingWith = played(idle(), fresh, reply('m-2'));
+    assert.deepEqual(closingWith.send(resume), []);
+    assert.deepEqual(waitingIds(closingWith), ['m-2']);
+    assert.equal(of(closingWith.send(ended), 'slot_request').length, 1);
+
+    // A conversation with nothing waiting: the button sends what it says to the agent that resumes it.
+    const conversation = known();
+    conversation.play(resume, granted);
+    assert.deepEqual(of(conversation.effects, 'agent_open'), [{ type: 'agent_open', resume: AGENT_SESSION }]);
+    assert.deepEqual(sent(conversation.send(opened)), [`${MESSAGE_ID_PREFIX}-1`]);
+
+    // The conversation counts from the moment the agent announces it, also while a first turn is being stopped.
+    const stopped = played(opening(), opened, stop('owner'));
+    assert.equal(stopped.state.record.agentSessionId, undefined);
+    assert.deepEqual(said(stopped.send(resume)), [{ kind: 'nothing_to_continue' }]);
+    stopped.send(announced);
+    assert.deepEqual(stopped.send(resume), []);
+    assert.deepEqual(waitingIds(stopped), [`${MESSAGE_ID_PREFIX}-1`]);
+  });
+
+  it('answers a continue in a conversation that is lost with the way to a new one, whatever is left of it, and makes no continue message', () => {
+    const lost: Saying = { kind: 'cannot_continue', undelivered: 0 };
+    const plain = failed();
+    assert.deepEqual(said(plain.send(resume)), [lost]);
+    // A record that says the conversation is lost and names none, as a store may hold one.
+    const unnamed = new Play(recordOf({ phase: 'failed' }));
+    assert.deepEqual(said(unnamed.send(resume)), [lost]);
+    // The owner's messages that wait are counted, and starting afresh begins with them.
+    const held = played(failed(), reply('m-2'), reply('m-3'));
+    assert.deepEqual(held.send(resume), [
+      { type: 'say', what: { kind: 'cannot_continue', undelivered: 2 }, durable: true, mention: false },
+    ]);
+    for (const play of [plain, unnamed, held]) {
+      assert.equal(play.stage, 'failed');
+      assert.equal(
+        play.state.record.waiting.some((waits) => waits.continuation === true),
+        false,
+      );
+      assert.equal(play.ids.next(MESSAGE_ID_PREFIX), `${MESSAGE_ID_PREFIX}-1`, 'no id went to a message');
+    }
+  });
+
+  it('answers a continue while the agent of a conversation that was just lost is still closing as in a conversation that is lost: no continue message waits for the agent to end', () => {
+    // The agent died in a way that cannot be resumed, in the middle of a turn and between turns,
+    // and its stream of events has not ended.
+    const builds: [how: string, build: () => Play, waits: string[]][] = [
+      ['during a turn', () => played(running(), fatal(false)), []],
+      ['between two turns', () => played(idle(), fatal(false)), []],
+      ['while it closed', () => played(closing(), fatal(false)), []],
+      ['with a reply waiting', () => played(running(), fatal(false), reply('m-2')), ['m-2']],
+    ];
+    for (const [how, build, waits] of builds) {
+      const play = build();
+      assert.equal(play.stage, 'closing', how);
+      assert.deepEqual(play.state.died, { message: 'the process exited', lost: true }, how);
+      assert.deepEqual(
+        play.send(resume),
+        [
+          {
+            type: 'say',
+            what: { kind: 'cannot_continue', undelivered: waits.length },
+            // Kept across a restart exactly where it names a message of the owner that waits.
+            durable: waits.length > 0,
+            mention: false,
+          },
+        ],
+        how,
+      );
+      assert.deepEqual(waitingIds(play), waits, how);
+      assert.equal(
+        play.ids.next(MESSAGE_ID_PREFIX),
+        `${MESSAGE_ID_PREFIX}-1`,
+        `${how}: no id went to a message`,
+      );
+      // The agent has ended: the conversation is lost, with what the owner sent and nothing else.
+      const lost: Saying = { ...diedOf('the process exited'), lost: true, undelivered: waits.length };
+      assert.deepEqual(said(play.send(ended)), [lost], how);
+      assert.equal(play.stage, 'failed', how);
+      assert.deepEqual(waitingIds(play), waits, how);
+    }
+
+    // A death that can be resumed loses nothing: the continue message waits, and stays behind
+    // for the owner when the agent has ended.
+    const resumable = played(running(), fatal(true));
+    assert.deepEqual(resumable.send(resume), []);
+    assert.deepEqual(waitingIds(resumable), [`${MESSAGE_ID_PREFIX}-1`]);
+    assert.deepEqual(sayOf(resumable.send(ended), 'agent_died').what.undelivered, 0);
+    assert.equal(resumable.stage, 'dormant');
+    assert.deepEqual(waitingIds(resumable), [`${MESSAGE_ID_PREFIX}-1`]);
+  });
+
   it('lets the continue message wait while the agent closes, once, and only when nothing else waits', () => {
     const play = closing();
     assert.deepEqual(play.send(resume), []);
-    assert.deepEqual(play.state.record.waiting, [{ id: `${MESSAGE_ID_PREFIX}-1`, text: CONTINUE_TEXT }]);
+    assert.deepEqual(play.state.record.waiting, [
+      { id: `${MESSAGE_ID_PREFIX}-1`, text: CONTINUE_TEXT, continuation: true },
+    ]);
     assert.deepEqual(play.send(resume), []);
     assert.equal(play.state.record.waiting.length, 1);
     // The agent has ended: the session goes on by itself with it.
@@ -6407,7 +8657,7 @@ describe('resume', () => {
   });
 
   it('changes nothing when the continue message can get no id of its own, and logs that', () => {
-    for (const build of [dormant, idle, closing]) {
+    for (const build of [known, idle, closing]) {
       for (const id of ['', undefined, null, 7]) {
         const play = build();
         const ctx = { ...play.ctx(), newId: () => untyped<string>(id) };
@@ -6460,17 +8710,127 @@ describe('fresh', () => {
     assert.deepEqual(waitingIds(play), ['m-1']);
   });
 
-  it('forgets the conversation while the agent closes, also against a session event that is still to come', () => {
-    const play = stopping();
-    assert.equal(play.state.record.agentSessionId, AGENT_SESSION);
-    assert.deepEqual(play.send(fresh), []);
+  it('forgets the conversation while the agent closes and says so, also against a session event that is still to come', () => {
+    for (const build of [stopping, closing]) {
+      const play = build();
+      assert.equal(play.state.record.agentSessionId, AGENT_SESSION);
+      // The owner is answered at once: a short answer to what the owner just did.
+      assert.deepEqual(play.send(fresh), [
+        { type: 'say', what: { kind: 'fresh_start' }, durable: false, mention: false },
+      ]);
+      assert.equal(play.state.record.agentSessionId, undefined);
+      assert.equal(play.state.forgotten, true);
+      assert.equal(play.stage, 'closing');
+      play.send(agent({ type: 'session', agentSessionId: 'agent-session-2', model: MODEL }));
+      assert.equal(play.state.record.agentSessionId, undefined);
+      // The next message starts a new conversation: the agent that follows resumes nothing.
+      play.play(reply('m-2'), ended);
+      assert.equal(play.state.forgotten, undefined);
+      assert.deepEqual(of(play.send(granted), 'agent_open'), [{ type: 'agent_open' }]);
+      assert.deepEqual(sent(play.send(opened)), ['m-2']);
+    }
+  });
+
+  it('leaves no conversation to be lost where it is dropped while the agent that lost it closes: the death is told as one that lost nothing, and the session rests dormant where nothing waits', () => {
+    const play = played(running(), fatal(false));
+    assert.deepEqual(play.state.died, { message: 'the process exited', lost: true });
+    assert.deepEqual(said(play.send(fresh)), [{ kind: 'fresh_start' }]);
+    assert.deepEqual(play.state.died, { message: 'the process exited', lost: false });
     assert.equal(play.state.record.agentSessionId, undefined);
-    assert.equal(play.state.forgotten, true);
-    play.send(agent({ type: 'session', agentSessionId: 'agent-session-2', model: MODEL }));
-    assert.equal(play.state.record.agentSessionId, undefined);
-    play.play(reply('m-2'), ended);
-    assert.equal(play.state.forgotten, undefined);
+    assert.deepEqual(said(play.send(ended)), [
+      {
+        kind: 'agent_died',
+        message: 'the process exited',
+        lost: false,
+        undelivered: 0,
+        unread: 0,
+        dropped: 0,
+      },
+    ]);
+    assert.equal(play.stage, 'dormant');
+    assert.equal(play.state.record.phase, 'dormant');
+    // Nothing is left to continue, and the next message starts a new conversation.
+    assert.deepEqual(said(play.send(resume)), [{ kind: 'nothing_to_continue' }]);
+    assert.equal(words(play.send(reply('m-2'))), 'slot_request activity');
     assert.deepEqual(of(play.send(granted), 'agent_open'), [{ type: 'agent_open' }]);
+    assert.deepEqual(sent(play.send(opened)), ['m-2']);
+
+    // Dropped before the death, the conversation is not there to be lost either.
+    const before = played(closing(), fresh, fatal(false));
+    assert.deepEqual(before.state.died, { message: 'the process exited', lost: false });
+    assert.equal(sayOf(before.send(ended), 'agent_died').what.lost, false);
+    assert.equal(before.stage, 'dormant');
+
+    // A message of the owner that waited starts the new conversation by itself when the agent
+    // has ended: the death names no message as staying behind, and the agent that follows
+    // resumes nothing.
+    const held = played(running(), fatal(false), reply('m-2'), fresh);
+    const end = held.send(ended);
+    assert.equal(
+      words(end),
+      'stop:idle stop:turn stop:tick say:agent_died slot_release slot_request activity',
+    );
+    const died = sayOf(end, 'agent_died');
+    assert.deepEqual([died.what.lost, died.what.undelivered, died.durable], [false, 0, true]);
+    assert.equal(held.stage, 'queued');
+    assert.deepEqual(waitingIds(held), ['m-2']);
+    assert.deepEqual(of(held.send(granted), 'agent_open'), [{ type: 'agent_open' }]);
+    assert.deepEqual(sent(held.send(opened)), ['m-2']);
+  });
+
+  it('drops the continue message that waits with the conversation it forgets, without a word of its own, and keeps what the owner sent', () => {
+    const continued: OwnerMessage = { id: `${MESSAGE_ID_PREFIX}-1`, text: CONTINUE_TEXT, continuation: true };
+    // Where a continue message waits, with the messages `behind` it that the owner sent since: at
+    // rest, as a shutdown leaves it behind, and while an agent closes.
+    const builds: [where: string, build: (behind: string[]) => Play, stage: Stage][] = [
+      [
+        'at rest',
+        (behind) =>
+          new Play(
+            recordOf({
+              agentSessionId: AGENT_SESSION,
+              waiting: [continued, ...behind.map((id) => message(id))],
+            }),
+          ),
+        'dormant',
+      ],
+      [
+        'while the agent closes',
+        (behind) => played(closing(), resume, ...behind.map((id) => reply(id))),
+        'closing',
+      ],
+      [
+        'while a turn is being stopped',
+        (behind) => played(stopping(), resume, ...behind.map((id) => reply(id))),
+        'closing',
+      ],
+    ];
+    for (const [where, build, stage] of builds) {
+      for (const waits of [[], ['m-8', 'm-9']]) {
+        const play = build(waits);
+        const label = `${where}, ${waits.length} messages of the owner behind it`;
+        assert.equal(play.stage, stage, label);
+        assert.deepEqual(waitingIds(play), [continued.id, ...waits], label);
+        // One word, the answer to the command: nothing is said of the continue message.
+        const from = play.steps.length;
+        assert.deepEqual(
+          play.send(fresh),
+          [{ type: 'say', what: { kind: 'fresh_start' }, durable: false, mention: false }],
+          label,
+        );
+        assert.deepEqual(waitingIds(play), waits, label);
+        assert.equal(play.state.record.agentSessionId, undefined, label);
+        assert.equal(invariantProblem(play.state), undefined, label);
+        // No agent is ever handed it: what the owner sent starts the new conversation, or nothing starts.
+        if (play.state.agent === 'closing') play.send(ended);
+        if (play.stage === 'dormant' && waits.length > 0) play.send(resume);
+        if (play.stage === 'queued') play.play(granted, opened);
+        assert.equal(play.stage, waits.length > 0 ? 'running' : 'dormant', label);
+        const since = play.steps.slice(from).flatMap((step) => step.effects);
+        assert.deepEqual(sent(since), waits, label);
+        for (const open of of(since, 'agent_open')) assert.equal('resume' in open, false, label);
+      }
+    }
   });
 
   it('makes a lost conversation dormant again, or starts the new one with what waits', () => {
@@ -6485,7 +8845,6 @@ describe('fresh', () => {
     assert.equal(words(held.send(fresh)), 'slot_request activity');
     assert.equal(held.stage, 'queued');
     assert.equal(held.state.slot, 'requested');
-    assert.equal(held.state.since, held.now);
   });
 
   it('is refused while the session is on its way or at work, and changes nothing then', () => {
@@ -6494,6 +8853,1362 @@ describe('fresh', () => {
       const before = play.state;
       assert.deepEqual(said(play.send(fresh)), [{ kind: 'busy' }]);
       assert.deepEqual(play.state, before);
+    }
+  });
+});
+
+/** What becomes of a reply that waits when its agent has ended, and of the session. */
+type AfterTheEnd =
+  | 'queued, the same conversation'
+  | 'queued, a new conversation'
+  | 'dormant, the reply behind'
+  | 'failed, the reply behind'
+  | 'dormant, the reply gone';
+
+/**
+ * The decision table of `agent_ended` for a session in which a reply of the owner waits: how
+ * the agent came to end, what is said when it has ended (`-`: nothing; a stop and a death with
+ * the number of messages they name as staying behind), and what becomes of the reply.
+ *
+ * The session goes on with the reply by itself unless something keeps the reply behind for the
+ * owner: a shutdown, the cap of the day, a death. A thread that is gone takes the reply. A death
+ * keeps nothing behind where the owner started afresh while that agent was closing, or closed
+ * it by starting afresh: the reply then starts the new conversation, and the word about the
+ * death names no message.
+ */
+const ENDED_WITH_A_REPLY: readonly [how: string, build: () => Play, word: string, then: AfterTheEnd][] = [
+  [
+    'an agent that sat idle was closed',
+    () => played(closing(), reply('m-2')),
+    '-',
+    'queued, the same conversation',
+  ],
+  [
+    'the owner started afresh, which closed the agent',
+    () => played(idle(), fresh, reply('m-2')),
+    '-',
+    'queued, a new conversation',
+  ],
+  [
+    'the owner stopped a turn',
+    () => played(stopping(), reply('m-2')),
+    'stopped:owner, 0 behind',
+    'queued, the same conversation',
+  ],
+  [
+    'a shutdown stopped a turn',
+    () => played(running(), stop('shutdown'), reply('m-2')),
+    'stopped:shutdown, 1 behind',
+    'dormant, the reply behind',
+  ],
+  [
+    'a shutdown found the agent closing',
+    () => played(closing(), reply('m-2'), stop('shutdown')),
+    'stopped:shutdown, 1 behind',
+    'dormant, the reply behind',
+  ],
+  ['the cap of the day closed the agent', cappedIdle, '-', 'dormant, the reply behind'],
+  ['the thread was gone', () => played(closing(), threadGone, reply('m-2')), '-', 'dormant, the reply gone'],
+  [
+    'the agent died in a way that can be resumed',
+    () => played(running(), fatal(true), reply('m-2')),
+    'agent_died, 1 behind',
+    'dormant, the reply behind',
+  ],
+  [
+    'the agent died and lost the conversation',
+    () => played(running(), fatal(false), reply('m-2')),
+    'agent_died, lost, 1 behind',
+    'failed, the reply behind',
+  ],
+  [
+    'the agent died in a way that can be resumed, and the owner started afresh',
+    () => played(running(), fatal(true), reply('m-2'), fresh),
+    'agent_died, 0 behind',
+    'queued, a new conversation',
+  ],
+  [
+    'the agent died and lost the conversation, and the owner started afresh',
+    () => played(running(), fatal(false), reply('m-2'), fresh),
+    'agent_died, 0 behind',
+    'queued, a new conversation',
+  ],
+  [
+    'the agent died, the owner started afresh, and the reply came behind that',
+    () => played(running(), fatal(false), fresh, reply('m-2')),
+    'agent_died, 0 behind',
+    'queued, a new conversation',
+  ],
+  [
+    'the owner started afresh, which closed the agent, and the agent died while it closed',
+    () => played(idle(), fresh, reply('m-2'), fatal(false)),
+    'agent_died, 0 behind',
+    'queued, a new conversation',
+  ],
+  [
+    'the owner started afresh while the agent closed, and the agent died then',
+    () => played(closing(), fresh, fatal(true), reply('m-2')),
+    'agent_died, 0 behind',
+    'queued, a new conversation',
+  ],
+  [
+    'the agent died, the owner started afresh and stopped, and the reply came behind the stop',
+    () => played(running(), fatal(true), fresh, stop('owner'), reply('m-2')),
+    'agent_died, 0 behind',
+    'queued, a new conversation',
+  ],
+  [
+    'the agent died, the owner started afresh, and a shutdown followed',
+    () => played(running(), fatal(true), reply('m-2'), fresh, stop('shutdown')),
+    'agent_died, 1 behind',
+    'dormant, the reply behind',
+  ],
+  [
+    'the cap of the day closed the agent, the agent died, and the owner started afresh',
+    () => played(cappedIdle(), fatal(true), fresh),
+    'agent_died, 1 behind',
+    'dormant, the reply behind',
+  ],
+  [
+    'the agent died, the owner started afresh, and the thread was gone',
+    () => played(running(), fatal(true), fresh, threadGone, reply('m-2')),
+    '-',
+    'dormant, the reply gone',
+  ],
+];
+
+/** What the end of an agent says, as the word of a row: a stop and a death with what they name as staying behind. */
+function endWord(saying: Saying): string {
+  if (saying.kind === 'stopped') return `stopped:${saying.reason}, ${saying.undelivered} behind`;
+  if (saying.kind === 'agent_died')
+    return `agent_died,${saying.lost ? ' lost,' : ''} ${saying.undelivered} behind`;
+  return saying.kind;
+}
+
+describe('an agent that has ended while a reply waits', () => {
+  for (const [how, build, word, then] of ENDED_WITH_A_REPLY) {
+    const told = word === '-' ? 'nothing is said' : `the word is ${word}`;
+    it(`where ${how}: ${told}; then ${then}`, () => {
+      const play = build();
+      assert.equal(play.stage, 'closing');
+      assert.deepEqual(waitingIds(play), ['m-2']);
+      const effects = play.send(ended);
+      assert.deepEqual(said(effects).map(endWord), word === '-' ? [] : [word]);
+      const [stage, what] = then.split(', ');
+      assert.equal(play.stage, stage);
+      // The session asks for a slot exactly where it goes on by itself.
+      assert.equal(of(effects, 'slot_request').length, stage === 'queued' ? 1 : 0);
+      assert.deepEqual(waitingIds(play), what === 'the reply gone' ? [] : ['m-2']);
+      if (stage !== 'queued') return;
+      // The agent that follows is handed the reply, and resumes the conversation unless the owner dropped it.
+      const open = only(of(play.send(granted), 'agent_open'), 'agent that is opened');
+      assert.equal(open.resume, what === 'the same conversation' ? AGENT_SESSION : undefined);
+      assert.deepEqual(sent(play.send(opened)), ['m-2']);
+    });
+  }
+
+  it('goes on by itself after a death only where the owner started afresh for the agent that died: a start afresh for an agent before it changes nothing', () => {
+    // The owner drops the conversation at rest. The agent that is opened for the next message
+    // dies with a reply waiting: nothing is opened again without the owner.
+    const earlier = played(known(), fresh, reply('m-2'), granted, opened, fatal(true), reply('m-3'));
+    assert.deepEqual(said(earlier.send(ended)), [{ ...diedOf('the process exited'), undelivered: 1 }]);
+    assert.equal(earlier.stage, 'dormant');
+
+    // The owner starts afresh while an agent closes, and the session goes on with a reply. The
+    // agent that follows dies with another reply waiting, which stays behind.
+    const before = played(idle(), fresh, reply('m-2'), ended, granted, opened, fatal(true), reply('m-3'));
+    assert.equal(before.state.forgotten, undefined);
+    assert.deepEqual(said(before.send(ended)), [{ ...diedOf('the process exited'), undelivered: 1 }]);
+    assert.equal(before.stage, 'dormant');
+    assert.deepEqual(waitingIds(before), ['m-3']);
+  });
+
+  it('comes to rest after a death and a start afresh where nothing waits: the death is told, and the next message starts the new conversation', () => {
+    const builds: [how: string, build: () => Play][] = [
+      ['the agent died, and the owner started afresh', () => played(running(), fatal(true), fresh)],
+      [
+        'the agent lost the conversation, and the owner started afresh',
+        () => played(running(), fatal(false), fresh),
+      ],
+      [
+        'the owner started afresh, and the agent died while it closed',
+        () => played(idle(), fresh, fatal(false)),
+      ],
+    ];
+    for (const [how, build] of builds) {
+      const play = build();
+      const effects = play.send(ended);
+      assert.equal(words(effects), 'stop:idle stop:turn stop:tick say:agent_died slot_release', how);
+      assert.deepEqual(said(effects), [diedOf('the process exited')], how);
+      assert.equal(play.stage, 'dormant', how);
+      assert.equal(play.state.forgotten, undefined, how);
+      assert.equal(words(play.send(reply('m-9'))), 'slot_request activity', how);
+      assert.deepEqual(of(play.send(granted), 'agent_open'), [{ type: 'agent_open' }], how);
+      assert.deepEqual(sent(play.send(opened)), ['m-9'], how);
+    }
+  });
+});
+
+/** The id of the continue message of a play that made no other. */
+const CONTINUE_ID = `${MESSAGE_ID_PREFIX}-1`;
+
+/**
+ * A task whose owner pressed continue while it was at rest with a conversation: it waits for a
+ * slot, and what waits in it is the continue message, with the replies `behind` it.
+ */
+function continued(...behind: string[]): Play {
+  return played(known(), resume, ...behind.map((id) => reply(id)));
+}
+
+/** A message of the owner that is handed in with the mark of the continue message. */
+function handedInMarked(id: string): OwnerMessage {
+  return { ...message(id), continuation: true };
+}
+
+/**
+ * Every word that names a number of messages, said where the continue message waits or goes:
+ * how the session comes there with `behind` replies of the owner behind the continue message,
+ * the inputs that follow, the last of which says the word, and the word with the number it has
+ * to name.
+ */
+const BESIDE_THE_CONTINUE: readonly [
+  when: string,
+  build: (behind: string[]) => Play,
+  inputs: SessionInput[],
+  word: (owners: number) => Saying,
+][] = [
+  [
+    'a shutdown finds the task waiting for its slot',
+    (behind) => continued(...behind),
+    [stop('shutdown')],
+    (owners) => ({ kind: 'stopped', reason: 'shutdown', undelivered: owners, dropped: 0, unread: 0 }),
+  ],
+  [
+    'a shutdown found the agent closing, and the agent has ended',
+    (behind) => played(closing(), resume, ...behind.map((id) => reply(id))),
+    [stop('shutdown'), ended],
+    (owners) => ({ kind: 'stopped', reason: 'shutdown', undelivered: owners, dropped: 0, unread: 0 }),
+  ],
+  [
+    'a shutdown found the agent being opened, and the agent could not be opened',
+    (behind) => played(continued(...behind), granted),
+    [stop('shutdown'), { type: 'open_failed', message: 'no such binary' }],
+    (owners) => ({ kind: 'stopped', reason: 'shutdown', undelivered: owners, dropped: 0, unread: 0 }),
+  ],
+  [
+    'the owner stops the task while it waits for its slot',
+    (behind) => continued(...behind),
+    [stop('owner')],
+    (owners) => ({ kind: 'stopped', reason: 'owner', undelivered: 0, dropped: owners, unread: 0 }),
+  ],
+  [
+    'the owner stopped while the agent was closing, and the agent has ended',
+    (behind) => played(closing(), resume, ...behind.map((id) => reply(id))),
+    [stop('owner'), ended],
+    (owners) => ({ kind: 'stopped', reason: 'owner', undelivered: 0, dropped: owners, unread: 0 }),
+  ],
+  [
+    'the agent died in a way that can be resumed, and has ended',
+    (behind) => played(running(), fatal(true), resume, ...behind.map((id) => reply(id))),
+    [ended],
+    (owners) => ({ ...diedOf('the process exited'), undelivered: owners }),
+  ],
+  [
+    'the agent died, the owner stopped, and the agent has ended',
+    (behind) => played(running(), fatal(true), resume, ...behind.map((id) => reply(id))),
+    [stop('owner'), ended],
+    (owners) => ({ ...diedOf('the process exited'), dropped: owners }),
+  ],
+  [
+    'the agent that was to go on could not be opened',
+    (behind) => played(continued(...behind), granted),
+    [{ type: 'open_failed', message: 'no such binary' }],
+    (owners) => ({ kind: 'open_failed', message: 'no such binary', undelivered: owners }),
+  ],
+  [
+    'the owner stops a task at rest',
+    (behind) => played(continued(...behind), stop('shutdown')),
+    [stop('owner')],
+    (owners) => (owners > 0 ? { kind: 'waiting_dropped', count: owners } : { kind: 'nothing_running' }),
+  ],
+  [
+    'the owner takes back the message a task began with, which waits behind it',
+    (behind) => played(known(), resume, begin('m-first'), ...behind.map((id) => reply(id))),
+    [retract('m-first')],
+    (owners) => ({ kind: 'retracted', dropped: owners }),
+  ],
+];
+
+describe('the continue message', () => {
+  it('is the one message that carries the mark: a message that is handed in with it is taken as a message of the owner, without it', () => {
+    // Where the message waits, it waits as the owner's.
+    const waits: [where: string, build: () => Play][] = [
+      ['at rest', known],
+      ['queued', queued],
+      ['opening', opening],
+      ['closing', closing],
+      ['failed', failed],
+    ];
+    for (const [where, build] of waits) {
+      const play = build();
+      const before = play.state.record.waiting;
+      play.send({ type: 'message', message: handedInMarked('m-9') });
+      assert.deepEqual(play.state.record.waiting, [...before, message('m-9')], where);
+      assert.equal(invariantProblem(play.state), undefined, where);
+    }
+    // Where it is handed to the agent at once, the agent gets it as the owner's.
+    for (const build of [running, idle]) {
+      const play = build();
+      assert.deepEqual(
+        of(play.send({ type: 'message', message: handedInMarked('m-9') }), 'agent_send'),
+        [{ type: 'agent_send', message: message('m-9') }],
+        play.stage,
+      );
+    }
+    // The message a session begins with keeps what the bridge wrote down with it.
+    const begun = dormant();
+    begun.send({ type: 'begin', message: { ...firstMessage('m-1'), continuation: true } });
+    assert.deepEqual(begun.state.record.waiting, [firstMessage('m-1')]);
+    // Whatever stands under the name of the mark goes: a record holds it as `true` or not at all.
+    for (const mark of [false, null, 0, 'true', undefined]) {
+      const play = known();
+      play.send({ type: 'message', message: { ...message('m-9'), continuation: untyped<true>(mark) } });
+      assert.deepEqual(play.state.record.waiting, [message('m-9')], JSON.stringify(mark));
+    }
+    // It is counted as what it is, and no conversation takes it along.
+    const counted = played(known(), { type: 'message', message: handedInMarked('m-9') });
+    assert.deepEqual(said([...counted.send(stop('shutdown')), ...counted.send(fresh)]), [
+      { kind: 'stopped', reason: 'shutdown', undelivered: 1, dropped: 0, unread: 0 },
+      { kind: 'fresh_start' },
+    ]);
+    assert.deepEqual(counted.state.record.waiting, [message('m-9')]);
+  });
+
+  it('goes with a conversation that is lost: a fatal event that is not resumable drops it in the same answer, without a word, and what the owner sent stays', () => {
+    const play = played(closing(), resume, reply('m-2'));
+    assert.deepEqual(waitingIds(play), [CONTINUE_ID, 'm-2']);
+    assert.deepEqual(play.send(fatal(false)), []);
+    assert.deepEqual(play.state.died, { message: 'the process exited', lost: true });
+    assert.deepEqual(waitingIds(play), ['m-2']);
+    // The death names the message of the owner, and starting afresh begins with it and nothing else.
+    const died = sayOf(play.send(ended), 'agent_died').what;
+    assert.deepEqual([died.lost, died.undelivered], [true, 1]);
+    assert.equal(play.stage, 'failed');
+    assert.equal(words(play.send(fresh)), 'slot_request activity');
+    assert.deepEqual(of(play.send(granted), 'agent_open'), [{ type: 'agent_open' }]);
+    assert.deepEqual(sent(play.send(opened)), ['m-2']);
+
+    // Alone, it leaves nothing behind: the death names no message, and starting afresh starts nothing.
+    const alone = played(closing(), resume);
+    assert.deepEqual(alone.send(fatal(false)), []);
+    assert.deepEqual(waitingIds(alone), []);
+    assert.deepEqual(said(alone.send(ended)), [
+      {
+        kind: 'agent_died',
+        message: 'the process exited',
+        lost: true,
+        undelivered: 0,
+        unread: 0,
+        dropped: 0,
+      },
+    ]);
+    assert.equal(alone.stage, 'failed');
+    assert.deepEqual(alone.send(fresh), [
+      { type: 'say', what: { kind: 'fresh_start' }, durable: false, mention: false },
+    ]);
+    assert.equal(alone.stage, 'dormant');
+    assert.deepEqual(sent(alone.effects), ['m-1'], 'no agent was handed anything since the first turn');
+  });
+
+  it('stays where the conversation is not taken for lost: after a death that can be resumed, and while the session is being stopped', () => {
+    // A death that can be resumed loses nothing.
+    const resumable = played(closing(), resume, fatal(true));
+    assert.deepEqual(resumable.state.died, { message: 'the process exited', lost: false });
+    assert.deepEqual(waitingIds(resumable), [CONTINUE_ID]);
+
+    // A session that is being stopped is told that it stopped, not that its agent died: the
+    // conversation is not taken for lost, and the continue goes on with it.
+    const stopped = played(stopping(), resume);
+    assert.deepEqual(waitingIds(stopped), [CONTINUE_ID]);
+    stopped.send(fatal(false));
+    assert.equal(stopped.state.died, undefined);
+    assert.deepEqual(waitingIds(stopped), [CONTINUE_ID]);
+    assert.deepEqual(said(stopped.send(ended)), [stoppedWith(0)]);
+    assert.equal(stopped.stage, 'queued');
+    assert.deepEqual(of(stopped.send(granted), 'agent_open'), [
+      { type: 'agent_open', resume: AGENT_SESSION },
+    ]);
+    assert.deepEqual(sent(stopped.send(opened)), [CONTINUE_ID]);
+  });
+
+  for (const [when, build, inputs, word] of BESIDE_THE_CONTINUE) {
+    for (const behind of [[], ['m-8', 'm-9']]) {
+      const beside = behind.length === 0 ? 'alone' : `with ${behind.length} replies of the owner behind it`;
+      it(`is not counted where ${when}, and it waits ${beside}: the word names ${behind.length} messages`, () => {
+        const play = build(behind);
+        assert.equal(play.state.record.waiting.filter((waits) => waits.continuation === true).length, 1);
+        assert.equal(play.state.record.waiting.at(0)?.id, CONTINUE_ID);
+        const expected = word(behind.length);
+        // One word is said, by the last of the inputs.
+        assert.deepEqual(of(play.play(...inputs.slice(0, -1)), 'say'), []);
+        const effect = only(of(play.send(inputs.at(-1) as SessionInput), 'say'), 'word');
+        assert.deepEqual(effect.what, expected);
+        // Kept across a restart wherever the word always is, or names a message of the owner that waits.
+        const always = ['stopped', 'agent_died', 'open_failed', 'waiting_dropped'].includes(expected.kind);
+        assert.equal(effect.durable, always, `${expected.kind}, durable`);
+        assert.equal(invariantProblem(play.state), undefined);
+      });
+    }
+  }
+
+  it('is counted where the question is whether anything waits: a shutdown that finds it waiting says that it stopped the task, and one that finds nothing waiting says nothing', () => {
+    // On its way to an agent, with no turn cut: the continue has not happened, and the owner is told.
+    const waits = continued();
+    assert.deepEqual(waits.send(stop('shutdown')), [
+      { type: 'slot_release' },
+      { type: 'activity_done', ended: 'interrupted' },
+      { type: 'timer', name: 'tick', ms: null },
+      {
+        type: 'say',
+        what: { kind: 'stopped', reason: 'shutdown', undelivered: 0, dropped: 0, unread: 0 },
+        durable: true,
+        mention: true,
+      },
+    ]);
+    // It stays in the record, at rest, for the continue button or the next message.
+    assert.equal(waits.stage, 'dormant');
+    assert.deepEqual(waitingIds(waits), [CONTINUE_ID]);
+    assert.equal(waits.state.record.agentSessionId, AGENT_SESSION);
+
+    // With nothing waiting and no turn cut, a shutdown has nothing to say.
+    const nothing = played(closing(), stop('shutdown'));
+    assert.deepEqual(said(nothing.send(ended)), []);
+  });
+
+  it('is what the continue button hands over where it stayed behind, once and to an agent that resumes the conversation, and what the next message is handed over behind', () => {
+    // The continue button: nothing is added to what waits.
+    const pressed = played(continued(), stop('shutdown'));
+    assert.equal(words(pressed.send(resume)), 'slot_request activity');
+    assert.deepEqual(waitingIds(pressed), [CONTINUE_ID]);
+    assert.deepEqual(of(pressed.send(granted), 'agent_open'), [
+      { type: 'agent_open', resume: AGENT_SESSION },
+    ]);
+    assert.deepEqual(sent(pressed.send(opened)), [CONTINUE_ID]);
+    assert.deepEqual(waitingIds(pressed), []);
+
+    // A reply: it waits behind the continue message, and the agent that resumes is handed both.
+    const replied = played(continued(), stop('shutdown'));
+    assert.equal(words(replied.send(reply('m-9'))), 'slot_request activity');
+    assert.deepEqual(waitingIds(replied), [CONTINUE_ID, 'm-9']);
+    assert.deepEqual(of(replied.send(granted), 'agent_open'), [
+      { type: 'agent_open', resume: AGENT_SESSION },
+    ]);
+    assert.deepEqual(sent(replied.send(opened)), [CONTINUE_ID, 'm-9']);
+    // The reply reached the agent while the turn ran that the continue message began: where that
+    // turn is cut, it is the one message the agent may not have read.
+    replied.send(stop('owner'));
+    assert.deepEqual(said(replied.send(ended)), [
+      { kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 0, unread: 1 },
+    ]);
+  });
+
+  it('is not counted by the cap of the day: the word names the messages of the owner that wait, and is kept across a restart for them alone', () => {
+    const cap = LIMITS.dailyTokenCap;
+    const capped = (kept: number, mention: boolean): SessionEffect => ({
+      type: 'say',
+      what: { kind: 'daily_cap', usedTokens: cap, capTokens: cap, kept },
+      durable: kept > 0,
+      mention,
+    });
+    // The agent has opened for the continue message alone, and for it with two replies.
+    for (const behind of [[], ['m-8', 'm-9']]) {
+      const play = played(continued(...behind), granted);
+      play.tokensToday = cap;
+      assert.deepEqual(of(play.send(opened), 'say'), [capped(behind.length, true)]);
+      // What waits stays behind when the agent has ended, the continue message in front.
+      play.send(ended);
+      assert.equal(play.stage, 'dormant');
+      assert.deepEqual(waitingIds(play), [CONTINUE_ID, ...behind]);
+      // A continue on that day adds nothing and is told the same number; a reply is counted.
+      assert.deepEqual(play.send(resume), [capped(behind.length, false)]);
+      assert.deepEqual(play.send(reply('m-10')), [capped(behind.length + 1, false)]);
+      assert.deepEqual(waitingIds(play), [CONTINUE_ID, ...behind, 'm-10']);
+      // The next day the continue button hands all of it over, the continue message first.
+      play.tokensToday = 0;
+      play.play(resume, granted);
+      assert.deepEqual(sent(play.send(opened)), [CONTINUE_ID, ...behind, 'm-10']);
+    }
+  });
+});
+
+/**
+ * A stop for every reason that finds a session at rest, with and without messages waiting: how
+ * many wait afterwards, and what is said. Only the owner and a thread that is gone take messages
+ * back, and only the owner is answered: with the number of messages the stop took back, or that
+ * nothing is running where it took none.
+ */
+const AT_REST: readonly [reason: StopReason, waiting: number, left: number, word: Saying | undefined][] = [
+  ['owner', 0, 0, { kind: 'nothing_running' }],
+  ['owner', 1, 0, { kind: 'waiting_dropped', count: 1 }],
+  ['owner', 3, 0, { kind: 'waiting_dropped', count: 3 }],
+  ['shutdown', 0, 0, undefined],
+  ['shutdown', 3, 3, undefined],
+  ['timeout', 3, 3, undefined],
+  ['approval_expired', 3, 3, undefined],
+  ['thread_gone', 0, 0, undefined],
+  ['thread_gone', 3, 0, undefined],
+];
+
+describe('a stop that finds a session at rest', () => {
+  /** A session at rest in `stage` in which `count` replies wait. */
+  const atRest = (stage: 'dormant' | 'failed', count: number): Play => {
+    const ids = Array.from({ length: count }, (_none, index) => `m-${index + 2}`);
+    return stage === 'dormant' ? resting(...ids) : played(failed(), ...ids.map((id) => reply(id)));
+  };
+
+  for (const stage of ['dormant', 'failed'] as const) {
+    for (const [reason, waiting, left, word] of AT_REST) {
+      const says = word === undefined ? 'nothing is said' : `the owner is told ${word.kind}`;
+      it(`${reason}, in a session that is ${stage} with ${waiting} waiting: ${left} wait afterwards, and ${says}`, () => {
+        const play = atRest(stage, waiting);
+        assert.equal(play.stage, stage);
+        assert.equal(play.state.record.waiting.length, waiting);
+        const effects = play.send(stop(reason));
+        // The word about messages that were taken back is kept across a restart, as the record
+        // without them is: one write holds both. Nobody is mentioned: the owner asked just now.
+        const kept = word?.kind === 'waiting_dropped';
+        assert.deepEqual(
+          effects,
+          word === undefined ? [] : [{ type: 'say', what: word, durable: kept, mention: false }],
+        );
+        assert.equal(play.state.record.waiting.length, left);
+        assert.equal(play.stage, stage);
+      });
+    }
+  }
+
+  it('counts the message a task began with like any other that waits', () => {
+    // The cap of the day kept a task from starting: its first message waits with a reply.
+    const play = dormant();
+    play.tokensToday = LIMITS.dailyTokenCap;
+    play.play(begin(), reply('m-2'));
+    assert.deepEqual(said(play.send(stop('owner'))), [{ kind: 'waiting_dropped', count: 2 }]);
+  });
+
+  it('says that nothing is running to a stop of the owner that finds an idle agent, which holds no message', () => {
+    const play = idle();
+    assert.deepEqual(play.state.record.waiting, []);
+    assert.deepEqual(play.send(stop('owner')), [
+      { type: 'say', what: { kind: 'nothing_running' }, durable: false, mention: false },
+    ]);
+    assert.equal(play.stage, 'idle');
+  });
+
+  it('answers a stop of the owner that finds messages waiting in any other stage once the session has come to rest, with what the stop took back', () => {
+    // A session on its way to an agent, or one whose agent is closing, with a reply waiting. On
+    // its way to its first agent the task had not begun: the stop cancels it, and the reply goes
+    // with its first message. Where an agent knows the conversation, the task stopped, and the
+    // reply is what the stop dropped.
+    const stopped: Saying = { kind: 'stopped', reason: 'owner', undelivered: 0, dropped: 1, unread: 0 };
+    const cancelled: Saying = { kind: 'cancelled_before_start', dropped: 1 };
+    const builds: [where: string, build: () => Play, word: Saying][] = [
+      ['queued', () => played(queued(), reply('m-2')), cancelled],
+      ['opening', () => played(opening(), reply('m-2')), cancelled],
+      ['closing', () => played(closing(), reply('m-2')), stopped],
+      ['stopping', () => played(stopping(), reply('m-2')), stopped],
+    ];
+    for (const [where, build, word] of builds) {
+      const play = build();
+      const from = play.steps.length;
+      play.send(stop('owner'));
+      assert.deepEqual(waitingIds(play), [], where);
+      if (play.state.agent === 'opening') play.send(opened);
+      if (play.state.agent === 'closing') play.send(ended);
+      const told = said(play.steps.slice(from).flatMap((step) => step.effects));
+      assert.deepEqual(told, [word], where);
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- what a stop takes with it
+
+/** A session at rest that knows a conversation: an agent ran for it before. */
+function known(): Play {
+  return new Play(recordOf({ agentSessionId: AGENT_SESSION }));
+}
+
+/** `play` after a stop of the owner and what the agent does about it: one that was opening opens, one that is closing ends. */
+function stoppedByOwner(play: Play): Saying[] {
+  const from = play.steps.length;
+  play.send(stop('owner'));
+  if (play.state.agent === 'opening') play.send(opened);
+  if (play.state.agent === 'closing') play.send(ended);
+  return said(play.steps.slice(from).flatMap((step) => step.effects));
+}
+
+/** The word of a stop of the owner that cut no turn and left nothing behind, with what it dropped. */
+function stoppedWith(dropped: number): Saying {
+  return { kind: 'stopped', reason: 'owner', undelivered: 0, dropped, unread: 0 };
+}
+
+/**
+ * The word about an agent that died with `message` as its driver's text, where the conversation
+ * can go on and the death took nothing with it: no message stays behind, none may be unread, and
+ * no stop of the owner took one back.
+ */
+function diedOf(message: string): Extract<Saying, { kind: 'agent_died' }> {
+  return { kind: 'agent_died', message, lost: false, undelivered: 0, unread: 0, dropped: 0 };
+}
+
+/**
+ * Where a stop of the owner finds a session that is not at rest and has no turn in progress:
+ * how the session came there, and what the stop says once it is done. With a conversation the
+ * task stopped, and the word names every waiting message the stop dropped; without one nothing
+ * of the task ever reached an agent, and the word says that it was cancelled before it began,
+ * with the messages that went with its first.
+ */
+const WITHOUT_A_TURN_STOPPED: readonly [where: string, build: () => Play, word: Saying][] = [
+  ['a new task that waits for a slot', queued, { kind: 'cancelled_before_start', dropped: 0 }],
+  [
+    'a new task that waits for a slot with two replies behind it',
+    () => played(queued(), reply('m-2'), reply('m-3')),
+    { kind: 'cancelled_before_start', dropped: 2 },
+  ],
+  ['a new task whose agent is being opened', opening, { kind: 'cancelled_before_start', dropped: 0 }],
+  [
+    'a new task whose agent is being opened, with a reply behind it',
+    () => played(opening(), reply('m-2')),
+    { kind: 'cancelled_before_start', dropped: 1 },
+  ],
+  [
+    'a new task whose agent the cap of the day closes, with a reply behind it',
+    () => {
+      const capped = played(opening(), reply('m-2'));
+      capped.tokensToday = LIMITS.dailyTokenCap;
+      return played(capped, opened);
+    },
+    { kind: 'cancelled_before_start', dropped: 1 },
+  ],
+  [
+    'a session whose conversation the owner dropped, while its agent closes',
+    () => played(idle(), fresh),
+    { kind: 'cancelled_before_start', dropped: 0 },
+  ],
+  [
+    'a session whose conversation the owner dropped, with the first message of the next one waiting',
+    () => played(idle(), fresh, reply('m-2')),
+    { kind: 'cancelled_before_start', dropped: 0 },
+  ],
+  [
+    'a reply that waits for a slot to go on with a conversation',
+    () => played(known(), reply('m-2')),
+    stoppedWith(1),
+  ],
+  [
+    'three replies that wait for a slot to go on with a conversation',
+    () => played(known(), reply('m-2'), reply('m-3'), reply('m-4')),
+    stoppedWith(3),
+  ],
+  [
+    'two replies whose agent is being opened to go on with a conversation',
+    () => played(known(), reply('m-2'), granted, reply('m-3')),
+    stoppedWith(2),
+  ],
+  ['an agent that closes after its turn, with nothing waiting', closing, stoppedWith(0)],
+  [
+    'an agent that closes after its turn, with two replies waiting',
+    () => played(closing(), reply('m-2'), reply('m-3')),
+    stoppedWith(2),
+  ],
+];
+
+describe('a stop of the owner that finds no turn in progress', () => {
+  for (const [where, build, word] of WITHOUT_A_TURN_STOPPED) {
+    const says =
+      word.kind === 'cancelled_before_start'
+        ? `cancelled before it began, with ${word.dropped} other messages`
+        : `stopped, with ${word.kind === 'stopped' ? word.dropped : 0} messages dropped`;
+    it(`${where}: ${says}`, () => {
+      const play = build();
+      assert.equal(play.state.turn, undefined);
+      const told = stoppedByOwner(play);
+      assert.deepEqual(told, [word]);
+      // The owner asked for it: nobody is mentioned, and the word is kept across a restart.
+      const effect = only(of(play.effects, 'say').slice(-1), 'last word');
+      assert.deepEqual([effect.durable, effect.mention], [true, false]);
+      // What waited was taken back, and nothing starts by itself.
+      assert.equal(play.stage, 'dormant');
+      assert.deepEqual(waitingIds(play), []);
+    });
+  }
+
+  it('says that a task was cancelled before it began only while the record knows no conversation', () => {
+    for (const [where, build, word] of WITHOUT_A_TURN_STOPPED) {
+      const conversation = build().state.record.agentSessionId !== undefined;
+      assert.equal(word.kind === 'stopped', conversation, where);
+    }
+  });
+
+  it('leaves a task that was cancelled before it began with nothing to continue: a later reply starts a task of its own', () => {
+    const play = played(queued(), reply('m-2'));
+    assert.deepEqual(stoppedByOwner(play), [{ kind: 'cancelled_before_start', dropped: 1 }]);
+    assert.equal(play.state.record.agentSessionId, undefined);
+    play.play(reply('m-9'), granted);
+    assert.deepEqual(of(play.effects, 'agent_open').at(-1), { type: 'agent_open' });
+    assert.deepEqual(sent(play.send(opened)), ['m-9']);
+    assert.deepEqual(sent(play.effects), ['m-9']);
+  });
+
+  it('cancels the task that had not begun and goes on with a reply that arrives behind the stop', () => {
+    const play = opening();
+    play.play(stop('owner'), reply('m-2'), opened);
+    const effects = play.send(ended);
+    // The stop took the first message back. The reply came after it, and is a start of its own.
+    assert.equal(
+      words(effects),
+      'stop:idle stop:turn stop:tick say:cancelled_before_start slot_release slot_request activity',
+    );
+    assert.deepEqual(said(effects), [{ kind: 'cancelled_before_start', dropped: 0 }]);
+    assert.equal(play.stage, 'queued');
+    play.send(granted);
+    assert.deepEqual(sent(play.send(opened)), ['m-2']);
+  });
+
+  it('says that the task stopped where a message stays behind that continuing would hand over', () => {
+    // The agent cannot be opened, so nothing goes on by itself: the reply that arrived behind
+    // the stop stays, and the continue button has something to continue with.
+    const play = opening();
+    play.play(stop('owner'), reply('m-2'));
+    const effects = play.send({ type: 'open_failed', message: 'no such binary' });
+    assert.deepEqual(said(effects), [
+      { kind: 'stopped', reason: 'owner', undelivered: 1, dropped: 1, unread: 0 },
+    ]);
+    assert.deepEqual(waitingIds(play), ['m-2']);
+    play.play(resume, granted);
+    assert.deepEqual(sent(play.send(opened)), ['m-2']);
+  });
+
+  it('says that the task stopped where the stop cut a turn, also before the agent has announced its conversation', () => {
+    // The first message was handed over, and the agent has said nothing yet.
+    const play = played(opening(), opened);
+    assert.equal(play.stage, 'running');
+    assert.equal(play.state.record.agentSessionId, undefined);
+    assert.deepEqual(stoppedByOwner(play), [stoppedWith(0)]);
+  });
+
+  it('is a shutdown where a shutdown overtakes it: what the owner took back stays taken back, and the shutdown names it, also where it has nothing else to say', () => {
+    // Nothing waits and no turn was cut: the shutdown would say nothing of such a session. The
+    // owner took two messages back, and hears that with the reason that ended things.
+    const quiet = played(opening(), reply('m-2'), stop('owner'), stop('shutdown'), opened);
+    assert.deepEqual(of(quiet.send(ended), 'say'), [
+      {
+        type: 'say',
+        what: { kind: 'stopped', reason: 'shutdown', undelivered: 0, dropped: 2, unread: 0 },
+        durable: true,
+        mention: true,
+      },
+    ]);
+    assert.deepEqual(waitingIds(quiet), []);
+    // A reply that arrived behind the stop of the owner stays behind the shutdown, which names
+    // it and what the owner had taken back before.
+    const behind = played(opening(), reply('m-2'), stop('owner'), reply('m-3'), stop('shutdown'), opened);
+    assert.deepEqual(said(behind.send(ended)), [
+      { kind: 'stopped', reason: 'shutdown', undelivered: 1, dropped: 2, unread: 0 },
+    ]);
+    assert.deepEqual(waitingIds(behind), ['m-3']);
+  });
+});
+
+/**
+ * A stop of the owner that meets a shutdown where no turn is in progress: how the session came
+ * to be on its way to an agent, or to have an agent that closes, and how many messages of the
+ * owner the stop takes back. A shutdown that cut no turn and leaves nothing waiting says nothing
+ * of a session, except where the owner took a message back: then it says that it stopped the
+ * task and names what the owner took back, which is the answer to the owner's stop.
+ */
+const MET_BY_A_SHUTDOWN: readonly [where: string, build: () => Play, taken: number][] = [
+  ['a new task whose agent is being opened', opening, 1],
+  [
+    'a new task whose agent is being opened, with a reply behind it',
+    () => played(opening(), reply('m-2')),
+    2,
+  ],
+  [
+    'two replies whose agent is being opened to go on with a conversation',
+    () => played(known(), reply('m-2'), granted, reply('m-3')),
+    2,
+  ],
+  ['an agent that closes after its turn, with nothing waiting', closing, 0],
+  ['an agent that closes after its turn, with a reply waiting', () => played(closing(), reply('m-2')), 1],
+  [
+    'an agent that closes after its turn, with the continue message waiting alone',
+    () => played(closing(), resume),
+    0,
+  ],
+  [
+    'an agent that closes after its turn, with the continue message and a reply waiting',
+    () => played(closing(), resume, reply('m-2')),
+    1,
+  ],
+  [
+    'an agent the owner closed by starting afresh, with a reply waiting',
+    () => played(idle(), fresh, reply('m-2')),
+    1,
+  ],
+  ['an agent the cap of the day closes, with a reply waiting', cappedIdle, 1],
+];
+
+describe('what a stop of the owner dropped', () => {
+  for (const [where, build, taken] of MET_BY_A_SHUTDOWN) {
+    const says =
+      taken > 0
+        ? `the shutdown says that it stopped the task, with ${taken} dropped`
+        : 'the shutdown says nothing';
+    it(`is said by the shutdown that meets the stop, in ${where}: ${says}`, () => {
+      // The stop of the owner comes first and the shutdown overtakes it, or the other way round.
+      const orders: SessionInput[][] = [
+        [stop('owner'), stop('shutdown')],
+        [stop('shutdown'), stop('owner')],
+      ];
+      // An agent that was being opened opens and is closed again, or cannot be opened.
+      const opens: SessionInput[] = [opened, { type: 'open_failed', message: 'no such binary' }];
+      for (const stops of orders) {
+        for (const open of opens) {
+          const play = build();
+          assert.equal(play.state.turn, undefined);
+          const from = play.steps.length;
+          play.play(...stops);
+          assert.deepEqual(waitingIds(play), []);
+          assert.deepEqual(play.state.stopping, { reason: 'shutdown', cutTurn: false, dropped: taken });
+          if (play.state.agent === 'opening') play.send(open);
+          if (play.state.agent === 'closing') play.send(ended);
+          // One word, kept across a restart, that calls the owner: the reason is the shutdown.
+          assert.deepEqual(
+            play.steps.slice(from).flatMap((step) => of(step.effects, 'say')),
+            taken === 0
+              ? []
+              : [
+                  {
+                    type: 'say',
+                    what: { kind: 'stopped', reason: 'shutdown', undelivered: 0, dropped: taken, unread: 0 },
+                    durable: true,
+                    mention: true,
+                  },
+                ],
+          );
+          assert.equal(play.stage, 'dormant');
+          assert.equal(play.state.stopping, undefined);
+        }
+      }
+    });
+  }
+
+  it('is counted over every stop of the owner while the stop is under way', () => {
+    const play = stopping();
+    play.play(reply('m-2'), stop('owner'), reply('m-3'), reply('m-4'), stop('owner'));
+    assert.deepEqual(play.state.stopping, { reason: 'owner', cutTurn: true, dropped: 3 });
+    assert.deepEqual(waitingIds(play), []);
+    assert.deepEqual(said(play.send(ended)), [stoppedWith(3)]);
+  });
+
+  it('is said with the reason the stop has, where the turn was being stopped for another one', () => {
+    // The turn ran out of time and is being stopped. Two replies wait behind it, and the owner stops.
+    const timed = running();
+    timed.pass(LIMITS.turnTimeoutMs);
+    timed.play(fire('turn'), reply('m-2'), reply('m-3'), stop('owner'));
+    assert.deepEqual(timed.state.stopping, { reason: 'timeout', cutTurn: true, dropped: 2 });
+    assert.deepEqual(sayOf(timed.send(ended), 'stopped'), {
+      type: 'say',
+      what: { kind: 'stopped', reason: 'timeout', undelivered: 0, dropped: 2, unread: 0 },
+      durable: true,
+      mention: true,
+    });
+
+    // So it is where the approval of the turn expired.
+    const expired = waiting();
+    expired.pass(LIMITS.approvalTtlMs);
+    expired.play(fire(`expire:${approvalId(expired)}`), reply('m-2'), stop('owner'));
+    assert.deepEqual(said(expired.send(ended)), [
+      { kind: 'stopped', reason: 'approval_expired', undelivered: 0, dropped: 1, unread: 0 },
+    ]);
+  });
+
+  it('does not count a message that arrives behind the stop: the session goes on with it', () => {
+    const play = stopping();
+    play.play(reply('m-2'), stop('owner'), reply('m-3'));
+    const effects = play.send(ended);
+    assert.deepEqual(said(effects), [stoppedWith(1)]);
+    assert.equal(play.stage, 'queued');
+    assert.deepEqual(waitingIds(play), ['m-3']);
+  });
+
+  it('is nothing for a stop that takes nothing back: a shutdown, the turn limit, an approval that expired', () => {
+    for (const reason of ['shutdown', 'timeout', 'approval_expired'] as const) {
+      const play = played(known(), reply('m-2'), reply('m-3'));
+      const effects = play.send(stop(reason));
+      assert.deepEqual(
+        said(effects),
+        [{ kind: 'stopped', reason, undelivered: 2, dropped: 0, unread: 0 }],
+        reason,
+      );
+      assert.deepEqual(waitingIds(play), ['m-2', 'm-3'], reason);
+    }
+  });
+
+  it('is not said in a thread that is gone, where the messages go without a word', () => {
+    const play = played(known(), reply('m-2'), granted, stop('owner'), threadGone, opened);
+    assert.deepEqual(play.state.stopping, { reason: 'thread_gone', cutTurn: false, dropped: 1 });
+    assert.deepEqual(said(play.send(ended)), []);
+  });
+});
+
+/** A turn in progress that was handed `count` messages while it ran. */
+function handedTurn(count: number, build: () => Play = running): Play {
+  const play = build();
+  for (let index = 0; index < count; index += 1) play.send(reply(`m-h${index + 1}`));
+  return play;
+}
+
+/**
+ * Every way a turn is cut that was handed two messages while it ran: what cuts it and how it
+ * ends, and the words that are said from there until the session is at rest. The word about the
+ * end names both as unread, also where the turn ended by itself while it was being stopped: the
+ * interrupt drops what the agent had not taken in, and no end of the turn tells.
+ */
+const HANDED: readonly [how: string, inputs: () => SessionInput[], kinds: string[]][] = [
+  [
+    'the owner stops it and the interrupt ends it',
+    () => [stop('owner'), turnEnd('interrupted'), ended],
+    ['stopped:owner'],
+  ],
+  [
+    'the owner stops it and the agent is gone without ending it',
+    () => [stop('owner'), ended],
+    ['stopped:owner'],
+  ],
+  [
+    'the owner stops it and the driver kills the agent',
+    () => [stop('owner'), fatal(true), ended],
+    ['stopped:owner'],
+  ],
+  ['a shutdown stops it', () => [stop('shutdown'), turnEnd('interrupted'), ended], ['stopped:shutdown']],
+  [
+    'it has worked for the turn limit',
+    () => [stop('timeout'), turnEnd('interrupted'), ended],
+    ['stopped:timeout'],
+  ],
+  [
+    'its approval expired',
+    () => [stop('approval_expired'), turnEnd('interrupted'), ended],
+    ['stopped:approval_expired'],
+  ],
+  ['its agent dies', () => [fatal(true), ended], ['agent_died']],
+  ['its agent dies and the conversation is lost', () => [fatal(false), ended], ['agent_died']],
+  ['the stream of its agent ends', () => [ended], ['agent_died']],
+  [
+    'the owner stops it, and it completes all the same and announces no other turn',
+    () => [stop('owner'), text('done'), completed, ended],
+    ['answer', 'stopped:owner'],
+  ],
+  [
+    'the owner stops it, and it fails by itself and announces no other turn',
+    () => [stop('owner'), turnEnd('failed'), ended],
+    ['stopped:owner'],
+  ],
+  [
+    'the owner stops it, and it reaches a limit of the agent all the same and announces no other turn',
+    () => [stop('owner'), turnEnd('limit'), ended],
+    ['stopped:owner'],
+  ],
+  [
+    'it has worked for the turn limit, and it completes all the same and announces no other turn',
+    () => [stop('timeout'), text('done'), completed, ended],
+    ['answer', 'stopped:timeout'],
+  ],
+  [
+    'the owner stops it, and it completes all the same and announces a turn that the interrupt keeps from coming',
+    () => [stop('owner'), text('done'), turnEnd('completed', { more: true }), ended],
+    ['answer', 'stopped:owner'],
+  ],
+  [
+    'the owner stops it, and the interrupt ends it while it announces another turn',
+    () => [stop('owner'), turnEnd('interrupted', { more: true }), ended],
+    ['stopped:owner'],
+  ],
+  [
+    'the owner stops it, and it ends in a way that is none of the known ones',
+    () => [stop('owner'), turnEnd(untyped('exploded')), ended],
+    ['stopped:owner'],
+  ],
+];
+
+describe('messages that were handed to the agent while a turn ran', () => {
+  it('are counted by the turn, after the one that began it', () => {
+    // A hand-over of one message: that message begins the turn, and nothing is behind it.
+    const play = played(opening(), opened);
+    assert.equal(play.state.turn?.handed, 0);
+    assert.equal(words(play.send(reply('m-2'))), 'agent_send');
+    assert.equal(play.state.turn?.handed, 1);
+    play.send(begin('m-3'));
+    assert.equal(play.state.turn?.handed, 2);
+    // Only what is handed to the agent counts: a continue does nothing while a turn runs.
+    play.send(resume);
+    assert.equal(play.state.turn?.handed, 2);
+    // So it is with the message that begins a turn of an agent that was idle.
+    const again = idle();
+    again.send(reply('m-2'));
+    assert.equal(again.state.turn?.handed, 0);
+  });
+
+  it('are counted from a hand-over as well: the first message begins the turn, and the others reach the agent while it runs', () => {
+    // Three messages waited for the agent. The agent takes the two behind the first in where a
+    // step of the turn ends, so a turn that is cut may have ended before it read them.
+    const handedOver = (): Play => played(opening(), reply('m-2'), reply('m-3'), opened);
+    assert.equal(handedOver().state.turn?.handed, 2);
+
+    const stopped = handedOver();
+    stopped.play(stop('owner'), turnEnd('interrupted'));
+    assert.deepEqual(said(stopped.send(ended)), [{ ...stoppedWith(0), unread: 2 }]);
+
+    const died = handedOver();
+    assert.deepEqual(said(died.play(fatal(true), ended)), [{ ...diedOf('the process exited'), unread: 2 }]);
+
+    // A message that arrives while the turn runs is one more.
+    const joined = handedOver();
+    joined.send(reply('m-4'));
+    assert.deepEqual(said(joined.send(ended)), [{ ...diedOf(''), unread: 3 }]);
+
+    // A turn that ends by itself took them, or announces a turn that begins with them: nothing
+    // is said of them, and the turn behind it counts from zero.
+    const done = handedOver();
+    for (const saying of said(done.play(text('done'), turnEnd('completed', { more: true })))) {
+      assert.equal('unread' in saying, false, saying.kind);
+    }
+    assert.equal(done.stage, 'running');
+    assert.equal(done.state.turn?.handed, 0);
+  });
+
+  it('are not counted where the message is not handed to the agent: it answers a request, or it waits', () => {
+    const asked = waiting();
+    asked.send(reply('m-2', 'use the other file'));
+    assert.equal(asked.stage, 'running');
+    assert.equal(asked.state.turn?.handed, 0);
+
+    const cut = stopping();
+    cut.send(reply('m-2'));
+    assert.equal(cut.state.turn?.handed, 0);
+    assert.deepEqual(waitingIds(cut), ['m-2']);
+  });
+
+  for (const [how, inputs, kinds] of HANDED) {
+    it(`when ${how}: 2 are named as unread`, () => {
+      const play = handedTurn(2);
+      const effects = play.play(...inputs());
+      const sayings = said(effects);
+      assert.deepEqual(
+        sayings.map((saying) => (saying.kind === 'stopped' ? `stopped:${saying.reason}` : saying.kind)),
+        kinds,
+      );
+      const last = sayings.at(-1);
+      assert.ok(last?.kind === 'stopped' || last?.kind === 'agent_died');
+      assert.equal(last.unread, 2);
+      assert.equal(play.state.unread, undefined, 'what the agent left behind is cleared');
+    });
+  }
+
+  it('are named where a turn that is being stopped ends by itself: an end that announces no other turn does not say that the agent took them', () => {
+    // The interrupt that stops the turn drops what the agent was handed and had not taken in. A
+    // turn that ends by itself just then reports what a turn reports that took everything.
+    for (const outcome of ['completed', 'failed', 'limit'] as const) {
+      const play = handedTurn(2);
+      play.play(stop('owner'), turnEnd(outcome));
+      assert.equal(play.stage, 'closing', outcome);
+      assert.equal(play.state.unread, 2, outcome);
+      assert.deepEqual(said(play.send(ended)), [{ ...stoppedWith(0), unread: 2 }], outcome);
+    }
+    // A turn that was handed nothing meanwhile leaves nothing unread, however it ends.
+    const alone = running();
+    alone.play(stop('owner'), completed);
+    assert.equal(alone.state.unread, undefined);
+    assert.deepEqual(said(alone.send(ended)), [stoppedWith(0)]);
+  });
+
+  it('are remembered from the end of the turn that was cut until the agent has ended', () => {
+    const stopped = handedTurn(3);
+    stopped.send(stop('owner'));
+    // The turn is still in progress: it may yet end by itself.
+    assert.equal(stopped.state.unread, undefined);
+    stopped.send(turnEnd('interrupted'));
+    assert.equal(stopped.state.unread, 3);
+    assert.equal(stopped.stage, 'closing');
+
+    const died = handedTurn(1);
+    died.send(fatal(true));
+    assert.equal(died.state.unread, 1);
+    assert.deepEqual(died.state.died, { message: 'the process exited', lost: false });
+    // A stop that follows a death and finds nothing waiting changes nothing about it.
+    died.send(stop('owner'));
+    assert.deepEqual(said(died.send(ended)), [{ ...diedOf('the process exited'), unread: 1 }]);
+  });
+
+  it('are not named for a turn that nothing stopped and that ended by itself, and the turn behind it counts anew', () => {
+    // The turn ends by itself with no interrupt under way: it took the message, or it announces a turn for it.
+    for (const end of [
+      completed,
+      turnEnd('completed', { more: true }),
+      turnEnd('failed'),
+      turnEnd('limit'),
+    ]) {
+      const play = handedTurn(2);
+      const effects = play.send(end);
+      for (const saying of said(effects)) assert.equal('unread' in saying, false, saying.kind);
+      // Whatever follows it is a turn of its own: stopped, it names nothing of the one before.
+      if (play.stage === 'idle') play.send(reply('m-9'));
+      assert.equal(play.state.turn?.handed, 0);
+      play.play(stop('owner'), turnEnd('interrupted'));
+      assert.deepEqual(said(play.send(ended)), [stoppedWith(0)]);
+    }
+  });
+
+  it('are named with a turn that waits for the owner when its approval expires', () => {
+    const play = handedTurn(2);
+    play.send(ask(requestOf('Bash')));
+    play.send(posted(approvalId(play)));
+    play.pass(LIMITS.approvalTtlMs);
+    play.play(fire(`expire:${approvalId(play)}`), turnEnd('interrupted'));
+    assert.deepEqual(sayOf(play.send(ended), 'stopped'), {
+      type: 'say',
+      what: { kind: 'stopped', reason: 'approval_expired', undelivered: 0, dropped: 0, unread: 2 },
+      durable: true,
+      mention: true,
+    });
+  });
+
+  it('are named with a turn that ran into its limit when the timer fires by itself', () => {
+    const play = running({ timing: 'fire' });
+    play.send(reply('m-2'));
+    play.pass(LIMITS.turnTimeoutMs);
+    assert.equal(play.stage, 'closing');
+    assert.deepEqual(said(play.play(turnEnd('interrupted'), ended)), [
+      { kind: 'stopped', reason: 'timeout', undelivered: 0, dropped: 0, unread: 1 },
+    ]);
+  });
+
+  it('are named beside the messages that wait and the ones a stop dropped, each with its own number', () => {
+    // One message was handed to the agent in the middle of the turn. The turn is stopped by a
+    // shutdown; two replies arrive meanwhile, the owner stops and takes them back, and a third
+    // arrives behind that stop.
+    const play = handedTurn(1);
+    play.play(
+      stop('shutdown'),
+      reply('m-2'),
+      reply('m-3'),
+      stop('owner'),
+      reply('m-4'),
+      turnEnd('interrupted'),
+    );
+    assert.deepEqual(said(play.send(ended)), [
+      { kind: 'stopped', reason: 'shutdown', undelivered: 1, dropped: 2, unread: 1 },
+    ]);
+    assert.deepEqual(waitingIds(play), ['m-4']);
+  });
+
+  it('are named nowhere in a thread that is gone', () => {
+    const play = handedTurn(2);
+    play.play(threadGone, turnEnd('interrupted'));
+    assert.deepEqual(said(play.send(ended)), []);
+    assert.equal(play.state.unread, undefined);
+  });
+});
+
+describe('an agent whose stream of events ends in the middle of a turn', () => {
+  for (const build of [running, waiting]) {
+    const stage = build().stage;
+    it(`has died as far as the owner is concerned, in ${stage}: the death is told without a reason, and the conversation can be continued`, () => {
+      const play = build();
+      play.send(text('half an answer'));
+      const open = play.state.approvals.length;
+      const effects = play.send(ended);
+      assert.equal(
+        words(effects),
+        `${open > 0 ? 'decide:cancelled ' : ''}done:interrupted stop:tick stop:idle stop:turn say:agent_died slot_release`,
+      );
+      // No driver said why, so the word has no text of one. It is kept across a restart and
+      // calls the owner, as for any death.
+      assert.deepEqual(sayOf(effects, 'agent_died'), {
+        type: 'say',
+        what: diedOf(''),
+        durable: true,
+        mention: true,
+      });
+      assert.equal(play.stage, 'dormant');
+      assert.equal(play.state.agent, 'none');
+      assert.equal('turnOpen' in play.state.record, false);
+      assert.equal(play.state.died, undefined);
+      // The owner continues, and the conversation the agent had announced is resumed.
+      assert.equal(words(play.send(resume)), 'slot_request activity');
+      assert.deepEqual(of(play.send(granted), 'agent_open'), [{ type: 'agent_open', resume: AGENT_SESSION }]);
+    });
+  }
+
+  it('is told with the messages the agent may not have read', () => {
+    const play = handedTurn(2);
+    assert.deepEqual(said(play.send(ended)), [{ ...diedOf(''), unread: 2 }]);
+  });
+
+  it('loses no conversation: the session rests, also where the agent had announced none', () => {
+    const play = played(opening(), opened);
+    assert.equal(play.state.record.agentSessionId, undefined);
+    assert.deepEqual(said(play.send(ended)), [diedOf('')]);
+    assert.equal(play.stage, 'dormant');
+  });
+
+  it('opens nothing again by itself', () => {
+    const play = running();
+    const effects = play.send(ended);
+    assert.deepEqual(of(effects, 'slot_request'), []);
+    assert.deepEqual(of(effects, 'agent_open'), []);
+  });
+
+  it('is the stop where a stop was under way, and the death the driver reported where one was', () => {
+    assert.deepEqual(said(stopping().send(ended)), [stoppedWith(0)]);
+    assert.deepEqual(said(played(running(), fatal(true, 'out of memory')).send(ended)), [
+      diedOf('out of memory'),
+    ]);
+  });
+
+  it('says nothing where no turn was in progress: the agent ended between turns, or while it was closing', () => {
+    for (const build of [idle, closing]) {
+      const play = build();
+      assert.deepEqual(said(play.send(ended)), []);
+      assert.equal(play.stage, 'dormant');
+    }
+  });
+});
+
+/**
+ * Every word that tells the owner of messages the session keeps for later, said with and without
+ * a message to keep: the word, how it comes to be said, and how many messages it then counts.
+ */
+const KEEPING: readonly [kind: Saying['kind'], when: string, produce: () => SessionEffect[], kept: number][] =
+  [
+    ['cannot_continue', 'a reply to a conversation that is lost', () => failed().send(reply('m-2')), 1],
+    [
+      'cannot_continue',
+      'a second reply to a conversation that is lost',
+      () => played(failed(), reply('m-2')).send(reply('m-3')),
+      2,
+    ],
+    [
+      'cannot_continue',
+      'a continue in a conversation that is lost and keeps a message',
+      () => played(failed(), reply('m-2')).send(resume),
+      1,
+    ],
+    [
+      'cannot_continue',
+      'a continue in a conversation that is lost and keeps none',
+      () => failed().send(resume),
+      0,
+    ],
+    [
+      'daily_cap',
+      'a reply on a day whose cap is used up',
+      () => {
+        const play = idle();
+        play.tokensToday = LIMITS.dailyTokenCap;
+        return play.send(reply('m-2'));
+      },
+      1,
+    ],
+    [
+      'daily_cap',
+      'a continue on a day whose cap is used up, with nothing waiting',
+      () => {
+        const play = idle();
+        play.tokensToday = LIMITS.dailyTokenCap;
+        return play.send(resume);
+      },
+      0,
+    ],
+    [
+      'open_failed',
+      'an agent that cannot be opened for two messages',
+      () => played(opening(), reply('m-2')).send({ type: 'open_failed', message: 'no such binary' }),
+      2,
+    ],
+    [
+      'agent_died',
+      'an agent that died while a reply waited',
+      () => played(running(), fatal(true), reply('m-2')).send(ended),
+      1,
+    ],
+    ['stopped', 'a shutdown that finds a task waiting for a slot', () => queued().send(stop('shutdown')), 1],
+  ];
+
+describe('a word about messages the session keeps', () => {
+  for (const [kind, when, produce, kept] of KEEPING) {
+    const how = kept > 0 ? `counts ${kept} and is kept across a restart` : 'counts none';
+    it(`${kind}, when ${when}: ${how}`, () => {
+      const effect = sayOf(produce(), kind);
+      const { what } = effect;
+      const counted = 'undelivered' in what ? what.undelivered : 'kept' in what ? what.kept : undefined;
+      assert.equal(counted, kept);
+      if (kept > 0) assert.equal(effect.durable, true);
+    });
+  }
+
+  it('is not kept across a restart where it counts none and is no word that is always kept', () => {
+    for (const [kind, when, produce, kept] of KEEPING) {
+      if (kept > 0 || kind === 'open_failed' || kind === 'agent_died' || kind === 'stopped') continue;
+      assert.equal(sayOf(produce(), kind).durable, false, `${kind} when ${when}`);
+    }
+  });
+
+  it('comes with the record that holds the message: one answer of reduce, so one write', () => {
+    // A reply to a conversation that is lost has its receipt. Should the process go away before
+    // the word is posted, the record holds the reply and the store holds the word.
+    const play = failed();
+    const { state, effects } = reduce(play.state, reply('m-2'), play.ctx());
+    assert.deepEqual(
+      state.record.waiting.map((waits) => waits.id),
+      ['m-2'],
+    );
+    assert.equal(state.record.phase, 'failed');
+    assert.deepEqual(effects, [
+      { type: 'say', what: { kind: 'cannot_continue', undelivered: 1 }, durable: true, mention: false },
+    ]);
+  });
+});
+
+describe('a thread that is gone', () => {
+  it('keeps no message that arrives for it while the agent is being opened, also where the agent cannot be opened', () => {
+    const play = opening();
+    for (const input of [threadGone, stop('thread_gone')]) {
+      const failing = played(opening(), input, reply('m-2'));
+      assert.deepEqual(waitingIds(failing), ['m-2']);
+      const effects = failing.send({ type: 'open_failed', message: 'no such binary' });
+      assert.equal(words(effects), 'done:interrupted stop:tick slot_release');
+      assert.deepEqual(waitingIds(failing), []);
+      assert.equal(failing.stage, 'dormant');
+      // So it is where the agent opens and is closed again.
+      const closed = played(opening(), input, reply('m-2'), opened);
+      assert.deepEqual(said(closed.send(ended)), []);
+      assert.deepEqual(waitingIds(closed), []);
+      assert.equal(closed.stage, 'dormant');
+    }
+    // In a thread that is there, the message stays behind the failure and is told.
+    play.send(reply('m-2'));
+    const told = play.send({ type: 'open_failed', message: 'no such binary' });
+    assert.deepEqual(said(told), [{ kind: 'open_failed', message: 'no such binary', undelivered: 2 }]);
+    assert.deepEqual(waitingIds(play), ['m-1', 'm-2']);
+  });
+
+  it('keeps none where a shutdown or a stop of the owner follows it', () => {
+    for (const later of ['shutdown', 'owner'] as const) {
+      const play = played(opening(), threadGone, stop(later), reply('m-2'));
+      assert.deepEqual(said(play.send({ type: 'open_failed', message: 'no such binary' })), [], later);
+      assert.deepEqual(waitingIds(play), [], later);
     }
   });
 });

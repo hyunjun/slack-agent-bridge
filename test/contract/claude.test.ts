@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
 import {
+  chmodSync,
   existsSync,
+  lutimesSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
-import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
 import type {
@@ -20,6 +28,7 @@ import type {
   SDKUserMessage,
   SpawnedProcess,
 } from '@anthropic-ai/claude-agent-sdk';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { BashInput } from '@anthropic-ai/claude-agent-sdk/sdk-tools';
 
 import {
@@ -38,11 +47,21 @@ import {
   wholeProcessTable,
 } from '../../src/adapters/claude.ts';
 import { buildChildEnv } from '../../src/adapters/env.ts';
-import type { AgentEvent, ErrorClass, PermissionDecision, PermissionRequest } from '../../src/core/types.ts';
+import { createPathIo } from '../../src/adapters/path-io.ts';
+import { canonicalize } from '../../src/core/paths.ts';
+import type {
+  AgentEvent,
+  ErrorClass,
+  Fence,
+  PermissionDecision,
+  PermissionRequest,
+} from '../../src/core/types.ts';
 import type { AgentSession, SessionSpec } from '../../src/ports.ts';
 import {
   Bench,
   call,
+  claudeScratchName,
+  claudeScratchRoot,
   commandsRun,
   descendantsOf,
   eventually,
@@ -51,11 +70,16 @@ import {
   type FakeToolUse,
   fail,
   inSequence,
+  type LogEntry,
+  makeTestDirs,
   type OpenOptions,
+  PROBE_ABANDONED_MS,
   processTable,
   type RequestView,
   type RunningSession,
   recordingLogger,
+  removeAbandonedProbes,
+  removeTestDirs,
   sandboxedNoOpRuns,
   say,
   skipUnless,
@@ -81,9 +105,11 @@ type StartOptions = Omit<OpenOptions, 'dirs' | 'env'> & {
   interruptGraceMs?: number;
   /** How long commands may run; the defaults of the driver when absent. */
   commandTimeoutMs?: CommandTimeouts;
+  /** What starts the Claude process in place of the SDK's `query`. */
+  startQuery?: ClaudeRuntime['startQuery'];
 };
 
-type Started = RunningSession & { dirs: TestDirs; spawned: ClaudeSpawnInfo[] };
+type Started = RunningSession & { dirs: TestDirs; spawned: ClaudeSpawnInfo[]; log: LogEntry[] };
 
 async function start(bench: Bench, fake: FakeAnthropic, options: StartOptions = {}): Promise<Started> {
   const {
@@ -92,24 +118,29 @@ async function start(bench: Bench, fake: FakeAnthropic, options: StartOptions = 
     env = {},
     interruptGraceMs,
     commandTimeoutMs,
+    startQuery,
     ...rest
   } = options;
   const spawned: ClaudeSpawnInfo[] = [];
-  const driver = createClaudeDriver({
-    isProtected: () => false,
-    logger: recordingLogger(),
-    claudeConfigDir: dirs.config,
-    sandbox,
-    onSpawn: (info) => spawned.push(info),
-    ...(interruptGraceMs === undefined ? {} : { interruptGraceMs }),
-    ...(commandTimeoutMs === undefined ? {} : { commandTimeoutMs }),
-  });
+  const logger = recordingLogger();
+  const driver = createClaudeDriver(
+    {
+      isProtected: () => false,
+      logger,
+      claudeConfigDir: dirs.config,
+      sandbox,
+      onSpawn: (info) => spawned.push(info),
+      ...(interruptGraceMs === undefined ? {} : { interruptGraceMs }),
+      ...(commandTimeoutMs === undefined ? {} : { commandTimeoutMs }),
+    },
+    startQuery === undefined ? {} : { startQuery },
+  );
   const running = await bench.open(driver, {
     dirs,
     env: buildChildEnv(testBaseEnv(dirs), { ...fake.env(), ...env }),
     ...rest,
   });
-  return { ...running, dirs, spawned };
+  return { ...running, dirs, spawned, log: logger.entries };
 }
 
 const types = (events: readonly AgentEvent[]): string[] => events.map((event) => event.type);
@@ -147,6 +178,31 @@ const INTERRUPTED: AgentEvent = {
   type: 'turn_end',
   outcome: 'interrupted',
   error: { class: 'interrupted', message: 'The turn was stopped.' },
+};
+
+/** What the driver says when it ends a session whose process did not start in its working directory. */
+const STARTED_ELSEWHERE =
+  'The working directory of the session is not where the session was opened for: the agent process started somewhere else, and the bridge ended it at once.';
+
+/** What the driver says when it ends a session whose directories are no longer the places it was opened for. */
+const NO_LONGER_IN_PLACE =
+  'A directory of the session is no longer the directory the session was opened for: the working directory, or a directory its commands may write to, was moved, removed or replaced. The bridge ended the session at once.';
+
+/** What the driver says when the process cannot be started and no directory stands where the session works. */
+const NO_WORKING_DIRECTORY =
+  'The working directory of the session is not there any more, so the Claude process could not be started.';
+
+/** What the driver says when the process cannot be started for any other reason. */
+const NOT_STARTED = 'The Claude process could not be started; the log of the bridge says why.';
+
+/**
+ * The SDK's `query` for a process that puts no prompt to a hook: the driver then first hears
+ * where the process stands in the init message of its first turn.
+ */
+const withoutPromptHook: ClaudeRuntime['startQuery'] = (params) => {
+  const hooks = { ...params.options.hooks };
+  delete hooks.UserPromptSubmit;
+  return query({ ...params, options: { ...params.options, hooks } });
 };
 
 /**
@@ -468,32 +524,156 @@ describe('Claude driver against the real CLI and a fake model', () => {
   );
 
   it(
-    'names the directory of a command canonically when the working directory was given through a symbolic link',
+    'ends a session at its start whose working directory was given through a symbolic link: the process names the place the link leads to, to the hook on its first prompt and in its init message',
+    REAL,
+    async () => {
+      // A process that is held at its first prompt, and one that puts no prompt to a hook.
+      for (const startQuery of [undefined, withoutPromptHook]) {
+        const row = startQuery === undefined ? 'held at its first prompt' : 'heard in its init message';
+        const bridge = bench.dirs();
+        const linked = join(bridge.root, 'project-link');
+        symlinkSync(bridge.project, linked);
+        const write = call('Write', { file_path: join(linked, 'written.txt'), content: 'x\n' });
+        const fake = await bench.fake(inSequence([write]));
+        // The host would approve anything.
+        const run = await start(bench, fake, {
+          dirs: { ...bridge, project: linked },
+          ...(startQuery === undefined ? {} : { startQuery }),
+        });
+
+        // The send resolves when the process has the message and rejects when the session ends
+        // first: which of the two comes first is not defined.
+        await Promise.allSettled([run.session.send('Write the file.', 'm1')]);
+        const events = await run.turn();
+        await run.ended;
+
+        // The process stands where the link leads and says so (measured), which is not the
+        // path the session was opened for.
+        assert.deepEqual(events, [{ type: 'fatal', message: STARTED_ELSEWHERE, resumable: false }], row);
+        assert.equal(run.spawned[0]?.env.ANTHROPIC_BASE_URL, fake.url, row);
+        assert.deepEqual(run.requests, [], row);
+        assert.equal(existsSync(join(bridge.project, 'written.txt')), false, row);
+        // A process that waits for the hook has asked no model. One that does not wait asks some
+        // tens of milliseconds after its init message (measured); the driver has killed it by
+        // then, but nothing makes the process wait for that.
+        if (startQuery === undefined) assert.equal(fake.modelRequests().length, 0, row);
+        await assertEnded(run.session);
+      }
+    },
+  );
+
+  it(
+    'does not end a session whose process stands in its working directory: a new process, a later turn after the shell has changed directory, and a new process that continues that conversation',
     SHELL,
     async () => {
       const bridge = bench.dirs();
-      mkdirSync(join(bridge.project, 'sub'));
-      const linked = join(bridge.root, 'project-link');
-      symlinkSync(bridge.project, linked);
-      const first = call('Bash', { command: 'echo here > first.txt', description: 'write' });
-      const second = call('Bash', { command: 'echo here > second.txt', description: 'write' });
-      const fake = await bench.fake(
-        inSequence([first, call('Bash', { command: 'cd sub', description: 'move' }), second]),
-      );
-      const run = await start(bench, fake, { dirs: { ...bridge, project: linked } });
+      const sub = join(bridge.project, 'sub');
+      mkdirSync(sub);
+      const move = call('Bash', { command: 'cd sub', description: 'move' });
+      const write = (name: string): FakeToolUse =>
+        call('Bash', { command: `echo here > ${name}.txt`, description: 'write' });
+      const [second, third] = [write('second'), write('third')];
+      const fake = await bench.fake((view) => {
+        const turn = marksOf(view).at(-1);
+        const calls = turn === 'MARK-FIRST' ? [move] : turn === 'MARK-SECOND' ? [second] : [third];
+        return calls.find((entry) => !view.resultOf(entry)) ?? say('done');
+      });
 
-      await run.session.send('Run every command.', 'm1');
-      await run.turn();
+      const first = await start(bench, fake, { dirs: bridge });
+      await first.session.send('MARK-FIRST move.', 'm1');
+      const moved = await first.turn();
+      // From here on the process names "sub" with its next prompt and in the init message of
+      // its next turn (measured): where its shell stands, not where it started.
+      await first.session.send('MARK-SECOND write.', 'm2');
+      const later = await first.turn();
+      await first.session.close();
+      // A new process starts in the working directory again, wherever the shell of the one
+      // before it stood (measured).
+      const [opened] = moved;
+      assert.ok(opened?.type === 'session');
+      const resumed = await start(bench, fake, { dirs: bridge, resume: opened.agentSessionId });
+      await resumed.session.send('MARK-THIRD write.', 'm1');
+      const continued = await resumed.turn();
 
       fake.assertReceivedModelRequest();
-      // Not under the name the session was given: under the one the directory has on disk.
+      for (const events of [moved, later, continued]) {
+        assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' });
+      }
+      assert.equal(types([...first.events, ...resumed.events]).includes('fatal'), false);
+      // Each command ran where the host was told: in "sub", and in the working directory.
       assert.deepEqual(
-        run.requests.map((request) => [request.id, request.cwd]),
+        [...first.requests, ...resumed.requests].map((request) => [request.id, request.cwd]),
         [
-          [first.id, bridge.project],
-          [second.id, join(bridge.project, 'sub')],
+          [second.id, sub],
+          [third.id, bridge.project],
         ],
       );
+      assert.equal(readFileSync(join(sub, 'second.txt'), 'utf8'), 'here\n');
+      assert.equal(readFileSync(join(bridge.project, 'third.txt'), 'utf8'), 'here\n');
+    },
+  );
+
+  it('does not end a session whose working directory is stored on disk in another spelling than the bridge gives it', {
+    ...REAL,
+    skip: process.platform === 'darwin' ? false : 'only macOS finds a name under another Unicode form of it',
+  }, async () => {
+    const bridge = bench.dirs();
+    // Stored decomposed, as programs on macOS often write a Korean or an accented name. The
+    // bridge spells every path composed, and that is the spelling a session is opened with.
+    const stored = join(bridge.root, '\ud55c\uae00-\u00e9'.normalize('NFD'));
+    mkdirSync(stored);
+    const project = canonicalize(stored, createPathIo({ home: bridge.home }));
+    assert.notEqual(project, stored);
+    assert.equal(project, stored.normalize('NFC'));
+    const fake = await bench.fake(() => say('ok'));
+    const run = await start(bench, fake, { dirs: { ...bridge, project } });
+
+    await run.session.send('Hello.', 'm1');
+    const events = await run.turn();
+
+    fake.assertReceivedModelRequest();
+    assert.deepEqual(types(events), ['session', 'turn_start', 'text', 'usage', 'turn_end']);
+  });
+
+  it(
+    'begins no turn and asks no model before the hook on a prompt has answered: the process waits for the answer',
+    REAL,
+    async () => {
+      const fake = await bench.fake(() => say('ok'));
+      let run: Started | undefined;
+      /** What the session had reported and the model service had been asked when the hook answered. */
+      const atTheAnswer: { events: number; requests: number }[] = [];
+      // The SDK's `query` with the driver's hook on prompts holding its answer back for a while.
+      const holding: ClaudeRuntime['startQuery'] = (params) => {
+        const [matcher] = params.options.hooks?.UserPromptSubmit ?? [];
+        const [decide] = matcher?.hooks ?? [];
+        assert.ok(
+          matcher !== undefined && decide !== undefined,
+          'the driver handed over its hook on prompts',
+        );
+        const held: typeof decide = async (...call) => {
+          const answer = await decide(...call);
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          atTheAnswer.push({
+            events: run?.events.length ?? -1,
+            requests: fake.requests.filter((request) => request.kind !== 'other').length,
+          });
+          return answer;
+        };
+        const hooks = { ...params.options.hooks, UserPromptSubmit: [{ ...matcher, hooks: [held] }] };
+        return query({ ...params, options: { ...params.options, hooks } });
+      };
+      run = await start(bench, fake, { startQuery: holding });
+
+      await run.session.send('Hello.', 'm1');
+      const events = await run.turn();
+
+      fake.assertReceivedModelRequest();
+      assert.deepEqual(types(events), ['session', 'turn_start', 'text', 'usage', 'turn_end']);
+      // Half a second after it had put the prompt to the hook, the process had reported no turn
+      // and asked nothing of the model service. Once it has the answer it does both within a
+      // tenth of a second (measured).
+      assert.deepEqual(atTheAnswer, [{ events: 0, requests: 0 }]);
     },
   );
 
@@ -900,6 +1080,31 @@ describe('Claude driver against the real CLI and a fake model', () => {
     },
   );
 
+  it('offers the model no parameter for a command that the driver does not know', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    const fake = await bench.fake(() => say('ok'));
+    // With the sandbox on, as the daemon opens every session.
+    const run = await start(bench, fake, { sandbox: true });
+
+    await run.session.send('Hello.', 'm1');
+    await run.turn();
+
+    fake.assertReceivedModelRequest();
+    // What the CLI offers is what a call can carry: a field its tool does not declare it
+    // refuses itself (measured). The driver reads these four, and refuses a call that carries
+    // `allowed_domains`, which the CLI offers with the sandbox on (measured on macOS). Any
+    // other name fails this test: somebody has to decide what the driver does with it.
+    const { parameters } = offeredBash(fake);
+    assert.deepEqual(parameters.filter((name) => name !== 'allowed_domains').sort(), [
+      'command',
+      'dangerouslyDisableSandbox',
+      'description',
+      'timeout',
+    ]);
+  });
+
   it(
     'tells the host that a command is stopped at its timeout, and it is: nothing of it runs on and no turn starts by itself',
     SHELL,
@@ -1004,6 +1209,131 @@ describe('Claude driver against the real CLI and a fake model', () => {
       await eventually(() => runningWith(nap).length === 0, 'the stopped commands to be gone', 5_000);
       for (const row of rows) {
         assert.equal(existsSync(join(run.dirs.project, `${row.name}.txt`)), false, row.name);
+      }
+    },
+  );
+
+  it(
+    'says one of two fixed sentences when the process cannot be started, and nothing of what the SDK and the system say about it',
+    REAL,
+    async () => {
+      // Assembled at run time: no token-shaped literal in this file. It names a directory, so
+      // that what the system and the SDK say about a binary in it holds the secret.
+      const secret = ['fake', 'not', 'a', 'real', 'key'].join('-');
+      /** A file in a directory of that name, to be run in place of the pinned binary. */
+      const binary = (dirs: TestDirs, content: string | undefined, mode: number): string => {
+        mkdirSync(join(dirs.root, secret));
+        const path = join(dirs.root, secret, 'claude');
+        if (content !== undefined) writeFileSync(path, content, { mode });
+        return path;
+      };
+      /**
+       * What is in the way at the moment the process is started: what happens to the working
+       * directory then, or the binary that is started in place of the pinned one.
+       */
+      const obstacles: [string, (dirs: TestDirs) => string | undefined, string][] = [
+        [
+          'the working directory is gone',
+          (dirs) => {
+            rmSync(dirs.project, { recursive: true });
+            return undefined;
+          },
+          NO_WORKING_DIRECTORY,
+        ],
+        [
+          'a link that leads nowhere stands where the working directory was',
+          (dirs) => {
+            rmSync(dirs.project, { recursive: true });
+            symlinkSync(join(dirs.root, 'nowhere'), dirs.project);
+            return undefined;
+          },
+          NO_WORKING_DIRECTORY,
+        ],
+        [
+          'a file stands where the working directory was',
+          (dirs) => {
+            rmSync(dirs.project, { recursive: true });
+            writeFileSync(dirs.project, 'a file, no directory\n');
+            return undefined;
+          },
+          NO_WORKING_DIRECTORY,
+        ],
+        ['the binary is not there', (dirs) => binary(dirs, undefined, 0), NOT_STARTED],
+        ['the binary may not be run', (dirs) => binary(dirs, '#!/bin/sh\nexit 0\n', 0o644), NOT_STARTED],
+        // Where the system refuses to start what is no program. On Linux the C library hands such
+        // a file to the shell, which runs it as a script: there the process starts.
+        ...(process.platform === 'linux'
+          ? []
+          : ([
+              ['the binary is no program', (dirs) => binary(dirs, 'no program at all\n', 0o755), NOT_STARTED],
+            ] as typeof obstacles)),
+      ];
+      for (const [name, obstacle, sentence] of obstacles) {
+        for (const resume of name === 'the working directory is gone'
+          ? [undefined, 'agent-session-0001']
+          : [undefined]) {
+          const row = `${name}${resume === undefined ? '' : ', opened to continue a conversation'}`;
+          const dirs = bench.dirs();
+          const fake = await bench.fake(() => say('never asked'));
+          // The moment between the launch of a session, which found everything in order, and
+          // the start of its process.
+          const startQuery: ClaudeRuntime['startQuery'] = (params) => {
+            const instead = obstacle(dirs);
+            const options =
+              instead === undefined
+                ? params.options
+                : { ...params.options, pathToClaudeCodeExecutable: instead };
+            return query({ ...params, options });
+          };
+          // The open settles, whether the system refuses the start at once or a moment later.
+          const run = await start(bench, fake, {
+            dirs,
+            startQuery,
+            env: { BRIDGE_TEST_TOKEN: secret },
+            ...(resume === undefined ? {} : { resume }),
+          });
+          // The send resolves when the process has the message and rejects when the session ends
+          // first: here there is no process to have it.
+          await Promise.allSettled([run.session.send('Hello.', 'm1')]);
+          const events = await run.turn();
+          await run.ended;
+
+          // The owner reads the sentence, and the session can go on exactly when it holds a conversation.
+          assert.deepEqual(
+            events,
+            [{ type: 'fatal', message: sentence, resumable: resume !== undefined }],
+            row,
+          );
+          assert.deepEqual(run.events, events, row);
+          // Nothing of the machine, and nothing of what the SDK and the system said.
+          const told = JSON.stringify(run.events);
+          for (const word of [
+            dirs.root,
+            secret,
+            'spawn',
+            'ENO',
+            'EACCES',
+            'libc',
+            'node_modules',
+            'binary',
+          ]) {
+            assert.equal(told.includes(word), false, `${row}: the owner is not told "${word}"`);
+          }
+          // What they said is in the log, for whoever runs the bridge, with the secret struck out.
+          const noted = run.log.filter((entry) => entry.message === 'claude process could not be started');
+          assert.equal(noted.length, 1, row);
+          assert.match(String(noted[0]?.fields?.reason), /\b(ENOENT|ENOTDIR|EACCES|ENOEXEC)\b/, row);
+          assert.equal(JSON.stringify(run.log).includes(secret), false, row);
+          // Where the system names the binary it could not start, the log names it without the secret.
+          if (name === 'the binary is not there' || name === 'the binary may not be run') {
+            assert.ok(
+              JSON.stringify(noted).includes('[BRIDGE_TEST_TOKEN]'),
+              `${row}: the log names the binary`,
+            );
+          }
+          assert.equal(fake.requests.length, 0, `${row}: nothing was asked of the model service`);
+          await assertEnded(run.session);
+        }
       }
     },
   );
@@ -1262,6 +1592,7 @@ const init = (fields: Record<string, unknown> = {}): SDKMessage =>
     subtype: 'init',
     session_id: 'agent-session-0001',
     model: TEST_MODEL,
+    cwd: BASE.cwd,
     tools: [...CLAUDE_TOOLS],
     mcp_servers: [],
     permissionMode: 'default',
@@ -1913,10 +2244,15 @@ describe('Claude driver: process groups', () => {
  * A stand-in for the SDK's `query` in which the test plays the Claude process: it says what the
  * process reports and sees what the driver hands over. No process is started, unless the test
  * asks for `standIn`: then the driver starts, the way it starts the CLI for the SDK, a process
- * that does nothing but sleep, so that the session has a process group of its own to track.
- * With `lingers` the process ignores a close: it does not exit, and its messages never end.
+ * that does nothing but sleep, so that the session has a process group of its own to track, or
+ * the program `command` names in its place, in the directory `startsIn` names. Where starting
+ * that process throws, the stand-in keeps what was thrown to itself, as an SDK does that catches
+ * it: the messages of the process then fail with words of its own. With `lingers` the process
+ * ignores a close: it does not exit, and its messages never end.
  */
-function scriptedClaude(play: { standIn?: boolean; lingers?: boolean } = {}) {
+function scriptedClaude(
+  play: { standIn?: boolean; lingers?: boolean; command?: string; startsIn?: string } = {},
+) {
   const reports: SDKMessage[] = [];
   const handed: SDKUserMessage[] = [];
   const interrupts: unknown[] = [];
@@ -1956,12 +2292,17 @@ function scriptedClaude(play: { standIn?: boolean; lingers?: boolean } = {}) {
   const startQuery: ClaudeRuntime['startQuery'] = (params) => {
     options = params.options;
     if (play.standIn === true) {
-      standIn = params.options.spawnClaudeCodeProcess?.({
-        command: '/bin/sleep',
-        args: ['600'],
-        env: { PATH: '/usr/bin:/bin' },
-        signal: new AbortController().signal,
-      });
+      try {
+        standIn = params.options.spawnClaudeCodeProcess?.({
+          command: play.command ?? '/bin/sleep',
+          args: ['600'],
+          ...(play.startsIn === undefined ? {} : { cwd: play.startsIn }),
+          env: { PATH: '/usr/bin:/bin' },
+          signal: new AbortController().signal,
+        });
+      } catch (error) {
+        finish(new Error(`Failed to spawn Claude Code process: ${String(error)}`));
+      }
     }
     void (async () => {
       for await (const sent of params.prompt) {
@@ -1998,6 +2339,8 @@ function scriptedClaude(play: { standIn?: boolean; lingers?: boolean } = {}) {
     say,
     /** The process dies: the stream of its messages fails. */
     die: (error: Error): void => finish(error),
+    /** The messages of the process end, and nothing says why. */
+    end: (): void => finish(),
     /**
      * Run `act` at the very moment the driver has dealt with everything the process said so far
      * and comes back for more: nothing else has run since it emitted what the last message led to.
@@ -2048,6 +2391,16 @@ function scriptedClaude(play: { standIn?: boolean; lingers?: boolean } = {}) {
       const hook = options?.hooks?.PreToolUse?.[0]?.hooks[0];
       assert.ok(hook !== undefined, 'the driver handed over its hook');
       const call = { hook_event_name: 'PreToolUse', tool_name: tool, tool_input: input, cwd };
+      return hook(call as unknown as HookInput, undefined, { signal: new AbortController().signal });
+    },
+    /**
+     * Put a prompt to the driver's hook the way the SDK does before the process takes the prompt
+     * up, with the directory the process says it stands in. Resolves with what the hook decided.
+     */
+    async prompt(cwd: unknown): Promise<unknown> {
+      const hook = options?.hooks?.UserPromptSubmit?.[0]?.hooks[0];
+      assert.ok(hook !== undefined, 'the driver handed over its hook on prompts');
+      const call = { hook_event_name: 'UserPromptSubmit', prompt: 'Hello.', cwd };
       return hook(call as unknown as HookInput, undefined, { signal: new AbortController().signal });
     },
     /** What the driver passed with each interrupt it asked the process for. */
@@ -2101,6 +2454,22 @@ describe('Claude driver: the session, with a scripted process', () => {
     commandTimeoutMs?: CommandTimeouts;
     /** The bridge's spelling of a path; that of this machine's file system when absent. */
     canonicalize?: (absolutePath: string) => string;
+    /** The working directory of the session; one that is on no disk when absent. */
+    cwd?: string;
+    /**
+     * Whether the directories of the session are still in their places: what the driver is
+     * handed for that question, or `on disk` for its own judgement over the file system of this
+     * machine. In their places when absent: a session that is on no disk is nowhere else either.
+     */
+    inPlace?: ((fence: Fence) => boolean) | 'on disk';
+    /** The program the driver starts in place of the one that only sleeps. */
+    command?: string;
+    /** The directory the driver starts that program in; where the test runs when absent. */
+    startsIn?: string;
+    /** What starting the process throws, in place of a process the test plays. */
+    startFails?: Error;
+    /** Additions to the environment of the agent process. */
+    env?: Record<string, string>;
   };
   const opened: AgentSession[] = [];
   afterEach(async () => {
@@ -2120,6 +2489,7 @@ describe('Claude driver: the session, with a scripted process', () => {
         exitGraceMs: scripted.exitGraceMs,
         ...(scripted.commandTimeoutMs === undefined ? {} : { commandTimeoutMs: scripted.commandTimeoutMs }),
         ...(scripted.canonicalize === undefined ? {} : { canonicalize: scripted.canonicalize }),
+        ...(scripted.inPlace === 'on disk' ? {} : { inPlace: scripted.inPlace ?? (() => true) }),
       },
       {
         startQuery: claude.startQuery,
@@ -2132,11 +2502,28 @@ describe('Claude driver: the session, with a scripted process', () => {
 
   /** Open a session whose process the test plays, and start collecting its events. */
   async function open(scripted: Scripted = {}) {
-    const claude = scriptedClaude({ standIn: scripted.standIn === true, lingers: scripted.lingers === true });
-    const { driver, log } = scriptedDriver(claude, scripted);
+    const claude = scriptedClaude({
+      standIn: scripted.standIn === true,
+      lingers: scripted.lingers === true,
+      ...(scripted.command === undefined ? {} : { command: scripted.command }),
+      ...(scripted.startsIn === undefined ? {} : { startsIn: scripted.startsIn }),
+    });
+    const { startFails } = scripted;
+    const starting: ClaudeRuntime['startQuery'] =
+      startFails === undefined
+        ? claude.startQuery
+        : () => {
+            throw startFails;
+          };
+    const { driver, log } = scriptedDriver({ ...claude, startQuery: starting }, scripted);
     const decide = scripted.decide ?? (() => ({ allow: true }));
     const session = await driver.open(
-      { ...SPEC, ...(scripted.resume === undefined ? {} : { resume: scripted.resume }) },
+      {
+        ...SPEC,
+        ...(scripted.cwd === undefined ? {} : { fence: { ...SPEC.fence, cwd: scripted.cwd } }),
+        ...(scripted.resume === undefined ? {} : { resume: scripted.resume }),
+        ...(scripted.env === undefined ? {} : { env: { ...SPEC.env, ...scripted.env } }),
+      },
       { decide: async (request, signal) => decide(request, signal) },
     );
     opened.push(session);
@@ -2251,6 +2638,637 @@ describe('Claude driver: the session, with a scripted process', () => {
         assert.deepEqual(run.events.slice(2), [fatal], name);
         assert.equal(run.claude.closes(), 1, name);
         await assertEnded(run.session);
+      }
+    },
+  );
+
+  /** The two ways the process says where it stands at its start. */
+  const REPORTS = ['the hook on a prompt', 'the init message'] as const;
+
+  /**
+   * The bridge's spelling of a path where "/work/link" is a link to the working directory and
+   * nothing below "/work/loop" can be resolved.
+   */
+  const spelled = (path: string): string => {
+    if (path.startsWith('/work/loop')) throw new Error('too many levels of symbolic links');
+    return path.replace(/^\/work\/link(?=\/|$)/, BASE.cwd);
+  };
+
+  it(
+    'ends a session whose process says at its start that it stands somewhere else than the session was opened for',
+    FIXTURE,
+    async () => {
+      // [where the process says it stands, whether that is the working directory of the session]
+      const table: [unknown, boolean][] = [
+        [BASE.cwd, true],
+        // Another name of the same place.
+        ['/work/link', true],
+        ['/work/elsewhere', false],
+        // Neither a directory inside the working directory nor the one above it is that place.
+        [`${BASE.cwd}/sub`, false],
+        ['/work/link/sub', false],
+        ['/work', false],
+        // What cannot be resolved, is no absolute path or is no path at all counts as another place.
+        ['/work/loop/project', false],
+        ['project', false],
+        ['', false],
+        [undefined, false],
+        [null, false],
+        [42, false],
+      ];
+      for (const report of REPORTS) {
+        for (const [reported, inPlace] of table) {
+          const row = `${report}: ${String(JSON.stringify(reported))}`;
+          const run = await open({ canonicalize: spelled });
+          await deliver(run, 'Hello.', 'm1');
+
+          let answer: unknown;
+          if (report === 'the hook on a prompt') answer = await run.claude.prompt(reported);
+          else run.claude.say(init({ cwd: reported }));
+          await settled();
+
+          if (inPlace) {
+            // The hook has no opinion on the prompt, and the turn begins.
+            if (report === 'the hook on a prompt') assert.deepEqual(answer, {}, row);
+            else assert.deepEqual(types(run.events), ['session', 'turn_start'], row);
+            assert.equal(run.isOver(), false, row);
+            continue;
+          }
+          // All that is reported is the end of the session, in words that name no path: no id of
+          // the conversation the process announced, and no turn.
+          assert.deepEqual(
+            run.events,
+            [{ type: 'fatal', message: STARTED_ELSEWHERE, resumable: false }],
+            row,
+          );
+          await run.ended;
+          // The prompt the process asked about is not taken up, should the process still be there.
+          if (report === 'the hook on a prompt') {
+            assert.deepEqual(answer, { decision: 'block', reason: STARTED_ELSEWHERE }, row);
+          }
+          assert.equal(run.claude.closes(), 1, row);
+          // No message is handed to the process any more, both gates deny, and so does the hook
+          // on a prompt.
+          await assertEnded(run.session);
+          assert.equal(run.claude.handedOver(), 1, row);
+          assert.equal((await run.claude.ask('Bash', { command: 'make' }))?.behavior, 'deny', row);
+          const hooked = (await run.claude.hook('Read', { file_path: 'a.txt' }, BASE.cwd)) as {
+            hookSpecificOutput?: { permissionDecision?: string };
+          };
+          assert.equal(hooked.hookSpecificOutput?.permissionDecision, 'deny', row);
+          assert.deepEqual(
+            await run.claude.prompt(BASE.cwd),
+            { decision: 'block', reason: 'The session has ended.' },
+            row,
+          );
+          // Whoever runs the bridge finds in the log what the process named.
+          assert.deepEqual(
+            run.log.filter((entry) => entry.level !== 'info'),
+            [
+              {
+                level: 'warn',
+                message: 'claude process did not start in the working directory of its session',
+                fields: { reported: typeof reported === 'string' ? reported : `(${typeof reported})` },
+              },
+              {
+                level: 'error',
+                message: 'claude session failed',
+                fields: { message: STARTED_ELSEWHERE, stderr: '' },
+              },
+            ],
+            row,
+          );
+        }
+      }
+    },
+  );
+
+  it(
+    'keeps the conversation of a session that was opened to continue one when its process started somewhere else, and passes no id on for a session that was opened afresh',
+    FIXTURE,
+    async () => {
+      for (const report of REPORTS) {
+        for (const resume of [undefined, 'agent-session-0001']) {
+          const row = `${report}, ${resume === undefined ? 'opened afresh' : 'opened to continue'}`;
+          const run = await open(resume === undefined ? {} : { resume });
+          await deliver(run, 'Hello.', 'm1');
+
+          if (report === 'the hook on a prompt') await run.claude.prompt('/work/elsewhere');
+          // With the directory, the process announces the conversation it holds.
+          else run.claude.say(init({ cwd: '/work/elsewhere', session_id: resume ?? 'agent-session-0002' }));
+          await settled();
+
+          // The conversation of an earlier run is as that run left it, and can go on. A session
+          // that was opened afresh has none: what its process announced is not passed on.
+          assert.deepEqual(
+            run.events,
+            [{ type: 'fatal', message: STARTED_ELSEWHERE, resumable: resume !== undefined }],
+            row,
+          );
+          await run.ended;
+        }
+      }
+    },
+  );
+
+  it(
+    'compares where the process stands until its first turn has begun, and not afterwards, when it names where its shell stands',
+    FIXTURE,
+    async () => {
+      const run = await open();
+      const first = await deliver(run, 'Move.', 'm1');
+      assert.deepEqual(await run.claude.prompt(BASE.cwd), {});
+      run.claude.say(init());
+      run.claude.say(result({ user_message_uuids: [first.uuid] }));
+      await settled();
+
+      // Measured: once a command of the first turn has moved the shell ("cd sub"), the process
+      // puts its next prompt to the hook from there and names that directory in the init
+      // message of the next turn.
+      const sub = `${BASE.cwd}/sub`;
+      const second = await deliver(run, 'Again.', 'm2');
+      assert.deepEqual(await run.claude.prompt(sub), {});
+      run.claude.say(init({ cwd: sub }));
+      run.claude.say(result({ user_message_uuids: [second.uuid] }));
+      await settled();
+
+      assert.deepEqual(types(run.events), [
+        'session',
+        'turn_start',
+        'usage',
+        'turn_end',
+        'turn_start',
+        'usage',
+        'turn_end',
+      ]);
+      assert.equal(run.isOver(), false, 'the session stays open');
+
+      // Before the first turn has begun no command has run: every prompt comes from where the
+      // process started, also one that follows a prompt whose turn never began.
+      const early = await open();
+      await deliver(early, 'Hello.', 'm1');
+      assert.deepEqual(await early.claude.prompt(BASE.cwd), {});
+      assert.deepEqual(await early.claude.prompt(sub), { decision: 'block', reason: STARTED_ELSEWHERE });
+      await settled();
+      assert.deepEqual(early.events, [{ type: 'fatal', message: STARTED_ELSEWHERE, resumable: false }]);
+      await early.ended;
+    },
+  );
+
+  it(
+    'kills a process that started somewhere else on the spot, before it has looked at what else runs',
+    FIXTURE,
+    async () => {
+      for (const report of REPORTS) {
+        // The process the driver started ignores a close, and no reading of the process table
+        // is answered yet: nothing but a kill on the spot ends that process now.
+        const table = scriptedTable();
+        const run = await open({
+          standIn: true,
+          lingers: true,
+          exitGraceMs: 20,
+          readProcessTable: table.read,
+        });
+        try {
+          const standIn = run.claude.standIn();
+          assert.ok(standIn !== undefined, report);
+          const killed = new Promise<NodeJS.Signals | null>((resolve) => {
+            standIn.once('exit', (_code, signal) => resolve(signal));
+          });
+          await deliver(run, 'Hello.', 'm1');
+
+          if (report === 'the hook on a prompt') void run.claude.prompt('/work/elsewhere');
+          else run.claude.say(init({ cwd: '/work/elsewhere' }));
+
+          assert.equal(await settlesWithin(killed, 2_000), true, report);
+          assert.equal(await killed, 'SIGKILL', report);
+          // The session has ended for its caller; the driver still waits for the process table.
+          assert.deepEqual(
+            run.events,
+            [{ type: 'fatal', message: STARTED_ELSEWHERE, resumable: false }],
+            report,
+          );
+          assert.equal(run.isOver(), false, report);
+          await table.answer([]);
+          await table.answer([]);
+          await run.ended;
+        } finally {
+          // Whatever became of the session: the process and its messages end with the test.
+          run.claude.standIn()?.kill('SIGKILL');
+          run.claude.die(new Error('the test is over'));
+        }
+      }
+    },
+  );
+
+  /** What a prompt of a session is answered with whose directories are no longer in their places. */
+  const DISPLACED = { decision: 'block', reason: NO_LONGER_IN_PLACE };
+
+  /** What gate 1 answered about a tool call: the decision and the reason, or nothing for no opinion. */
+  const gateAnswer = (answer: unknown): [string | undefined, string | undefined] => {
+    const output = (answer as { hookSpecificOutput?: Record<string, string> }).hookSpecificOutput;
+    return [output?.permissionDecision, output?.permissionDecisionReason];
+  };
+
+  it(
+    'ends a session, once, whose working directory is no longer the directory it was opened for when its process puts a prompt to the hook or asks about a tool call',
+    FIXTURE,
+    async () => {
+      /** What becomes of the working directory after the first turn, and whether it is then still itself. */
+      const changes: [string, (dirs: TestDirs) => void, boolean][] = [
+        ['the directory is still itself', () => {}, true],
+        [
+          'a link to another directory stands in its place',
+          (dirs) => {
+            renameSync(dirs.project, join(dirs.root, 'project-moved'));
+            symlinkSync(dirs.outside, dirs.project);
+          },
+          false,
+        ],
+        [
+          'the directory is gone',
+          (dirs) => renameSync(dirs.project, join(dirs.root, 'project-moved')),
+          false,
+        ],
+        [
+          'a link that leads nowhere stands in its place',
+          (dirs) => {
+            renameSync(dirs.project, join(dirs.root, 'project-moved'));
+            symlinkSync(join(dirs.root, 'nowhere'), dirs.project);
+          },
+          false,
+        ],
+        [
+          'a link stands where a directory above it was',
+          (dirs) => {
+            renameSync(dirs.root, `${dirs.root}-moved`);
+            symlinkSync(`${dirs.root}-moved`, dirs.root);
+          },
+          false,
+        ],
+      ];
+      for (const noticed of ['a prompt', 'a tool call'] as const) {
+        for (const [name, change, inPlace] of changes) {
+          const row = `${noticed}, ${name}`;
+          const dirs = makeTestDirs('bridge-scripted-');
+          try {
+            // The driver judges by itself, over the file system of this machine.
+            const run = await open({ cwd: dirs.project, inPlace: 'on disk' });
+            const first = await deliver(run, 'Hello.', 'm1');
+            assert.deepEqual(await run.claude.prompt(dirs.project), {}, row);
+            run.claude.say(init({ cwd: dirs.project }));
+            run.claude.say(result({ user_message_uuids: [first.uuid] }));
+            await settled();
+            const before = [...run.events];
+            assert.deepEqual(types(before), ['session', 'turn_start', 'usage', 'turn_end'], row);
+
+            change(dirs);
+            // The process names where its shell stands; what it names is not what is asked about.
+            const ask = (): Promise<unknown> =>
+              noticed === 'a prompt'
+                ? run.claude.prompt(dirs.outside)
+                : run.claude.hook('Read', { file_path: join(dirs.project, 'notes.txt') }, dirs.outside);
+            const answer = await ask();
+            await settled();
+
+            if (inPlace) {
+              // No opinion: the prompt is taken up, the call goes on to the bridge's judgement.
+              assert.deepEqual(answer, {}, row);
+              assert.deepEqual(run.events, before, row);
+              assert.equal(run.isOver(), false, row);
+              continue;
+            }
+            // The prompt is blocked, or the call denied, and the session ends: resumably, because
+            // the conversation is known by now, and in words that name no path.
+            if (noticed === 'a prompt') assert.deepEqual(answer, DISPLACED, row);
+            else assert.deepEqual(gateAnswer(answer), ['deny', NO_LONGER_IN_PLACE], row);
+            assert.deepEqual(
+              run.events.slice(before.length),
+              [{ type: 'fatal', message: NO_LONGER_IN_PLACE, resumable: true }],
+              row,
+            );
+            await run.ended;
+            assert.equal(run.claude.closes(), 1, row);
+            // Whatever the process asks from here on: nothing more is said, and nothing runs.
+            assert.deepEqual(
+              await run.claude.prompt(dirs.project),
+              { decision: 'block', reason: 'The session has ended.' },
+              row,
+            );
+            assert.deepEqual(
+              gateAnswer(await run.claude.hook('Read', { file_path: 'a.txt' }, dirs.project)),
+              ['deny', 'The session has ended.'],
+              row,
+            );
+            assert.equal((await run.claude.ask('Bash', { command: 'make' }))?.behavior, 'deny', row);
+            await assertEnded(run.session);
+            assert.equal(run.events.filter((event) => event.type === 'fatal').length, 1, row);
+            assert.equal(run.claude.closes(), 1, row);
+            assert.equal(JSON.stringify(run.events).includes(dirs.root), false, row);
+            // Whoever runs the bridge finds in the log what was noticed.
+            assert.deepEqual(
+              run.log.filter((entry) => entry.level !== 'info'),
+              [
+                {
+                  level: 'warn',
+                  message: 'a directory of a claude session is no longer the place it was opened for',
+                  fields: { noticed },
+                },
+                {
+                  level: 'error',
+                  message: 'claude session failed',
+                  fields: { message: NO_LONGER_IN_PLACE, stderr: '' },
+                },
+              ],
+              row,
+            );
+          } finally {
+            rmSync(`${dirs.root}-moved`, { recursive: true, force: true });
+            removeTestDirs(dirs);
+          }
+        }
+      }
+    },
+  );
+
+  it(
+    'ends a session, once, when the judgement of its directories throws or says no to a prompt and a tool call at the same moment',
+    FIXTURE,
+    async () => {
+      // [what the judgement does once the first turn is over, what the log says about it]
+      const judgements: [string, () => boolean, string[]][] = [
+        ['says no', () => false, []],
+        [
+          'throws',
+          () => {
+            throw new Error('the file system does not answer');
+          },
+          ['claude driver cannot tell whether its session is in place'],
+        ],
+      ];
+      for (const [name, judge, logged] of judgements) {
+        let changed = false;
+        const fences: Fence[] = [];
+        const run = await open({
+          inPlace: (fence) => {
+            fences.push(fence);
+            return changed ? judge() : true;
+          },
+        });
+        const first = await deliver(run, 'Hello.', 'm1');
+        assert.deepEqual(await run.claude.prompt(BASE.cwd), {}, name);
+        run.claude.say(init());
+        assert.deepEqual(await run.claude.hook('Read', { file_path: 'a.txt' }, BASE.cwd), {}, name);
+        run.claude.say(result({ user_message_uuids: [first.uuid] }));
+        await settled();
+        // The judgement is asked with every prompt and every call, about the fence of the session.
+        assert.equal(fences.length, 2, name);
+        for (const fence of fences) assert.deepEqual(fence, SPEC.fence, name);
+
+        changed = true;
+        const [prompted, called] = await Promise.all([
+          run.claude.prompt(BASE.cwd),
+          run.claude.hook('Bash', { command: 'cat notes.txt' }, BASE.cwd),
+        ]);
+        await run.ended;
+
+        // Whichever was first has ended the session; the other finds it ended.
+        assert.deepEqual(prompted, DISPLACED, name);
+        assert.deepEqual(gateAnswer(called), ['deny', 'The session has ended.'], name);
+        assert.deepEqual(
+          run.events.slice(4),
+          [{ type: 'fatal', message: NO_LONGER_IN_PLACE, resumable: true }],
+          name,
+        );
+        assert.equal(run.claude.closes(), 1, name);
+        assert.deepEqual(
+          run.log.filter((entry) => entry.level !== 'info').map((entry) => entry.message),
+          [
+            ...logged,
+            'a directory of a claude session is no longer the place it was opened for',
+            'claude session failed',
+          ],
+          name,
+        );
+      }
+    },
+  );
+
+  it(
+    'ends a session whose working directory is gone before its first turn has begun as one that holds no conversation, unless it was opened to continue one',
+    FIXTURE,
+    async () => {
+      for (const resume of [undefined, 'agent-session-0001']) {
+        const row = resume === undefined ? 'opened afresh' : 'opened to continue';
+        const dirs = makeTestDirs('bridge-scripted-');
+        try {
+          const run = await open({ cwd: dirs.project, inPlace: 'on disk', ...(resume ? { resume } : {}) });
+          await deliver(run, 'Hello.', 'm1');
+          // The process started in its working directory, which goes away before the first prompt.
+          renameSync(dirs.project, join(dirs.root, 'project-moved'));
+          assert.deepEqual(await run.claude.prompt(dirs.project), DISPLACED, row);
+          await run.ended;
+          assert.deepEqual(
+            run.events,
+            [{ type: 'fatal', message: NO_LONGER_IN_PLACE, resumable: resume !== undefined }],
+            row,
+          );
+        } finally {
+          removeTestDirs(dirs);
+        }
+      }
+    },
+  );
+
+  it(
+    'kills the process of a session whose directories are no longer in their places on the spot, before it has looked at what else runs',
+    FIXTURE,
+    async () => {
+      for (const noticed of ['a prompt', 'a tool call'] as const) {
+        // The process the driver started ignores a close, and no reading of the process table
+        // is answered yet: nothing but a kill on the spot ends that process now.
+        const table = scriptedTable();
+        let kept = true;
+        const run = await open({
+          standIn: true,
+          lingers: true,
+          exitGraceMs: 20,
+          readProcessTable: table.read,
+          inPlace: () => kept,
+        });
+        try {
+          const standIn = run.claude.standIn();
+          assert.ok(standIn !== undefined, noticed);
+          const killed = new Promise<NodeJS.Signals | null>((resolve) => {
+            standIn.once('exit', (_code, signal) => resolve(signal));
+          });
+          await deliver(run, 'Hello.', 'm1');
+
+          kept = false;
+          if (noticed === 'a prompt') void run.claude.prompt(BASE.cwd);
+          else void run.claude.hook('Bash', { command: 'cat notes.txt' }, BASE.cwd);
+
+          assert.equal(await settlesWithin(killed, 2_000), true, noticed);
+          assert.equal(await killed, 'SIGKILL', noticed);
+          // The session has ended for its caller; the driver still waits for the process table.
+          assert.deepEqual(
+            run.events,
+            [{ type: 'fatal', message: NO_LONGER_IN_PLACE, resumable: false }],
+            noticed,
+          );
+          assert.equal(run.isOver(), false, noticed);
+          await table.answer([]);
+          await table.answer([]);
+          await run.ended;
+        } finally {
+          // Whatever became of the session: the process and its messages end with the test.
+          run.claude.standIn()?.kill('SIGKILL');
+          run.claude.die(new Error('the test is over'));
+        }
+      }
+    },
+  );
+
+  it(
+    'says one of two fixed sentences when its process cannot be started, and puts what the system and the SDK said into the log alone',
+    FIXTURE,
+    async () => {
+      // Assembled at run time: no token-shaped literal in this file. It stands in a path, so
+      // that what the system and the SDK say holds it.
+      const secret = ['fake', 'not', 'a', 'real', 'key'].join('-');
+      const env = { BRIDGE_TEST_TOKEN: secret };
+      const dirs = makeTestDirs('bridge-scripted-');
+      try {
+        const missing = join(dirs.root, secret, 'claude');
+        const struck = join(dirs.root, '[BRIDGE_TEST_TOKEN]', 'claude');
+        const aFile = join(dirs.root, 'a-file');
+        writeFileSync(aFile, 'a file, no directory\n');
+        // [what stands where the session works when its process is to start, the sentence]
+        const places: [string, string, string][] = [
+          ['a directory', dirs.project, NOT_STARTED],
+          ['nothing', join(dirs.root, 'gone'), NO_WORKING_DIRECTORY],
+          ['a link that leads nowhere', join(dirs.root, 'dangling'), NO_WORKING_DIRECTORY],
+          ['a file', aFile, NO_WORKING_DIRECTORY],
+          // A process starts where a link leads, so a link to a directory is not what kept it.
+          ['a link to a directory', join(dirs.root, 'linked'), NOT_STARTED],
+        ];
+        symlinkSync(join(dirs.root, 'nowhere'), join(dirs.root, 'dangling'));
+        symlinkSync(dirs.outside, join(dirs.root, 'linked'));
+
+        // The system refuses the start at once: starting the process throws.
+        for (const [name, cwd, sentence] of places) {
+          const row = `the start throws, ${name} where the session works`;
+          const run = await open({ cwd, env, startFails: new Error(`spawn ${missing} ENOTDIR`) });
+          await run.ended;
+          // The open resolved, and the session ended with the sentence and nothing else.
+          assert.deepEqual(run.events, [{ type: 'fatal', message: sentence, resumable: false }], row);
+          await assertEnded(run.session);
+          assert.deepEqual(
+            run.log.filter((entry) => entry.level !== 'info'),
+            [
+              {
+                level: 'error',
+                message: 'claude process could not be started',
+                fields: { reason: `spawn ${struck} ENOTDIR` },
+              },
+              { level: 'error', message: 'claude session failed', fields: { message: sentence, stderr: '' } },
+            ],
+            row,
+          );
+        }
+
+        // The system refuses the start at once, where a file stands in the place of the directory
+        // the process is started in, and an SDK that catches what the start threw fails its
+        // messages with words of its own: the owner reads the sentence all the same.
+        const kept = await open({ standIn: true, startsIn: aFile, cwd: aFile, env });
+        await kept.ended;
+        assert.deepEqual(kept.events, [{ type: 'fatal', message: NO_WORKING_DIRECTORY, resumable: false }]);
+        const [refused, ended] = kept.log.filter((entry) => entry.level !== 'info');
+        assert.equal(refused?.message, 'claude process could not be started');
+        assert.match(String(refused?.fields?.reason), /^spawn ENOTDIR$/);
+        assert.match(String(refused?.fields?.said), /^Failed to spawn Claude Code process: /);
+        assert.deepEqual(ended?.fields, { message: NO_WORKING_DIRECTORY, stderr: '' });
+        await assertEnded(kept.session);
+
+        // The system tells a moment later that the program is not there, and the messages of the
+        // process fail with what the SDK makes of that.
+        for (const resume of [undefined, 'agent-session-0001']) {
+          const row = `the start fails a moment later, ${resume === undefined ? 'opened afresh' : 'opened to continue'}`;
+          const run = await open({
+            standIn: true,
+            command: missing,
+            cwd: dirs.project,
+            env,
+            ...(resume === undefined ? {} : { resume }),
+          });
+          await settled();
+          run.claude.die(new ReferenceError(`Claude Code native binary not found at ${missing}.`));
+          await run.ended;
+          assert.deepEqual(
+            run.events,
+            [{ type: 'fatal', message: NOT_STARTED, resumable: resume !== undefined }],
+            row,
+          );
+          const [noted, failed] = run.log.filter((entry) => entry.level !== 'info');
+          assert.equal(noted?.message, 'claude process could not be started', row);
+          assert.equal(noted?.fields?.reason, `spawn ${struck} ENOENT`, row);
+          assert.equal(noted?.fields?.said, `Claude Code native binary not found at ${struck}.`, row);
+          assert.deepEqual(failed?.fields, { message: NOT_STARTED, stderr: '' }, row);
+          await assertEnded(run.session);
+          // Neither what the owner reads nor the log holds the secret, and the owner reads no path.
+          assert.equal(JSON.stringify([run.events, run.log]).includes(secret), false, row);
+          assert.equal(JSON.stringify(run.events).includes(dirs.root), false, row);
+        }
+
+        // The messages of a process that never started can also just end. The owner reads the
+        // same sentence, and the log holds what the system said.
+        const silent = await open({ standIn: true, command: missing, cwd: dirs.project, env });
+        await settled();
+        silent.claude.end();
+        await silent.ended;
+        assert.deepEqual(silent.events, [{ type: 'fatal', message: NOT_STARTED, resumable: false }]);
+        assert.deepEqual(
+          silent.log.filter((entry) => entry.level !== 'info'),
+          [
+            {
+              level: 'error',
+              message: 'claude process could not be started',
+              fields: { reason: `spawn ${struck} ENOENT` },
+            },
+            {
+              level: 'error',
+              message: 'claude session failed',
+              fields: { message: NOT_STARTED, stderr: '' },
+            },
+          ],
+        );
+        await assertEnded(silent.session);
+
+        // A process that did start and then failed is another matter: what it failed with is
+        // passed on, also where the system reports an error of the running process before that.
+        for (const reports of [false, true]) {
+          const row = reports ? 'a running process the system reports an error of' : 'a running process';
+          const died = await open({ standIn: true, cwd: dirs.project });
+          await deliver(died, 'Hello.', 'm1');
+          died.claude.say(init({ cwd: dirs.project }));
+          await settled();
+          if (reports) {
+            (died.claude.standIn() as unknown as NodeJS.EventEmitter).emit('error', new Error('kill EPERM'));
+          }
+          died.claude.die(new Error('Claude Code process exited with code 1'));
+          await died.ended;
+          assert.deepEqual(
+            died.events.at(-1),
+            {
+              type: 'fatal',
+              message: 'The Claude process failed: Claude Code process exited with code 1',
+              resumable: true,
+            },
+            row,
+          );
+        }
+      } finally {
+        removeTestDirs(dirs);
       }
     },
   );
@@ -2799,6 +3817,56 @@ describe('Claude driver: the session, with a scripted process', () => {
   );
 
   it(
+    'refuses a call that names network hosts for its command at both gates, without asking the bridge',
+    FIXTURE,
+    async () => {
+      let asked = 0;
+      const run = await open({
+        decide: () => {
+          asked += 1;
+          return { allow: true };
+        },
+      });
+      // Measured: with the sandbox on the process hands such a call to both gates, with a list of
+      // hosts or an empty one. Whatever the field holds, the call does not run, whoever approves it.
+      const lists: unknown[] = [['registry.example.com'], ['*.example.com', '192.0.2.1:443'], [], null, ''];
+      for (const hosts of lists) {
+        const input = { command: 'npm install', allowed_domains: hosts };
+        const row = JSON.stringify(input);
+
+        const hooked = (await run.claude.hook('Bash', input, BASE.cwd)) as {
+          hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string };
+        };
+        const answer = await run.claude.ask('Bash', input);
+
+        assert.equal(hooked.hookSpecificOutput?.permissionDecision, 'deny', row);
+        assert.match(
+          hooked.hookSpecificOutput?.permissionDecisionReason ?? '',
+          /without allowed_domains/,
+          row,
+        );
+        assert.ok(answer?.behavior === 'deny' && /without allowed_domains/.test(answer.message), row);
+      }
+      assert.equal(asked, 0);
+      // Each gate says in the log that it refused such a call, and nothing of the call itself.
+      const refused = {
+        level: 'warn',
+        message:
+          'claude process handed over a command that names network hosts of its own; the driver refused it',
+        fields: { tool: 'Bash' },
+      };
+      assert.deepEqual(
+        run.log,
+        lists.flatMap(() => [refused, refused]),
+      );
+      // The same command without the field is put to the bridge.
+      assert.deepEqual(await run.claude.hook('Bash', { command: 'npm install' }, BASE.cwd), {});
+      assert.equal((await run.claude.ask('Bash', { command: 'npm install' }))?.behavior, 'allow');
+      assert.equal(asked, 1);
+    },
+  );
+
+  it(
     'gives up on a turn that does not end, resumably when the session continued a known conversation',
     FIXTURE,
     async () => {
@@ -3140,6 +4208,40 @@ describe('Claude driver: tool calls to permission requests', () => {
     );
   });
 
+  it('classifies a call that names network hosts for its command as other, whatever the field holds, escalation kept', () => {
+    // Measured: with the sandbox on the CLI asks about such a call with its list of hosts, or
+    // with an empty one, and refuses any other value itself. Both gates refuse a call that
+    // carries the field, so none is described: one that is, is no command to wave through.
+    const lists: unknown[] = [
+      ['registry.example.com'],
+      ['*.example.com', '192.0.2.1:443'],
+      [],
+      'registry.example.com',
+      '',
+      null,
+      false,
+      0,
+      {},
+    ];
+    for (const hosts of lists) {
+      for (const leavesSandbox of [false, true]) {
+        const input = {
+          command: 'npm install',
+          allowed_domains: hosts,
+          ...(leavesSandbox ? { dangerouslyDisableSandbox: true } : {}),
+        };
+        const request = describeCall('Bash', input);
+        const row = JSON.stringify(input);
+        assert.equal(request.kind, 'other', row);
+        assert.equal('command' in request, false, row);
+        // The owner is shown the whole call, hosts and all, and a call that asks to leave the
+        // sandbox stays one.
+        assert.equal(request.detail, `Bash ${JSON.stringify(input, null, 2)}`, row);
+        assert.equal(request.escalation, leavesSandbox, row);
+      }
+    }
+  });
+
   it('accounts for every field the SDK declares for a Bash call', () => {
     // Where each field of a call shows in the request. A field that a later SDK declares has no
     // row here, and this file does not compile until somebody has decided where it shows.
@@ -3167,6 +4269,65 @@ describe('Claude driver: tool calls to permission requests', () => {
       if (where === 'nowhere') assert.deepEqual(request, plain, field);
       else assert.notEqual(request[where], plain[where], field);
     }
+  });
+
+  it('classifies a call that carries a field the driver does not read as other, and shows the whole call', () => {
+    // Measured: the CLI refuses a field that its Bash tool does not declare before anybody is
+    // asked. Should a later CLI declare one more, nobody has decided yet what that field does
+    // to how the command runs: a call that carries it is no command to wave through.
+    const read = ['command', 'timeout', 'description', 'run_in_background', 'dangerouslyDisableSandbox'];
+    // Names that say what a field might do, names close to the ones the driver reads and names
+    // that every object answers to.
+    const chosen = [
+      ...['env', 'cwd', 'shell', 'stdin', 'input', 'sandbox', 'network', 'user', 'isolation', 'restart'],
+      ...['allowedDomains', 'denied_domains', 'allowed_hosts', 'allowed_paths', 'allow_network'],
+      ...['Command', 'COMMAND', 'command ', ' command', 'commands', 'timeoutMs', 'time_out', 'Timeout'],
+      ...['runInBackground', 'run_in_foreground', 'disableSandbox', 'dangerously_disable_sandbox'],
+      ...['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty', 'toJSON'],
+      ...['', ' ', '0', '-1', 'length'],
+    ];
+    // Names made up from a fixed seed: the same ones in every run.
+    let seed = 20_261_206;
+    const next = (): number => {
+      seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0;
+      return seed >>> 8;
+    };
+    const letters = [...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-. $\u00e9\ud55c'];
+    const madeUp = Array.from({ length: 400 }, () =>
+      Array.from({ length: 1 + (next() % 24) }, () => letters[next() % letters.length]).join(''),
+    );
+    const fields = [...new Set([...chosen, ...madeUp])].filter(
+      (field) => !read.includes(field) && field !== 'allowed_domains',
+    );
+    assert.ok(fields.length > 400, `${fields.length} names`);
+    const values: unknown[] = [true, false, null, 0, 1, '', 'x', [], ['x'], {}];
+
+    for (const [index, field] of fields.entries()) {
+      for (const leavesSandbox of [false, true]) {
+        // Everything else about the call is what a command may carry.
+        const input = {
+          command: 'make',
+          description: 'build',
+          timeout: 5_000,
+          run_in_background: false,
+          ...(leavesSandbox ? { dangerouslyDisableSandbox: true } : {}),
+          [field]: values[index % values.length],
+        };
+        const request = describeCall('Bash', input);
+        const row = JSON.stringify(input);
+        assert.equal(request.kind, 'other', row);
+        assert.equal('command' in request, false, row);
+        // The owner is shown the whole call, the field with what it holds, and a call that asks
+        // to leave the sandbox stays one.
+        assert.equal(request.detail, `Bash ${JSON.stringify(input, null, 2)}`, row);
+        assert.ok(request.detail.includes(JSON.stringify(field)), row);
+        assert.equal(request.escalation, leavesSandbox, row);
+      }
+    }
+    // Without such a field the same call is a command.
+    const known = { command: 'make', description: 'build', timeout: 5_000, run_in_background: false };
+    assert.equal(describeCall('Bash', known).kind, 'command');
+    assert.equal(describeCall('Bash', { ...known, dangerouslyDisableSandbox: true }).kind, 'command');
   });
 
   it('describes an edit with the absolute path and the old and new text', () => {
@@ -3363,4 +4524,347 @@ describe('The fake Anthropic server', () => {
       await fake.close();
     }
   });
+});
+
+describe('The directories of a real-binary test', () => {
+  const bench = new Bench();
+  afterEach(() => bench.teardown());
+
+  it('names the directory the CLI keeps for a working directory the way the CLI was measured to name it', () => {
+    // Measured with Claude Code 2.1.336.
+    // [the working directory, the name of the directory the CLI kept for it below its scratch root]
+    const table: [string, string][] = [
+      ['/private/tmp/bridge-probe-aeYOlL/project', '-private-tmp-bridge-probe-aeYOlL-project'],
+      // Whatever is neither an ASCII letter nor a digit becomes a dash.
+      [
+        '/private/tmp/bridge.probe_v1 two~+,=@#-sw50f7/project',
+        '-private-tmp-bridge-probe-v1-two-------sw50f7-project',
+      ],
+      // A character outside the basic plane becomes two dashes, one for each half of it.
+      [
+        '/private/tmp/bridge-probe-\ud55c\uae00-\u00e9-\u{1f600}-dQx32I/project',
+        '-private-tmp-bridge-probe---------dQx32I-project',
+      ],
+      // A name of 200 characters is kept whole.
+      [
+        `/private/tmp/bridge-probe-Tfo2kh/project/${'c'.repeat(159)}`,
+        `-private-tmp-bridge-probe-Tfo2kh-project-${'c'.repeat(159)}`,
+      ],
+      // A longer one is cut there, and a hash of the whole path follows.
+      [
+        `/private/tmp/bridge-probe-4Z9YRf/project/${'c'.repeat(160)}`,
+        `-private-tmp-bridge-probe-4Z9YRf-project-${'c'.repeat(159)}-4igwfx`,
+      ],
+      [
+        `/private/tmp/bridge-probe-CGnarC/project/${'a'.repeat(100)}/${'b'.repeat(100)}`,
+        `-private-tmp-bridge-probe-CGnarC-project-${'a'.repeat(100)}-${'b'.repeat(58)}-trc9vk`,
+      ],
+      // The hash of this path is below zero: it is written without its sign.
+      [
+        `/private/tmp/bridge-probe-sign/project/${'e'.repeat(170)}`,
+        `-private-tmp-bridge-probe-sign-project-${'e'.repeat(161)}-i83dmu`,
+      ],
+    ];
+    for (const [directory, name] of table) assert.equal(claudeScratchName(directory), name, directory);
+  });
+
+  it('removes the directory the CLI kept for the working directory of a test, and nothing beside it', () => {
+    // A place of this test's own stands for the scratch root of the CLI, which every Claude
+    // session of the user shares.
+    const place = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-scratch-')));
+    const keep = (name: string): string => {
+      const directory = join(place, name);
+      mkdirSync(join(directory, 'session-0001', 'tasks'), { recursive: true });
+      return directory;
+    };
+    const roots: string[] = [];
+    const layout = (): TestDirs => {
+      const dirs = makeTestDirs();
+      roots.push(dirs.root);
+      return dirs;
+    };
+    try {
+      const plain = layout();
+      const own = keep(claudeScratchName(plain.project));
+      // What other sessions keep there: under a name that begins like the one of the test, under
+      // the name of the directory this process stands in, and under names of their own.
+      const others = [
+        keep(`${claudeScratchName(plain.project)}-sub`),
+        keep(claudeScratchName(process.cwd())),
+        keep('-work-another-project'),
+        keep('project'),
+      ];
+      const stillThere = (): boolean[] => others.map((other) => existsSync(other));
+
+      removeTestDirs(plain, place);
+      assert.deepEqual([existsSync(plain.root), existsSync(own)], [false, false]);
+      assert.deepEqual(stillThere(), [true, true, true, true]);
+
+      // The CLI names its directory after the real path of the working directory (measured): one
+      // that was given through a link is looked up before anything is removed.
+      const linked = layout();
+      symlinkSync(linked.project, join(linked.root, 'project-link'));
+      const real = keep(claudeScratchName(linked.project));
+      removeTestDirs({ ...linked, project: join(linked.root, 'project-link') }, place);
+      assert.deepEqual([existsSync(linked.root), existsSync(real)], [false, false]);
+      assert.deepEqual(stillThere(), [true, true, true, true]);
+
+      // A path that is not absolute names no directory there, and never the place itself.
+      for (const project of ['', '.', 'project']) {
+        const loose = layout();
+        removeTestDirs({ ...loose, project }, place);
+        assert.equal(existsSync(loose.root), false, project);
+        assert.deepEqual(stillThere(), [true, true, true, true], project);
+      }
+    } finally {
+      for (const root of [place, ...roots]) rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  /** Set the time a file or a directory was last written to `agoMs` before `now`. */
+  const lastWritten = (path: string, now: number, agoMs: number): void => {
+    const when = new Date(now - agoMs);
+    utimesSync(path, when, when);
+  };
+
+  /**
+   * A probe directory as a process of the CLI leaves it: `fswatch-probe-` and `digits`, holding
+   * the file `probe`, which was last written `agoMs` before `now`.
+   */
+  const probeDirectory = (place: string, digits: string, now: number, agoMs: number): string => {
+    const directory = join(place, `fswatch-probe-${digits}`);
+    mkdirSync(directory);
+    writeFileSync(join(directory, 'probe'), '1');
+    lastWritten(join(directory, 'probe'), now, agoMs);
+    return directory;
+  };
+
+  it('removes the probe directories that were left alone for a minute from the scratch directory of the CLI, and nothing else', () => {
+    // A place of this test's own stands for the scratch root of the CLI, which every Claude
+    // session of the user shares.
+    const place = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-scratch-')));
+    const elsewhere = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-elsewhere-')));
+    try {
+      // A whole second, so that a time a whole minute before it is stored as exactly that.
+      const now = Math.floor(Date.now() / 1_000) * 1_000;
+      const [minute, day] = [PROBE_ABANDONED_MS, 24 * 60 * 60_000];
+      assert.equal(minute, 60_000);
+      const probe = (digits: string, agoMs: number): string => probeDirectory(place, digits, now, agoMs);
+      /** A probe directory that holds nothing, last changed `agoMs` ago. */
+      const hollow = (digits: string, agoMs: number): string => {
+        const directory = join(place, `fswatch-probe-${digits}`);
+        mkdirSync(directory);
+        lastWritten(directory, now, agoMs);
+        return directory;
+      };
+      /** A probe directory whose file is a day old, with `more` made in it. */
+      const probeWith = (digits: string, more: (directory: string) => void): string => {
+        const directory = probe(digits, day);
+        more(directory);
+        lastWritten(directory, now, day);
+        return directory;
+      };
+
+      // Abandoned: the file was not written for a minute or longer. A process that ended before
+      // it had made the file leaves a directory that holds nothing.
+      const abandoned = [
+        probe('000000000001', day),
+        probe('000000000002', minute + 1_000),
+        probe('000000000003', minute),
+        hollow('000000000004', day),
+        hollow('000000000005', minute),
+      ];
+      // Young: a process may be writing the file every 100 ms. The age of the file counts, not
+      // that of the directory, which no rewrite of the file changes.
+      const inAnOldDirectory = probe('00000000000a', 0);
+      lastWritten(inAnOldDirectory, now, day);
+      const young = [
+        inAnOldDirectory,
+        probe('00000000000b', minute - 1),
+        probe('00000000000c', 1_000),
+        // Written at a time that this clock has not reached yet.
+        probe('00000000000d', -5 * minute),
+        hollow('00000000000e', minute - 1),
+      ];
+      // No probe directory, whatever the name and the age.
+      mkdirSync(join(elsewhere, 'target'));
+      writeFileSync(join(elsewhere, 'target', 'probe'), '1');
+      writeFileSync(join(elsewhere, 'file'), '1');
+      for (const path of ['target/probe', 'target', 'file']) lastWritten(join(elsewhere, path), now, day);
+      const linkedDirectory = join(place, 'fswatch-probe-0000000000f4');
+      symlinkSync(join(elsewhere, 'target'), linkedDirectory);
+      const plainFile = join(place, 'fswatch-probe-0000000000f5');
+      writeFileSync(plainFile, '1');
+      lastWritten(plainFile, now, day);
+      const other = [
+        probeWith('0000000000f0', (directory) => writeFileSync(join(directory, 'notes.txt'), 'x')),
+        probeWith('0000000000f1', (directory) =>
+          renameSync(join(directory, 'probe'), join(directory, 'prob')),
+        ),
+        probeWith('0000000000f2', (directory) => {
+          rmSync(join(directory, 'probe'));
+          mkdirSync(join(directory, 'probe'));
+          lastWritten(join(directory, 'probe'), now, day);
+        }),
+        probeWith('0000000000f3', (directory) => {
+          rmSync(join(directory, 'probe'));
+          symlinkSync(join(elsewhere, 'file'), join(directory, 'probe'));
+          lutimesSync(join(directory, 'probe'), new Date(now - day), new Date(now - day));
+        }),
+        linkedDirectory,
+        plainFile,
+        // Names that are not `fswatch-probe-` and twelve hexadecimal digits.
+        probe('00000000001', day),
+        probe('0000000000012', day),
+        probe('ABCDEF012345', day),
+        probe('00000000000g', day),
+        probe('000000000001.bak', day),
+        // What another session keeps for its working directory.
+        join(place, '-work-another-project'),
+      ];
+      mkdirSync(join(place, '-work-another-project', 'session-0001'), { recursive: true });
+      lastWritten(join(place, '-work-another-project'), now, day);
+
+      // Counted from a time that is no number, nothing has an age: nothing goes, however old.
+      assert.deepEqual(removeAbandonedProbes(place, Number.NaN), []);
+
+      const removed = removeAbandonedProbes(place, now);
+
+      assert.deepEqual(
+        removed.sort(),
+        abandoned.map((directory) => basename(directory)),
+      );
+      // Everything else is still there, under its own name.
+      assert.deepEqual(readdirSync(place).sort(), [...young, ...other].map((path) => basename(path)).sort());
+      // What the links lead to is where it was, and what the kept directories hold is still in them.
+      assert.deepEqual(readdirSync(elsewhere).sort(), ['file', 'target']);
+      assert.deepEqual(readdirSync(join(elsewhere, 'target')), ['probe']);
+      assert.deepEqual(readdirSync(young[1] ?? ''), ['probe']);
+      assert.deepEqual(readdirSync(other[0] ?? '').sort(), ['notes.txt', 'probe']);
+
+      // A minute later the young ones have been left alone for long enough, all but the one
+      // that was written after this clock's time, and still nothing else goes.
+      assert.equal(removeAbandonedProbes(place, now + minute).length, 4);
+      assert.deepEqual(
+        readdirSync(place).sort(),
+        [young[3] ?? '', ...other].map((path) => basename(path)).sort(),
+      );
+      // Where no scratch root can be read there is nothing to remove, and nothing is thrown.
+      assert.deepEqual(removeAbandonedProbes(join(place, 'missing'), now), []);
+      assert.deepEqual(removeAbandonedProbes(plainFile, now), []);
+    } finally {
+      for (const root of [place, elsewhere]) rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves a probe directory that it cannot read or cannot empty where it is, throws nothing and removes the others', {
+    skip: process.getuid?.() === 0 ? 'the superuser reads and removes whatever the modes say' : false,
+  }, () => {
+    const place = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-scratch-')));
+    try {
+      const now = Date.now();
+      const day = 24 * 60 * 60_000;
+      // All three were left alone for a day. The first cannot be listed, and nothing can be
+      // removed from the second.
+      const closed = probeDirectory(place, '000000000001', now, day);
+      const fixed = probeDirectory(place, '000000000002', now, day);
+      const abandoned = probeDirectory(place, '000000000003', now, day);
+      chmodSync(closed, 0o000);
+      chmodSync(fixed, 0o500);
+
+      assert.deepEqual(removeAbandonedProbes(place, now), [basename(abandoned)]);
+
+      assert.deepEqual(readdirSync(place).sort(), [basename(closed), basename(fixed)]);
+      assert.deepEqual(readdirSync(fixed), ['probe']);
+    } finally {
+      // Opened again, so that the place can be removed.
+      for (const entry of readdirSync(place)) chmodSync(join(place, entry), 0o700);
+      rmSync(place, { recursive: true, force: true });
+    }
+  });
+
+  it('removes abandoned probe directories from the scratch directory of the CLI when a bench is torn down, and leaves young ones', async () => {
+    const place = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-scratch-')));
+    try {
+      const now = Date.now();
+      const abandoned = probeDirectory(place, '000000000001', now, 60 * 60_000);
+      const young = probeDirectory(place, '000000000002', now, 0);
+      const own = new Bench(place);
+      const dirs = own.dirs();
+      // What the CLI keeps for the working directory of a test goes with the directories of the test.
+      const kept = join(place, claudeScratchName(dirs.project));
+      mkdirSync(kept);
+
+      await own.teardown();
+
+      assert.deepEqual(
+        [existsSync(abandoned), existsSync(kept), existsSync(dirs.root)],
+        [false, false, false],
+      );
+      assert.deepEqual(readdirSync(place), [basename(young)]);
+    } finally {
+      rmSync(place, { recursive: true, force: true });
+    }
+  });
+
+  it(
+    'leaves nothing under the name of its working directory in the scratch directory of the CLI, whatever that path holds',
+    SHELL,
+    async () => {
+      // The place the CLI keeps a directory per working directory in, outside every directory of
+      // a test. Other Claude sessions of the same user keep theirs there too. (What a process
+      // leaves there under a name that tells nothing of it is not looked for: see `removeTestDirs`.)
+      const scratch = claudeScratchRoot();
+      assert.ok(scratch !== undefined, 'these tests run where a process has a user id');
+      const entries = (): string[] => (existsSync(scratch) ? readdirSync(scratch) : []);
+      // [what the name of the test's root begins with, where below the project the session works]
+      const places: [string, string][] = [
+        // Characters that are neither ASCII letters nor digits, one of them outside the basic plane.
+        ['bridge.agent_v1 +\ud55c\u{1f600}-', ''],
+        // A working directory whose name the CLI cuts.
+        ['bridge-agent-', join('deep.'.repeat(30), 'er_'.repeat(30))],
+      ];
+      for (const [prefix, below] of places) {
+        const before = new Set(entries());
+        const made = makeTestDirs(prefix);
+        const dirs = { ...made, project: join(made.project, below) };
+        mkdirSync(dirs.project, { recursive: true });
+        // What mkdtemp added to the prefix: six letters and digits, which every name the CLI
+        // makes of a path below the root keeps.
+        const unique = basename(made.root).slice(-6);
+        const kept = (): string[] =>
+          entries().filter((entry) => entry.includes(unique) && !before.has(entry));
+        let run: Started | undefined;
+        let during: string[] = [];
+        let left: string[] = [];
+        let rootLeft = true;
+        try {
+          const write = call('Bash', { command: 'echo here > here.txt', description: 'write' });
+          const fake = await bench.fake(inSequence([write]));
+          run = await start(bench, fake, { dirs });
+          await run.session.send('Run the command.', 'm1');
+          await run.turn();
+          await run.session.close();
+          fake.assertReceivedModelRequest();
+          during = kept();
+        } finally {
+          // Nothing of the session runs any more when its directories go.
+          await run?.session.close();
+          try {
+            removeTestDirs(dirs);
+          } finally {
+            left = kept();
+            rootLeft = existsSync(made.root);
+            // Whatever the helper missed is removed by the name it was found under.
+            for (const entry of left) rmSync(join(scratch, entry), { recursive: true, force: true });
+            rmSync(made.root, { recursive: true, force: true });
+          }
+        }
+        // The CLI kept one directory for the session, under the name the helper derives.
+        assert.deepEqual(during, [claudeScratchName(dirs.project)], prefix);
+        assert.deepEqual(left, [], prefix);
+        assert.equal(rootLeft, false, prefix);
+      }
+    },
+  );
 });

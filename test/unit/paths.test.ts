@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -18,11 +19,15 @@ import { createPathIo, detectCaseInsensitive } from '../../src/adapters/path-io.
 import type { PathIo } from '../../src/core/paths.ts';
 import {
   canonicalize,
+  closedToCommands,
+  EXECUTION_RELEVANT,
   expandHome,
+  inPlace,
   isExecutionRelevant,
   isInside,
   isProtected,
   matchesSecretName,
+  samePlace,
 } from '../../src/core/paths.ts';
 import type { Fence } from '../../src/core/types.ts';
 
@@ -778,9 +783,11 @@ describe('isExecutionRelevant', () => {
     '/w/.github/workflows/ci.yml',
     '/w/.vscode/tasks.json',
     '/w/CLAUDE.md',
+    '/w/CLAUDE.local.md',
     '/w/AGENTS.md',
     // At any depth below the working directory.
     '/w/packages/app/CLAUDE.md',
+    '/w/packages/app/CLAUDE.local.md',
     '/w/packages/app/AGENTS.md',
     '/w/vendor/lib/.git/hooks/pre-commit',
     '/w/vendor/lib/.git/config',
@@ -796,6 +803,7 @@ describe('isExecutionRelevant', () => {
     '/w/vendor/lib/.git',
     // Without regard to case.
     '/w/claude.md',
+    '/w/Claude.Local.MD',
     '/w/Agents.MD',
     '/w/.GIT/HOOKS/pre-commit',
     '/w/.Git/HEAD',
@@ -820,6 +828,10 @@ describe('isExecutionRelevant', () => {
     '/w/CLAUDE.md.bak',
     '/w/CLAUDE.md.d/notes',
     '/w/MY-CLAUDE.md',
+    '/w/CLAUDE.local.md.bak',
+    '/w/CLAUDE.local.md.d/notes',
+    '/w/MY-CLAUDE.local.md',
+    '/w/CLAUDE.local',
     '/w/docs/AGENTS.md.txt',
     // Siblings of .git: only the whole name counts.
     '/w/.gitignore',
@@ -850,8 +862,10 @@ describe('isExecutionRelevant', () => {
     '/w/src/a.ts',
     // Outside the working directory nothing is relevant to it.
     '/other/CLAUDE.md',
+    '/other/CLAUDE.local.md',
     '/w-evil/CLAUDE.md',
     '/w/elsewhere/CLAUDE.md',
+    '/w/elsewhere/CLAUDE.local.md',
     '/',
   ];
   for (const path of irrelevant) {
@@ -875,6 +889,7 @@ describe('isExecutionRelevant', () => {
     const linked = volume({
       entries: [
         '/w/docs/agents.md',
+        '/w/docs/mine.md',
         '/w/docs/other.md',
         '/w/tools/claude/settings.json',
         '/w/tools/gitdir/hooks',
@@ -885,6 +900,7 @@ describe('isExecutionRelevant', () => {
       ],
       links: {
         '/w/CLAUDE.md': '/w/docs/agents.md',
+        '/w/CLAUDE.local.md': '/w/docs/mine.md',
         '/w/.claude': '/w/tools/claude',
         '/w/.git': '/w/tools/gitdir',
         '/w/.mcp.json': '/shared/mcp.json',
@@ -895,6 +911,8 @@ describe('isExecutionRelevant', () => {
     const cases: [name: string, path: string, expected: boolean][] = [
       ['the entry by its own name', '/w/CLAUDE.md', true],
       ['the file the entry leads to, by its real name', '/w/docs/agents.md', true],
+      ['the local instruction file by its own name', '/w/CLAUDE.local.md', true],
+      ['the file the local instruction file leads to, by its real name', '/w/docs/mine.md', true],
       ['a file next to the one the entry leads to', '/w/docs/other.md', false],
       ['a file below a linked entry, by the name of the entry', '/w/.claude/settings.json', true],
       ['a file below a linked entry, by its real name', '/w/tools/claude/settings.json', true],
@@ -972,5 +990,296 @@ describe('isExecutionRelevant', () => {
         assert.equal(isExecutionRelevant(path, join(root, 'work'), real), expected);
       });
     }
+  });
+});
+
+describe('closedToCommands', () => {
+  it('names the entries a command must not change, directly in the working directory', () => {
+    assert.deepEqual(closedToCommands('/w/proj').sort(), [
+      '/w/proj/.claude',
+      '/w/proj/.codex',
+      '/w/proj/.envrc',
+      '/w/proj/.github/workflows',
+      '/w/proj/.husky',
+      '/w/proj/AGENTS.md',
+      '/w/proj/CLAUDE.local.md',
+      '/w/proj/CLAUDE.md',
+    ]);
+  });
+
+  it('leaves out the git directory and what the sandbox of the agent closes by itself', () => {
+    const closed = closedToCommands('/w/proj');
+    // Git commands write below the git directory, so neither it nor anything in it is closed here.
+    for (const path of closed) {
+      assert.equal(isInside(path, '/w/proj/.git', false), false, path);
+      assert.equal(isInside('/w/proj/.git', path, false), false, path);
+    }
+    for (const left of [
+      '/w/proj/.git',
+      '/w/proj/.mcp.json',
+      '/w/proj/.vscode/tasks.json',
+      '/w/proj/.vscode',
+    ]) {
+      assert.equal(closed.includes(left), false, left);
+    }
+  });
+
+  it('closes nothing but entries of the execution-relevant list, each as that list spells it', () => {
+    const relevant = EXECUTION_RELEVANT.map((entry) => `/w/proj/${entry.join('/')}`);
+    for (const path of closedToCommands('/w/proj')) assert.ok(relevant.includes(path), path);
+    // Every entry of the list is either closed here or left to the sandbox of the agent.
+    const left = relevant.filter((path) => !closedToCommands('/w/proj').includes(path)).sort();
+    assert.deepEqual(left, ['/w/proj/.git', '/w/proj/.mcp.json', '/w/proj/.vscode/tasks.json']);
+  });
+
+  it('puts every path below the working directory it was built for, and none below another', () => {
+    const io = lexical();
+    for (const cwd of ['/w/proj', '/w', '/w/proj/packages/app', '/w/a b/한글 [x]*?']) {
+      const closed = closedToCommands(cwd);
+      assert.equal(closed.length, 8, cwd);
+      for (const path of closed) {
+        assert.ok(path.startsWith(`${cwd}/`), `${path} below ${cwd}`);
+        assert.equal(isInside(path, cwd, false), true, path);
+        assert.notEqual(path, cwd);
+        // What is closed to a command is what the edit tool asks about.
+        assert.equal(isExecutionRelevant(path, cwd, io), true, path);
+      }
+    }
+    // Only the root of the working directory: the same names in a subdirectory are not closed.
+    const closed = closedToCommands('/w/proj');
+    for (const deeper of [
+      '/w/proj/packages/app/CLAUDE.md',
+      '/w/proj/packages/app/CLAUDE.local.md',
+      '/w/proj/node_modules/pkg/AGENTS.md',
+    ]) {
+      assert.equal(
+        closed.some((path) => isInside(deeper, path, false)),
+        false,
+        deeper,
+      );
+    }
+    for (const outside of [
+      '/w/CLAUDE.md',
+      '/w/CLAUDE.local.md',
+      '/w/proj-evil/CLAUDE.md',
+      '/w/proj-evil/CLAUDE.local.md',
+      '/CLAUDE.md',
+    ]) {
+      assert.equal(
+        closed.some((path) => isInside(outside, path, false)),
+        false,
+        outside,
+      );
+    }
+  });
+
+  it('spells the paths as the working directory is spelled, and adds no pattern', () => {
+    assert.deepEqual(
+      closedToCommands('/w//proj/').sort(),
+      closedToCommands('/w/proj').sort(),
+      'empty segments and a trailing slash say nothing',
+    );
+    assert.ok(closedToCommands('/').includes('/CLAUDE.md'));
+    assert.ok(closedToCommands('/').includes('/CLAUDE.local.md'));
+    for (const path of closedToCommands('/w/proj')) assert.equal(/[*?[\]{}!\\]/.test(path), false, path);
+    const decomposed = `/w/${NFD_NAME}`;
+    assert.ok(closedToCommands(decomposed).includes(`${decomposed}/CLAUDE.md`));
+    assert.ok(closedToCommands(decomposed).includes(`${decomposed}/CLAUDE.local.md`));
+  });
+
+  it('throws for a working directory that is relative or not canonical', () => {
+    for (const cwd of ['w/proj', '', '~/proj', './proj']) {
+      assert.throws(() => closedToCommands(cwd), /relative path/, JSON.stringify(cwd));
+    }
+    for (const cwd of ['/w/proj/..', '/w/./proj', '/w/../etc']) {
+      assert.throws(() => closedToCommands(cwd), /not canonical/, cwd);
+    }
+  });
+});
+
+describe('samePlace', () => {
+  const cases: [one: string, other: string, caseInsensitive: boolean, expected: boolean][] = [
+    ['/w/proj', '/w/proj', false, true],
+    ['/w/proj', '/w/proj/', false, true],
+    ['/w/proj', '/w/proj/src', false, false],
+    ['/w/proj/src', '/w/proj', false, false],
+    ['/w/proj', '/w/proj-evil', false, false],
+    ['/w/Proj', '/w/proj', false, false],
+    ['/w/Proj', '/w/proj', true, true],
+    [`/w/${NFC_NAME}`, `/w/${NFD_NAME}`, false, true],
+    ['/', '/', false, true],
+  ];
+  for (const [one, other, caseInsensitive, expected] of cases) {
+    it(`${one} and ${other} (${caseInsensitive ? 'ignoring' : 'respecting'} case): ${expected}`, () => {
+      assert.equal(samePlace(one, other, caseInsensitive), expected);
+      assert.equal(samePlace(other, one, caseInsensitive), expected);
+    });
+  }
+
+  it('refuses to compare a path that is relative or not canonical', () => {
+    assert.throws(() => samePlace('w/proj', '/w/proj', false), /relative path/);
+    assert.throws(() => samePlace('/w/proj', '/w/proj/../proj', false), /not canonical/);
+  });
+});
+
+describe('inPlace', () => {
+  const session = (overrides: Partial<Fence> = {}): Fence =>
+    fence({ cwd: '/w/proj', allowWrite: ['/cache/npm', '/cache/later'], ...overrides });
+
+  const cases: [name: string, io: PathIo, fence: Fence, expected: boolean][] = [
+    [
+      'the working directory and the extra write directories where they were',
+      volume({ entries: ['/w/proj', '/cache/npm', '/cache/later'] }),
+      session(),
+      true,
+    ],
+    [
+      'an extra write directory that does not exist yet',
+      volume({ entries: ['/w/proj', '/cache/npm'] }),
+      session(),
+      true,
+    ],
+    ['no extra write directory at all', volume({ entries: ['/w/proj'] }), session({ allowWrite: [] }), true],
+    [
+      'a working directory the volume stores in another case, on a volume that ignores case',
+      volume({ entries: ['/W/Proj', '/cache/npm'], caseInsensitive: true }),
+      session(),
+      true,
+    ],
+    [
+      'a working directory the volume stores in the other Unicode spelling',
+      volume({ entries: [`/w/${NFD_NAME}`] }),
+      session({ cwd: `/w/${NFC_NAME}`, allowWrite: [] }),
+      true,
+    ],
+    [
+      'a link where the working directory was',
+      volume({ entries: ['/w', '/elsewhere', '/cache/npm'], links: { '/w/proj': '/elsewhere' } }),
+      session(),
+      false,
+    ],
+    [
+      'a link in a directory above the working directory',
+      volume({ entries: ['/elsewhere/proj', '/cache/npm'], links: { '/w': '/elsewhere' } }),
+      session(),
+      false,
+    ],
+    [
+      'a link to a directory above it where the working directory was',
+      volume({ entries: ['/w', '/cache/npm'], links: { '/w/proj': '/w' } }),
+      session(),
+      false,
+    ],
+    [
+      'a link where an extra write directory was',
+      volume({ entries: ['/w/proj', '/cache', '/elsewhere'], links: { '/cache/npm': '/elsewhere' } }),
+      session(),
+      false,
+    ],
+    [
+      'an extra write directory that comes into being as a link',
+      volume({ entries: ['/w/proj', '/cache/npm', '/elsewhere'], links: { '/cache/later': '/elsewhere' } }),
+      session(),
+      false,
+    ],
+    ['a working directory that is gone', volume({ entries: ['/w', '/cache/npm'] }), session(), false],
+    [
+      'a working directory that is gone with everything above it',
+      volume({ entries: ['/cache/npm'] }),
+      session(),
+      false,
+    ],
+    [
+      'a working directory that differs in case from what is there, on a volume that respects case',
+      volume({ entries: ['/w/Proj', '/cache/npm'] }),
+      session(),
+      false,
+    ],
+    ['a working directory that is relative', lexical(), session({ cwd: 'w/proj' }), false],
+    ['an extra write directory that is relative', lexical(), session({ allowWrite: ['cache'] }), false],
+    ['a working directory written with the home sign', lexical(), session({ cwd: '~/proj' }), false],
+  ];
+  for (const [name, io, given, expected] of cases) {
+    it(`${name}: ${expected ? 'in place' : 'not in place'}`, () => {
+      assert.equal(inPlace(given, io), expected);
+    });
+  }
+
+  it('says no, and throws nothing, when the file system cannot tell', () => {
+    const failing: PathIo = {
+      home: HOME,
+      caseInsensitive: false,
+      realpath: () => {
+        throw new Error('too many levels of symbolic links');
+      },
+    };
+    assert.equal(inPlace(session(), failing), false);
+    // Only the last look fails: the existence of the working directory.
+    let asked = 0;
+    const late: PathIo = {
+      home: HOME,
+      caseInsensitive: false,
+      realpath: (path) => {
+        asked += 1;
+        if (path === '/w/proj' && asked > 2) throw new Error('input/output error');
+        return path;
+      },
+    };
+    assert.equal(inPlace(session({ allowWrite: [] }), late), false);
+  });
+
+  it('asks the file system anew every time', () => {
+    /** Where a link at the working directory leads, while there is one. */
+    let link: string | undefined;
+    const io: PathIo = {
+      home: HOME,
+      caseInsensitive: false,
+      realpath: (path) => (path === '/w/proj' && link !== undefined ? link : path),
+    };
+    const given = session({ allowWrite: [] });
+    assert.equal(inPlace(given, io), true);
+    link = '/elsewhere';
+    assert.equal(inPlace(given, io), false);
+    link = undefined;
+    assert.equal(inPlace(given, io), true);
+  });
+
+  describe('on a real directory', () => {
+    let root = '';
+    let real: PathIo;
+    let work = '';
+
+    before(() => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-in-place-')));
+      real = createPathIo({ home: join(root, 'home') });
+      mkdirSync(join(root, 'home'));
+      work = join(root, 'work');
+      mkdirSync(work);
+      mkdirSync(join(root, 'elsewhere'));
+    });
+
+    after(() => {
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    it('follows a working directory through being replaced by a link, removed, replaced by a link that leads nowhere, and put back', () => {
+      const given = fence({ cwd: work, allowWrite: [join(root, 'cache')] });
+      assert.equal(inPlace(given, real), true);
+
+      renameSync(work, join(root, 'work-moved'));
+      assert.equal(inPlace(given, real), false, 'the directory is gone');
+      symlinkSync(join(root, 'elsewhere'), work);
+      assert.equal(inPlace(given, real), false, 'a link to another directory stands in its place');
+      rmSync(work);
+      symlinkSync(join(root, 'nowhere'), work);
+      assert.equal(inPlace(given, real), false, 'a link that leads nowhere stands in its place');
+      rmSync(work);
+      symlinkSync(join(root, 'work-moved'), work);
+      assert.equal(inPlace(given, real), false, 'a link to the directory itself stands in its place');
+      rmSync(work);
+
+      renameSync(join(root, 'work-moved'), work);
+      assert.equal(inPlace(given, real), true, 'the directory is back');
+    });
   });
 });
