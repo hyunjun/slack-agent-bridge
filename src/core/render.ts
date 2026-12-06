@@ -1314,6 +1314,11 @@ export function diedCard(
  * with the task as well. Where the task has neither a conversation nor a waiting message, the
  * button is answered with `notices.nothingToContinue` and a reply begins a conversation with the
  * reply alone.
+ *
+ * The card promises that the thread goes on, so it is for a failure that a later try can get
+ * past. A thread whose project is no longer in the configuration is not such a one: the bridge
+ * opens no agent for it, and what the owner does there is answered with `notices.projectGone`,
+ * which promises nothing.
  */
 export function openFailedCard(message: string, sessionId: string, undelivered: number): Card {
   const text = '에이전트를 시작하지 못했습니다.';
@@ -1604,7 +1609,10 @@ export function projectChoiceCard(view: ProjectChoiceView): ProjectChoice {
 
 /** How the choice of a project ended, or that it is over when somebody still clicks. */
 export type ChoiceOutcome =
-  /** The owner chose a project and the task started there. */
+  /**
+   * The owner chose a project and the task started there. It is also what a later click on the
+   * card of that task is told while its thread holds the session: the same line once more.
+   */
   | 'chosen'
   /** The owner cancelled: with the button, or with a stop in the thread. */
   | 'cancelled'
@@ -1616,7 +1624,10 @@ export type ChoiceOutcome =
   | 'unavailable'
   /** The card that asks could not be posted, so the owner had nothing to choose on. */
   | 'unshowable'
-  /** The choice ended earlier, in whatever way: what a click on a card that still shows its buttons is told. */
+  /**
+   * The choice ended earlier, in whatever way: what a click on a card that still shows its
+   * buttons is told where its thread holds no session.
+   */
   | 'over';
 
 const CHOICE_OVER = '이 선택은 이미 끝났습니다.';
@@ -1972,6 +1983,28 @@ export const notices = {
   },
 
   /**
+   * The project a thread was started in is no longer in the configuration of this machine: it
+   * was removed, or given another alias. No agent can be opened for the task of that thread,
+   * whatever is sent or clicked there, so the notice promises nothing: it has no button and no
+   * word about a reply, a continue or a new conversation in the thread. It says where a new
+   * task starts.
+   * @param alias The alias the thread was started under, as its record has it. Shown as inert code.
+   * @param dropped How many messages of the owner had been accepted for that task and were
+   *   dropped with this notice, because nothing can carry them out. With at least one, a line
+   *   between the two says how many; less than one, or no number, is none.
+   */
+  projectGone(alias: string, dropped: number = 0): Card {
+    const taken = whole(dropped);
+    return notice(
+      `${codeSpan(alias, 60)} 프로젝트가 더 이상 이 머신의 설정에 없어 이 스레드의 작업을 이어갈 수 없습니다.`,
+      [
+        taken > 0 ? `받아 둔 메시지 ${count(taken)}개는 처리하지 못하고 취소했습니다.` : undefined,
+        '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.',
+      ],
+    );
+  },
+
+  /**
    * A directive asked for an agent this machine cannot run, so nothing was started.
    * @param agent The agent as it was asked for.
    * @param available The agents this machine can run, by the word that selects them.
@@ -1987,9 +2020,14 @@ export const notices = {
     );
   },
 
-  /** The message held text and files: the text was passed on, the files were not read. */
+  /**
+   * The message held text and files: the files were not read, and the text of the message is
+   * what is used. It is said at two moments: when the message was handed to its session, and,
+   * for a task that waits for its project, when the card that asks is posted, before anything
+   * was handed to an agent. So it says what is used and never that anything was handed over.
+   */
   attachmentsIgnored(): Card {
-    return notice('첨부 파일은 아직 지원하지 않아 읽지 않았습니다. 메시지의 글만 전달했습니다.');
+    return notice('첨부 파일은 아직 지원하지 않아 읽지 않았습니다. 메시지의 글만 사용합니다.');
   },
 
   /**
@@ -2290,6 +2328,11 @@ export type StatusView = {
   /** How many turns may run at once, when the caller wants it shown. */
   maxRunningTurns?: number;
   sessions: readonly StatusSession[];
+  /**
+   * How many tasks wait for the owner to choose their project: they have not started, so none of
+   * them is a session. Absent means none.
+   */
+  waitingForProject?: number;
 };
 
 const PHASE_LABEL: Readonly<Record<SessionPhase, string>> = {
@@ -2360,6 +2403,17 @@ function listText(
 }
 
 /**
+ * The line of the status about tasks that wait for their project; nothing when none does.
+ * @param waiting How many wait, rounded to a whole number. Less than one, or no number at all, is none.
+ */
+function waitingForProjectLine(waiting: unknown): string | undefined {
+  const tasks = whole(waiting as number);
+  return tasks > 0
+    ? `프로젝트 선택을 기다리는 작업이 ${count(tasks)}개 있습니다. 각 작업의 카드에서 프로젝트를 고르면 시작합니다.`
+    : undefined;
+}
+
+/**
  * The answer to `!status`, as Markdown.
  *
  * Guarantees: names the machine, counts the sessions by phase and lists at most 20 of them with
@@ -2367,6 +2421,10 @@ function listText(
  * not dropped silently. Titles and paths are made inert, and the text is a fixed point of
  * `neutralizeMarkdown` whatever they hold. The text fits into one message: fewer sessions are
  * listed when twenty of them, with everything escaped, would not.
+ *
+ * With `waitingForProject` of at least one, one last line, behind a blank one, says how many
+ * tasks wait for their project and that each starts once its project is chosen on its card.
+ * Without one the text holds no word about them.
  */
 export function statusText(view: StatusView): string {
   const fields = fieldsOf(view);
@@ -2380,11 +2438,15 @@ export function statusText(view: StatusView): string {
     `**머신 ${markdownCode(fields.machine, 60)} 상태**`,
     ...facts.filter((fact) => fact !== undefined),
   ];
-  if (sessions.length === 0) return inertMarkdown(`${head.join(' · ')}\n\n진행 중인 작업이 없습니다.`);
+  const waiting = waitingForProjectLine(fields.waitingForProject);
+  const foot = waiting === undefined ? [] : ['', waiting];
+  if (sessions.length === 0) {
+    return inertMarkdown([head.join(' · '), '', '진행 중인 작업이 없습니다.', ...foot].join('\n'));
+  }
   const entries = sessions
     .slice(0, SESSIONS_SHOWN)
     .map((session, index) => statusEntry(session, index, fields.home));
-  return listText(head.join(' · '), entries, sessions.length, '세션');
+  return listText(head.join(' · '), entries, sessions.length, '세션', foot);
 }
 
 /** What `projectsText` lists. */

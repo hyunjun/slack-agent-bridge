@@ -151,6 +151,7 @@ const EVERY_NOTICE: { readonly [Name in keyof typeof notices]: () => Card } = {
   dailyCapReached: () => notices.dailyCapReached(20_000_123, 20_000_000),
   projectUnavailable: () => notices.projectUnavailable('bookmarks', 'the directory does not exist'),
   projectNotChosen: () => notices.projectNotChosen(),
+  projectGone: () => notices.projectGone('website'),
   agentUnavailable: () => notices.agentUnavailable('codex', ['claude']),
   attachmentsIgnored: () => notices.attachmentsIgnored(),
   approvalUnshowable: () => notices.approvalUnshowable('npm test'),
@@ -3477,13 +3478,122 @@ describe('notices', () => {
     );
   });
 
-  it('attachments ignored: says the files were not read and the text was passed on', () => {
+  it('attachments ignored: says the files were not read and that the text of the message is what is used', () => {
     const card = notices.attachmentsIgnored();
     assert.deepEqual(card.lines, [
-      '첨부 파일은 아직 지원하지 않아 읽지 않았습니다. 메시지의 글만 전달했습니다.',
+      '첨부 파일은 아직 지원하지 않아 읽지 않았습니다. 메시지의 글만 사용합니다.',
     ]);
     assert.notDeepEqual(card, notices.attachmentsUnsupported(), 'not the notice for a message without text');
     assertCard(card, 'attachments ignored');
+  });
+
+  it('attachments ignored: claims nothing that is not so while the task still waits for its project', () => {
+    // It is said when the card that asks is posted, before anything was handed to an agent, and
+    // when a message was handed to its session: no word of it is about an agent or a hand-over.
+    const said = text(notices.attachmentsIgnored());
+    assert.doesNotMatch(said, /전달|에이전트|넘겼|보냈/);
+    assert.equal(notices.attachmentsIgnored.length, 0, 'the same words at both moments');
+  });
+
+  it('project gone: names the project, says that it is no longer in the configuration and where a new task starts', () => {
+    const card = notices.projectGone('website');
+    assert.deepEqual(card, {
+      fallback: '`website` 프로젝트가 더 이상 이 머신의 설정에 없어 이 스레드의 작업을 이어갈 수 없습니다.',
+      lines: [
+        '`website` 프로젝트가 더 이상 이 머신의 설정에 없어 이 스레드의 작업을 이어갈 수 없습니다.',
+        '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.',
+      ],
+    });
+    assertCard(card, 'project gone');
+  });
+
+  it('project gone: has no button and promises nothing about the thread, with and without messages that were dropped', () => {
+    for (const card of [notices.projectGone('website'), notices.projectGone('website', 3)]) {
+      assert.equal(card.buttons, undefined);
+      assert.equal(card.code, undefined);
+      // Not what the cards of a session that can go on say: a reply, a continue, a new conversation.
+      for (const promise of [
+        REPLY_CONTINUES,
+        '답글',
+        '계속',
+        '이어서 진행',
+        '새 대화',
+        '새로 시작',
+        '`!new`',
+        '다시 보내',
+        // Nor what a card says of messages that still wait for an agent.
+        '아직 처리하지 못했습니다',
+        '에이전트에 전달',
+      ]) {
+        assert.equal(text(card).includes(promise), false, promise);
+      }
+      assert.notDeepEqual(card.lines, openFailedCard('설정에 없는 프로젝트입니다.', SESSION, 0).lines);
+      assert.notDeepEqual(card, notices.noSession());
+    }
+  });
+
+  it('project gone: says between its two lines how many messages of the owner were dropped with it', () => {
+    const card = notices.projectGone('website', 2);
+    assert.deepEqual(card, {
+      fallback: '`website` 프로젝트가 더 이상 이 머신의 설정에 없어 이 스레드의 작업을 이어갈 수 없습니다.',
+      lines: [
+        '`website` 프로젝트가 더 이상 이 머신의 설정에 없어 이 스레드의 작업을 이어갈 수 없습니다.',
+        '받아 둔 메시지 2개는 처리하지 못하고 취소했습니다.',
+        '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.',
+      ],
+    });
+    assertCard(card, 'project gone with messages');
+    // The line is not the one of a stop that took messages back, nor the one of messages that wait.
+    assert.notEqual(card.lines[1], notices.waitingDropped(2).lines[0]);
+    assert.equal(
+      stoppedCard('shutdown', SESSION, 2).lines.some((line) => line === card.lines[1]),
+      false,
+    );
+    assert.equal(
+      notices.projectGone('website', 1234).lines[1],
+      '받아 둔 메시지 1,234개는 처리하지 못하고 취소했습니다.',
+    );
+    assert.equal(
+      notices.projectGone('website', 2.4).lines[1],
+      '받아 둔 메시지 2개는 처리하지 못하고 취소했습니다.',
+    );
+    assert.equal(
+      notices.projectGone('website', 0.5).lines[1],
+      '받아 둔 메시지 1개는 처리하지 못하고 취소했습니다.',
+    );
+  });
+
+  it('project gone: holds no line about messages where none was dropped, and where the number is none', () => {
+    const plain = notices.projectGone('website');
+    for (const none of [
+      0,
+      0.4,
+      -3,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      undefined,
+      null,
+      '2',
+      true,
+      {},
+      [2],
+    ]) {
+      assert.deepEqual(notices.projectGone('website', none as number), plain, written(none));
+    }
+  });
+
+  it('project gone: shows the alias as inert code on one line, also one that is none', () => {
+    const card = notices.projectGone('a`b\n<!channel>');
+    assert.match(card.fallback, /^`aˋb &lt;!channel&gt;` 프로젝트가 더 이상/);
+    assertCard(card, 'project gone with a hostile alias');
+    const long = notices.projectGone('p'.repeat(200));
+    assert.match(long.fallback, /^`p{59}…` 프로젝트가/);
+    assertCard(long, 'project gone with a long alias');
+    for (const none of ['', ' \n', undefined, 7, null]) {
+      const bare = notices.projectGone(none as string);
+      assert.match(bare.fallback, /^\(비어 있음\) 프로젝트가 더 이상 이 머신의 설정에 없어/, written(none));
+      assertCard(bare, `project gone with ${written(none)}`);
+    }
   });
 
   it('approval unshowable: says that the card could not be posted and that the request was denied', () => {
@@ -4224,6 +4334,107 @@ describe('statusText', () => {
       '   테스트를 고쳐 주세요',
       '   토큰 입력 12,345 · 출력 678',
     ]);
+  });
+
+  /** The line about tasks that wait for their project, for that many of them. */
+  const waitingLine = (tasks: string): string =>
+    `프로젝트 선택을 기다리는 작업이 ${tasks}개 있습니다. 각 작업의 카드에서 프로젝트를 고르면 시작합니다.`;
+
+  it('says in one last line how many tasks wait for their project, and that each starts once its project is chosen on its card', () => {
+    assert.equal(
+      statusText({ machine: 'mbp', sessions: [], waitingForProject: 1 }),
+      `**머신 \`mbp\` 상태**\n\n진행 중인 작업이 없습니다.\n\n${waitingLine('1')}`,
+    );
+    const status = statusText({
+      machine: 'mbp',
+      home: HOME,
+      version: '0.1.0',
+      maxRunningTurns: 3,
+      sessions: [running],
+      waitingForProject: 2,
+    });
+    assert.deepEqual(status.split('\n'), [
+      '**머신 `mbp` 상태** · 버전 `0.1.0` · 동시 실행 한도 3 · 실행 중 1',
+      '',
+      '1. **실행 중** · Claude · `bookmarks` (`~/programming/bookmarks`) · 자동 모드',
+      '   테스트를 고쳐 주세요',
+      '   토큰 입력 12,345 · 출력 678 · 예상 비용 약 $0.50 (추정치)',
+      '',
+      waitingLine('2'),
+    ]);
+    assert.equal(neutralizeMarkdown(status), status, 'the neutraliser finds nothing to rewrite');
+  });
+
+  /**
+   * A number of waiting tasks as a caller can hand it over, and the number the line names. There
+   * is no line where the number, rounded, is not at least one, and where it is no number.
+   */
+  const WAITING_COUNTS: readonly (readonly [waiting: unknown, named: string | undefined])[] = [
+    [1, '1'],
+    [2, '2'],
+    [1234, '1,234'],
+    [2.4, '2'],
+    [0.5, '1'],
+    [0, undefined],
+    [0.4, undefined],
+    [-3, undefined],
+    [Number.NaN, undefined],
+    [Number.POSITIVE_INFINITY, undefined],
+    [undefined, undefined],
+    [null, undefined],
+    ['2', undefined],
+    [true, undefined],
+    [{}, undefined],
+    [[2], undefined],
+  ];
+
+  for (const [waiting, named] of WAITING_COUNTS) {
+    const given = `waitingForProject is ${written(waiting)}`;
+    it(`${named === undefined ? 'holds no word about waiting tasks' : `names ${named} waiting tasks`} when ${given}`, () => {
+      for (const sessions of [[], [running], [running, { ...running, phase: 'idle' as const }]]) {
+        const view = { machine: 'mbp', home: HOME, version: '0.1.0', maxRunningTurns: 3, sessions };
+        const without = statusText(view);
+        const status = statusText({ ...view, waitingForProject: waiting as number });
+        // Without a task that waits the text is the one of a view that never named any.
+        assert.equal(status, named === undefined ? without : `${without}\n\n${waitingLine(named)}`);
+      }
+    });
+  }
+
+  it('keeps the line about waiting tasks behind the count of the sessions it does not list', () => {
+    const sessions = Array.from({ length: 57 }, (_, index) => ({ ...running, title: `작업 ${index + 1}` }));
+    const status = statusText({ machine: 'mbp', home: HOME, sessions, waitingForProject: 3 });
+    assert.ok(status.endsWith(`\n… 외 37개 세션\n\n${waitingLine('3')}`), status.slice(-120));
+  });
+
+  it('lists a session fewer where the line about waiting tasks would not fit, and never leaves the line out', () => {
+    const wide: StatusSession = { ...running, project: 'p'.repeat(60), cwd: `/srv/${'d'.repeat(115)}` };
+    const statusOf = (titles: readonly string[], waitingForProject?: number): string =>
+      statusText({
+        machine: 'mbp',
+        sessions: titles.map((title) => ({ ...wide, title })),
+        waitingForProject,
+      });
+    // Twenty sessions whose status is exactly as long as one message may be: an ampersand in a
+    // title is five characters once escaped, a letter is one.
+    const missing = MARKDOWN_LIMIT - statusOf(Array.from({ length: 20 }, () => 'a')).length;
+    let ampersands = Math.floor(missing / 5);
+    const titles = Array.from({ length: 20 }, (_, index) => {
+      if (index === 0) return 'a'.repeat(1 + (missing % 5));
+      const share = Math.min(79, ampersands);
+      ampersands -= share;
+      return `${'&'.repeat(share)}a`;
+    });
+    const listed = (status: string): number =>
+      status.split('\n').filter((line) => /^\d+\. /.test(line)).length;
+    const exact = statusOf(titles);
+    assert.equal(exact.length, MARKDOWN_LIMIT);
+    assert.equal(listed(exact), 20);
+
+    const squeezed = statusOf(titles, 2);
+    assert.ok(squeezed.length <= MARKDOWN_LIMIT, `${squeezed.length} characters`);
+    assert.equal(listed(squeezed), 19);
+    assert.ok(squeezed.endsWith(`\n… 외 1개 세션\n\n${waitingLine('2')}`), squeezed.slice(-120));
   });
 
   it('makes titles and paths inert', () => {
@@ -5630,6 +5841,7 @@ const STRANGE_NOTICES: { readonly [Name in keyof typeof notices]: (s: Strange) =
     notices.dailyCapReached(s.number, s.number, { sessionId: s.id, undelivered: s.number }),
   projectUnavailable: (s) => notices.projectUnavailable(s.text, s.text),
   projectNotChosen: () => notices.projectNotChosen(),
+  projectGone: (s) => notices.projectGone(s.text, s.number),
   agentUnavailable: (s) => notices.agentUnavailable(s.text, listOf(s, s.text as AgentKind)),
   attachmentsIgnored: () => notices.attachmentsIgnored(),
   approvalUnshowable: (s) => notices.approvalUnshowable(s.text),
@@ -5677,6 +5889,7 @@ const STRANGE_MARKDOWN: Readonly<Record<string, readonly ((s: Strange) => string
           outputTokens: s.number,
           costUsd: s.number,
         }),
+        waitingForProject: s.number,
       }),
   ],
   projectsText: [

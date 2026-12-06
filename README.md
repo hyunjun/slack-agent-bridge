@@ -38,10 +38,10 @@ npm ci
      이름이 기본값이라 엔터만 치면 됩니다(`~/programming/bookmarks`면 `bookmarks`).
    - 결과는 `~/.config/slack-agent-bridge/`에 `config.json`, `slack.env`, `agent.env`로 저장됩니다
      (본인만 읽을 수 있는 권한).
-   - 이미 설정된 머신을 다시 설정하려면 `init --force`를 씁니다(데몬이 돌고 있으면 먼저 `service stop`). 이전
-     `config.json`은 `config.json.bak`으로 남습니다. 새 설정에는 이번에 답한 프로젝트 하나만 들어가므로, 더
-     등록해 두었던 프로젝트는 `project add`로 다시 등록합니다(`init`도 그렇게 알려 줍니다). 첫 `project` 명령이
-     그 백업을 바꾸므로, 이전 프로젝트들의 설정이 필요하면 `config.json.bak`을 먼저 다른 이름으로 복사해 둡니다.
+   - 이미 설정된 머신을 다시 설정하려면 `init --force`를 씁니다(서비스의 데몬이 돌고 있으면 먼저 `service stop`).
+     이전 `config.json`은 `config.json.bak`으로 남습니다. 새 설정에는 이번에 답한 프로젝트 하나만 들어가므로, 더
+     등록해 두었던 프로젝트는 `project add`로 다시 등록합니다(`init`도 그렇게 알려 줍니다). 그 프로젝트들의
+     `network` 같은 설정은 `config.json.bak`에서 옮겨 적습니다. `init --force`를 한 번 더 하면 그 백업이 바뀝니다.
 
 3. **점검.** 이 머신에서 브리지가 동작할 수 있는지 항목별로 확인합니다.
 
@@ -69,7 +69,9 @@ npm ci
    `service install`은 그 시점의 Node 경로와 `PATH`를 서비스 정의에 적습니다. Node를 업그레이드했거나
    에이전트의 명령이 써야 할 도구의 경로가 바뀌었으면 다시 실행합니다.
 
-   잠깐 써 보기만 할 때는 `node src/cli.ts run`으로 터미널에서 직접 실행할 수 있습니다.
+   잠깐 써 보기만 할 때는 `node src/cli.ts run`으로 터미널에서 직접 실행할 수 있습니다. 그렇게 띄운 브리지가
+   도는 동안에는 `service install`, `service start`, `service restart`가 아무것도 바꾸지 않고, 그 브리지를 먼저
+   멈추라고 알려 줍니다.
 
 5. **처음 써 보기.** Slack의 앱 목록에서 봇을 열고 DM을 보냅니다. 예: `hello.txt 파일 하나 만들어줘`.
    메시지에 👀가 달리고 스레드가 생기며, 파일을 만들기 전에 승인 카드가 올라옵니다. 승인하면 첫 프로젝트
@@ -107,7 +109,7 @@ npm ci
 | 명령                                                       | 하는 일                                                                              |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `!help` (`!도움말`)                                        | 도움말                                                                               |
-| `!status` (`!상태`)                                        | 이 머신에서 진행 중인 작업                                                           |
+| `!status` (`!상태`)                                        | 이 머신에서 진행 중인 작업, 프로젝트 선택을 기다리는 작업 수                         |
 | `!stop` (`!중지`), `!stop all`                             | 이 스레드의 작업 중지, 모든 작업 중지                                                |
 | `!mode ask`, `!mode auto` (`!ask` `!auto` `!승인` `!자동`) | 승인 모드와 자동 모드 전환 (카드의 버튼으로도 가능). `!mode`만 쓰면 현재 모드를 표시 |
 | `!new`                                                     | 이 스레드에서 새 대화로 다시 시작                                                    |
@@ -115,7 +117,8 @@ npm ci
 | `!version`                                                 | 브리지 버전                                                                          |
 
 `!mode`와 `!new`는 작업 스레드 안에서 씁니다. 프로젝트 선택 카드가 열려 있는 스레드에서는 `!stop`이 그 선택을
-취소하고, `!mode`와 `!new`는 아직 시작하지 않았다고 답합니다. `!status`에는 시작한 작업만 나옵니다.
+취소하고, `!mode`와 `!new`는 아직 시작하지 않았다고 답합니다. `!status`의 목록에는 시작한 작업이 나오고,
+프로젝트 선택을 기다리는 작업이 있으면 몇 개인지 한 줄로 덧붙습니다.
 
 모드는 두 가지입니다.
 
@@ -142,6 +145,8 @@ node src/cli.ts project add ~/programming/myrepo        # 별칭은 디렉터리
 node src/cli.ts project add ~/programming/북마크 notes   # 별칭을 직접 정할 때
 node src/cli.ts project list
 node src/cli.ts project rename notes memo               # 별칭만 바꿉니다. 디렉터리와 설정은 그대로 둡니다
+node src/cli.ts project move myrepo ~/work/myrepo       # 디렉터리만 바꿉니다. 별칭과 설정은 그대로 둡니다
+node src/cli.ts project default myrepo                  # 기본 프로젝트(선택 카드의 첫 버튼)를 정합니다
 node src/cli.ts project remove memo                     # 등록만 지웁니다. 디렉터리는 그대로 둡니다
 node src/cli.ts service restart                         # 실행 중인 데몬이 설정을 다시 읽게 합니다
 ```
@@ -152,18 +157,20 @@ node src/cli.ts service restart                         # 실행 중인 데몬�
   `project add .`은 지금 있는 디렉터리를 등록합니다.
 - 디렉터리는 이미 있어야 하고, 심볼릭 링크를 거치지 않는 실제 경로여야 합니다. 홈 디렉터리나 보호 경로처럼
   브리지가 작업 디렉터리로 받지 않는 곳은 이유와 함께 거절합니다. 거절하면 아무것도 바꾸지 않습니다.
-- 명령은 `~/.config/slack-agent-bridge/config.json`만 고칩니다. 고치기 직전의 파일은 `config.json.bak`으로 남고,
-  다음 명령이 그 백업을 다시 바꿉니다.
-- `project rename`은 별칭만 바꿉니다. 프로젝트의 자리와 설정은 그대로이고, 기본 프로젝트였다면 `defaults.project`도
-  따라 바뀝니다. 재시작한 뒤에는 이전 별칭으로 시작한 스레드를 이어갈 수 없으니 새 메시지로 시작합니다.
-- 기본 프로젝트(`defaults.project`)는 `project remove`로 지울 수 없습니다. 별칭은 `project rename`으로 바꿀 수 있고,
-  지우려면 `config.json`의 `defaults.project`가 먼저 다른 프로젝트를 가리켜야 합니다.
-- `project add`는 경로만 등록합니다. 한 프로젝트를 `project remove`로 지우고 다시 `project add` 하면 그 프로젝트에
-  적어 둔 `network`, `allowWrite`, `secretNames`, `instructions`는 남지 않습니다. 디렉터리를 옮긴 경우에는
-  `config.json`에서 그 프로젝트의 `path`만 고치는 편이 안전합니다.
+- 명령은 `~/.config/slack-agent-bridge/config.json`만 고칩니다. 고치기 직전의 파일은 `config.json.prev`로 남고,
+  다음 명령이 그 파일을 다시 바꿉니다. `init --force`가 남기는 `config.json.bak`은 건드리지 않습니다.
+- `project rename`은 별칭만, `project move`는 디렉터리만 바꿉니다. 프로젝트의 자리와 `network`, `allowWrite`,
+  `secretNames`, `instructions` 설정은 그대로입니다. 디렉터리를 옮겼을 때 `project remove` 뒤에 `project add`를
+  하면 그 설정이 사라지니 `project move`를 씁니다.
+- 별칭이나 디렉터리를 바꾸거나 프로젝트를 지운 뒤 데몬을 재시작하면, 그 프로젝트에서 시작했던 스레드는 이어갈 수
+  없습니다. 설정에서 빠진 프로젝트의 스레드에서는 답글, 버튼, 명령에 "이 스레드의 작업을 이어갈 수 없습니다"라고
+  답하고, 그 스레드에 받아 두었던 메시지가 있으면 처리하지 못하고 취소했다고 알립니다. 새 작업은 스레드 밖의
+  새 메시지로 시작합니다.
+- 기본 프로젝트는 `project remove`로 지울 수 없습니다. `project default <별칭>`으로 다른 프로젝트를 기본으로 정한
+  뒤에 지웁니다.
 - 등록은 터미널에서만 합니다. Slack에서는 프로젝트를 등록하거나 지울 수 없습니다.
 
-Slack에서 별칭 없이 DM을 보내면 프로젝트를 고르는 카드가 올라옵니다(프로젝트가 둘 이상일 때, `defaults.project`가
+Slack에서 별칭 없이 DM을 보내면 프로젝트를 고르는 카드가 올라옵니다(프로젝트가 둘 이상일 때, 기본 프로젝트가
 첫 번째 버튼). `[myrepo] 테스트 돌려줘`나 `myrepo: 테스트 돌려줘`처럼 별칭을 붙이면 묻지 않고 그 프로젝트에서
 시작합니다. 등록된 목록은 `!projects`로 봅니다.
 
@@ -197,7 +204,7 @@ Slack에서 별칭 없이 DM을 보내면 프로젝트를 고르는 카드가 �
 
 ```sh
 node src/cli.ts service status    # stop, start, restart, uninstall
-node src/cli.ts project list      # add <디렉터리> [별칭], rename <별칭> <새 별칭>, remove <별칭>
+node src/cli.ts project list      # add, rename, move, default, remove
 node src/cli.ts doctor
 node src/cli.ts version
 node src/cli.ts help

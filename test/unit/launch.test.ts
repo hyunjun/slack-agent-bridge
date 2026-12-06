@@ -754,6 +754,51 @@ describe('launch', () => {
       );
     });
 
+    it('refuses a session as one whose project is not in the configuration exactly when `createProjects` does not list its alias, whatever else its record says', () => {
+      const { home, deps } = machine();
+      const { aliases } = createProjects(deps);
+      const launch = createLaunch(deps);
+      const notConfigured = /^설정에 없는 프로젝트입니다\.$/;
+      /** The sentence a session is refused with; nothing for one that is opened. */
+      const refusal = (fields: Partial<SessionRecord>): string => {
+        try {
+          launch(record(fields));
+        } catch (error) {
+          assert.ok(error instanceof LaunchError, String(error));
+          return error.message;
+        }
+        return '';
+      };
+      /** What else can be wrong with a record: a directory that is no longer the project's, and an agent that is not configured. */
+      const records: readonly Partial<SessionRecord>[] = [
+        { cwd: join(home, 'work', 'site') },
+        { cwd: join(home, 'scratch') },
+        { cwd: '/nowhere' },
+        { cwd: join(home, 'scratch'), agent: 'codex' },
+      ];
+
+      assert.deepEqual([...aliases].sort(), ['scratch', 'site']);
+      // An alias on the list is never refused for that, also where the session cannot be opened.
+      for (const project of aliases) {
+        for (const fields of records) {
+          assert.doesNotMatch(refusal({ project, ...fields }), notConfigured, project);
+        }
+      }
+      assert.equal(refusal({ project: 'site', cwd: join(home, 'work', 'site') }), '');
+      // A session that names no project runs in the default one, which the configuration holds.
+      for (const fields of records) assert.doesNotMatch(refusal(fields), notConfigured);
+
+      // An alias that is not on the list is refused for that, before anything else is looked at:
+      // one that was removed, the earlier alias of a project that was renamed, and one that
+      // differs from a listed alias in nothing a person would notice.
+      for (const project of ['removed', 'website', 'Site', 'site ', 'SCRATCH', 'constructor', 'length']) {
+        assert.equal(aliases.includes(project), false, project);
+        for (const fields of records) {
+          assert.match(refusal({ project, ...fields }), notConfigured, project);
+        }
+      }
+    });
+
     it('gives the session the extra writable directories of its project at the places the configuration names', () => {
       const { home, deps } = machine({
         cached: { path: '~/scratch', allowWrite: ['~/caches/npm/', '~/caches/later', '~/work'] },

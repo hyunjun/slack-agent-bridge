@@ -149,6 +149,8 @@ export function isChatEffect(effect: SessionEffect): effect is ChatEffect {
  *     that were dropped with the message (`dropped`).
  *   - `waiting_dropped`: `notices.waitingDropped`, with the number of waiting messages of the
  *     owner that the stop took back (`count`).
+ *   - `project_gone`: `notices.projectGone`, with the alias the record names its project by
+ *     and the number of waiting messages of the owner that were dropped (`dropped`).
  *   - every other `Saying`: the card of the same name in `render.ts`.
  * - `redraw_control`: a durable update of the control card at `record.controlTs`; nothing when
  *   the record does not know the place. The session redraws the card in the answer of `reduce`
@@ -345,6 +347,9 @@ function cardOf(
       return notices.nothingRunning();
     case 'waiting_dropped':
       return notices.waitingDropped(what.count);
+    case 'project_gone':
+      // The bridge hands the word in for a record that names its project; one that names none shows none.
+      return notices.projectGone(state.record.project ?? '', what.dropped);
     case 'mode_changed':
       return notices.modeChanged(what.mode, appliesTo(what.mode, state));
     case 'mode_is':

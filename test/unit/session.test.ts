@@ -607,6 +607,7 @@ const resume: SessionInput = { type: 'resume' };
 const fresh: SessionInput = { type: 'fresh' };
 const evict: SessionInput = { type: 'evict' };
 const threadGone: SessionInput = { type: 'thread_gone' };
+const projectGone: SessionInput = { type: 'project_gone' };
 const announced = agent({ type: 'session', agentSessionId: AGENT_SESSION, model: MODEL });
 const completed = turnEnd('completed');
 
@@ -1167,6 +1168,7 @@ const INPUTS = {
   approval_click: (play: Play) => click(play.state.approvals[0]?.record.id ?? 'apr-none', 'approve'),
   resume: () => resume,
   fresh: () => fresh,
+  project_gone: () => projectGone,
   'slot granted': () => granted,
   'slot not granted': () => ({ type: 'slot', granted: false, position: 2 }),
   evict: () => evict,
@@ -1370,6 +1372,17 @@ const TABLE: Readonly<Record<Kind, Readonly<Record<Example, string>>>> = {
     closing: 'closing: say:fresh_start',
     stopping: 'closing, turn open: say:fresh_start',
     failed: 'dormant: say:fresh_start',
+  },
+  project_gone: {
+    dormant: 'dormant: say:project_gone',
+    queued: 'queued: log:warn',
+    opening: 'opening: log:warn',
+    running: 'running, turn open: log:warn',
+    waiting: 'waiting_approval, turn open: log:warn',
+    idle: 'idle: log:warn',
+    closing: 'closing: log:warn',
+    stopping: 'closing, turn open: log:warn',
+    failed: 'failed: say:project_gone',
   },
   'slot granted': {
     dormant: 'dormant: slot_release',
@@ -1681,6 +1694,7 @@ const INPUT_TYPES: Readonly<Record<SessionInput['type'], true>> = {
   approval_click: true,
   resume: true,
   fresh: true,
+  project_gone: true,
   slot: true,
   evict: true,
   timer: true,
@@ -1784,6 +1798,91 @@ describe('every input in every stage', () => {
       stopping: 'closing, turn open',
       failed: 'failed',
     });
+  });
+});
+
+// ----------------------------------------------------------------------------- what starts a session at rest
+
+describe('a session at rest', () => {
+  /** The inputs the owner makes, which `bridge.ts` hands in. Every other kind comes from the runner, an agent or the outbox. */
+  const OF_THE_OWNER: readonly Kind[] = [
+    'begin',
+    'message',
+    'retract',
+    'stop owner',
+    'set_mode',
+    'approval_click',
+    'resume',
+    'fresh',
+    'project_gone',
+  ];
+
+  /** Sessions at rest, with everything a record can hold that a start could go on with. */
+  const AT_REST: Readonly<Record<string, () => Play>> = {
+    'dormant and new': () => dormant(),
+    'dormant with a conversation': () => dormant({ record: { agentSessionId: AGENT_SESSION } }),
+    'dormant with a conversation and a message waiting': () =>
+      dormant({ record: { agentSessionId: AGENT_SESSION, waiting: [message('m-w')] } }),
+    'dormant with the continue message waiting': () =>
+      dormant({
+        record: {
+          agentSessionId: AGENT_SESSION,
+          waiting: [{ id: 'msg-w', text: CONTINUE_TEXT, continuation: true }],
+        },
+      }),
+    'dormant with a first message that the cap of a day kept': () => {
+      const play = dormant();
+      play.tokensToday = LIMITS.dailyTokenCap;
+      play.send(begin());
+      play.tokensToday = 0;
+      return play;
+    },
+    failed: () => failed(),
+    'failed with a message waiting': () => played(failed(), reply('m-w')),
+  };
+
+  it('asks for a slot, and with it for an agent, only for an input of the owner, whatever its record holds', () => {
+    const starters = new Set<Kind>();
+    for (const [name, example] of Object.entries(AT_REST)) {
+      for (const kind of KINDS) {
+        const play = example();
+        assert.ok(play.stage === 'dormant' || play.stage === 'failed', name);
+        assert.equal(invariantProblem(play.state), undefined, name);
+        const effects = play.send(INPUTS[kind](play));
+        const starts = effects.some(
+          (effect) => effect.type === 'slot_request' || effect.type === 'agent_open',
+        );
+        // What the bridge does not hand to a session at rest opens no agent for it.
+        if (!OF_THE_OWNER.includes(kind)) {
+          assert.equal(starts, false, `${kind} in a session that is ${name}`);
+          assert.ok(play.stage === 'dormant' || play.stage === 'failed', `${kind}: ${name}`);
+        }
+        if (starts) starters.add(kind);
+      }
+    }
+    // The four that start one: a first message, a reply, the continue button, and a fresh start
+    // where messages wait for the new conversation.
+    assert.deepEqual([...starters].sort(), ['begin', 'fresh', 'message', 'resume']);
+  });
+
+  it('names every input the bridge hands in as one of the owner, and no other', () => {
+    const typed = new Set(OF_THE_OWNER.map((kind) => INPUTS[kind](dormant()).type));
+    assert.deepEqual([...typed].sort(), [
+      'approval_click',
+      'begin',
+      'fresh',
+      'message',
+      'project_gone',
+      'resume',
+      'retract',
+      'set_mode',
+      'stop',
+    ]);
+    // A stop is the owner's only with that reason: every other reason is the runner's.
+    for (const kind of KINDS) {
+      const input = INPUTS[kind](dormant());
+      if (input.type === 'stop') assert.equal(OF_THE_OWNER.includes(kind), input.reason === 'owner', kind);
+    }
   });
 });
 
@@ -3075,6 +3174,27 @@ const SAID: readonly [
     false,
   ],
   [
+    'project_gone',
+    'the project of a session at rest in which messages wait is gone',
+    () => resting('m-1', 'm-2').send(projectGone),
+    true,
+    false,
+  ],
+  [
+    'project_gone',
+    'the project of a session at rest in which nothing waits is gone',
+    () => dormant().send(projectGone),
+    false,
+    false,
+  ],
+  [
+    'project_gone',
+    'the project of a session at rest in which the continue message alone waits is gone',
+    () => continueWaiting().send(projectGone),
+    false,
+    false,
+  ],
+  [
     'mode_changed',
     'the owner switches the mode with the command',
     () => running().send(setMode('auto', true)),
@@ -3188,6 +3308,7 @@ const SAYINGS: Readonly<Record<Saying['kind'], true>> = {
   busy: true,
   nothing_running: true,
   waiting_dropped: true,
+  project_gone: true,
   mode_changed: true,
   mode_is: true,
   auto_unavailable: true,
@@ -3488,13 +3609,16 @@ const ANSWERS: readonly Answer[] = [
 /**
  * What has become of a message. It waits until an agent gets it or it is taken back: with a
  * retraction or a stop of the owner, or with a thread that is gone. One that answers a request
- * never waits. The continue message alone can also go with the conversation it was made for.
+ * never waits. One that waits at rest when the session is told that its project is gone is
+ * dropped with that word. The continue message alone can also go with the conversation it was
+ * made for.
  */
 type Fate =
   | 'waiting'
   | 'handed to an agent'
   | 'used as an answer'
   | 'taken back'
+  | 'dropped with its project'
   | 'gone with its conversation';
 
 /** One generated sequence: the session, the dice, the policy as it is at the moment, and what was asked. */
@@ -3787,6 +3911,7 @@ function anyInput(world: World): SessionInput {
       ),
     () => resume,
     () => fresh,
+    () => projectGone,
     () => granted,
     () => ({ type: 'slot', granted: false, position: roll.pick([1, 2, 7, Number.NaN]) }),
     () => evict,
@@ -3830,6 +3955,8 @@ function likelyInput(world: World): SessionInput {
   const messageNow = (): SessionInput => ({ type: 'message', message: messageIn(world) });
   const unposted = play.state.approvals.find((open) => open.postedAt === undefined);
   const continueWaits = play.state.record.waiting.some(marked);
+  // Where something waits at rest, the session is now and then told that its project is gone.
+  const goneWhileWaiting = play.state.record.waiting.length > 0 ? [() => projectGone] : [];
   switch (play.stage) {
     case 'dormant':
       return some(
@@ -3839,6 +3966,7 @@ function likelyInput(world: World): SessionInput {
         () => resume,
         // Where the continue message waits, the owner now and then stops in place of going on.
         ...(continueWaits ? [() => stop('owner')] : []),
+        ...goneWhileWaiting,
       );
     case 'queued':
       return some(
@@ -3914,6 +4042,7 @@ function likelyInput(world: World): SessionInput {
         () => fresh,
         messageNow,
         () => resume,
+        ...goneWhileWaiting,
       );
   }
 }
@@ -3947,6 +4076,7 @@ type Property =
   | 'resumed'
   | 'kept'
   | 'gone'
+  | 'project'
   | 'onward'
   | 'header';
 
@@ -4053,6 +4183,12 @@ function forgetsConversation(step: Step): boolean {
   return ['idle', 'dormant', 'failed', 'closing'].includes(before.stage);
 }
 
+/** Whether an input tells a session at rest that its project is gone: what waits in it goes with that word. */
+function toldProjectGone(step: Step): boolean {
+  const { input, before } = step;
+  return input.type === 'project_gone' && (before.stage === 'dormant' || before.stage === 'failed');
+}
+
 /**
  * Whether an input makes the session take its conversation for lost: a `fatal` event that is not
  * resumable, of an agent the session has, while the record knows an agent session id and neither
@@ -4070,11 +4206,12 @@ function losesConversation(step: Step): boolean {
 /**
  * On no day is a message lost, whatever the cap of the day does. A message the owner sends waits,
  * is handed to the agent or answers a request: on no day is it refused. A message that waits
- * leaves the list only for the agent, or because the owner took it back: with a retraction of
- * that message or of the one its task began with, with a stop, or with the thread. No message
- * reaches an agent twice, and none that left the list waits again. The continue message alone
- * leaves the list one more way: with its conversation, where the owner drops that
- * (`forgetsConversation`) or a death loses it (`losesConversation`).
+ * leaves the list only for the agent, because the owner took it back (with a retraction of
+ * that message or of the one its task began with, with a stop, or with the thread), or because
+ * the session, at rest, is told that its project is gone. No message reaches an agent twice,
+ * and none that left the list waits again. The continue message alone leaves the list one more
+ * way: with its conversation, where the owner drops that (`forgetsConversation`) or a death
+ * loses it (`losesConversation`).
  */
 function unaccounted(world: World, step: Step, fail: (property: Property, problem: string) => void): void {
   const { input, before, after, effects } = step;
@@ -4108,10 +4245,12 @@ function unaccounted(world: World, step: Step, fail: (property: Property, proble
       before.stopping?.reason === 'thread_gone');
   const retracted = input.type === 'retract' ? retractedBy(before.record.waiting, input.messageId) : [];
   const conversationGoes = forgetsConversation(step) || losesConversation(step);
+  const projectWent = toldProjectGone(step);
   for (const waited of before.record.waiting) {
     if (waitsNow.has(waited.id) || handed.includes(waited.id)) continue;
     const takenBack = stopped || (says('retracted') && (retracted.includes(waited) || beganWith(retracted)));
     if (takenBack) world.fates.set(waited.id, 'taken back');
+    else if (projectWent) world.fates.set(waited.id, 'dropped with its project');
     else if (marked(waited) && conversationGoes) world.fates.set(waited.id, 'gone with its conversation');
     else fail('messages', `message ${waited.id} left the waiting list without a reason`);
   }
@@ -4127,7 +4266,8 @@ function unaccounted(world: World, step: Step, fail: (property: Property, proble
 
 /**
  * In the end every message the session took was handed to an agent once, answered a request, was
- * taken back by the owner, or still waits: the first message of which that is not true.
+ * taken back by the owner, was dropped with a project that is gone, or still waits: the first
+ * message of which that is not true.
  */
 function lost(world: World): string | undefined {
   const waits = new Set(world.play.state.record.waiting.map((message) => message.id));
@@ -4677,6 +4817,56 @@ function stranded(world: World, step: Step, fail: (property: Property, problem: 
 }
 
 /**
+ * A session at rest that is told that its project is gone keeps no message: everything that
+ * waited goes, and one word says how many messages of the owner went. That word is all the
+ * input does: no slot is asked for, no agent is opened and nothing is sent, and the stage, the
+ * conversation and the mode are what they were. The word is kept across a restart exactly where
+ * it counts at least one message, and mentions nobody. It is said for nothing else: a session
+ * that is not at rest is told nothing, and what waits in it goes on waiting.
+ */
+function forsaken(step: Step, fail: (property: Property, problem: string) => void): void {
+  const { input, before, after, effects } = step;
+  const where = `${input.type} in ${before.stage}`;
+  const said = of(effects, 'say').flatMap((effect) =>
+    effect.what.kind === 'project_gone' ? [{ ...effect, what: effect.what }] : [],
+  );
+  if (!toldProjectGone(step)) {
+    if (said.length > 0) fail('project', `a project was said to be gone after ${where}`);
+    if (input.type !== 'project_gone') return;
+    const waits = (state: SessionState): string => state.record.waiting.map((message) => message.id).join();
+    if (of(effects, 'say').length > 0 || waits(after) !== waits(before) || after.stage !== before.stage)
+      fail(
+        'project',
+        `a session that is not at rest was changed by the word that its project is gone (${where})`,
+      );
+    return;
+  }
+  const waited = owned(before.record.waiting).length;
+  const [word, ...more] = said;
+  if (word === undefined || more.length > 0 || effects.length !== 1) {
+    fail('project', `a project that is gone had the effects ${words(effects)} (${where})`);
+    return;
+  }
+  if (word.what.dropped !== waited)
+    fail(
+      'project',
+      `${waited} messages of the owner waited, and the word counts ${word.what.dropped} (${where})`,
+    );
+  if (after.record.waiting.length > 0)
+    fail('project', `${after.record.waiting.length} messages wait on after the word (${where})`);
+  if (word.durable !== waited > 0 || word.mention) {
+    const kept = word.durable ? 'kept across a restart' : 'not kept across a restart';
+    const pinged = word.mention ? ', and mentions the owner' : '';
+    fail('project', `the word about ${waited} messages is ${kept}${pinged} (${where})`);
+  }
+  const same =
+    after.stage === before.stage &&
+    after.record.agentSessionId === before.record.agentSessionId &&
+    after.record.mode === before.record.mode;
+  if (!same) fail('project', `the stage, the conversation or the mode changed with the word (${where})`);
+}
+
+/**
  * The control card shows the mode the session has. It is drawn with the mode of the moment
  * where it is said and where it is redrawn, so whenever the record knows the place of the card,
  * the mode it was last drawn with is the mode of the record: no input changes the mode of a
@@ -4723,6 +4913,7 @@ function audit(
   unresumed(world, step, fail);
   unkept(step, fail);
   lingering(step, fail);
+  forsaken(step, fail);
   stranded(world, step, fail);
   misdrawn(world, step, fail);
   for (const effect of of(effects, 'log')) {
@@ -4841,6 +5032,11 @@ type Seen = {
    * or for automatic mode where there is none, and with or without a control card to redraw.
    */
   asked: Set<string>;
+  /**
+   * Where a session was told that its project is gone: at rest, by its stage and by what waited
+   * in it (messages of the owner, the continue message alone, nothing), or not at rest.
+   */
+  forsaken: Set<string>;
   inputs: number;
 };
 
@@ -4859,6 +5055,12 @@ function witnessed(seen: Seen, world: World, step: Step): void {
     const what =
       owned(waits).length > 0 ? 'messages' : waits.length > 0 ? 'the continue message alone' : 'nothing';
     seen.stoppedAtRest.add(`${before.stage}, ${what} waiting`);
+  }
+  if (input.type === 'project_gone') {
+    const waits = before.record.waiting;
+    const what =
+      owned(waits).length > 0 ? 'messages' : waits.length > 0 ? 'the continue message alone' : 'nothing';
+    seen.forsaken.add(toldProjectGone(step) ? `${before.stage}, ${what} waiting` : 'not at rest');
   }
   const { began, told, silent } = turnOf(step);
   if (began !== undefined) seen.marks.add(`set: ${began}`);
@@ -4950,7 +5152,9 @@ function witnessed(seen: Seen, world: World, step: Step): void {
           ? 'with a stop of the owner'
           : input.type === 'retract'
             ? 'with a retraction'
-            : 'with a thread that is gone';
+            : input.type === 'project_gone'
+              ? 'with a project that is gone'
+              : 'with a thread that is gone';
     seen.went.add(`${how}, in ${before.stage}`);
     for (const effect of of(effects, 'say')) seen.uncounted.add(`${effect.what.kind}, as it went ${how}`);
   }
@@ -5007,6 +5211,7 @@ function playSequences(): { failures: Map<Property, string>; seen: Seen } {
     ended: new Set(),
     left: new Set(),
     asked: new Set(),
+    forsaken: new Set(),
     inputs: 0,
   };
   for (let seed = 1; seed <= SEQUENCES; seed += 1) {
@@ -5122,7 +5327,7 @@ describe('any sequence of inputs, in any order', { timeout: 120_000 }, () => {
     assert.equal(failure('mode'), undefined);
   });
 
-  it('loses no message on any day: each is handed to an agent once, answers a request, is taken back by the owner or with its thread, or still waits, and only the continue message goes with its conversation', () => {
+  it('loses no message on any day: each is handed to an agent once, answers a request, is taken back by the owner or with its thread, is dropped with a project that is gone, or still waits, and only the continue message goes with its conversation', () => {
     assert.equal(failure('messages'), undefined);
   });
 
@@ -5176,6 +5381,29 @@ describe('any sequence of inputs, in any order', { timeout: 120_000 }, () => {
 
   it('leaves no message waiting in a session that comes to rest in a thread that is gone', () => {
     assert.equal(failure('gone'), undefined);
+  });
+
+  it('drops what waits in a session at rest that is told that its project is gone and says in one word how many messages of the owner went, kept across a restart exactly where it counts one; nothing starts for it, and a session that is not at rest is told nothing', () => {
+    assert.equal(failure('project'), undefined);
+  });
+
+  it('meets a project that is gone at rest with messages of the owner waiting, with the continue message alone and with nothing, and in a session that is not at rest', () => {
+    run ??= playSequences();
+    const { seen } = run;
+    for (const where of [
+      'dormant, messages waiting',
+      'dormant, the continue message alone waiting',
+      'dormant, nothing waiting',
+      'failed, messages waiting',
+      'failed, nothing waiting',
+      'not at rest',
+    ]) {
+      assert.equal(seen.forsaken.has(where), true, `a session was told that its project is gone: ${where}`);
+    }
+    // No continue message waits for a conversation that is lost, so none goes from there.
+    assert.equal(seen.forsaken.has('failed, the continue message alone waiting'), false);
+    assert.equal(seen.went.has('with a project that is gone, in dormant'), true);
+    assert.equal(seen.uncounted.has('project_gone, as it went with a project that is gone'), true);
   });
 
   it('goes on by itself when its agent has ended exactly where messages wait and nothing keeps them behind: a shutdown, a lost thread, the cap of the day that closed the agent, or the death of an agent for which the owner did not start afresh', () => {
@@ -7581,6 +7809,14 @@ describe('a session whose timers fire when they are due', { timeout: 60_000 }, (
 /** A session at rest in which `ids` wait, as a stop or a restart leaves them behind. */
 function resting(...ids: string[]): Play {
   return new Play(recordOf({ waiting: ids.map((id) => message(id)) }));
+}
+
+/** A session at rest that knows a conversation, in which the continue message waits, in front of the messages named. */
+function continueWaiting(...ids: string[]): Play {
+  const continues: OwnerMessage = { id: 'msg-w', text: CONTINUE_TEXT, continuation: true };
+  return new Play(
+    recordOf({ agentSessionId: AGENT_SESSION, waiting: [continues, ...ids.map((id) => message(id))] }),
+  );
 }
 
 /** The agent has opened for two queued messages on a day whose cap is used up, and is being closed. */
@@ -10213,6 +10449,140 @@ describe('a thread that is gone', () => {
   });
 });
 
+// ----------------------------------------------------------------------------- a project that is gone
+
+/**
+ * Sessions at rest, as a start finds them after their project went out of the configuration:
+ * how each came to rest, and how many messages of the owner wait in it.
+ */
+const STRANDED: readonly [how: string, build: () => Play, owners: number][] = [
+  ['a new session in which nothing waits', () => dormant(), 0],
+  ['a session with a conversation in which nothing waits', () => known(), 0],
+  ['a session in which two messages wait', () => resting('m-1', 'm-2'), 2],
+  ['a session whose first message a shutdown kept', () => played(queued(), stop('shutdown')), 1],
+  [
+    'a session whose reply the cap of a day kept',
+    () => {
+      const play = known();
+      play.tokensToday = LIMITS.dailyTokenCap;
+      return played(play, reply('m-2'));
+    },
+    1,
+  ],
+  [
+    'a session whose agent could not be opened for two messages',
+    () => played(opening(), reply('m-2'), { type: 'open_failed', message: 'no such directory' }),
+    2,
+  ],
+  ['a session in which the continue message alone waits', () => continueWaiting(), 0],
+  ['a session in which the continue message waits in front of a message', () => continueWaiting('m-2'), 1],
+  ['a session whose conversation is lost', () => failed(), 0],
+  [
+    'a session whose conversation is lost and in which a message waits',
+    () => played(failed(), reply('m-2')),
+    1,
+  ],
+];
+
+describe('a project that is gone', () => {
+  for (const [how, build, owners] of STRANDED) {
+    it(`${how}: everything that waits is dropped, and one word says that ${owners} messages of the owner went`, () => {
+      const play = build();
+      const before = play.state;
+      assert.ok(before.stage === 'dormant' || before.stage === 'failed', how);
+      assert.equal(owned(before.record.waiting).length, owners, how);
+      play.pass(MINUTE);
+      const effects = play.send(projectGone);
+      // The word is all the input does, and it is kept across a restart exactly where it names a message.
+      assert.deepEqual(effects, [
+        {
+          type: 'say',
+          what: { kind: 'project_gone', dropped: owners },
+          durable: owners > 0,
+          mention: false,
+        },
+      ]);
+      assert.deepEqual(waitingIds(play), []);
+      // The session is what it was, without what waited: its conversation, its mode, its stage.
+      assert.deepEqual(play.state, {
+        ...before,
+        record: { ...before.record, waiting: [], activeAt: play.now },
+      });
+      assert.equal(invariantProblem(play.state), undefined);
+    });
+  }
+
+  it('is said again for whatever comes later, with nothing left to drop, and starts nothing on any day', () => {
+    for (const capped of [false, true]) {
+      const play = resting('m-1', 'm-2');
+      if (capped) play.tokensToday = LIMITS.dailyTokenCap;
+      const answers: SessionEffect[][] = [projectGone, projectGone, projectGone].map((input) =>
+        play.send(input),
+      );
+      assert.deepEqual(
+        answers.map((effects) => words(effects)),
+        ['say:project_gone', 'say:project_gone', 'say:project_gone'],
+      );
+      assert.deepEqual(
+        answers.map((effects) => sayOf(effects, 'project_gone').what.dropped),
+        [2, 0, 0],
+      );
+      assert.equal(play.stage, 'dormant');
+      assert.equal(
+        play.effects.some((effect) => effect.type === 'slot_request' || effect.type === 'agent_open'),
+        false,
+      );
+    }
+  });
+
+  it('counts the messages of the owner and not the continue message, which goes with them without a word of its own', () => {
+    const play = continueWaiting('m-2', 'm-3');
+    assert.deepEqual(waitingIds(play), ['msg-w', 'm-2', 'm-3']);
+    assert.deepEqual(said(play.send(projectGone)), [{ kind: 'project_gone', dropped: 2 }]);
+    assert.deepEqual(waitingIds(play), []);
+    // The conversation the continue message was made for is still the record's.
+    assert.equal(play.state.record.agentSessionId, AGENT_SESSION);
+  });
+
+  it('leaves the thread to go on from where it was once its project is back: with its conversation, and without what was dropped', () => {
+    const play = known();
+    play.tokensToday = LIMITS.dailyTokenCap;
+    play.play(reply('m-2'), projectGone);
+    play.tokensToday = 0;
+    assert.deepEqual(waitingIds(play), []);
+    // A reply now is all that waits for the agent, which is opened to resume the conversation.
+    play.play(reply('m-3'), granted);
+    assert.deepEqual(of(play.effects, 'agent_open').at(-1), { type: 'agent_open', resume: AGENT_SESSION });
+    assert.deepEqual(sent(play.send(opened)), ['m-3']);
+  });
+
+  it('is told to a session that is not at rest without changing anything: it is logged, and what waits goes on waiting', () => {
+    for (const example of EXAMPLE_NAMES) {
+      const play = EXAMPLES[example]();
+      if (play.stage === 'dormant' || play.stage === 'failed') continue;
+      // A message waits wherever the stage lets one wait.
+      if (['queued', 'opening', 'closing'].includes(play.stage)) play.send(reply('m-2'));
+      const before = play.state;
+      play.pass(MINUTE);
+      const effects = play.send(projectGone);
+      assert.deepEqual(
+        effects,
+        [
+          {
+            type: 'log',
+            level: 'warn',
+            message: 'a session that is not at rest was told that its project is gone',
+            fields: { stage: before.stage },
+          },
+        ],
+        example,
+      );
+      // It stands for what the owner did, so the session was active just now; nothing else changed.
+      assert.deepEqual(play.state, { ...before, record: { ...before.record, activeAt: play.now } }, example);
+    }
+  });
+});
+
 /** A task whose first message chose automatic mode, in a project. */
 const AUTO: Setup = { record: { mode: 'auto', project: 'project' } };
 
@@ -10787,6 +11157,7 @@ describe('the time of the last activity', () => {
     approval_click: true,
     resume: true,
     fresh: true,
+    project_gone: true,
     'slot granted': false,
     'slot not granted': false,
     evict: false,
@@ -10855,6 +11226,7 @@ describe('a log line', () => {
     // The messages are the bridge's own words: a fixed handful, whatever came in.
     assert.deepEqual([...messages].sort(), [
       'a first message for a session that has begun',
+      'a session that is not at rest was told that its project is gone',
       'an agent failed to open that the session was not opening',
       'an agent opened that the session was not opening',
       'an event of an agent the session does not have',

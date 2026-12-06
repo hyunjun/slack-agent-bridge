@@ -38,7 +38,9 @@
  *      compares an edit with them; they are never shown and never handed to an agent. A task
  *      that cannot start (an agent this machine does not run, a project that cannot be opened)
  *      gets one notice in its thread and no record.
- *    - `follow_up`: the text goes to the session of the thread as `message`.
+ *    - `follow_up`: the text goes to the session of the thread as `message`. Where the project
+ *      of that session is gone, the session is handed `project_gone` in its place (see "A
+ *      thread whose project is gone").
  *    - `command`: see below.
  *    - `notice`: the matching notice is posted into the thread.
  *    A `new_task` and a `follow_up` that were accepted get the receipt reaction, once the
@@ -82,7 +84,9 @@
  * Otherwise one `Store.batch` holds two things: the record of the waiting task (`ChoiceRecord`)
  * and the card that asks (`projectChoiceCard`), handed to the outbox as a durable post into the
  * thread the message starts. When that is written the message gets its receipt and, where files
- * were dropped from it, the notice about them. When it cannot be written, nothing is kept, the
+ * were dropped from it, the notice about them: nothing has been handed to an agent at that
+ * moment, and the notice does not say that anything was (`notices.attachmentsIgnored`). It is
+ * not said again when the task starts. When it cannot be written, nothing is kept, the
  * message gets no receipt, so that the owner sends it again, and the log says so. A record the
  * store does not take ends the batch before the card is handed over. When it is the write at
  * the end of the batch that fails, the outbox has the card by then and sends it all the same
@@ -108,11 +112,13 @@
  * that applies decides:
  *
  * 1. No record has that id (the choice was made, cancelled, or its time ran out): the clicked
- *    message is replaced by the line that says that this choice is over. Nothing else happens.
+ *    message is replaced by the line of a click that finds no open choice (see below). Nothing
+ *    else happens.
  * 2. The clicked message is not in the thread of the record, judged as for a session button:
  *    logged and dropped.
  * 3. The thread of the record holds a session: the task has started (see below). The record is
- *    removed, and the clicked message is replaced by the line that says that the choice is over.
+ *    removed, and the clicked message is replaced by the line of a click that finds no open
+ *    choice.
  * 4. The time of the record is over: the choice ends as "Time" says, and the line takes the
  *    place of the clicked message.
  * 5. The cancel button: the choice ends, with the line that says that the task was cancelled
@@ -132,12 +138,21 @@
  *      task was not started.
  *    - `Sessions.begin` throws: nothing changes, the owner clicks again, and the log says so.
  *
+ * The line of a click that finds no open choice (steps 1 and 3) goes by the thread of the
+ * clicked message, judged as in step 2. Where that thread holds a session, the task began
+ * there, and the line is the one the click that started it left: it names the project of the
+ * session (`projectChoiceEnded('chosen', …)`). The card keeps its buttons until that line has
+ * been sent, a second or two, and a second tap in that time leaves the card saying where the
+ * task started, not that its choice is over. Where the thread holds no session (the choice
+ * was cancelled, taken back or ran out of time, or the click names no thread), and where the
+ * record of the session names no project, the line says that this choice is over (`over`).
+ *
  * The record of a task that began is removed after `Sessions.begin`, in a write of its own.
  * When that write fails, or the process dies in between, the record is still there while its
  * thread holds a session. Such a record is over without a word: nothing ever starts from it, a
- * click on its card gets the line that the choice is over, and it is removed when it is next
- * looked at (a click, its timer, the start of the bridge). So a task that was kept starts at
- * most once.
+ * click on its card gets the line that names the project of that session, and it is removed
+ * when it is next looked at (a click, its timer, the start of the bridge). So a task that was
+ * kept starts at most once.
  *
  * ### In the thread of a waiting task
  *
@@ -194,8 +209,9 @@
  * message of its own. A card that arrives after its record is gone is replaced, when its post
  * reports, by the line that says that the choice is over, unless the line of its end has taken
  * its place already (a click that was faster than the report). A card whose place nobody
- * learned keeps its buttons, and a click on it gets that line then. These two replacements are
- * not durable: a card that keeps its buttons starts nothing.
+ * learned keeps its buttons, and a click on it is answered then as a click that finds no open
+ * choice is ("A click on the card"). These two replacements are not durable: a card that keeps
+ * its buttons starts nothing.
  *
  * A card the outbox gives up in the run that made it (the chat service refused it, or its thread
  * is gone) leaves the owner nothing to choose on. The choice ends then, whatever is left of its
@@ -223,19 +239,24 @@
  *   conversation; the thread timestamp of the click, or for a top-level message its own
  *   timestamp, equals the thread's). It goes to the session as `stop` (reason `owner`),
  *   `set_mode` (without announcement), `resume` or `fresh`. A button whose session is not known
- *   any more answers in the thread of the click that there is no task there.
+ *   any more answers in the thread of the click that there is no task there. A click that
+ *   counts for a session whose project is gone goes to the session as `project_gone`, whichever
+ *   button it was on (see "A thread whose project is gone").
  * - A button of the card that asks for a project: see "A click on the card".
  * - Any other action is logged and dropped.
  *
  * ## Commands
  *
  * In the thread of a session a command concerns that session. In the thread of a task that
- * waits for its project it concerns that task: see "In the thread of a waiting task".
+ * waits for its project it concerns that task: see "In the thread of a waiting task". In the
+ * thread of a session whose project is gone, the session is handed `project_gone` in place of
+ * what the table hands it, and in place of the answer to `!mode` alone: see "A thread whose
+ * project is gone".
  *
  * | command             | in a session's thread                  | elsewhere                               |
  * | ------------------- | -------------------------------------- | --------------------------------------- |
  * | `!help`             | the help text                          | the same                                |
- * | `!status`           | this machine's sessions that are not dormant or failed | the same               |
+ * | `!status`           | this machine's sessions that are not dormant or failed, and how many tasks wait for their project | the same |
  * | `!projects`         | the projects of this machine           | the same                                |
  * | `!version`          | the version of the bridge              | the same                                |
  * | `!stop`             | `stop` (reason `owner`)                | with exactly one busy session, stop it; with several, say how many and how to stop one or all; with none, say so |
@@ -252,6 +273,59 @@
  * directory: the reason `Projects.open` gives, which is the one a task started in that project
  * is told. A command is answered in the thread it was typed in, or in the thread its message
  * starts.
+ *
+ * `!status` counts the tasks that wait for their project at that moment: the records whose
+ * thread holds no session and whose time is not over. A task that waits is no session, so it
+ * is not among the sessions the status lists: the status says how many there are, in one line,
+ * and holds no word about them when there is none. Counting ends no choice: a record whose
+ * time is over is ended by whoever looks at it (see "Time"), and `!status` looks at the task
+ * of the thread it was typed in, like every command, and at no other.
+ *
+ * ## A thread whose project is gone
+ *
+ * The record of a session names the project it was started in, by its alias. The configuration
+ * is read when the daemon starts, and a project that was removed from it, or given another
+ * alias, is not among the projects of this machine afterwards (`Projects.aliases`). No agent
+ * can be opened for a session of such a project: the launch refuses a project the configuration
+ * does not hold. So nothing of that session can go on in its thread, by a reply, by the
+ * continue button, by `!new` or by the button that starts afresh, and the bridge says so where
+ * the owner asks, in place of handing over what would end in that refusal or in a promise that
+ * leads to it.
+ *
+ * The project of a session is gone when the session is at rest (its phase is `dormant` or
+ * `failed`) and its record names a project that is not among `Projects.aliases`. A session
+ * that names no project runs in the default one, which the configuration always holds. In the
+ * thread of a session whose project is gone, each of these is handed to the session as
+ * `project_gone`, in place of what it would hand over otherwise, and nothing else happens:
+ *
+ * - A reply that would be a follow-up. It gets no receipt and no word about its files: nothing
+ *   of it is taken.
+ * - `!stop` without `all`, `!mode` with or without a mode, and `!new`: the commands that
+ *   concern the session of their thread.
+ * - A click on a session button (stop, a mode switch, continue, start afresh) that counts for
+ *   that session.
+ *
+ * The session answers each of them with one notice (`project_gone` in `session.ts`, worded by
+ * `notices.projectGone`). The notice names the project, says that it is no longer in the
+ * configuration and that a new message outside the thread starts a new task. It has no button
+ * and promises nothing about the thread. Messages of the owner that waited in the session, each
+ * with its receipt, are not carried out: the session drops them with that notice, which says
+ * how many, and a notice that names any is kept across a restart until it is posted. So they
+ * are told once, and no message waits on in a thread in which nothing can start.
+ * `project_gone` asks for no slot, so no agent is opened for the session either.
+ *
+ * Everything else in that thread is as in the thread of any session: wrong arguments show the
+ * usage, `!stop all` stops every busy session, every other command is answered as anywhere, an
+ * edit or a deletion of a message that waits in the session takes it back, and a click on an
+ * approval card is answered with the line of its approval. A session that is not at rest is
+ * handed everything as ever, whatever the projects say: a stop always reaches a task that runs.
+ * The record keeps its conversation. When a later start finds the project in the configuration
+ * again, the thread goes on with it, without the messages that were dropped.
+ *
+ * What stands in the thread from before is not taken back. A card of the run before may offer
+ * to continue or say that a reply goes on, and so may the notice of a restart, which the runner
+ * posts without knowing the projects (`Sessions.recover`): the click and the reply are answered
+ * as above.
  *
  * ## Texts
  *
@@ -328,7 +402,11 @@ export const OWNER_DM_KEY = 'owner.dm';
 
 /** The projects of this machine, as far as the bridge needs them to start a session. */
 export type Projects = {
-  /** Every configured alias, in the order of the configuration. */
+  /**
+   * Every configured alias, in the order of the configuration. A session names its project by
+   * one of them; a session whose project is not among them cannot be opened any more (see "A
+   * thread whose project is gone").
+   */
   readonly aliases: readonly string[];
   /**
    * The default project of the configuration. A direct message without a directive runs in it
@@ -528,6 +606,10 @@ const ID_SHAPED = /^[\w.:-]{1,80}$/;
  *   that session's thread. A click starts a task only from a message in the thread of a task
  *   that waits there, in a project the card of that task offers.
  * - A task that was kept until its project is chosen starts at most once.
+ * - A session at rest whose project is not among the projects of this machine is handed no
+ *   reply and no `stop`, `set_mode`, `resume` or `fresh` from its thread: it is handed
+ *   `project_gone` in their place, which tells the thread that the project is gone and opens no
+ *   agent for what could not go on.
  * - A log line names things (ids, kinds, reasons) and never quotes a message or a button value.
  */
 export function createBridge(deps: BridgeDeps): Bridge {
@@ -841,10 +923,40 @@ export function createBridge(deps: BridgeDeps): Bridge {
       }
       return;
     }
+    if (toldProjectGone(session)) {
+      // Nothing could go on with the reply: it is not handed over, and gets no receipt.
+      log('info', 'bridge: a reply came for a session whose project is gone', {
+        ...place,
+        session: session.id,
+      });
+      return;
+    }
     if (!hand(session.id, { type: 'message', message: { id: message.ref.ts, text: intent.text } })) return;
     deps.outbox.react(refOf(message.ref), RECEIPT_EMOJI);
     if (intent.attachmentsIgnored) say(intent.thread, cardMessage(notices.attachmentsIgnored()));
     log('info', 'bridge: a message was handed to its session', { ...place, session: session.id });
+  }
+
+  /**
+   * Whether the project of a session is gone: the session is at rest and names a project that
+   * is not among the projects of this machine. See "A thread whose project is gone".
+   */
+  function projectIsGone(session: SessionRecord): boolean {
+    if (session.phase !== 'dormant' && session.phase !== 'failed') return false;
+    const { project } = session;
+    return isText(project) && !deps.projects.aliases.includes(project);
+  }
+
+  /**
+   * Hand a session whose project is gone the word about that, in place of what the owner did:
+   * the session drops what waits in it and tells its thread that nothing of it goes on there.
+   * @returns False, with nothing handed over, for every other session: what the owner did is
+   *   the session's to answer.
+   */
+  function toldProjectGone(session: SessionRecord): boolean {
+    if (!projectIsGone(session)) return false;
+    hand(session.id, { type: 'project_gone' });
+    return true;
   }
 
   function noticeOf(intent: Extract<Intent, { kind: 'notice' }>): Card {
@@ -911,7 +1023,10 @@ export function createBridge(deps: BridgeDeps): Bridge {
     }
   }
 
-  /** What `!status` shows: this machine's sessions that are neither dormant nor failed. */
+  /**
+   * What `!status` shows: this machine's sessions that are neither dormant nor failed, and how
+   * many tasks wait for their project.
+   */
   function statusView(): StatusView {
     return {
       machine: deps.machine,
@@ -921,7 +1036,22 @@ export function createBridge(deps: BridgeDeps): Bridge {
       sessions: deps.sessions
         .list()
         .filter((session) => session.phase !== 'dormant' && session.phase !== 'failed'),
+      waitingForProject: waitingTasks(),
     };
+  }
+
+  /**
+   * How many tasks wait for their project at this moment: the records whose thread holds no
+   * session and whose time is not over. Counting changes nothing: a record that is over is
+   * ended by whoever looks at it (`lookAt`), not by a question about all of them.
+   */
+  function waitingTasks(): number {
+    const now = deps.clock.now();
+    return deps.store
+      .listChoices()
+      .filter(
+        (record) => deps.sessions.find(record.thread) === undefined && now - record.createdAt < lifetime(),
+      ).length;
   }
 
   function projectsView(): ProjectsView {
@@ -951,6 +1081,9 @@ export function createBridge(deps: BridgeDeps): Bridge {
    * button of its card does, and the line that ends the choice is the answer: without `all`
    * nothing else is stopped and nothing else is said, also where the look at the task found its
    * time over.
+   *
+   * In the thread of a session whose project is gone the session is handed `project_gone`, and
+   * its notice is the answer.
    */
   function stop(
     thread: ThreadRef,
@@ -960,7 +1093,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
   ): void {
     const everything = args[0] === 'all';
     if (!everything && session !== undefined) {
-      hand(session.id, { type: 'stop', reason: 'owner' });
+      if (!toldProjectGone(session)) hand(session.id, { type: 'stop', reason: 'owner' });
       return;
     }
     if (waiting.record !== undefined) end(waiting.record, 'cancelled', waiting.record.card);
@@ -979,7 +1112,9 @@ export function createBridge(deps: BridgeDeps): Bridge {
 
   /**
    * `!mode`. Arguments that are neither none nor exactly one of `ask` and `auto` change nothing
-   * and show the usage, wherever they were typed.
+   * and show the usage, wherever they were typed. In the thread of a session whose project is
+   * gone the session is handed `project_gone`, with a mode and without one, and its notice is
+   * the answer.
    */
   function switchMode(
     thread: ThreadRef,
@@ -994,16 +1129,17 @@ export function createBridge(deps: BridgeDeps): Bridge {
       say(thread, cardMessage(notices.usage(MODE_USAGE)));
     } else if (session === undefined) {
       withoutSession(thread, waiting, '!mode');
-    } else if (wanted === undefined) {
-      say(thread, cardMessage(notices.modeIs(session.mode)));
-    } else {
-      hand(session.id, { type: 'set_mode', mode: wanted, announce: true });
+    } else if (!toldProjectGone(session)) {
+      if (wanted === undefined) say(thread, cardMessage(notices.modeIs(session.mode)));
+      else hand(session.id, { type: 'set_mode', mode: wanted, announce: true });
     }
   }
 
   /**
    * `!new`. It drops a conversation, so it does that only when it was typed alone: with anything
-   * behind it, nothing changes and the usage is shown.
+   * behind it, nothing changes and the usage is shown. In the thread of a session whose project
+   * is gone no new conversation could start: the session is handed `project_gone`, its notice
+   * is the answer, and the conversation is not dropped.
    */
   function startAfresh(
     thread: ThreadRef,
@@ -1013,7 +1149,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
   ): void {
     if (args.length > 0) say(thread, cardMessage(notices.usage(NEW_USAGE)));
     else if (session === undefined) withoutSession(thread, waiting, NEW_USAGE);
-    else hand(session.id, { type: 'fresh' });
+    else if (!toldProjectGone(session)) hand(session.id, { type: 'fresh' });
   }
 
   /**
@@ -1190,6 +1326,13 @@ export function createBridge(deps: BridgeDeps): Bridge {
       });
       return;
     }
+    if (toldProjectGone(session)) {
+      log('info', 'bridge: a click came for a session whose project is gone', {
+        ...what,
+        session: session.id,
+      });
+      return;
+    }
     // A copy: the session keeps what it is handed.
     if (hand(session.id, { ...input })) {
       log('info', 'bridge: a click was handed to its session', { ...what, session: session.id });
@@ -1199,20 +1342,20 @@ export function createBridge(deps: BridgeDeps): Bridge {
   /** A click on the card that asks for a project: the steps of "A click on the card". */
   function choiceClick(action: InboundAction, what: Record<string, unknown>): void {
     const record = isText(action.value) ? deps.store.getChoice(action.value) : undefined;
+    const clicked = threadOfClick(action);
     if (record === undefined) {
-      replaceClicked(action, projectChoiceEnded('over'));
+      replaceClicked(action, lineWithoutChoice(clicked));
       log('info', 'bridge: a click named no task that waits for its project', what);
       return;
     }
     const named = { ...what, choice: idOf(record.id) };
-    const clicked = threadOfClick(action);
     if (clicked === undefined || !sameThread(clicked, record.thread)) {
       log('warn', 'bridge: a click from outside the thread of its task did not count', named);
       return;
     }
     const on = refOf(action.on);
     const standing = lookAt(record, on);
-    if (standing === 'started') replaceClicked(action, projectChoiceEnded('over'));
+    if (standing === 'started') replaceClicked(action, lineWithoutChoice(clicked));
     if (standing !== 'open') return;
     if (action.actionId === ACTIONS.cancelChoice) {
       end(record, 'cancelled', on);
@@ -1224,6 +1367,19 @@ export function createBridge(deps: BridgeDeps): Bridge {
       return;
     }
     startChosen(record, alias, on, named);
+  }
+
+  /**
+   * The line for a click that finds no open choice, by the thread of the clicked message. Where
+   * that thread holds a session, the task began there, and the line is the one the click that
+   * started it left: it names the project of the session. Otherwise, and where the record of the
+   * session names no project, the line says that the choice is over.
+   */
+  function lineWithoutChoice(clicked: ThreadRef | undefined): Card {
+    const session = clicked === undefined ? undefined : deps.sessions.find(clicked);
+    return session !== undefined && isText(session.project)
+      ? projectChoiceEnded('chosen', session.project)
+      : projectChoiceEnded('over');
   }
 
   /**

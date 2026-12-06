@@ -60,6 +60,14 @@
  * with the mark that it reads from the store was left by a previous run with a turn cut, whatever
  * its phase says.
  *
+ * A session at rest (`dormant`, `failed`) asks for a slot, and with it for an agent, only for an
+ * input of the owner: `begin`, `message` and `resume` in `dormant`, and `fresh` in `failed`
+ * where messages wait. No input of the runner, of an agent or of the outbox starts it, whatever
+ * its record holds. `bridge.ts` relies on that: in the thread of a session whose project is gone
+ * from the configuration it hands in `project_gone` in place of what the owner did, which is
+ * none of the four, so no agent is opened that the launch would refuse ("A thread whose project
+ * is gone" there).
+ *
  * ## What is said, and how
  *
  * Every message is a `say` effect. Durable (kept across a restart until it is posted): what a
@@ -68,8 +76,11 @@
  * every word that tells the owner of messages the session keeps for later, wherever it counts at
  * least one (`undelivered`, and `kept` of `daily_cap`): such a message has its receipt, and the
  * word is all that tells the owner that it waits and how to go on with it. `cannot_continue` and
- * `daily_cap` are durable for that alone. Not durable: the control card, approval cards and
- * reminders (void after a restart), and the other short answers to something the owner just did.
+ * `daily_cap` are durable for that alone. `project_gone` is durable where it names at least one
+ * message of the owner that it dropped (`dropped`), and for that alone: that message had its
+ * receipt, and the word is all that tells the owner that it was not carried out. Not durable:
+ * the control card, approval cards and reminders (void after a restart), and the other short
+ * answers to something the owner just did.
  * A message mentions the owner when it asks for a decision or reports that work ended without
  * being asked to, or did not start: approval cards and reminders, `turn_failed`, `agent_died`,
  * `open_failed`, `stopped` for every reason but `owner`, `daily_cap` at `opened`, and what a
@@ -283,6 +294,20 @@
  * and its project, so a later reply starts a conversation there, in `ask`. A message that is
  * not waiting any more changes nothing.
  *
+ * `project_gone` (the owner did something in the thread of a session whose project is no longer
+ * in the configuration: no agent can be opened for it, and `bridge.ts` hands this in in place of
+ * what the owner did; see "A thread whose project is gone" there):
+ * - `dormant`, `failed`: the waiting messages are dropped, the continue message with those of
+ *   the owner, and `project_gone` is said with the number of messages of the owner among them
+ *   (`dropped`). No agent can be handed them while the project is gone, and a record that
+ *   holds one is never removed: so no message waits on in such a thread, and none that had its
+ *   receipt goes without a word. Everything else stays as it is: the conversation, the mode
+ *   and the stage.
+ *   Where a later start finds the project in the configuration again, the thread goes on from
+ *   there, without what was dropped.
+ * - In every other stage it changes nothing and is logged: the bridge hands it in for a session
+ *   at rest only.
+ *
  * `slot`: granted in `queued`: stage `opening`, `agent_open` (resuming the record's agent session
  * id), redraw the activity message. Granted in any other stage: `slot_release`. Not granted, in
  * `queued`: remember the place and redraw the activity message.
@@ -468,6 +493,8 @@
  * Automatic continuation after a transient failure (`ErrorClass` tells which are transient), a
  * diff summary on the finished activity message, a line in a log channel, and a warning when two
  * sessions write to one directory attach here later; nothing in the rules above forbids them.
+ * Only a continuation that started a session at rest by itself would break a rule: no session
+ * at rest starts without the owner (see "Stages").
  */
 
 import type { DenyReason, OpenApproval } from './approvals.ts';
@@ -611,6 +638,8 @@ export type SessionInput =
   | { type: 'approval_click'; approvalId: string; choice: ApprovalChoice; on: MessageRef }
   | { type: 'resume' }
   | { type: 'fresh' }
+  /** In place of what the owner did in the thread of a session whose project is gone from the configuration. */
+  | { type: 'project_gone' }
   // ---- from `sessions.ts`
   | { type: 'slot'; granted: true }
   | { type: 'slot'; granted: false; position: number }
@@ -688,6 +717,11 @@ export type Saying =
   | { kind: 'nothing_running' }
   /** A stop of the owner found the session at rest and took back the `count` messages of the owner that waited in it. */
   | { kind: 'waiting_dropped'; count: number }
+  /**
+   * The project of the session is no longer in the configuration: nothing of it can go on in
+   * this thread. `dropped` messages of the owner waited in it and were dropped with this word.
+   */
+  | { kind: 'project_gone'; dropped: number }
   | { kind: 'mode_changed'; mode: Mode }
   | { kind: 'mode_is'; mode: Mode }
   | { kind: 'auto_unavailable' }
@@ -918,7 +952,8 @@ const TOLD_TO_OWNER: ReadonlySet<string> = new Set<PolicyRule>(['protected-path'
 
 /**
  * What is always kept across a restart until it is posted. Any other word is kept exactly where
- * it names messages the session keeps (`keptBy`).
+ * it names messages the session keeps (`keptBy`), or messages it dropped with a project that is
+ * gone (`droppedWithProject`).
  */
 const DURABLE: ReadonlySet<Saying['kind']> = new Set<Saying['kind']>([
   'answer',
@@ -938,6 +973,14 @@ const DURABLE: ReadonlySet<Saying['kind']> = new Set<Saying['kind']>([
 function keptBy(what: Saying): number {
   const count = 'undelivered' in what ? what.undelivered : 'kept' in what ? what.kept : 0;
   return typeof count === 'number' && count > 0 ? count : 0;
+}
+
+/**
+ * How many messages of the owner a word says were dropped because the project of the session is
+ * gone: the `dropped` of `project_gone`. Zero for every other word.
+ */
+function droppedWithProject(what: Saying): number {
+  return what.kind === 'project_gone' && what.dropped > 0 ? what.dropped : 0;
 }
 
 /** What tells the owner how a turn ended: once one of them is said, no end of a turn is owed. */
@@ -1111,8 +1154,9 @@ function say(d: Draft, what: Saying, how: { mention?: boolean; slot?: PostSlot }
   d.effects.push({
     type: 'say',
     what,
-    // A message that has its receipt and waits is never left without the word that says so.
-    durable: DURABLE.has(what.kind) || keptBy(what) > 0,
+    // A message that has its receipt and waits is never left without the word that says so, and
+    // neither is one that was dropped because nothing can carry it out.
+    durable: DURABLE.has(what.kind) || keptBy(what) > 0 || droppedWithProject(what) > 0,
     mention: how.mention ?? MENTIONED.has(what.kind),
     ...(how.slot === undefined ? {} : { slot: how.slot }),
   });
@@ -1876,6 +1920,28 @@ function onRetract(d: Draft, messageId: string): void {
   }
   // The mode was chosen for the task that was taken back, by its first message or by a switch since.
   if (began) setMode(d, 'ask', false);
+}
+
+function onProjectGone(d: Draft): void {
+  const s = d.state;
+  switch (s.stage) {
+    case 'dormant':
+    case 'failed': {
+      // No agent can be handed what waits here: it goes, and the word counts the owner's.
+      const dropped = ownerWaiting(s);
+      dropWaiting(d);
+      say(d, { kind: 'project_gone', dropped });
+      return;
+    }
+    case 'queued':
+    case 'opening':
+    case 'running':
+    case 'waiting_approval':
+    case 'idle':
+    case 'closing':
+      note(d, 'warn', 'a session that is not at rest was told that its project is gone', { stage: s.stage });
+      return;
+  }
 }
 
 function onSlotGranted(d: Draft): void {
@@ -2730,6 +2796,10 @@ function apply(d: Draft, input: SessionInput): void {
     case 'fresh':
       touch(d);
       onFresh(d);
+      return;
+    case 'project_gone':
+      touch(d);
+      onProjectGone(d);
       return;
     case 'slot':
       if (input.granted === true) onSlotGranted(d);

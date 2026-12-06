@@ -43,6 +43,11 @@
  * project). `world.project(alias)` gives the canonical directory of a project, and `world.file`
  * creates another file.
  *
+ * The configuration is read when the bridge starts, as a daemon reads it. While the bridge is
+ * down, `world.removeProject(alias)` and `world.renameProject(alias, to)` change it the way the
+ * commands `project remove` and `project rename` leave `config.json`: the next `start()` reads
+ * what is registered then, and `world.config` and `world.project` follow. The directories stay.
+ *
  * The identities are synthetic (`IDS`): workspace `T0000000001`, owner `U0000000001`, the bot
  * `U0000000002` of app `A0000000001`. The limits are those of the configuration and are given in
  * its units (`limits: { idleCloseSec: 30, turnTimeoutMin: 5, mentionAfterSec: 0 }`);
@@ -470,6 +475,17 @@ export interface World {
   project(alias?: string): { alias: string; cwd: string };
   /** Create a file below the temporary home and return its absolute path. */
   file(pathInHome: string, content?: string): string;
+  /**
+   * Take a project out of the configuration, as `project remove` leaves it: its directory stays.
+   * Only while the bridge is down, and never the default project.
+   */
+  removeProject(alias: string): void;
+  /**
+   * Give a project another alias, as `project rename` leaves the configuration: the project keeps
+   * its place among the projects, its directory and its settings, and the default project is the
+   * one it was. Only while the bridge is down.
+   */
+  renameProject(alias: string, to: string): void;
 
   // ---- the fakes
   readonly clock: ManualClock;
@@ -986,37 +1002,34 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     writeFileSync(path, content);
     return path;
   };
-  let config: Config;
-  let files: World['files'];
-  try {
-    if (defaultAlias === '') throw new Error('createWorld: a world has at least one project');
-    for (const alias of aliases) mkdirSync(join(home, 'work', alias), { recursive: true });
-    mkdirSync(join(home, 'tmp'));
-    files = {
-      inside: file(join('work', defaultAlias, 'notes.txt')),
-      secret: file(join('work', defaultAlias, '.env'), 'SCENARIO=1\n'),
-      protected: file(join('.ssh', 'id_scenario'), 'not a key\n'),
-      outside: file(join('elsewhere', 'notes.txt')),
-    };
-    config = parseConfig(
+  /**
+   * The projects as `config.json` holds them, in its order, each with its directory and its
+   * settings, and the alias the configuration names as the default project. `removeProject` and
+   * `renameProject` change the two while the bridge is down.
+   */
+  let registered: [alias: string, entry: { path: string } & Record<string, unknown>][] = Object.entries(
+    projectSettings,
+  ).map(([alias, settings]) => [
+    alias,
+    {
+      path: join(home, 'work', alias),
+      ...(settings.allowedDomains === undefined
+        ? {}
+        : { network: { allowedDomains: settings.allowedDomains } }),
+      ...(settings.allowWrite === undefined ? {} : { allowWrite: settings.allowWrite }),
+      ...(settings.secretNames === undefined ? {} : { secretNames: settings.secretNames }),
+      ...(settings.instructions === undefined ? {} : { instructions: settings.instructions }),
+    },
+  ]);
+  let defaultProject = defaultAlias;
+  /** The configuration of the machine as a daemon that starts now reads it. */
+  const configured = (): Config =>
+    parseConfig(
       {
         machine: { name: options.machine ?? 'test-machine' },
         slack: { teamId: IDS.team, ownerUserId: IDS.owner },
-        defaults: { agent: 'claude', project: defaultAlias },
-        projects: Object.fromEntries(
-          Object.entries(projectSettings).map(([alias, settings]) => [
-            alias,
-            {
-              path: join(home, 'work', alias),
-              ...(settings.allowedDomains === undefined
-                ? {}
-                : { network: { allowedDomains: settings.allowedDomains } }),
-              ...(settings.allowWrite === undefined ? {} : { allowWrite: settings.allowWrite }),
-              ...(settings.secretNames === undefined ? {} : { secretNames: settings.secretNames }),
-              ...(settings.instructions === undefined ? {} : { instructions: settings.instructions }),
-            },
-          ]),
-        ),
+        defaults: { agent: 'claude', project: defaultProject },
+        projects: Object.fromEntries(registered),
         agents: { claude: { model: MODEL, region: REGION } },
         limits: {
           maxRunningTurns: options.limits?.maxRunningTurns,
@@ -1030,6 +1043,19 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       },
       { home },
     );
+  let config: Config;
+  let files: World['files'];
+  try {
+    if (defaultAlias === '') throw new Error('createWorld: a world has at least one project');
+    for (const alias of aliases) mkdirSync(join(home, 'work', alias), { recursive: true });
+    mkdirSync(join(home, 'tmp'));
+    files = {
+      inside: file(join('work', defaultAlias, 'notes.txt')),
+      secret: file(join('work', defaultAlias, '.env'), 'SCENARIO=1\n'),
+      protected: file(join('.ssh', 'id_scenario'), 'not a key\n'),
+      outside: file(join('elsewhere', 'notes.txt')),
+    };
+    config = configured();
   } catch (error) {
     removeHome();
     throw error;
@@ -2081,20 +2107,73 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     }
   }
 
+  // --------------------------------------------------------------------------- the configuration between two runs
+
+  /**
+   * Change what is registered and read the configuration anew, as the next start will. Only
+   * while the bridge is down: a daemon reads its configuration when it starts. A change the
+   * configuration refuses changes nothing.
+   */
+  function reconfigure(what: string, alias: string, change: () => void): void {
+    if (disposed) throw new Error(`${what}: the world was disposed`);
+    if (current !== undefined) {
+      throw new Error(
+        `${what}: the bridge is up. A daemon reads its configuration when it starts: change it between stop() or crash() and start().`,
+      );
+    }
+    if (!registered.some(([known]) => known === alias)) {
+      throw new Error(`${what}: this world has no project ${alias}`);
+    }
+    const before = { registered, defaultProject };
+    try {
+      change();
+      config = configured();
+    } catch (error) {
+      registered = before.registered;
+      defaultProject = before.defaultProject;
+      throw error;
+    }
+  }
+
+  function removeProject(alias: string): void {
+    reconfigure('removeProject()', alias, () => {
+      if (alias === defaultProject) {
+        throw new Error(
+          'removeProject(): the default project cannot be removed, as `project remove` refuses',
+        );
+      }
+      registered = registered.filter(([known]) => known !== alias);
+    });
+  }
+
+  function renameProject(alias: string, to: string): void {
+    reconfigure('renameProject()', alias, () => {
+      if (registered.some(([known]) => known === to)) {
+        throw new Error(`renameProject(): this world has a project ${to} already`);
+      }
+      registered = registered.map(([known, entry]) => [known === alias ? to : known, entry]);
+      if (defaultProject === alias) defaultProject = to;
+    });
+  }
+
   // --------------------------------------------------------------------------- the world
 
   const world: World = {
     home,
-    config,
+    get config() {
+      return config;
+    },
     limits,
     files,
     botMention: `<@${self.userId}>`,
-    project(alias = defaultAlias) {
-      if (!Object.hasOwn(config.projects, alias))
-        throw new Error(`project(): this world has no project ${alias}`);
-      return { alias, cwd: join(home, 'work', alias) };
+    project(alias = defaultProject) {
+      const entry = registered.find(([known]) => known === alias);
+      if (entry === undefined) throw new Error(`project(): this world has no project ${alias}`);
+      return { alias, cwd: entry[1].path };
     },
     file,
+    removeProject,
+    renameProject,
 
     clock,
     chat,

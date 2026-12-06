@@ -806,6 +806,10 @@ const EVERY_SAYING: { readonly [Kind in Saying['kind']]: Example<Kind> } = {
     what: { kind: 'waiting_dropped', count: 2 },
     message: cardMessage(notices.waitingDropped(2)),
   },
+  project_gone: {
+    what: { kind: 'project_gone', dropped: 2 },
+    message: cardMessage(notices.projectGone('bookmarks', 2)),
+  },
   mode_changed: {
     what: { kind: 'mode_changed', mode: 'auto' },
     message: cardMessage(notices.modeChanged('auto')),
@@ -1400,6 +1404,66 @@ describe('present: what a session says', SUITE, () => {
       present(say(what), WAITING, CTX),
       present(say({ kind: 'nothing_running' }), WAITING, CTX),
     );
+  });
+
+  /**
+   * What a `project_gone` can hold as the number of waiting messages that were dropped with it,
+   * and the line the notice has for them. There is no such line where the number, rounded, is
+   * not at least one, and where it is no number.
+   */
+  const DROPPED_WITH_PROJECT: readonly (readonly [dropped: unknown, line: string | undefined])[] = [
+    [1, '받아 둔 메시지 1개는 처리하지 못하고 취소했습니다.'],
+    [2, '받아 둔 메시지 2개는 처리하지 못하고 취소했습니다.'],
+    [1234, '받아 둔 메시지 1,234개는 처리하지 못하고 취소했습니다.'],
+    [2.4, '받아 둔 메시지 2개는 처리하지 못하고 취소했습니다.'],
+    [0.5, '받아 둔 메시지 1개는 처리하지 못하고 취소했습니다.'],
+    [0, undefined],
+    [0.4, undefined],
+    [-3, undefined],
+    [Number.NaN, undefined],
+    [Number.POSITIVE_INFINITY, undefined],
+    [undefined, undefined],
+    [null, undefined],
+    ['2', undefined],
+    [true, undefined],
+    [{}, undefined],
+    [[2], undefined],
+  ];
+
+  for (const [dropped, line] of DROPPED_WITH_PROJECT) {
+    const told = line === undefined ? 'no line about messages' : line;
+    it(`says of a project that is gone, with ${written(dropped)} messages dropped: ${told}`, () => {
+      const what = untyped<Saying>({ kind: 'project_gone', dropped });
+      const card = cardOf(asPost(only(present(say(what), WAITING, CTX))).message);
+      // The project is the one the record of the session names, and the last line is where a new task starts.
+      assert.deepEqual(card.lines, [
+        '`bookmarks` 프로젝트가 더 이상 이 머신의 설정에 없어 이 스레드의 작업을 이어갈 수 없습니다.',
+        ...(line === undefined ? [] : [line]),
+        '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.',
+      ]);
+      assert.deepEqual(card, notices.projectGone('bookmarks', untyped<number>(dropped)));
+      assert.equal(card.buttons, undefined, 'no button goes on with a thread whose project is gone');
+    });
+  }
+
+  it('names the project of a thread that is gone as the record of the session has it, and none where the record names none', () => {
+    const named = (project: unknown): SessionState =>
+      untyped<SessionState>({ ...WAITING, record: { ...WAITING.record, project } });
+    const what: Saying = { kind: 'project_gone', dropped: 1 };
+    for (const alias of ['website', 'a`b <!channel>', 'p'.repeat(200)]) {
+      assert.deepEqual(
+        present(say(what), named(alias), CTX),
+        [posted(cardMessage(notices.projectGone(alias, 1)))],
+        alias,
+      );
+    }
+    for (const none of [undefined, '', 7, null]) {
+      assert.deepEqual(
+        present(say(what), named(none), CTX),
+        [posted(cardMessage(notices.projectGone('', 1)))],
+        written(none),
+      );
+    }
   });
 });
 
@@ -2914,6 +2978,7 @@ describe('present: what reaches chat, effect by effect', SUITE, () => {
         { kind: 'auto_unavailable' },
         { kind: 'daily_cap', usedTokens: 2, capTokens: 1, kept: 0 },
         { kind: 'retracted', dropped: 0 },
+        { kind: 'project_gone', dropped: 0 },
         { kind: 'send_again' },
         { kind: 'offline_gap', awayMs: 300_000 },
         { kind: 'policy_denied', rule: 'protected-path', tool: 'Read' },
@@ -2929,6 +2994,12 @@ describe('present: what reaches chat, effect by effect', SUITE, () => {
     [
       'a stop that took back the messages that waited',
       say({ kind: 'waiting_dropped', count: 2 }, { durable: true }),
+      WAITING,
+      [cardShape({ durable: true })],
+    ],
+    [
+      'a project that is gone, with the messages that waited for it and were dropped',
+      say({ kind: 'project_gone', dropped: 2 }, { durable: true }),
       WAITING,
       [cardShape({ durable: true })],
     ],
@@ -3544,6 +3615,7 @@ const SAYINGS: {
   busy: () => ({ kind: 'busy' }),
   nothing_running: () => ({ kind: 'nothing_running' }),
   waiting_dropped: (next) => ({ kind: 'waiting_dropped', count: draw(next, NUMBERS) }),
+  project_gone: (next) => ({ kind: 'project_gone', dropped: draw(next, NUMBERS) }),
   mode_changed: (next) => ({ kind: 'mode_changed', mode: draw(next, MODES) }),
   mode_is: (next) => ({ kind: 'mode_is', mode: draw(next, MODES) }),
   auto_unavailable: () => ({ kind: 'auto_unavailable' }),
@@ -3714,7 +3786,7 @@ describe('present: guarantees over generated states and effects', SUITE, () => {
     assert.equal(sizedAnswer(random(7), 'long'), sizedAnswer(random(7), 'long'));
   });
 
-  it('holds every guarantee for 1,500 seeded states and effects built from hostile material', async () => {
+  it('holds every guarantee for 2,600 seeded states and effects built from hostile material', async () => {
     const said = new Map<string, number>();
     const seen = {
       nothing: 0,
@@ -3725,7 +3797,8 @@ describe('present: guarantees over generated states and effects', SUITE, () => {
       activities: 0,
       otherOwners: 0,
     };
-    for (let seed = 1; seed <= 1500; seed += 1) {
+    // A hundred seeds for every kind of saying: the sayings take the seeds in turn.
+    for (let seed = 1; seed <= 2600; seed += 1) {
       const next = random(seed * 7919);
       const session = generatedState(next);
       const ctx = generatedContext(next);
@@ -3994,6 +4067,7 @@ function generatedInput(next: Dice, session: SessionState, mint: Mint): SessionI
     () => ({ type: 'set_mode', mode: draw(next, ['ask', 'auto'] as const), announce: chance(next, 0.7) }),
     () => ({ type: 'resume' }),
     () => ({ type: 'fresh' }),
+    () => ({ type: 'project_gone' }),
     () => ({ type: 'slot', granted: true }),
     () => ({ type: 'evict' }),
     () => ({ type: 'wake', awayMs: between(next, 60_000, 7_200_000) }),
@@ -4130,6 +4204,30 @@ function assertDropTold(
 }
 
 /**
+ * What `present` owes the owner when a session at rest is told that its project is gone: the
+ * notice names the project of the record, says how many waiting messages were dropped exactly
+ * when the saying counts some, and where a new task starts. It offers nothing to go on with.
+ */
+function assertProjectGoneTold(
+  what: Extract<Saying, { kind: 'project_gone' }>,
+  session: SessionState,
+  outbounds: readonly Outbound[],
+  label: string,
+): void {
+  const card = cardOf(asPost(only(outbounds)).message);
+  assert.deepEqual(
+    card.lines,
+    [
+      `\`${session.record.project}\` 프로젝트가 더 이상 이 머신의 설정에 없어 이 스레드의 작업을 이어갈 수 없습니다.`,
+      ...(what.dropped >= 1 ? [`받아 둔 메시지 ${what.dropped}개는 처리하지 못하고 취소했습니다.`] : []),
+      '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.',
+    ],
+    `${label}: the project and the messages that were dropped with it`,
+  );
+  assert.deepEqual(actionIds(card), [], `${label}: no button`);
+}
+
+/**
  * The line of a card about waiting messages that a stop dropped, as `render.ts` words it for
  * `count` of them: one wording on the card of a stop, another on the card of a task that was
  * cancelled before it began.
@@ -4180,6 +4278,8 @@ describe('present: what the session itself says', SUITE, () => {
     const shown = new Set<string>();
     /** How often a first message was taken back together with messages that waited behind it. */
     let withOthers = 0;
+    /** How often a session was told that its project is gone while messages of the owner waited in it. */
+    let withProject = 0;
     /**
      * How often a stop said that it dropped waiting messages, how often a death said so of a stop
      * that came before the agent had ended, and how often a turn was cut that had been handed some.
@@ -4251,6 +4351,10 @@ describe('present: what the session itself says', SUITE, () => {
           if (effect.type === 'say' && effect.what.kind === 'waiting_dropped') {
             assertDropTold(effect.what, outbounds, label);
           }
+          if (effect.type === 'say' && effect.what.kind === 'project_gone') {
+            assertProjectGoneTold(effect.what, session, outbounds, label);
+            if (effect.what.dropped >= 1) withProject += 1;
+          }
           if (
             effect.type === 'say' &&
             (effect.what.kind === 'stopped' ||
@@ -4288,12 +4392,14 @@ describe('present: what the session itself says', SUITE, () => {
       'daily_cap',
       'retracted',
       'waiting_dropped',
+      'project_gone',
       'nothing_to_continue',
     ];
     for (const kind of [...sayings, ...answers]) {
       assert.ok((said.get(`say ${kind}`) ?? 0) >= 5, `say ${kind}: ${said.get(`say ${kind}`) ?? 0} times`);
     }
     assert.ok(withOthers >= 3, `only ${withOthers} first messages were taken back with messages behind them`);
+    assert.ok(withProject >= 3, `only ${withProject} projects were gone with messages waiting for them`);
     assert.ok(taken.dropped >= 5, `only ${taken.dropped} stops said that they dropped waiting messages`);
     assert.ok(
       taken.afterDeath >= 3,

@@ -274,10 +274,23 @@ export type Launch = {
   env: Record<string, string>;
 };
 
-/** The inputs a caller outside this module may hand to a session. */
+/**
+ * The inputs a caller outside this module may hand to a session: what the owner did, and
+ * `project_gone` in its place where the project of the session is gone (`bridge.ts`).
+ */
 export type OwnerInput = Extract<
   SessionInput,
-  { type: 'message' | 'retract' | 'stop' | 'set_mode' | 'approval_click' | 'resume' | 'fresh' }
+  {
+    type:
+      | 'message'
+      | 'retract'
+      | 'stop'
+      | 'set_mode'
+      | 'approval_click'
+      | 'resume'
+      | 'fresh'
+      | 'project_gone';
+  }
 >;
 
 export type SessionsDeps = {
@@ -599,6 +612,7 @@ const OWNER_INPUTS: ReadonlySet<string> = new Set<OwnerInput['type']>([
   'approval_click',
   'resume',
   'fresh',
+  'project_gone',
 ]);
 
 /** Longest reason of a launch that is passed on to the session. */

@@ -178,6 +178,12 @@ function writableDirectories(fence: Fence, io: PathIo): string[] {
  * is now. Otherwise it throws a `LaunchError`, with the sentence `createLaunch` would throw: a
  * project whose directories cannot be used is refused where a task names it, and is not found
  * out only when its first agent is started.
+ *
+ * `aliases` are the aliases the configuration holds, and no others: exactly the projects
+ * `createLaunch` does not refuse as missing from the configuration. A session that names an
+ * alias which is not among them is refused with that sentence, whatever else its record says.
+ * The bridge goes by this list to tell a thread whose project is gone before it tries to open
+ * an agent there (`core/bridge.ts`).
  */
 export function createProjects(deps: LaunchDeps): Projects {
   return {

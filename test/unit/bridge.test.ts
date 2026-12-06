@@ -92,6 +92,8 @@ function sentAgo(agoMs: number): string {
 const ROOT_TS = sentAgo(20_000);
 /** The first message of a thread that holds none. */
 const EMPTY_ROOT_TS = sentAgo(15_000);
+/** The first message of the thread of a session whose project the machine no longer has. */
+const STRANDED_ROOT_TS = sentAgo(25_000);
 /** A message of the bridge that carries buttons. */
 const CARD_TS = sentAgo(5_000);
 /** The message under test. */
@@ -101,6 +103,7 @@ const CLICK_TS = sentAgo(500);
 
 const DM_THREAD: ThreadRef = { channel: DM, threadTs: ROOT_TS };
 const CHANNEL_THREAD: ThreadRef = { channel: CHANNEL, threadTs: ROOT_TS };
+const STRANDED_THREAD: ThreadRef = { channel: DM, threadTs: STRANDED_ROOT_TS };
 /** The direct message under test, and the thread it starts when it stands at top level. */
 const DM_MESSAGE: MessageRef = { channel: DM, ts: TS };
 const DM_TOP: ThreadRef = { channel: DM, threadTs: TS };
@@ -263,8 +266,9 @@ function sameThread(a: ThreadRef, b: ThreadRef): boolean {
 /**
  * A session runner that records what it is asked and does the least a runner does: it knows the
  * sessions and approvals a test gave it, refuses a second session in a thread, takes inputs for
- * the sessions it knows, drops a waiting message that is retracted, and puts a session into the
- * mode it is switched to.
+ * the sessions it knows, drops a waiting message that is retracted, puts a session into the
+ * mode it is switched to, and drops what waits in a session that is told that its project is
+ * gone.
  */
 class RecordingSessions implements Sessions {
   /** Sessions whose runner takes no input: `deliver` answers false for them. */
@@ -307,6 +311,7 @@ class RecordingSessions implements Sessions {
     }
     // A switch of the mode changes the record and leaves the waiting messages as they are.
     if (taken && input.type === 'set_mode') session.mode = input.mode;
+    if (taken && input.type === 'project_gone') session.waiting = [];
     if (taken && this.queues && input.type === 'message')
       session.waiting.push(structuredClone(input.message));
     if (taken && this.queues && input.type === 'stop')
@@ -928,9 +933,28 @@ const takenDm = (ref: MessageRef = DM_MESSAGE): Entry[] => [claimed(messageKey(r
 
 const STOP: OwnerInput = { type: 'stop', reason: 'owner' };
 
+/** What the session of a thread whose project is gone is handed in place of what the owner did there. */
+const PROJECT_GONE: OwnerInput = { type: 'project_gone' };
+
 /** The sessions most tables run against: one in a direct-message thread, one in a channel thread. */
 function twoSessions(): SessionRecord[] {
   return [session('s-dm', DM_THREAD), session('s-ch', CHANNEL_THREAD)];
+}
+
+/** The id of the session whose project is gone, and the alias it was started under. */
+const STRANDED = 's-stranded';
+const STRANDED_ALIAS = 'elsewhere';
+
+/**
+ * A session at rest in a direct-message thread of its own, started in a project that is not
+ * among the projects of the test machine any more: nothing of it can go on.
+ */
+function strandedSession(): SessionRecord {
+  return session(STRANDED, STRANDED_THREAD, {
+    phase: 'dormant',
+    project: STRANDED_ALIAS,
+    cwd: '/w/elsewhere',
+  });
 }
 
 // ----------------------------------------------------------------------------- generated values
@@ -1121,6 +1145,12 @@ const PLACES: readonly Place[] = [
     outcome: () => 'answer',
   },
   {
+    name: 'a reply in the thread of a session at rest whose project is gone',
+    event: (text) => dm(text, { threadTs: STRANDED_ROOT_TS }),
+    // Nothing of that session goes on: whatever is typed there is answered, and no agent gets it.
+    outcome: () => 'answer',
+  },
+  {
     name: 'a reply in a channel thread that holds a session',
     event: (text) => inChannel(text, { threadTs: ROOT_TS }),
     outcome: (kind) => (forAnAgent(kind) || kind === 'unknown_project' ? 'follow_up' : 'answer'),
@@ -1205,11 +1235,14 @@ function textsHandedOver(acts: readonly Entry[]): string[] {
 }
 
 describe('bridge: every message, by who sent it, where and what it says', () => {
+  /** The two sessions of the tables, and beside them the one at rest whose project is gone. */
+  const sessions = (): SessionRecord[] => [...twoSessions(), strandedSession()];
+
   for (const place of PLACES) {
     it(`does nothing with ${place.name} unless the owner wrote it`, QUICK, async () => {
       for (const sender of OTHER_SENDERS) {
         for (const { text } of TEXTS) {
-          const on = world({ sessions: twoSessions() });
+          const on = world({ sessions: sessions() });
           await on.bridge.handle({ ...place.event(text), ...sender.over });
           const label = `${sender.name}: ${JSON.stringify(text)}`;
           assert.deepEqual(on.journal, [], label);
@@ -1220,7 +1253,7 @@ describe('bridge: every message, by who sent it, where and what it says', () => 
 
     it(`takes ${place.name} from the owner for what it says`, QUICK, async () => {
       for (const { text, kind } of TEXTS) {
-        const on = world({ sessions: twoSessions() });
+        const on = world({ sessions: sessions() });
         const event = place.event(text);
         const acts = await handled(on, event);
         const label = JSON.stringify(text);
@@ -1232,6 +1265,15 @@ describe('bridge: every message, by who sent it, where and what it says', () => 
           (entry) => entry.op === 'post' || (entry.op === 'deliver' && entry.input.type !== 'message'),
         );
         const kept = recordsKept(acts);
+        // The session whose project is gone is handed nothing the owner typed, wherever it was
+        // typed: all it ever hears is that its project is gone.
+        assert.deepEqual(
+          acts
+            .flatMap((entry) => (entry.op === 'deliver' && entry.sessionId === STRANDED ? [entry.input] : []))
+            .filter((input) => input.type !== 'project_gone'),
+          [],
+          `${label}: handed to the session whose project is gone`,
+        );
 
         if (outcome === 'nothing') {
           assert.deepEqual(acts, [], label);
@@ -2118,6 +2160,117 @@ describe('bridge: commands', () => {
       ...takenDm(),
       saidText(DM_TOP, versionText({ machine: MACHINE })),
     ]);
+  });
+
+  describe('!status on a machine with tasks that wait for their project', () => {
+    /** Where the command is typed: a top-level message of its own, and the thread it starts. */
+    const asked: MessageRef = { channel: DM, ts: sentAgo(900) };
+    const askedTop: ThreadRef = { channel: DM, threadTs: asked.ts };
+    /** A task that waits in a thread of its own, started by a message of its own. */
+    const waitingSince = (id: string, agoMs: number, over: Partial<ChoiceRecord> = {}): ChoiceRecord =>
+      waitingTask({
+        id,
+        thread: { channel: DM, threadTs: sentAgo(agoMs) },
+        message: { id: sentAgo(agoMs), text: 'fix the tests' },
+        createdAt: NOW - agoMs,
+        ...over,
+      });
+    const status = (waitingForProject: number | undefined, sessions: SessionRecord[] = []): string =>
+      statusText({
+        machine: MACHINE,
+        home: HOME,
+        version: VERSION,
+        maxRunningTurns: 2,
+        sessions,
+        waitingForProject,
+      });
+
+    for (const tasks of [1, 2, 3]) {
+      it(`says that ${tasks} wait, in one line below the sessions, wherever it is typed`, QUICK, async () => {
+        const choices = [3_000, 4_000, 5_000]
+          .slice(0, tasks)
+          .map((ago, index) => waitingSince(`c-${index}`, ago));
+        for (const event of [dm('!status', { ref: asked }), dm('!상태', { ref: asked, threadTs: ROOT_TS })]) {
+          const on = world({ sessions: fourSessions(), choices });
+          const thread = event.threadTs === undefined ? askedTop : DM_THREAD;
+          const text = status(tasks, fourSessions().slice(0, 2));
+          assert.deepEqual(await handled(on, event), [
+            claimed(messageKey(asked)),
+            keptConversation(DM),
+            saidText(thread, text),
+          ]);
+          // The line is one more than the status of the same machine without such a task has.
+          const line = text.slice(STATUS.length);
+          assert.ok(text.startsWith(STATUS) && line.startsWith('\n\n'), text);
+          assert.equal(line.slice(2).includes('\n'), false, 'one line');
+          assert.ok(line.includes(`${tasks}개`), line);
+        }
+      });
+    }
+
+    it('says so also where no session is listed', QUICK, async () => {
+      const on = world({ choices: [waitingSince('c-0', 3_000)] });
+      assert.deepEqual(await handled(on, dm('!status', { ref: asked })), [
+        claimed(messageKey(asked)),
+        keptConversation(DM),
+        saidText(askedTop, status(1)),
+      ]);
+      assert.notEqual(status(1), status(undefined));
+    });
+
+    it(
+      'holds no word about them once none waits: the text is that of a machine that never asked',
+      QUICK,
+      async () => {
+        const on = world({ sessions: fourSessions(), choices: [waitingSince('c-0', 3_000)] });
+        // The one task that waited is cancelled: its line goes with it.
+        const cancel = click({
+          actionId: ACTIONS.cancelChoice,
+          value: 'c-0',
+          on: { channel: DM, ts: CARD_TS },
+          threadTs: sentAgo(3_000),
+        });
+        await handled(on, cancel);
+        assert.deepEqual(on.memory.listChoices(), []);
+        assert.deepEqual(await next(on, dm('!status', { ref: asked })), [
+          claimed(messageKey(asked)),
+          keptConversation(DM),
+          saidText(askedTop, STATUS),
+        ]);
+      },
+    );
+
+    it(
+      'counts the tasks that wait at that moment and ends none: not a record whose thread holds a session, and not one whose time is over',
+      QUICK,
+      async () => {
+        const on = world({ sessions: fourSessions(), choices: [waitingSince('c-open', 3_000)] });
+        // A record its task left behind when it began, and one whose time ran out unseen.
+        on.memory.putChoice(waitingSince('c-started', 20_000, { thread: DM_THREAD }));
+        on.memory.putChoice(waitingSince('c-late', TTL + 1_000));
+        const before = on.memory.listChoices();
+        assert.equal(before.length, 3);
+        assert.deepEqual(await handled(on, dm('!status', { ref: asked })), [
+          claimed(messageKey(asked)),
+          keptConversation(DM),
+          saidText(askedTop, status(1, fourSessions().slice(0, 2))),
+        ]);
+        assert.deepEqual(on.memory.listChoices(), before, 'the question left every record as it was');
+      },
+    );
+
+    it('counts a task until its time is over, to the millisecond', QUICK, async () => {
+      for (const [age, counted] of [
+        [TTL - 1, 1],
+        [TTL, 0],
+      ] as const) {
+        const on = world();
+        on.memory.putChoice(waitingSince('c-0', age));
+        const acts = await handled(on, dm('!status', { ref: asked }));
+        assert.deepEqual(acts.at(-1), saidText(askedTop, status(counted)), String(age));
+        assert.equal(on.memory.listChoices().length, 1, 'the question ended nothing');
+      }
+    });
   });
 
   describe('!stop outside the thread of a session', () => {
@@ -3054,8 +3207,9 @@ describe('bridge: every click, by who clicked, through which app, on which butto
     createdAt: NOW - 15_000,
   });
 
+  /** Beside the session and the waiting task: a session at rest whose project is gone, in a thread of its own. */
   const seed = (): Seed => ({
-    sessions: [session(SESSION, DM_THREAD, { phase: 'waiting_approval' })],
+    sessions: [session(SESSION, DM_THREAD, { phase: 'waiting_approval' }), strandedSession()],
     approvals: APPROVALS,
     choices: [WAITING],
   });
@@ -3112,12 +3266,13 @@ describe('bridge: every click, by who clicked, through which app, on which butto
 
   /**
    * What the value of a button names: approvals that are open, decided or unknown, a session, a
-   * task that waits for its project, nothing.
+   * session whose project is gone, a task that waits for its project, nothing.
    */
   const TARGETS = [
     ...APPROVALS.map((record) => record.id),
     'ap-unknown',
     SESSION,
+    STRANDED,
     's-unknown',
     WAITING.id,
     'c-unknown',
@@ -3184,7 +3339,18 @@ describe('bridge: every click, by who clicked, through which app, on which butto
       inThread: false,
       thread: undefined,
     },
+    {
+      name: 'on a reply in the thread of the session whose project is gone',
+      on: { channel: DM, ts: CARD_TS },
+      threadTs: STRANDED_THREAD.threadTs,
+      inThread: false,
+      thread: STRANDED_THREAD,
+    },
   ];
+
+  /** Whether a click is on a message in the thread of the session whose project is gone. */
+  const stranded = (where: Where): boolean =>
+    where.thread !== undefined && sameThread(where.thread, STRANDED_THREAD);
 
   /** What the header of the bridge says a click of the owner, delivered to this app, leads to. */
   function expected(action: InboundAction, button: (typeof BUTTONS)[number], where: Where): Entry[] {
@@ -3212,11 +3378,20 @@ describe('bridge: every click, by who clicked, through which app, on which butto
     if (button.input !== undefined) {
       if (action.value === SESSION)
         return where.inThread ? [claim, delivered(SESSION, button.input)] : [claim];
+      // A session at rest whose project is gone is handed that, whichever button was clicked.
+      if (action.value === STRANDED) {
+        return stranded(where) ? [claim, delivered(STRANDED, PROJECT_GONE)] : [claim];
+      }
       return where.thread === undefined ? [claim] : [claim, saidCard(where.thread, notices.noSession())];
     }
     if (button.offer !== undefined || button.cancels === true) {
-      // A card whose task nobody knows is told that its choice is over, wherever it stands.
-      if (action.value !== WAITING.id) return [claim, replaced(where.on, LINE.over, place)];
+      // A card whose task nobody knows: in the thread of a session the task began there, and the
+      // line names the project of that session; anywhere else it says that the choice is over.
+      if (action.value !== WAITING.id) {
+        const began = where.inThread ? 'scratch' : stranded(where) ? STRANDED_ALIAS : undefined;
+        const line = began === undefined ? LINE.over : LINE.chosen(began);
+        return [claim, replaced(where.on, line, place)];
+      }
       const inItsThread = where.thread !== undefined && sameThread(where.thread, WAITING_THREAD);
       if (!inItsThread) return [claim];
       if (button.cancels === true) {
@@ -3281,6 +3456,12 @@ describe('bridge: every click, by who clicked, through which app, on which butto
                   }
                   if (entry.op !== 'deliver') continue;
                   assert.notEqual(entry.input.type, 'message', label);
+                  // The session whose project is gone hears that, and nothing of what was clicked.
+                  if (entry.sessionId === STRANDED) {
+                    assert.ok(button.input !== undefined && value === STRANDED && stranded(where), label);
+                    assert.deepEqual(entry.input, PROJECT_GONE, label);
+                    continue;
+                  }
                   assert.equal(entry.sessionId, SESSION, label);
                   const { approvalId, ...rest } = { approvalId: undefined, ...entry.input };
                   if (value !== '') assert.equal(JSON.stringify(rest).includes(value), false, label);
@@ -4092,6 +4273,8 @@ describe('bridge: a task that waits for its project', () => {
     const card = (line: Card): Entry => replacedForGood(CARD, line, DM_TOP);
     const begins = (over: Partial<SessionRecord> = {}, directives = DEFAULTS): Entry =>
       begun(started(DM_TOP, 'fix the tests', over), first(directives));
+    /** A card with project buttons that stands in the thread of a session: the task of that thread began from it. */
+    const IN_SESSION_THREAD: MessageRef = { channel: DM, ts: CARD_TS };
 
     type Row = {
       name: string;
@@ -4195,6 +4378,41 @@ describe('bridge: a task that waits for its project', () => {
         name: 'a click without a value is told that the choice is over',
         click: choose(0, { value: '' }),
         expect: [replaced(CARD, LINE.over, { channel: DM, threadTs: TS })],
+        stays: true,
+      },
+      {
+        name: 'a click for a record nobody knows, in a thread that holds a session, is told in which project that task started',
+        seed: { sessions: [session('s-dm', DM_THREAD, { project: 'bookmarks', cwd: '/w/bookmarks' })] },
+        click: choose(0, { value: 'choice-9', on: IN_SESSION_THREAD, threadTs: ROOT_TS }),
+        expect: [replaced(IN_SESSION_THREAD, LINE.chosen('bookmarks'), { channel: DM, threadTs: ROOT_TS })],
+        stays: true,
+      },
+      {
+        name: 'the cancel button of such a card is told the same, and cancels nothing',
+        seed: { sessions: [session('s-dm', DM_THREAD, { project: 'bookmarks', cwd: '/w/bookmarks' })] },
+        click: choose('cancel', { value: 'choice-9', on: IN_SESSION_THREAD, threadTs: ROOT_TS }),
+        expect: [replaced(IN_SESSION_THREAD, LINE.chosen('bookmarks'), { channel: DM, threadTs: ROOT_TS })],
+        stays: true,
+      },
+      {
+        name: 'a click without a value on the first message of a thread that holds a session is told the project of that session',
+        seed: { sessions: [session('s-dm', DM_THREAD)] },
+        click: choose(1, { value: '', on: { channel: DM, ts: ROOT_TS }, threadTs: undefined }),
+        expect: [replaced({ channel: DM, ts: ROOT_TS }, LINE.chosen('scratch'), undefined)],
+        stays: true,
+      },
+      {
+        name: 'a click for a record nobody knows, in the thread of a session whose record names no project, is told that the choice is over',
+        seed: { sessions: [session('s-dm', DM_THREAD, { project: undefined })] },
+        click: choose(0, { value: 'choice-9', on: IN_SESSION_THREAD, threadTs: ROOT_TS }),
+        expect: [replaced(IN_SESSION_THREAD, LINE.over, { channel: DM, threadTs: ROOT_TS })],
+        stays: true,
+      },
+      {
+        name: 'a click for a record nobody knows, in a thread that holds no session while another thread does, is told that the choice is over',
+        seed: { sessions: [session('s-dm', DM_THREAD)] },
+        click: choose(0, { value: 'choice-9', on: IN_SESSION_THREAD, threadTs: EMPTY_ROOT_TS }),
+        expect: [replaced(IN_SESSION_THREAD, LINE.over, { channel: DM, threadTs: EMPTY_ROOT_TS })],
         stays: true,
       },
       {
@@ -4368,18 +4586,55 @@ describe('bridge: a task that waits for its project', () => {
           ...['claim', 'begin', 'removeChoice', 'update'],
           // The same click, delivered again.
           'claim',
-          // Later clicks find no record: the choice is over.
+          // Later clicks find no record: the task has begun in that thread.
           ...['claim', 'update', 'claim', 'update', 'claim', 'update'],
         ],
       );
+      // Each of them leaves the line the first click left, whichever button it was on: the card
+      // never reads as a choice that is over while the task it started runs below it.
       const lines = acts.flatMap((entry) => (entry.op === 'update' ? [entry.message] : []));
       assert.deepEqual(lines, [
         cardMessage(LINE.chosen('scratch')),
-        cardMessage(LINE.over),
-        cardMessage(LINE.over),
-        cardMessage(LINE.over),
+        cardMessage(LINE.chosen('scratch')),
+        cardMessage(LINE.chosen('scratch')),
+        cardMessage(LINE.chosen('scratch')),
       ]);
     });
+
+    it(
+      'answers a second tap on the card of a task that has just begun with the line the first left, and does nothing else',
+      QUICK,
+      async () => {
+        const later = { actionTs: sentAgo(400) };
+        for (const second of [choose(1, later), choose(0, later), choose('cancel', later)]) {
+          const on = await waiting();
+          await next(on, choose(1));
+          const begun = on.acts().filter((entry) => entry.op === 'begin').length;
+          const written = on.memory.writes.length;
+          const logged = on.logger.lines.length;
+          // The card has its buttons still: the line of the first click is on its way.
+          assert.deepEqual(await next(on, second), [
+            claimed(clickKey(second)),
+            replaced(CARD, LINE.chosen('bookmarks'), { channel: DM, threadTs: TS }),
+          ]);
+          // What starts, what is removed and what is logged are those of any click without a record.
+          assert.equal(on.acts().filter((entry) => entry.op === 'begin').length, begun, second.actionId);
+          assert.deepEqual(writesOf(on).slice(written), [['claim']], second.actionId);
+          assert.deepEqual(on.logger.lines.slice(logged), [
+            {
+              level: 'info',
+              message: 'bridge: a click named no task that waits for its project',
+              fields: {
+                channel: DM,
+                ts: CARD.ts,
+                action:
+                  second.actionId === ACTIONS.cancelChoice ? ACTIONS.cancelChoice : ACTIONS.chooseProject,
+              },
+            },
+          ]);
+        }
+      },
+    );
 
     const elsewhere: { name: string; over: Partial<InboundAction> }[] = [
       { name: 'in another thread of the conversation', over: { threadTs: ROOT_TS } },
@@ -4507,7 +4762,7 @@ describe('bridge: a task that waits for its project', () => {
     );
 
     it(
-      'starts nothing from it again: a click on its card removes it, with its timer, and is told that the choice is over',
+      'starts nothing from it again: a click on its card removes it, with its timer, and is told in which project the task started',
       QUICK,
       async () => {
         for (const place of [0, 1, 'cancel'] as const) {
@@ -4517,7 +4772,8 @@ describe('bridge: a task that waits for its project', () => {
           assert.deepEqual(await next(on, again), [
             claimed(clickKey(again)),
             dropped('choice-1'),
-            replaced(CARD, LINE.over, { channel: DM, threadTs: TS }),
+            // The project of the session, whichever button was clicked now.
+            replaced(CARD, LINE.chosen('scratch'), { channel: DM, threadTs: TS }),
           ]);
           assert.deepEqual(on.memory.listChoices(), []);
           assert.equal(on.clock.pending(), 0, 'no timer is left');
@@ -4631,6 +4887,7 @@ describe('bridge: a task that waits for its project', () => {
         stays: true,
       },
       {
+        // The status is that of the machine, as anywhere: its sessions, and the task that waits here.
         texts: ['!status'],
         expect: [
           saidText(
@@ -4641,6 +4898,7 @@ describe('bridge: a task that waits for its project', () => {
               version: VERSION,
               maxRunningTurns: 2,
               sessions: [session('s-ch', CHANNEL_THREAD, { phase: 'running' })],
+              waitingForProject: 1,
             }),
           ),
         ],
@@ -5978,6 +6236,437 @@ describe('bridge: a task that waits for its project', () => {
   });
 });
 
+// ----------------------------------------------------------------------------- a thread whose project is gone
+
+describe('bridge: a thread whose project is gone', () => {
+  /** The alias a task was started under, which the configuration of this run does not hold. */
+  const GONE = 'website';
+  /**
+   * The session of the direct-message thread: at rest, as every session is after a start, and
+   * started in a project that is no longer among the projects of the machine.
+   */
+  const stranded = (over: Partial<SessionRecord> = {}): SessionRecord =>
+    session('s-dm', DM_THREAD, { phase: 'dormant', project: GONE, cwd: '/w/website', ...over });
+  /** That session, and a running one in a channel thread whose project is still there. */
+  const seed = (over: Partial<SessionRecord> = {}): Seed => ({
+    sessions: [stranded(over), session('s-ch', CHANNEL_THREAD, { phase: 'running' })],
+  });
+  /** The session is handed the word that its project is gone: what it says of that is its own (`session.ts`). */
+  const TOLD = delivered('s-dm', PROJECT_GONE);
+  const reply = (text: string, over: Partial<InboundMessage> = {}): InboundMessage =>
+    dm(text, { threadTs: ROOT_TS, ...over });
+  /** What a session button hands to a session whose project is there, by its action id. */
+  const SESSION_BUTTONS: readonly (readonly [actionId: string, input: OwnerInput])[] = [
+    [ACTIONS.stop, STOP],
+    [ACTIONS.setAuto, { type: 'set_mode', mode: 'auto', announce: false }],
+    [ACTIONS.setAsk, { type: 'set_mode', mode: 'ask', announce: false }],
+    [ACTIONS.resume, { type: 'resume' }],
+    [ACTIONS.startFresh, { type: 'fresh' }],
+  ];
+  /** What each of the commands that concern a session hands to one whose project is there. */
+  const SESSION_COMMANDS: readonly (readonly [text: string, input: OwnerInput | undefined])[] = [
+    ['!stop', STOP],
+    ['!중지', STOP],
+    ['!stop now', STOP],
+    ['!mode auto', { type: 'set_mode', mode: 'auto', announce: true }],
+    ['!자동', { type: 'set_mode', mode: 'auto', announce: true }],
+    ['!mode ask', { type: 'set_mode', mode: 'ask', announce: true }],
+    // The bridge answers this one itself, from the record.
+    ['!mode', undefined],
+    ['!new', { type: 'fresh' }],
+  ];
+
+  describe('is told so by its session, which is handed that word, once, in place of what the owner did', () => {
+    for (const text of ['one more thing', 'codex: [bookmarks] one more thing', `${ME} one more thing`]) {
+      it(`for a reply: ${JSON.stringify(text)}`, QUICK, async () => {
+        const on = world(seed());
+        assert.deepEqual(await handled(on, reply(text)), [...takenDm(), TOLD]);
+      });
+    }
+
+    for (const [text] of SESSION_COMMANDS) {
+      it(`for the command ${text}`, QUICK, async () => {
+        const on = world(seed());
+        assert.deepEqual(await handled(on, reply(text)), [...takenDm(), TOLD]);
+      });
+    }
+
+    for (const [actionId] of SESSION_BUTTONS) {
+      it(
+        `for a click on the button ${actionId}, on a reply of the thread and on its first message`,
+        QUICK,
+        async () => {
+          const places: Partial<InboundAction>[] = [
+            {},
+            { on: { channel: DM, ts: ROOT_TS }, threadTs: undefined },
+          ];
+          for (const place of places) {
+            const on = world(seed());
+            const action = click({ actionId, value: 's-dm', ...place });
+            assert.deepEqual(await handled(on, action), [claimed(clickKey(action)), TOLD]);
+          }
+        },
+      );
+    }
+
+    it(
+      'gives the reply no receipt, keeps nothing of it and says nothing about its files',
+      QUICK,
+      async () => {
+        const on = world(seed());
+        const event = reply('see the screenshot', { subtype: 'file_share', hasFiles: true });
+        assert.deepEqual(await handled(on, event), [...takenDm(), TOLD]);
+        // The claim of the message and the conversation of the owner are all the bridge wrote.
+        assert.deepEqual(writesOf(on), [['claim'], ['setValue']]);
+        assert.deepEqual(on.sessions.get('s-dm'), stranded(), 'the record is as it was');
+      },
+    );
+
+    it('leaves the conversation of the session as it is: `!new` drops nothing', QUICK, async () => {
+      const on = world(seed({ agentSessionId: 'agent-session-1' }));
+      await handled(on, reply('!new'));
+      assert.equal(on.sessions.get('s-dm')?.agentSessionId, 'agent-session-1');
+    });
+
+    it(
+      'hands over the same word where messages wait in the session: they are the session to drop and to count, and nothing of them is taken back or stopped by the bridge',
+      QUICK,
+      async () => {
+        const waits: OwnerMessage[] = [
+          { id: sentAgo(40_000), text: 'fix the tests', directives: chose('claude', GONE, 'ask') },
+          { id: sentAgo(30_000), text: 'and the docs' },
+        ];
+        const events: Inbound[] = [
+          reply('one more thing'),
+          reply('!stop'),
+          reply('!new'),
+          click({ actionId: ACTIONS.resume, value: 's-dm' }),
+          click({ actionId: ACTIONS.stop, value: 's-dm' }),
+        ];
+        for (const event of events) {
+          const on = world(seed({ waiting: waits }));
+          const acts = await handled(on, event);
+          assert.deepEqual(
+            acts.filter((entry) => entry.op !== 'claim' && entry.op !== 'setValue'),
+            [TOLD],
+          );
+          // The runner of the test does what a session does with the word: nothing waits any more.
+          assert.deepEqual(on.sessions.get('s-dm')?.waiting, []);
+        }
+      },
+    );
+
+    it(
+      'says nothing itself, also where the runner does not take the word: that is logged, and nothing else happens',
+      QUICK,
+      async () => {
+        const on = world(seed());
+        on.sessions.deaf.add('s-dm');
+        const typed = reply('one more thing');
+        const pressed = click({ actionId: ACTIONS.resume, value: 's-dm' });
+        assert.deepEqual(await handled(on, typed, pressed), [
+          ...takenDm(),
+          delivered('s-dm', PROJECT_GONE, false),
+          claimed(clickKey(pressed)),
+          delivered('s-dm', PROJECT_GONE, false),
+        ]);
+        assert.deepEqual(
+          on.logger.lines.filter((line) => line.level !== 'info').map((line) => [line.message, line.fields]),
+          [
+            ['bridge: a session did not take an input', { session: 's-dm', input: 'project_gone' }],
+            ['bridge: a session did not take an input', { session: 's-dm', input: 'project_gone' }],
+          ],
+        );
+      },
+    );
+
+    it('answers each event once, however often it is delivered', QUICK, async () => {
+      const on = world(seed());
+      const typed = reply('one more thing');
+      const pressed = click({ actionId: ACTIONS.resume, value: 's-dm' });
+      assert.deepEqual(await handled(on, typed, typed, pressed, pressed, typed), [
+        ...takenDm(),
+        TOLD,
+        seenBefore(messageKey(typed.ref)),
+        claimed(clickKey(pressed)),
+        TOLD,
+        seenBefore(clickKey(pressed)),
+        seenBefore(messageKey(typed.ref)),
+      ]);
+    });
+
+    it('goes on telling so for whatever comes later in that thread, and starts nothing', QUICK, async () => {
+      const on = world(seed());
+      const events: Inbound[] = [
+        reply('one more thing'),
+        click({ actionId: ACTIONS.resume, value: 's-dm' }),
+        reply('!new', { ref: { channel: DM, ts: sentAgo(900) } }),
+        click({ actionId: ACTIONS.startFresh, value: 's-dm', actionTs: sentAgo(400) }),
+        reply('and now', { ref: { channel: DM, ts: sentAgo(800) } }),
+      ];
+      const acts = await handled(on, ...events);
+      assert.deepEqual(
+        acts.filter((entry) => entry.op !== 'claim' && entry.op !== 'setValue'),
+        events.map(() => TOLD),
+      );
+    });
+
+    it('names the session and the event in the log, and nothing the owner typed', QUICK, async () => {
+      const on = world(seed());
+      await handled(on, reply('feed the zebra'), click({ actionId: ACTIONS.resume, value: 's-dm' }));
+      assert.deepEqual(
+        on.logger.lines.map((line) => [line.level, line.message, line.fields]),
+        [
+          [
+            'info',
+            'bridge: a reply came for a session whose project is gone',
+            { channel: DM, ts: TS, session: 's-dm' },
+          ],
+          [
+            'info',
+            'bridge: a click came for a session whose project is gone',
+            { channel: DM, ts: CARD_TS, action: ACTIONS.resume, session: 's-dm' },
+          ],
+        ],
+      );
+      assert.equal(on.logger.text().includes('zebra'), false);
+    });
+
+    it(
+      'builds no card for it and posts nothing, whatever the alias of the record reads like',
+      QUICK,
+      async () => {
+        for (const project of [GONE, 'a`b <!channel>', 'p'.repeat(200)]) {
+          const on = world(seed({ project }));
+          const acts = await handled(
+            on,
+            reply('one more thing'),
+            click({ actionId: ACTIONS.resume, value: 's-dm' }),
+          );
+          assert.deepEqual(
+            acts.filter((entry) => entry.op === 'post' || entry.op === 'update' || entry.op === 'react'),
+            [],
+            project,
+          );
+          // The alias goes nowhere: not into what the session is handed, and not into the log.
+          assert.equal(
+            JSON.stringify(acts.filter((entry) => entry.op === 'deliver')).includes(project),
+            false,
+          );
+          assert.equal(on.logger.text().includes(project), false, project);
+        }
+      },
+    );
+  });
+
+  describe('leaves everything else in that thread as in the thread of any session', () => {
+    type Row = { name: string; event: Inbound; seed?: Seed; expect: Entry[] };
+    const waitingMessage: OwnerMessage = { id: TS, text: 'one more thing' };
+    const decided = approval('ap-done', 's-dm', {
+      state: 'cancelled',
+      summary: 'rm -rf build',
+      resolvedAt: NOW - 1_000,
+    });
+    const rows: Row[] = [
+      {
+        name: '!help',
+        event: reply('!help'),
+        expect: [
+          ...takenDm(),
+          saidText(
+            DM_THREAD,
+            helpText({ machine: MACHINE, agents: ['claude', 'codex'], commands: AVAILABLE_COMMANDS }),
+          ),
+        ],
+      },
+      {
+        name: '!status, which lists what runs and nothing of this thread',
+        event: reply('!status'),
+        expect: [
+          ...takenDm(),
+          saidText(
+            DM_THREAD,
+            statusText({
+              machine: MACHINE,
+              home: HOME,
+              version: VERSION,
+              maxRunningTurns: 2,
+              sessions: [session('s-ch', CHANNEL_THREAD, { phase: 'running' })],
+            }),
+          ),
+        ],
+      },
+      {
+        name: '!version',
+        event: reply('!version'),
+        expect: [...takenDm(), saidText(DM_THREAD, versionText({ machine: MACHINE, version: VERSION }))],
+      },
+      {
+        name: '!stop all, which stops what runs elsewhere',
+        event: reply('!stop all'),
+        expect: [...takenDm(), delivered('s-ch', STOP), saidCard(DM_THREAD, notices.stoppedAll(1))],
+      },
+      {
+        name: '!mode with a word that is no mode',
+        event: reply('!mode bogus'),
+        expect: [...takenDm(), saidCard(DM_THREAD, notices.usage('!mode ask|auto'))],
+      },
+      {
+        name: '!new with something behind it',
+        event: reply('!new now'),
+        expect: [...takenDm(), saidCard(DM_THREAD, notices.usage('!new'))],
+      },
+      {
+        name: 'a command this version does not carry out',
+        event: reply('!diff'),
+        expect: [...takenDm(), saidCard(DM_THREAD, notices.commandUnavailable('diff'))],
+      },
+      {
+        name: 'a word that is no command',
+        event: reply('!frobnicate'),
+        expect: [...takenDm(), saidCard(DM_THREAD, notices.unknownCommand('frobnicate', AVAILABLE_COMMANDS))],
+      },
+      {
+        name: 'files without a text',
+        event: reply('', { subtype: 'file_share', hasFiles: true }),
+        expect: [...takenDm(), saidCard(DM_THREAD, notices.attachmentsUnsupported())],
+      },
+      {
+        name: 'a deletion of a message that waits in the session, which is taken back',
+        event: reply('', { subtype: 'message_deleted' }),
+        seed: seed({ waiting: [waitingMessage] }),
+        expect: [delivered('s-dm', { type: 'retract', messageId: TS })],
+      },
+      {
+        name: 'a click on the card of an approval that was cancelled, which gets its line',
+        event: click({ actionId: ACTIONS.approve, value: 'ap-done' }),
+        seed: { ...seed(), approvals: [decided] },
+        expect: [
+          claimed(clickKey(click({ actionId: ACTIONS.approve, value: 'ap-done' }))),
+          replaced({ channel: DM, ts: CARD_TS }, approvalResolved('cancelled', 'rm -rf build'), {
+            channel: DM,
+            threadTs: ROOT_TS,
+          }),
+        ],
+      },
+      {
+        name: 'a click on a session button from outside the thread, which does not count',
+        event: click({ actionId: ACTIONS.resume, value: 's-dm', threadTs: EMPTY_ROOT_TS }),
+        expect: [
+          claimed(clickKey(click({ actionId: ACTIONS.resume, value: 's-dm', threadTs: EMPTY_ROOT_TS }))),
+        ],
+      },
+      {
+        name: 'a reply that addresses someone else, which is not for this bot',
+        event: reply(`${THEM} what do you think`),
+        expect: [],
+      },
+    ];
+
+    for (const { name, event, seed: given, expect } of rows) {
+      it(name, QUICK, async () => {
+        const on = world(given ?? seed());
+        assert.deepEqual(await handled(on, event), expect);
+      });
+    }
+
+    it('answers !projects as anywhere, with the projects the configuration holds now', QUICK, async () => {
+      const on = world(seed());
+      const [, , listed] = await handled(on, reply('!projects'));
+      assert.ok(listed?.op === 'post' && listed.message.kind === 'markdown');
+      assert.equal(listed.message.text.includes(GONE), false);
+    });
+  });
+
+  describe('is a thread whose session is at rest and names a project the machine does not have', () => {
+    const phases: readonly (readonly [phase: SessionPhase, atRest: boolean])[] = [
+      ['dormant', true],
+      ['failed', true],
+      ['idle', false],
+      ['queued', false],
+      ['starting', false],
+      ['running', false],
+      ['waiting_approval', false],
+    ];
+
+    for (const [phase, atRest] of phases) {
+      it(
+        `a session that is ${phase} is ${atRest ? 'told so' : 'handed everything as ever, whatever the projects say'}`,
+        QUICK,
+        async () => {
+          const typed = reply('one more thing');
+          const message: OwnerInput = { type: 'message', message: { id: TS, text: 'one more thing' } };
+          const replied = await handled(world(seed({ phase })), typed);
+          assert.deepEqual(
+            replied,
+            atRest ? [...takenDm(), TOLD] : [...takenDm(), delivered('s-dm', message), receipt(typed.ref)],
+          );
+          for (const [text, input] of SESSION_COMMANDS) {
+            const acts = await handled(world(seed({ phase })), reply(text));
+            const answered =
+              input === undefined ? saidCard(DM_THREAD, notices.modeIs('ask')) : delivered('s-dm', input);
+            assert.deepEqual(acts, [...takenDm(), atRest ? TOLD : answered], text);
+          }
+          for (const [actionId, input] of SESSION_BUTTONS) {
+            const action = click({ actionId, value: 's-dm' });
+            const acts = await handled(world(seed({ phase })), action);
+            assert.deepEqual(
+              acts,
+              [claimed(clickKey(action)), atRest ? TOLD : delivered('s-dm', input)],
+              actionId,
+            );
+          }
+        },
+      );
+    }
+
+    const projects: readonly (readonly [
+      name: string,
+      over: Partial<SessionRecord>,
+      aliases: readonly string[],
+      gone: boolean,
+    ])[] = [
+      ['an alias the machine does not have', { project: GONE }, ALIASES, true],
+      ['an alias that was the only other project', { project: 'bookmarks' }, ALONE, true],
+      ['an alias that differs from one of the machine by its case', { project: 'Scratch' }, ALIASES, true],
+      ['an alias named like a property of every list', { project: 'length' }, ALIASES, true],
+      ['the default project', { project: 'scratch' }, ALIASES, false],
+      ['another project of the machine', { project: 'bookmarks', cwd: '/w/bookmarks' }, ALIASES, false],
+      [
+        'the project that was gone, once the machine has it again',
+        { project: GONE },
+        [...ALIASES, GONE],
+        false,
+      ],
+      ['no project, which runs in the default one', { project: undefined }, ALIASES, false],
+      ['an alias that is no text', { project: untyped<string>(7) }, ALIASES, false],
+      ['an empty alias', { project: '' }, ALIASES, false],
+    ];
+
+    for (const [name, over, aliases, gone] of projects) {
+      it(
+        `a session at rest that names ${name} is ${gone ? 'told so' : 'handed what the owner does'}`,
+        QUICK,
+        async () => {
+          const typed = reply('one more thing');
+          const message: OwnerInput = { type: 'message', message: { id: TS, text: 'one more thing' } };
+          const replied = await handled(world({ ...seed(over), aliases }), typed);
+          assert.deepEqual(
+            replied,
+            gone ? [...takenDm(), TOLD] : [...takenDm(), delivered('s-dm', message), receipt(typed.ref)],
+          );
+          const pressed = click({ actionId: ACTIONS.resume, value: 's-dm' });
+          const clicked = await handled(world({ ...seed(over), aliases }), pressed);
+          assert.deepEqual(clicked, [
+            claimed(clickKey(pressed)),
+            gone ? TOLD : delivered('s-dm', { type: 'resume' }),
+          ]);
+        },
+      );
+    }
+  });
+});
+
 // ----------------------------------------------------------------------------- guarantees
 
 describe('bridge: guarantees', () => {
@@ -5996,6 +6685,8 @@ describe('bridge: guarantees', () => {
         waiting: [{ id: TS, text: 'one more thing' }],
       }),
       session('s-ch', CHANNEL_THREAD, { phase: 'running' }),
+      // At rest, and started in a project the machine no longer has.
+      strandedSession(),
     ],
     approvals: [approval('ap-open', 's-dm')],
     choices: [
@@ -6075,6 +6766,22 @@ describe('bridge: guarantees', () => {
       {
         name: 'a deletion of the message of a task that waits for its project',
         event: dm('', { ref: WAITING_MESSAGE, subtype: 'message_deleted' }),
+      },
+      {
+        name: 'a reply to a session whose project is gone',
+        event: dm('and the docs', { ref: fresh, threadTs: STRANDED_THREAD.threadTs }),
+      },
+      {
+        name: 'a command for a session whose project is gone',
+        event: dm('!new', { ref: fresh, threadTs: STRANDED_THREAD.threadTs }),
+      },
+      {
+        name: 'a click on a session button of a session whose project is gone',
+        event: click({
+          actionId: ACTIONS.resume,
+          value: STRANDED,
+          threadTs: STRANDED_THREAD.threadTs,
+        }),
       },
     ];
   }
@@ -6582,8 +7289,8 @@ describe('bridge: guarantees', () => {
         kept: 0,
         chosen: 0,
         ended: 0,
+        stranded: 0,
       };
-
       /** Whether a click is on a message in `thread`, in the words of the header. */
       const clickedIn = (action: InboundAction, thread: ThreadRef): boolean =>
         action.on.channel === thread.channel && (action.threadTs ?? action.on.ts) === thread.threadTs;
@@ -6753,6 +7460,19 @@ describe('bridge: guarantees', () => {
           for (const id of endedNow) assert.ok(waitingBefore.has(id), label);
           assert.equal(new Set(endedNow).size, endedNow.length, label);
           met.ended += endedNow.length;
+          // The session at rest whose project is gone is handed nothing the owner did, whatever
+          // comes for it: it is handed the word that its project is gone, at most once for an
+          // event, and the bridge says nothing of it itself.
+          const told = acts.filter((entry) => entry.op === 'deliver' && entry.sessionId === STRANDED);
+          assert.ok(told.length <= 1, label);
+          for (const entry of told) {
+            assert.deepEqual(entry.op === 'deliver' && entry.input, PROJECT_GONE, label);
+          }
+          for (const entry of acts) {
+            if (entry.op === 'begin') assert.notDeepEqual(entry.record.thread, STRANDED_THREAD, label);
+            if (entry.op === 'post' && told.length > 0) assert.fail(`${label}: said beside the word`);
+          }
+          met.stranded += told.length;
 
           // Nothing is stored, posted or handed on for an event that is refused, except what an
           // edit or a deletion of the owner takes back.

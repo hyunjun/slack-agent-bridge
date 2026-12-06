@@ -1801,6 +1801,7 @@ describe('sessions: begin and deliver', SUITE, () => {
     ],
     [{ type: 'resume' }, true],
     [{ type: 'fresh' }, true],
+    [{ type: 'project_gone' }, true],
     [{ type: 'begin', message: { id: 'm-2', text: 'again' } }, false],
     [{ type: 'slot', granted: true }, false],
     [{ type: 'slot', granted: false, position: 1 }, false],
@@ -2645,6 +2646,83 @@ describe('sessions: effects that go to chat', SUITE, () => {
       [],
       'the run that found the record queued no redraw of its own',
     );
+  });
+
+  it('drops what waits in a session at rest that is told that its project is gone, with the rules of session.ts and present.ts: the notice that names the messages is stored in the write that stores the record without them, and no agent is opened', async () => {
+    const first = harness({ scripted: false });
+    const waiting: OwnerMessage[] = [
+      { id: 'm-1', text: 'the first message', directives: '["claude","website","ask"]' },
+      { id: 'm-2', text: 'a second message' },
+    ];
+    const record = first.record('s-1', { project: 'website', agentSessionId: 'agent-session-1', waiting });
+    first.store.putSession(record);
+    const thread = { channel: CHANNEL, threadTs: record.thread.threadTs };
+    const told = (dropped: number): Outgoing => cardMessage(notices.projectGone('website', dropped));
+
+    // The chat service takes nothing while the owner replies in the thread.
+    first.outbox.hold();
+    const writes = first.store.writes.length;
+    first.clock.advance(60_000);
+    assert.equal(first.sessions.deliver('s-1', { type: 'project_gone' }), true);
+
+    assert.deepEqual(first.outbox.calls, [
+      {
+        op: 'post',
+        to: thread,
+        message: told(2),
+        options: { durable: true, alternatives: [], sessionId: 's-1' },
+      },
+    ]);
+    const kept = first.store.listPendingPosts();
+    assert.deepEqual(
+      kept.map((post) => post.item),
+      [told(2)],
+      'the notice is in the store',
+    );
+    assert.deepEqual(
+      written(first.store, writes),
+      [['putSession s-1', `putPendingPost ${kept[0]?.id}`]],
+      'and came there in the write that stores the record without the messages',
+    );
+    // The record is what it was without what waited: the conversation is still its own.
+    assert.deepEqual(first.store.getSession('s-1'), { ...record, waiting: [], activeAt: first.clock.now() });
+    assert.deepEqual(first.launched, [], 'no agent was launched');
+    assert.deepEqual(first.driver.opened, []);
+
+    // The process goes away before the notice has left: the next run sends it, once, and says
+    // nothing of messages a second time.
+    const second = harness({ scripted: false, after: first });
+    second.outbox.recover();
+    await second.sessions.recover();
+    await second.quiet();
+    const said = (): Outgoing[] =>
+      second.chat
+        .thread(record.thread)
+        .filter((message) => message.author === 'bridge')
+        .map((message) => message.content);
+    assert.deepEqual(said(), [told(2)]);
+    assert.deepEqual(second.store.listPendingPosts(), [], 'what was sent is not kept');
+
+    // Whatever the owner does there later is answered the same way, with nothing left to drop:
+    // a word that is not kept, and no write but the time of the last activity.
+    const before = second.store.writes.length;
+    second.clock.advance(120_000);
+    assert.equal(second.sessions.deliver('s-1', { type: 'project_gone' }), true);
+    await second.quiet();
+    assert.deepEqual(said(), [told(2), told(0)]);
+    assert.deepEqual(second.outbox.calls.at(-1), {
+      op: 'post',
+      to: thread,
+      message: told(0),
+      options: { durable: false, alternatives: [], sessionId: 's-1' },
+    });
+    assert.deepEqual(written(second.store, before), [['putSession s-1']]);
+    assert.deepEqual(second.store.getSession('s-1'), {
+      ...record,
+      waiting: [],
+      activeAt: second.clock.now(),
+    });
+    assert.deepEqual(second.launched, []);
   });
 
   it('still replaces the card of a decided approval, once, when the write of its input fails', async () => {
@@ -4114,6 +4192,7 @@ describe('sessions: permission requests', SUITE, () => {
     { type: 'approval_click', approvalId: 'apr-1', choice: 'approve', on: { channel: CHANNEL, ts: '1.2' } },
     { type: 'resume' },
     { type: 'fresh' },
+    { type: 'project_gone' },
   ];
 
   for (const input of FROM_THE_OWNER) {

@@ -316,12 +316,109 @@ describe('A task that names no project', SUITE, () => {
     await world.catchUp();
     assert.deepEqual(reactions(world, task), [RECEIPT_EMOJI]);
     assert.deepEqual(said(world, task), [cardFor(world, task), leftOut], world.transcript(task));
+    // Nothing has been handed to an agent at that moment, and the notice does not say that
+    // anything was: it says that the files were not read and that the text is what is used.
+    assert.deepEqual(openedIn(world), []);
+    assert.equal(world.sessions.find(task.thread), undefined);
+    assert.equal(
+      at(world, task, -1).text,
+      '첨부 파일은 아직 지원하지 않아 읽지 않았습니다. 메시지의 글만 사용합니다.',
+    );
+    assert.doesNotMatch(at(world, task, -1).text, /전달|에이전트/);
 
     await world.owner.click(asking(world, task), 'docs');
     await world.catchUp();
     assert.equal(times(world, task, leftOut), 1, world.transcript(task));
     assert.deepEqual(handed(world, world.session(task).id), [PROMPT]);
     assert.equal(at(world, task, -1).text, ANSWER);
+  });
+});
+
+// ----------------------------------------------------------------------------- the status
+
+describe('`!status` on a machine where tasks wait for their project', SUITE, () => {
+  it('says how many wait, with one and with two, counts a task that started as a session, and holds no word about waiting once none waits.', async () => {
+    const world = await createWorld({ projects: THREE });
+    world.driver.script(plainAnswer(ANSWER));
+    /** The status of this machine with these sessions, and with that many tasks waiting when one does. */
+    const status = (sessions: SessionRecord[], waitingForProject?: number): string =>
+      statusText({
+        machine: world.config.machine.name,
+        home: world.home,
+        version: '0.0.0-scenario',
+        maxRunningTurns: world.limits.maxRunningTurns,
+        sessions,
+        ...(waitingForProject === undefined ? {} : { waitingForProject }),
+      });
+    /** What `!status` answers at this moment, typed as a message of its own. */
+    const ask = async (): Promise<string> => {
+      const asked = await world.owner.dm('!status');
+      await world.catchUp();
+      assert.deepEqual(outline(world.thread(asked)), ['owner text', 'bridge text'], world.transcript(asked));
+      return at(world, asked, -1).text;
+    };
+    const WAITING = /프로젝트 선택을 기다리는 작업이 (\d+)개 있습니다/;
+
+    // Nothing waits: the status is the one it always was.
+    assert.equal(await ask(), status([]));
+
+    const first = await world.owner.dm(PROMPT);
+    await world.catchUp();
+    const one = await ask();
+    assert.equal(one, status([], 1));
+    assert.equal(WAITING.exec(one)?.[1], '1');
+    assert.equal(one.split('\n').filter((line) => WAITING.test(line)).length, 1, 'in one line');
+
+    const second = await world.owner.dm('please sort the letters of last week');
+    await world.catchUp();
+    const two = await ask();
+    assert.equal(two, status([], 2));
+    assert.equal(WAITING.exec(two)?.[1], '2');
+    // Typed in the thread of one of them it is the same status: that of the machine.
+    await world.owner.reply(second, '!status');
+    await world.catchUp();
+    assert.equal(at(world, second, -1).text, two, world.transcript(second));
+
+    // One of them is given its project: it is a session from then on, and one still waits.
+    await world.owner.click(asking(world, first), 'docs');
+    await world.catchUp();
+    assert.equal(at(world, first, -1).text, ANSWER, world.transcript(first));
+    assert.equal(await ask(), status([world.session(first)], 1));
+
+    // The other is cancelled: no task waits, and the status holds no word about waiting.
+    await world.owner.click(asking(world, second), '취소');
+    await world.catchUp();
+    const none = await ask();
+    assert.equal(none, status([world.session(first)]));
+    assert.doesNotMatch(none, WAITING);
+    assert.deepEqual(world.store.listChoices(), []);
+  });
+
+  it('does not count a task whose time ran out, from the moment it is over.', async () => {
+    const world = await createWorld({ projects: THREE, limits: { approvalTtlSec: 120 } });
+    const task = await world.owner.dm(PROMPT);
+    await world.catchUp();
+    const status = (waitingForProject: number): string =>
+      statusText({
+        machine: world.config.machine.name,
+        home: world.home,
+        version: '0.0.0-scenario',
+        maxRunningTurns: world.limits.maxRunningTurns,
+        sessions: [],
+        waitingForProject,
+      });
+
+    // A few seconds before its time is over the task waits, and the status says so.
+    await world.advance(overAt(world, task) - world.clock.now() - 5_000);
+    const early = await world.owner.dm('!status');
+    await world.catchUp();
+    assert.equal(at(world, early, -1).text, status(1), world.transcript(early));
+
+    await world.advance(5_000);
+    await world.catchUp();
+    const late = await world.owner.dm('!status');
+    await world.catchUp();
+    assert.equal(at(world, late, -1).text, status(0), world.transcript(late));
   });
 });
 
@@ -490,6 +587,7 @@ describe('A choice that is not made', SUITE, () => {
     assert.deepEqual(at(world, task, -1).card, notStarted, world.transcript(task));
     assert.deepEqual(reactions(world, reply), [], 'a reply that is not kept gets no receipt');
 
+    // The status is the one of the machine, as anywhere: nothing runs, and this task waits.
     await world.owner.reply(task, '!status');
     await world.catchUp();
     assert.equal(
@@ -500,6 +598,7 @@ describe('A choice that is not made', SUITE, () => {
         version: '0.0.0-scenario',
         maxRunningTurns: world.limits.maxRunningTurns,
         sessions: [],
+        waitingForProject: 1,
       }),
       world.transcript(task),
     );
@@ -658,6 +757,45 @@ describe('A click on the card', SUITE, () => {
     assert.deepEqual(handed(world, world.session(task).id), [PROMPT]);
     assert.deepEqual(at(world, task, 1).card, projectChoiceEnded('chosen', 'docs'), world.transcript(task));
     assert.equal(times(world, task, header(world, world.session(task))), 1);
+  });
+
+  it('a second time, before the line of the first has replaced the card, leaves the card saying where the task started, and starts nothing more.', async () => {
+    const world = await createWorld({ projects: THREE });
+    world.driver.script(plainAnswer(ANSWER));
+    const task = await world.owner.dm(PROMPT);
+    await world.catchUp();
+    const card = asking(world, task);
+    const started = projectChoiceEnded('chosen', 'website');
+
+    // The first tap starts the task. The line that replaces the card is still on its way.
+    await world.owner.click(card, 'website');
+    assert.equal(world.session(task).project, 'website');
+    assert.equal(asking(world, task).buttons.length, 4, 'the card still shows its buttons');
+    // The owner taps again: the same button, another project, and the button that cancels.
+    await world.owner.click(asking(world, task), 'website');
+    await world.owner.click(asking(world, task), 'docs');
+    await world.owner.click(asking(world, task), '취소');
+    await world.catchUp();
+
+    const line = at(world, task, 1);
+    assert.deepEqual(line.card, started, world.transcript(task));
+    assert.equal(line.ref?.ts, card.ref?.ts, 'the line stands where the card stood');
+    assert.deepEqual(line.buttons, []);
+    // The card never read as a choice that is over, nor as one that was cancelled: after the
+    // card that asked, every state of that message is the line of the task that began.
+    const [asked, ...later] = world.chat.message(card.ref as { channel: string; ts: string }).versions;
+    assert.deepEqual(asked, { kind: 'card', card: card.card });
+    assert.ok(later.length > 0, 'the card was replaced');
+    for (const version of later) assert.deepEqual(version, { kind: 'card', card: started });
+
+    // One task, in the project of the first tap, as when the card is tapped once.
+    assert.equal(world.sessions.list().length, 1);
+    assert.deepEqual(openedIn(world), [world.project('website').cwd]);
+    assert.deepEqual(handed(world, world.session(task).id), [PROMPT]);
+    assert.equal(times(world, task, header(world, world.session(task))), 1);
+    assert.equal(at(world, task, -1).text, ANSWER, world.transcript(task));
+    assert.equal(receipts(world, task), 1);
+    assert.deepEqual(world.store.listChoices(), []);
   });
 
   it('answers the card it is on: of two cards that are open, each starts its own task, in whatever order they are clicked.', async () => {
