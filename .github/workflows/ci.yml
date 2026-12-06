@@ -54,6 +54,8 @@ jobs:
           EOF
           sudo apparmor_parser -r /etc/apparmor.d/bwrap
           echo "label inside bubblewrap: $(bwrap --ro-bind / / cat /proc/self/attr/current)"
+          echo "C library: $(ldd --version | head -n 1)"
+          echo "bubblewrap: $(bwrap --version)"
           bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-drop ALL \
             unshare --user --map-root-user --pid --mount --fork true
       - name: Lint, typecheck, scan and test

@@ -1,16 +1,40 @@
 # Linux 머신 준비
 
-Linux(서버)에서 브리지를 돌리기 전에 필요한 것입니다. 아래 내용은 Ubuntu 러너에서 실제 Claude Code 바이너리로 확인한 결과이며,
+Linux(서버)에서 브리지를 돌리기 전에 필요한 것입니다. 아래 내용은 CI에서 실제 Claude Code 바이너리로 확인한 결과이며,
 근거는 [실측 기록](probes.md)의 Linux 절에 있습니다. Codex는 아직 Linux에서 확인하지 않았습니다.
+
+## 확인한 배포판
+
+| 배포판            | 확인한 곳            | C 라이브러리 | bubblewrap |
+| ----------------- | -------------------- | ------------ | ---------- |
+| Ubuntu 26.04      | GitHub 러너에서 직접 | 재지 않음    | 0.11.1     |
+| Amazon Linux 2023 | 러너 위의 컨테이너   | glibc 2.34   | 0.12.0     |
+| Debian 12         | 러너 위의 컨테이너   | glibc 2.36   | 0.8.0      |
+| CentOS Stream 9   | 러너 위의 컨테이너   | glibc 2.34   | 0.6.3      |
+
+모두 x86-64에서, 일반 사용자로 `npm run verify` 전체(실제 Claude Code 바이너리를 띄우는 테스트 포함)가 통과했습니다. 커밋마다 CI가
+다시 확인합니다(`ci`, `linux-distros` 워크플로). ARM64, Debian 13, Ubuntu 24.04·22.04, AlmaLinux 9·8, CentOS Stream 10은 같은
+워크플로에서 확인하는 중이고, 통과하면 이 표에 올립니다.
+
+컨테이너로 확인되는 것은 그 배포판의 패키지, C 라이브러리, bubblewrap입니다. **커널은 러너(Ubuntu)의 것**이므로, 배포판 자신의
+커널과 SELinux가 샌드박스를 막는지는 여기서 드러나지 않습니다. 실제 머신에서는 `node src/cli.ts doctor`의 샌드박스 항목이
+그것을 직접 해 봅니다(3번의 명령과 같은 일).
 
 ## 1. 필수 패키지
 
 ```bash
-sudo apt-get install -y bubblewrap socat
+# Debian, Ubuntu
+sudo apt-get install -y bubblewrap socat libatomic1
+
+# Amazon Linux 2023, CentOS Stream·Rocky·Alma 같은 RHEL 계열
+sudo dnf install -y bubblewrap socat libatomic
 ```
 
-Claude Code는 Linux에서 **모든 셸 명령을 bubblewrap 안에서** 실행합니다. 둘 중 하나라도 없으면 Claude Code는 명령을 하나도
-실행하지 않고 "Sandbox is required but failed to initialize"로 거부합니다.
+- **bubblewrap, socat**: Claude Code는 Linux에서 **모든 셸 명령을 bubblewrap 안에서** 실행합니다. 둘 중 하나라도 없으면 Claude
+  Code는 명령을 하나도 실행하지 않고 "Sandbox is required but failed to initialize"로 거부합니다.
+- **libatomic**: nodejs.org가 배포하는 Node.js 26 바이너리가 이 라이브러리를 씁니다. 없으면 `node`가
+  `error while loading shared libraries: libatomic.so.1`로 시작하지 않습니다(세 배포판의 최소 이미지에서 모두 그랬습니다).
+  배포판 패키지로 설치한 Node.js라면 의존성으로 함께 들어옵니다.
 
 브리지는 시작할 때 샌드박스를 직접 점검하고, 동작하지 않으면 에이전트를 아예 시작하지 않습니다. 그 머신의 봇은 모든 작업
 요청에 "이 머신에서 샌드박스가 동작하지 않아 에이전트를 시작할 수 없습니다"라고 답하고, `node src/cli.ts doctor`의 샌드박스
@@ -64,6 +88,20 @@ sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-drop ALL \
   unshare --user --map-root-user --pid --mount --fork true
 ```
+
+## 서버에서 테스트를 돌릴 때
+
+브리지를 쓰는 데는 필요 없고, 그 머신에서 `npm run verify`를 돌려 볼 때만 해당합니다.
+
+- 테스트는 자기가 시작시킨 명령(`sleep 30`)을 프로세스 목록에서 명령줄로 찾습니다. coreutils가 단일 바이너리 패키지
+  (`coreutils-single`)로 설치된 곳에서는 그 명령이 `/usr/bin/coreutils --coreutils-prog-shebang=sleep /usr/bin/sleep 30`으로
+  보여서 테스트 6개가 시간 초과로 실패합니다(Amazon Linux 2023과 CentOS Stream 9의 컨테이너 이미지가 그렇습니다).
+  `sudo dnf install -y --allowerasing coreutils`로 일반 패키지로 바꾸면 통과합니다. 브리지 자신은 프로세스를 그룹 번호로
+  다루므로 이 차이의 영향을 받지 않습니다.
+- 네트워크 승인 테스트 3개는 `/usr/bin/curl`이 없으면 건너뜁니다.
+- 컨테이너 안에서 돌린다면 테스트를 별도 세션에서 시작하세요(`setsid --wait npm run verify`). 컨테이너의 첫 프로세스에서
+  이어받은 프로세스 그룹 1번에서는 테스트 1개가 실패합니다. 컨테이너에서 bubblewrap이 자기 `/proc`을 마운트하려면
+  `docker run --privileged`도 필요합니다. CI가 하는 그대로는 `scripts/ci/verify-in-distro.sh`에 있습니다.
 
 ## 알아 둘 제한
 
