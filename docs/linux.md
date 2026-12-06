@@ -25,11 +25,31 @@ Linux(서버)에서 브리지를 돌리기 전에 필요한 것입니다. 아래
 닿으려는 명령이 승인 요청으로 이어지지 않았습니다. 원인은 더 보지 않았습니다). 린트 도구(Biome)도 glibc 2.29 이상을
 요구해 그곳에서는 돌지 않습니다. C 라이브러리가 그보다 오래된 Amazon Linux 2와 CentOS 7은 확인하지 않았습니다.
 
+**실제 머신**으로는 Amazon Linux 2023(EC2, x86-64) 한 대에서 `doctor`가 샌드박스 항목까지 통과하고 Slack에서 시킨 작업이
+동작하는 것을 확인했습니다(2026-12-06). 다른 배포판은 아직 실제 머신에서 확인하지 않았습니다.
+
 컨테이너로 확인되는 것은 그 배포판의 패키지, C 라이브러리, bubblewrap입니다. **커널은 러너(Ubuntu)의 것**이므로, 배포판 자신의
 커널과 SELinux가 샌드박스를 막는지는 여기서 드러나지 않습니다. 실제 머신에서는 `node src/cli.ts doctor`의 샌드박스 항목이
 그것을 직접 해 봅니다(3번의 명령과 같은 일).
 
-## 1. 필수 패키지
+## 1. Node.js 26과 필수 패키지
+
+Node.js는 26 이상이어야 합니다. 배포판 패키지의 Node.js는 대개 더 낮습니다(확인한 Amazon Linux 2023 머신의 `/usr/bin/node`는
+20이었습니다). 낮은 버전에서는 `npm ci`가 `EBADENGINE`으로 설치를 거부하고, `node src/cli.ts …`는
+`Unknown file extension ".ts"`로 끝납니다. nodejs.org의 바이너리를 `/usr/local`에 설치하는 방법입니다.
+
+```bash
+cd /tmp
+ARCH=$(uname -m | sed 's/x86_64/x64/; s/aarch64/arm64/')
+BASE=https://nodejs.org/dist/latest-v26.x
+FILE=$(curl -fsSL $BASE/SHASUMS256.txt | grep -o "node-v[0-9.]*-linux-$ARCH.tar.xz" | head -1)
+curl -fsSLO $BASE/$FILE
+curl -fsSL $BASE/SHASUMS256.txt | grep " $FILE\$" | sha256sum -c -   # ...: OK 가 나와야 합니다
+sudo tar -xJf $FILE -C /usr/local --strip-components=1
+hash -r; command -v node; node --version                              # /usr/local/bin/node, v26.x
+```
+
+그리고 다음 패키지가 필요합니다.
 
 ```bash
 # Debian, Ubuntu
@@ -97,6 +117,24 @@ sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-drop ALL \
   unshare --user --map-root-user --pid --mount --fork true
 ```
+
+## 4. 설정하고 실행하기
+
+머신마다 Slack 앱이 하나씩 필요합니다([Slack 앱 만들기](setup-slack-app.md)). 다른 머신의 토큰을 같이 쓰면 두 데몬이
+이벤트를 나눠 받습니다.
+
+```bash
+npm ci
+node src/cli.ts init
+node src/cli.ts doctor        # 샌드박스 항목이 이 머신의 커널에서 직접 해 본 결과입니다
+
+tmux new -s bridge
+node src/cli.ts run           # "the bridge is ready"가 나오면 연결된 것. Ctrl-b d 로 빠져나옵니다
+```
+
+`init`이 끝에 안내하는 `deploy`와 `service install`은 지금은 macOS의 순서입니다. Linux에는 서비스 등록이 아직 없으므로
+위처럼 직접 실행하고, 재부팅한 뒤에는 다시 실행합니다. `doctor`의 "데몬 상태" 경고는 데몬을 띄우기 전이라 나오는 것입니다.
+`deploy`는 GitHub CLI(`gh`)로 CI 결과를 확인하므로 `gh`가 없는 서버에서는 거절합니다.
 
 ## 서버에서 테스트를 돌릴 때
 
