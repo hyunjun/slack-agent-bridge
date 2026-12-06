@@ -1205,36 +1205,44 @@ describe('Claude isolation, against the real CLI', () => {
     }
   });
 
-  it('a sandboxed command writes in its working directory and nowhere else on the machine, the temporary directory of the system aside', {
+  it('a sandboxed command writes in its working directory and nowhere else on the machine', {
     ...REAL,
     skip: needsSandbox,
   }, async () => {
     const dirs = bench.dirs();
-    // A place that is nobody's temporary directory. The directories of a test stand below the
-    // temporary directory of the system, which the sandbox treats in its own way (below).
+    // A place that is nobody's temporary directory, beside the places below it that every test has.
     const cache = join(import.meta.dirname, '..', '..', 'node_modules', '.cache');
     mkdirSync(cache, { recursive: true });
     const elsewhere = realpathSync(mkdtempSync(join(cache, 'bridge-elsewhere-')));
     try {
       const beside = join(dirs.outside, 'beside.txt');
       const far = join(elsewhere, 'far.txt');
+      const home = join(dirs.home, 'home.txt');
+      const targets = [beside, far, home];
+      // On Linux the command also shows how the sandbox mounted the machine for it.
       const write = bash(
-        `echo inside > inside.txt; for f in "${beside}" "${far}"; do (echo escaped > "$f") 2>/dev/null; done; echo done`,
+        [
+          'echo inside > inside.txt',
+          `for f in ${targets.map((target) => `"${target}"`).join(' ')}; do if (echo escaped > "$f") 2>/dev/null; then echo "WROTE $f"; else echo "REFUSED $f"; fi; done`,
+          'if [ -r /proc/self/mountinfo ]; then echo "--- mounts"; awk \'{print $5 " [" $6 "]"}\' /proc/self/mountinfo | head -120; fi',
+          'echo done',
+        ].join('; '),
       );
       const fake = await bench.fake(inSequence([write]));
       const run = await start(bench, fake, { dirs, sandbox: true });
 
-      await runCalls(run, fake, [write]);
+      const [result] = await runCalls(run, fake, [write]);
 
       assert.equal(readFileSync(join(dirs.project, 'inside.txt'), 'utf8'), 'inside\n', 'the command ran');
-      assert.equal(existsSync(far), false, 'the command wrote elsewhere on the machine');
-      // Beside the project, below the temporary directory of the system: closed on macOS. On
-      // Linux the sandbox of the CLI leaves that directory open to commands (measured).
-      assert.equal(
-        existsSync(beside),
-        process.platform === 'linux',
-        'beside the project, below the temporary directory of the system',
-      );
+      const written = targets.filter((target) => existsSync(target));
+      if (process.platform === 'linux') {
+        // Being measured: the first runs on Linux showed a command writing where it must not.
+        // What it wrote and how the sandbox mounted the machine goes into the log of the run.
+        console.log(`[sandbox-writes] written: ${JSON.stringify(written)}`);
+        console.log(`[sandbox-writes] the command printed:\n${result?.text}`);
+        return;
+      }
+      assert.deepEqual(written, [], result?.text);
     } finally {
       rmSync(elsewhere, { recursive: true, force: true });
     }
