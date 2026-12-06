@@ -3,6 +3,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -1201,6 +1202,41 @@ describe('Claude isolation, against the real CLI', () => {
         run.requests.map((request) => [request.id, request.command, request.escalation]),
         [[unsandboxed.id, command, true]],
       );
+    }
+  });
+
+  it('a sandboxed command writes in its working directory and nowhere else on the machine, the temporary directory of the system aside', {
+    ...REAL,
+    skip: needsSandbox,
+  }, async () => {
+    const dirs = bench.dirs();
+    // A place that is nobody's temporary directory. The directories of a test stand below the
+    // temporary directory of the system, which the sandbox treats in its own way (below).
+    const cache = join(import.meta.dirname, '..', '..', 'node_modules', '.cache');
+    mkdirSync(cache, { recursive: true });
+    const elsewhere = realpathSync(mkdtempSync(join(cache, 'bridge-elsewhere-')));
+    try {
+      const beside = join(dirs.outside, 'beside.txt');
+      const far = join(elsewhere, 'far.txt');
+      const write = bash(
+        `echo inside > inside.txt; for f in "${beside}" "${far}"; do (echo escaped > "$f") 2>/dev/null; done; echo done`,
+      );
+      const fake = await bench.fake(inSequence([write]));
+      const run = await start(bench, fake, { dirs, sandbox: true });
+
+      await runCalls(run, fake, [write]);
+
+      assert.equal(readFileSync(join(dirs.project, 'inside.txt'), 'utf8'), 'inside\n', 'the command ran');
+      assert.equal(existsSync(far), false, 'the command wrote elsewhere on the machine');
+      // Beside the project, below the temporary directory of the system: closed on macOS. On
+      // Linux the sandbox of the CLI leaves that directory open to commands (measured).
+      assert.equal(
+        existsSync(beside),
+        process.platform === 'linux',
+        'beside the project, below the temporary directory of the system',
+      );
+    } finally {
+      rmSync(elsewhere, { recursive: true, force: true });
     }
   });
 

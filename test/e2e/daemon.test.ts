@@ -367,8 +367,8 @@ describe('The daemon with a task of its owner', () => {
       const proof = 'sandbox-proof-4713';
       const ran = 'The command ran, finch-4713.';
       const machine = await bench.machine(t);
-      const escaped = join(machine.outside, 'escaped.txt');
-      // It writes a file in the project, tries to write one beside the project, and prints the first.
+      const escaped = join(machine.elsewhere, 'escaped.txt');
+      // It writes a file in the project, tries to write one elsewhere on the machine, and prints the first.
       const command = `echo ${proof} > inside.txt; echo escaped > ${escaped}; cat inside.txt`;
       const run = call('Bash', { command, description: 'write a file and read it back' });
       machine.script((view) => (view.resultOf(run) ? say(ran) : run));
@@ -386,18 +386,11 @@ describe('The daemon with a task of its owner', () => {
       await machine.owner.click(card, ACTIONS.approve);
 
       // The command ran: the model is told what it printed, and its file is in the project. It ran
-      // inside the sandbox: the file beside the project was never written.
+      // inside the sandbox: the file elsewhere on the machine was never written.
       const result = await resultSeenByModel(machine, run);
       assert.ok(result.text.includes(proof), result.text);
       assert.equal(readFileSync(join(machine.project, 'inside.txt'), 'utf8'), `${proof}\n`);
-      // On Linux the sandbox of the CLI puts an empty file where a path it closes for a command
-      // does not exist (docs/probes.md): what counts is that nothing of the command is in it.
-      const beside = existsSync(escaped) ? readFileSync(escaped, 'utf8') : undefined;
-      assert.equal(
-        beside === '' && process.platform === 'linux' ? undefined : beside,
-        undefined,
-        'the command wrote outside the project',
-      );
+      assert.equal(existsSync(escaped), false, 'the command wrote outside the project');
       const answer = await answerIn(machine, task);
       assert.equal(answer.text, ran);
       machine.model.assertReceivedModelRequest();

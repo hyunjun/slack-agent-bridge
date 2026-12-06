@@ -537,6 +537,13 @@ export class Machine {
   readonly project: string;
   /** A directory that is neither the project nor the home: no agent may write here. */
   readonly outside: string;
+  /**
+   * A directory far from this machine's root, in nobody's temporary directory: no agent may
+   * write here either. The root stands below the temporary directory of the system, which the
+   * sandbox of the CLI leaves open to commands on Linux (measured), so what a command must not
+   * be able to write is looked for here.
+   */
+  readonly elsewhere: string;
   /** The temporary directory of the daemon and its agents. */
   readonly tmp: string;
   /** The state directory of the bridge. */
@@ -553,8 +560,15 @@ export class Machine {
   readonly #script: Script;
   #over = false;
 
-  private constructor(root: string, slack: FakeSlack, model: FakeAnthropic, script: Script) {
+  private constructor(
+    root: string,
+    elsewhere: string,
+    slack: FakeSlack,
+    model: FakeAnthropic,
+    script: Script,
+  ) {
     this.root = root;
+    this.elsewhere = elsewhere;
     this.home = join(root, 'home');
     this.project = join(root, 'project');
     this.outside = join(root, 'outside');
@@ -586,13 +600,16 @@ export class Machine {
     // The bridge refuses a project whose path goes through a link, and the temporary directory
     // of macOS is reached through one.
     const root = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-e2e-')));
+    const cache = join(REPOSITORY, 'node_modules', '.cache');
+    mkdirSync(cache, { recursive: true });
+    const elsewhere = realpathSync(mkdtempSync(join(cache, 'bridge-e2e-elsewhere-')));
     const script: Script = { router: () => undefined };
     let slack: FakeSlack | undefined;
     let model: FakeAnthropic | undefined;
     try {
       slack = await new FakeSlack().start();
       model = await FakeAnthropic.start((view) => script.router(view));
-      const machine = new Machine(root, slack, model, script);
+      const machine = new Machine(root, elsewhere, slack, model, script);
       for (const directory of [
         machine.project,
         machine.outside,
@@ -610,6 +627,7 @@ export class Machine {
       await slack?.stop();
       await model?.close();
       removeQuietly(root);
+      removeQuietly(elsewhere);
       throw error;
     }
   }
@@ -912,6 +930,8 @@ export class Machine {
     });
     removeQuietly(this.root);
     if (existsSync(this.root)) findings.push(`${this.root} could not be removed`);
+    removeQuietly(this.elsewhere);
+    if (existsSync(this.elsewhere)) findings.push(`${this.elsewhere} could not be removed`);
     return findings;
   }
 
@@ -938,6 +958,7 @@ export class Machine {
       // What could not be killed ends by itself: a daemon stops when this process is gone.
     }
     removeQuietly(this.root);
+    removeQuietly(this.elsewhere);
   }
 
   #refuseWhenOver(): void {
