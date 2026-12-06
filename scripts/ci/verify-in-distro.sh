@@ -9,17 +9,32 @@
 # ordinary user, and many tests are about what such a user may not do.
 set -eu
 
+# How the process table names a command: the tests find a command they started by this line.
+command_line_of_sleep() {
+  sleep 5 &
+  sleeper=$!
+  sleep 1
+  tr '\0' ' ' < "/proc/$sleeper/cmdline"
+  kill "$sleeper"
+}
+
 echo "::group::Packages"
+echo "sleep 5 as the image runs it: $(command_line_of_sleep)"
 if command -v dnf > /dev/null 2>&1; then
-  dnf install -y bubblewrap socat libatomic git tar gzip xz findutils procps-ng shadow-utils util-linux
+  # --allowerasing: an image may hold coreutils as one binary, in place of which a server holds
+  # the ordinary package.
+  dnf install -y --allowerasing coreutils bubblewrap socat libatomic git tar gzip xz findutils procps-ng \
+    shadow-utils util-linux
 elif command -v apt-get > /dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -y
-  apt-get install -y --no-install-recommends bubblewrap socat libatomic1 git ca-certificates procps xz-utils
+  apt-get install -y --no-install-recommends coreutils curl bubblewrap socat libatomic1 git ca-certificates procps \
+    xz-utils
 else
   echo "this script knows no package manager of this distribution" >&2
   exit 1
 fi
+echo "sleep 5 with the packages installed: $(command_line_of_sleep)"
 echo "::endgroup::"
 
 useradd --create-home --shell /bin/sh bridge
