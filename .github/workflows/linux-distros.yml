@@ -1,0 +1,73 @@
+name: linux-distros
+
+# `ci` runs the tests on Ubuntu, the distribution of the hosted runner. This runs the same
+# `npm run verify` inside containers of the other distributions the bridge is meant for, as an
+# ordinary user: their packages, their C library, their bubblewrap. The kernel is still the
+# runner's, so what a distribution's own kernel and SELinux do shows only on a real machine
+# (`doctor`). The images are named by tag on purpose: the point is the distribution as it is today.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: amazonlinux-2023
+            image: public.ecr.aws/amazonlinux/amazonlinux:2023
+          - name: debian-12
+            image: debian:12
+          - name: centos-stream-9
+            image: quay.io/centos/centos:stream9
+    runs-on: ubuntu-latest
+    # While these are being brought up, a distribution that does not pass yet does not keep a
+    # commit from being deployed: `deploy` asks for runs that succeeded.
+    continue-on-error: true
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The container gets this Node.js: the build nodejs.org publishes, which is what a person
+      # installs on such a machine, so the run also shows whether it starts with that C library.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "26"
+      # The kernel and its AppArmor are the runner's, also for a process in a container. What
+      # `ci` does to let bubblewrap make namespaces on Ubuntu is done here the same way.
+      - name: Let bubblewrap work under the runner's kernel
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+            sudo ln -sf /etc/apparmor.d/bwrap-userns-restrict /etc/apparmor.d/disable/
+            sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict || true
+          fi
+          sudo tee /etc/apparmor.d/bwrap > /dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+      # Privileged, because bubblewrap mounts a /proc of its own, which the kernel allows only
+      # where the container's /proc hides nothing. The tests themselves run as an ordinary user.
+      - name: Lint, typecheck, scan and test inside the distribution
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          node_home=$(dirname "$(dirname "$(command -v node)")")
+          docker run --rm --privileged \
+            --volume "$PWD:/source:ro" \
+            --volume "$node_home:/opt/node:ro" \
+            "$IMAGE" sh /source/scripts/ci/verify-in-distro.sh
