@@ -185,16 +185,33 @@ function putLinkInPlaceOf(directory: string, moved: string, target: string): () 
 }
 
 /**
- * The entries of a directory that somebody wrote. On Linux the sandbox of the CLI puts an empty
- * file where a path it closes does not exist (measured, docs/probes.md). Whether it does so
- * before the first prompt was not measured, so an empty file is not counted there.
+ * Whether something is a place the sandbox of the CLI made and nobody wrote: a file of no bytes,
+ * or a directory that holds nothing but such places. On Linux that sandbox puts one where a path
+ * it closes does not exist, files and directories alike, and it does so when the process starts,
+ * before any prompt is taken up (measured on the Ubuntu runner: `.claude` and `node_modules`
+ * stood in a working directory whose session was ended at its first prompt).
+ */
+function isPlaceOfTheSandbox(path: string): boolean {
+  const stat = lstatSync(path);
+  if (stat.isFile()) return stat.size === 0;
+  if (!stat.isDirectory()) return false;
+  return readdirSync(path).every((entry) => isPlaceOfTheSandbox(join(path, entry)));
+}
+
+/**
+ * The entries of a directory that somebody wrote, each with what it holds where it is a
+ * directory, so that a failure shows it. On Linux the places the sandbox of the CLI makes are
+ * not counted (`isPlaceOfTheSandbox`); everywhere else every entry is.
  */
 function writtenIn(directory: string): string[] {
-  return readdirSync(directory).filter((entry) => {
-    if (process.platform !== 'linux') return true;
-    const stat = lstatSync(join(directory, entry));
-    return !stat.isFile() || stat.size > 0;
-  });
+  const below = (path: string): string[] =>
+    lstatSync(path).isDirectory() ? readdirSync(path).flatMap((entry) => below(join(path, entry))) : [path];
+  return readdirSync(directory)
+    .filter((entry) => process.platform !== 'linux' || !isPlaceOfTheSandbox(join(directory, entry)))
+    .map((entry) => {
+      const held = below(join(directory, entry)).map((path) => path.slice(directory.length + 1));
+      return held.length === 1 && held[0] === entry ? entry : `${entry} (${held.join(', ') || 'empty'})`;
+    });
 }
 
 // ----------------------------------------------------------------------------- what a command changed

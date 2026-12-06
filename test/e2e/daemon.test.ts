@@ -390,7 +390,14 @@ describe('The daemon with a task of its owner', () => {
       const result = await resultSeenByModel(machine, run);
       assert.ok(result.text.includes(proof), result.text);
       assert.equal(readFileSync(join(machine.project, 'inside.txt'), 'utf8'), `${proof}\n`);
-      assert.equal(existsSync(escaped), false, 'the command wrote outside the project');
+      // On Linux the sandbox of the CLI puts an empty file where a path it closes for a command
+      // does not exist (docs/probes.md): what counts is that nothing of the command is in it.
+      const beside = existsSync(escaped) ? readFileSync(escaped, 'utf8') : undefined;
+      assert.equal(
+        beside === '' && process.platform === 'linux' ? undefined : beside,
+        undefined,
+        'the command wrote outside the project',
+      );
       const answer = await answerIn(machine, task);
       assert.equal(answer.text, ran);
       machine.model.assertReceivedModelRequest();
