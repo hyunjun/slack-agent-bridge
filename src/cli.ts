@@ -6,7 +6,7 @@
  * | `run`                                          | runs the daemon until it is told to stop (`runDaemon`)           |
  * | `doctor [--offline] [--live] [--fit]`          | checks this machine (`runDoctor`) and prints the report          |
  * | `init [--force]`                               | sets this machine up: tokens, owner, configuration (`runInit`)   |
- * | `project add <directory> [alias] | list | remove <alias> | rename <alias> <new alias>` | registers the working directories of this machine in the configuration (`project.ts`) |
+ * | `project add <directory> [alias] | list | remove <alias> | rename <alias> <new alias> | move <alias> <directory> | default <alias>` | registers the working directories of this machine in the configuration (`project.ts`) |
  * | `service install [--dev] | uninstall | restart | stop | start | status` | manages the service of the bridge on this machine |
  * | `deploy [--force] [--no-ci-check]`             | makes the commit of this working copy the running release (`deploy`) |
  * | `version`                                      | prints the version (`bridgeVersion`)                             |
@@ -86,17 +86,19 @@
  * what lies under the name of the lock does not let it tell, it says that and where the lock
  * lies, asks nothing and exits with 1 as well.
  *
- * `project`: the four forms of `project.ts` for the home directory of the account. `add
+ * `project`: the six forms of `project.ts` for the home directory of the account. `add
  * <directory> [alias]` is `addProject`, which is handed the directory and the alias as they
  * were typed, and the directory the command was started in for a directory that is written
  * relative (`Wiring.cwd`); `list` is `listProjects`; `remove <alias>` is `removeProject`;
  * `rename <alias> <new alias>` is `renameProject`, which is handed the two aliases as they were
- * typed. The command prints the lines the form says, to the standard output when the form did
- * what it was asked and to the error output when it refused, and exits with 0 or with 1.
- * `project` alone, with a word that is no form of it, or with another number of arguments than
- * the form takes is a command line that was not understood: the usage, and 2. It asks nothing
- * of the service and nothing of a daemon: a daemon that runs reads the configuration when it
- * starts, and a line of `add`, of `remove` and of `rename` says so.
+ * typed; `move <alias> <directory>` is `moveProject`, which is handed the alias and the
+ * directory as they were typed, and the directory the command was started in as `add` is;
+ * `default <alias>` is `setDefaultProject`. The command prints the lines the form says, to the
+ * standard output when the form did what it was asked and to the error output when it refused,
+ * and exits with 0 or with 1. `project` alone, with a word that is no form of it, or with
+ * another number of arguments than the form takes is a command line that was not understood:
+ * the usage, and 2. It asks nothing of the service and nothing of a daemon: a daemon that runs
+ * reads the configuration when it starts, and a line of every form that writes says so.
  *
  * `service`: on macOS the launchd agent of `service-launchd.ts`, on Linux the systemd user
  * service of `service-systemd.ts`, each under `DEFAULT_SERVICE_LABEL`. The two adapters offer
@@ -136,6 +138,25 @@
  *   definition stands on a machine without a current release, `service install` installs
  *   nothing, and they name the way out a `deploy` names there (see `deploy`). A `deploy` is not
  *   kept from running by a missing entry file: it is what makes it.
+ * - A bridge that was started by hand (`node src/cli.ts run`) holds the lock of the daemon, and
+ *   a service that is installed or started beside it starts a daemon that exits at once, every
+ *   `THROTTLE_SEC` seconds, for as long as the other one runs. So `install`, `start` and
+ *   `restart` look at the lock before they ask the service manager to do anything
+ *   (`Wiring.daemon`: the lock is live, by the daemon's own rule, as `init --force` judges it).
+ *   Where a daemon of the account runs that the service does not run, they change nothing, say
+ *   that a bridge started by hand is running, with its process id where the lock names one, and
+ *   that it has to be stopped where it runs before the command is run again, and exit with 1
+ *   (`runsByHand`, `refuseBesideBridge`). The service runs the daemon of the lock where it is
+ *   loaded and names the process of the lock as its own; a service that runs a daemon and does
+ *   not name its process is taken to run it. Where what lies under the name of the lock does
+ *   not let it tell, and where the service manager does not say how the service stands, the
+ *   commands go on as they would without the look, and find what they would have found. A
+ *   refusal that is decided from files alone (the one over the installed definition, and the
+ *   one of `install` without a current release) comes before the look at the lock: nobody is
+ *   told to stop a bridge for a command that is refused over that anyway. What only the
+ *   service manager can say comes after the look: beside such a bridge a `start` is told of
+ *   the bridge also where no service is installed. `stop`, `uninstall` and `status` do not
+ *   look at the lock.
  * - `stop` unloads the service and waits until the service manager has let go of it; `start`
  *   loads it again from the installed definition. Each asks first how the service stands and
  *   says so when there was nothing to do: `stop` when the service is not loaded, `start` when
@@ -168,6 +189,15 @@
  *   session of its own (a shell entered with `su` or `sudo` is none) while lingering is off,
  *   and logging in as the account, or the command that turns lingering on, brings its user
  *   manager up.
+ * - A Linux without systemd has no service manager the bridge knows: `systemctl` cannot be
+ *   started at all there. A runner answers for a program that is not there with the exit code
+ *   127, and the systemd adapter names that as what the verb exited with (`SystemdError.code`),
+ *   whatever the verb was (`managerMissing`). Every form of the command that finds that out
+ *   says in one line, in place of the line of the command, that this machine has no systemd to
+ *   register the bridge with and that `node src/cli.ts run` runs it by hand, and exits with 1.
+ *   No line names an exit code of `systemctl` then. A refusal that is decided before the service
+ *   manager is asked anything (`install` without a current release, `start` and `restart` over
+ *   the installed definition) is said as on every machine.
  * - On Linux `install` also sees to lingering, once the service is installed: the user manager
  *   starts a service at boot only where lingering is on for the account, and otherwise with the
  *   account's first login, and stops it with the last logout. Where lingering is not on,
@@ -321,6 +351,8 @@ const USAGE = [
   '  project list                         등록된 프로젝트를 보여 줍니다.',
   '  project remove <별칭>                프로젝트 등록을 지웁니다. 디렉터리는 그대로 둡니다.',
   '  project rename <별칭> <새 별칭>      프로젝트의 별칭을 바꿉니다. 디렉터리와 설정은 그대로 둡니다.',
+  '  project move <별칭> <디렉터리>       프로젝트의 디렉터리를 바꿉니다. 별칭과 설정은 그대로 둡니다.',
+  '  project default <별칭>               기본 프로젝트를 정합니다.',
   '  service install [--dev]              브리지를 서비스로 설치합니다.',
   '  service uninstall                    서비스를 제거합니다.',
   '  service restart                      서비스를 다시 시작합니다.',
@@ -361,7 +393,7 @@ const ACCEPTS: {
   run: [],
   doctor: ['--offline', '--live', '--fit'],
   init: ['--force'],
-  project: { add: [], list: [], remove: [], rename: [] },
+  project: { add: [], list: [], remove: [], rename: [], move: [], default: [] },
   service: { install: ['--dev'], uninstall: [], restart: [], stop: [], start: [], status: [] },
   deploy: ['--force', '--no-ci-check'],
   version: [],
@@ -375,6 +407,8 @@ const ARGUMENTS: Readonly<Record<string, readonly [fewest: number, most: number]
   'project add': [1, 2],
   'project remove': [1, 1],
   'project rename': [2, 2],
+  'project move': [2, 2],
+  'project default': [1, 1],
 };
 
 function isCommand(word: string): word is keyof Commands {
@@ -952,7 +986,10 @@ export type Modules = {
   >;
   terminal(): Promise<Pick<typeof import('./adapters/terminal.ts'), 'createTerminalPrompter'>>;
   project(): Promise<
-    Pick<typeof import('./project.ts'), 'addProject' | 'listProjects' | 'removeProject' | 'renameProject'>
+    Pick<
+      typeof import('./project.ts'),
+      'addProject' | 'listProjects' | 'removeProject' | 'renameProject' | 'moveProject' | 'setDefaultProject'
+    >
   >;
   deploy(): Promise<Pick<typeof import('./deploy.ts'), 'deploy'>>;
 };
@@ -1312,6 +1349,9 @@ async function projectCommand({ io, args }: CommandContext, wiring: Wiring): Pro
   if (form === 'add') result = project.addProject({ home, cwd: () => wiring.cwd() }, first, second);
   else if (form === 'remove') result = project.removeProject({ home }, first);
   else if (form === 'rename') result = project.renameProject({ home }, first, second ?? '');
+  else if (form === 'move')
+    result = project.moveProject({ home, cwd: () => wiring.cwd() }, first, second ?? '');
+  else if (form === 'default') result = project.setDefaultProject({ home }, first);
   else result = project.listProjects({ home });
   const did = result.outcome === 'done';
   for (const line of result.lines) {
@@ -1414,12 +1454,39 @@ const unreachableLine = (uid: number): string =>
   `이 계정의 systemd 사용자 관리자에 연결하지 못했습니다. 이 계정으로 직접 로그인한 세션이 없고(su나 sudo로 들어온 셸은 세션이 아닙니다) lingering이 꺼져 있으면 그렇습니다. 이 계정으로 직접 로그인하거나 다음 명령을 실행한 뒤 다시 실행해 주세요: ${lingerCommand(uid)}`;
 
 /**
+ * What a runner answers for a program it could not start because it is not there, as a shell
+ * does (`runProgram`). The systemd adapter names it as what the verb of `systemctl` exited with.
+ */
+const NOT_THERE = 127;
+
+/**
+ * Whether a failure is a `systemctl` that could not be started at all: the machine is a Linux
+ * without systemd (see `service` in the header). The systemd adapter says it in a field of its
+ * error, whatever the verb was.
+ */
+function managerMissing(error: unknown): boolean {
+  try {
+    return error instanceof SystemdError && error.code === NOT_THERE;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Said on a Linux without systemd, whatever the command was about to do: there is nothing to
+ * register the bridge with, and the command that runs it by hand.
+ */
+const NO_SYSTEMD =
+  '이 머신에는 브리지를 서비스로 등록할 systemd가 없습니다. 직접 실행하려면 node src/cli.ts run을 쓰면 됩니다.';
+
+/**
  * The line that says why a command did not do with the service what it was asked: what it did
  * not do, and what the failure was about (`serviceFailure`). A user manager that cannot be
- * reached is said in its own line instead.
+ * reached, and a machine without one, are said in their own lines instead.
  * @param notDone What the command did not do, without a full stop.
  */
 function failedLine(wiring: Wiring, notDone: string, error: unknown): string {
+  if (managerMissing(error)) return NO_SYSTEMD;
   return managerUnreachable(error) ? unreachableLine(wiring.uid) : `${notDone} (${serviceFailure(error)}).`;
 }
 
@@ -1563,6 +1630,62 @@ function refuseWithoutEntry(io: CliIo, home: string, entry: string, notDone: str
   return EXIT.failed;
 }
 
+/**
+ * What `install`, `start` and `restart` did not do, where they leave the service alone: how the
+ * first line of such a refusal ends.
+ */
+const NOT_DONE = {
+  install: '서비스를 설치하지 않았습니다.',
+  start: '서비스를 시작하지 않았습니다.',
+  restart: '서비스를 다시 시작하지 않았습니다.',
+} as const;
+
+/**
+ * The bridge that was started by hand, for a command that is about to have the service start a
+ * daemon (see `service` in the header): a daemon of the account whose lock is live
+ * (`Wiring.daemon`) and that the service does not run. The service runs it where it is loaded
+ * and names the process of the lock as its own, and is taken to run it where it runs a daemon
+ * whose process it does not name.
+ *
+ * @returns What the lock says of that bridge: the process it names. Undefined where no such
+ *   bridge runs, and where that cannot be told: what lies under the name of the lock says
+ *   nothing about a daemon, or the service manager does not say how the service stands. The
+ *   command goes on then, and finds what it would have found without this look.
+ */
+async function runsByHand(
+  wiring: Wiring,
+  home: string,
+  service: Service,
+  label: string,
+): Promise<{ pid: number } | undefined> {
+  let pid: number | undefined;
+  let status: Awaited<ReturnType<Service['status']>>;
+  try {
+    pid = await wiring.daemon(home);
+    if (pid === undefined) return undefined;
+    status = await service.status(label);
+  } catch {
+    return undefined;
+  }
+  if (status.loaded && (status.pid === pid || (status.running && status.pid === undefined))) return undefined;
+  return { pid };
+}
+
+/**
+ * The refusal of `service install`, `service start` and `service restart` beside a bridge that
+ * was started by hand (see `service` in the header): what the command did not do, with the
+ * process id of that bridge where the lock names one, and that the bridge has to be stopped
+ * where it runs.
+ * @param notDone What the command did not do: how the first line ends.
+ * @returns The exit code of the command.
+ */
+function refuseBesideBridge(io: CliIo, pid: number, notDone: string): number {
+  const named = Number.isSafeInteger(pid) && pid > 0 ? `(pid ${pid})` : '';
+  io.printError(`직접 실행한 브리지${named}가 실행 중이어서 ${notDone}`);
+  io.printError('node src/cli.ts run을 실행한 곳에서 그 브리지를 멈춘 뒤 다시 실행해 주세요.');
+  return EXIT.failed;
+}
+
 async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Promise<number> {
   if (managerOf(io.platform) === undefined) {
     io.printError('이 플랫폼에서는 아직 서비스를 지원하지 않습니다.');
@@ -1595,6 +1718,10 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
     let service: Service;
     try {
       service = serviceOf(io, wiring, home);
+      // Looked at before the service is touched: beside a bridge that runs by hand, the daemon
+      // the service starts would exit at once, again and again.
+      const byHand = await runsByHand(wiring, home, service, label);
+      if (byHand !== undefined) return refuseBesideBridge(io, byHand.pid, NOT_DONE.install);
       await loadedBeforeWait(service);
       await service.install({
         label,
@@ -1648,8 +1775,7 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
   // entry file is gone nothing starts, and a restart would end the daemon that runs.
   if (action === 'start' || action === 'restart') {
     const installed = installedService(io.platform, home);
-    const notDone =
-      action === 'start' ? '서비스를 시작하지 않았습니다.' : '서비스를 다시 시작하지 않았습니다.';
+    const notDone = NOT_DONE[action];
     if (installed?.node === false) {
       return refuseWithoutNode(io, home, notDone, 'service install을 다시 실행해 주세요.');
     }
@@ -1660,6 +1786,9 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
     let up: boolean;
     try {
       const service = serviceOf(io, wiring, home);
+      // As before an install: nothing is started beside a bridge that runs by hand.
+      const byHand = await runsByHand(wiring, home, service, label);
+      if (byHand !== undefined) return refuseBesideBridge(io, byHand.pid, NOT_DONE.start);
       const status = await service.status(label);
       up = status.loaded && status.running;
       // Loaded and not running, the service is waited for until its daemon runs or it is gone.
@@ -1682,11 +1811,16 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
 
   if (action === 'restart') {
     try {
-      await serviceOf(io, wiring, home).restart(label);
+      const service = serviceOf(io, wiring, home);
+      // As before an install: nothing is started beside a bridge that runs by hand.
+      const byHand = await runsByHand(wiring, home, service, label);
+      if (byHand !== undefined) return refuseBesideBridge(io, byHand.pid, NOT_DONE.restart);
+      await service.restart(label);
     } catch (error) {
       io.printError(failedLine(wiring, '서비스를 다시 시작하지 못했습니다', error));
-      // A user manager that cannot be reached says nothing about whether the service is installed.
-      if (managerUnreachable(error)) return EXIT.failed;
+      // A user manager that cannot be reached, and a machine without one, say nothing about
+      // whether the service is installed.
+      if (managerUnreachable(error) || managerMissing(error)) return EXIT.failed;
       io.printError('서비스가 설치되어 있는지 service status로 확인해 주세요.');
       return EXIT.failed;
     }

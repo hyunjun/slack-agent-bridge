@@ -733,10 +733,12 @@ function checkProjects(machine: Machine): Outcome {
     return reason === undefined ? [] : [`${alias}: ${reason}`];
   });
   if (problems.length > 0) {
+    // For a directory that was moved the hint names `project move`, which keeps every setting of
+    // the project: removing the project and adding it again would drop them.
     return fail(
       problems.join(' '),
-      'project list로 이유를 확인하고, 등록을 지우려면 project remove <별칭>을, ' +
-        '디렉터리가 실제로 있는 곳을 등록하려면 project add <디렉터리>를 실행해 주세요.',
+      'project list로 이유를 확인해 주세요. 디렉터리를 옮겼다면 project move <별칭> <디렉터리>를 실행하고' +
+        '(프로젝트의 설정은 그대로 남습니다), 더 쓰지 않는 등록이라면 project remove <별칭>으로 지워 주세요.',
     );
   }
   return ok(`${projects.aliases.length}개: ${projects.aliases.join(', ')}`);

@@ -16,9 +16,11 @@
  *    configuration holds the one project of the conversation (step 7), whatever the old one
  *    held. When the old one can be read as the daemon reads it (`readConfigFile`) and holds a
  *    project under an alias the new one does not hold, a line after the one about the backup
- *    says that the other projects of the old configuration are not in the new one, and that
- *    `project add` registers them again. There is no such line where the old configuration
- *    holds no such project, or cannot be read.
+ *    says that the other projects of the old configuration are not in the new one, where they
+ *    are (in `config.json.bak`, with the settings they had), and that `project add` registers
+ *    them again. The backup stays what it is while they are registered: the project command
+ *    keeps a backup of its own under another name (`project.ts`). There is no such line where
+ *    the old configuration holds no such project, or cannot be read.
  *    A run that goes on makes sure now, before the first question, of what step 8 needs in order
  *    to write: the configuration directory exists or is made, and is closed to everybody but the
  *    owner; a file can be created in it, and is removed again; and where `slack.env`, `agent.env`
@@ -380,7 +382,9 @@ const SAY = {
   runAgain: 'init을 다시 실행하세요.',
   written: (names: readonly string[]): string => `설정 파일을 썼습니다: ${names.join(', ')}`,
   backedUp: '이전 설정은 config.json.bak으로 남겼습니다.',
-  otherProjects: '이전 설정에 있던 다른 프로젝트는 새 설정에 없으니 project add 명령으로 다시 등록하세요.',
+  otherProjects:
+    '이전 설정에 있던 다른 프로젝트는 새 설정에 없습니다. ' +
+    '그 프로젝트들과 설정은 config.json.bak에 남아 있으니, project add 명령으로 다시 등록하세요.',
   nextDoctor: '다음 단계: doctor 명령으로 이 머신을 점검하세요.',
   nextDeploy: '그다음: deploy 명령으로 릴리스를 만드세요.',
   nextService: '마지막으로: service install 명령으로 서비스를 등록하고 시작하세요.',

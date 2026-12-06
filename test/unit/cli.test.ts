@@ -286,6 +286,8 @@ describe('usage', { timeout: 30_000 }, () => {
       'project list',
       'project remove <별칭>',
       'project rename <별칭> <새 별칭>',
+      'project move <별칭> <디렉터리>',
+      'project default <별칭>',
       'service install [--dev]',
       'service uninstall',
       'service restart',
@@ -318,7 +320,7 @@ describe('usage', { timeout: 30_000 }, () => {
       .slice(1, 3)
       .map((block) => linesOf(block).slice(1));
     assert.ok(commands !== undefined && options !== undefined);
-    assert.equal(commands.length, 16);
+    assert.equal(commands.length, 18);
     assert.equal(options.length, 7);
     /** How many columns a text takes on a terminal, where a Korean syllable takes two. */
     const width = (text: string): number => text.length + (text.match(/[가-힣]/g)?.length ?? 0);
@@ -331,7 +333,7 @@ describe('usage', { timeout: 30_000 }, () => {
     }
     // A form of `project` names what it takes in Korean, and still stands in the column of the others.
     const project = commands.filter((line) => line.startsWith('  project '));
-    assert.equal(project.length, 4);
+    assert.equal(project.length, 6);
     assert.equal(
       project.some((line) => HANGUL.test(line.slice(0, line.search(/ {2}(?=[가-힣A-Z])/)))),
       true,
@@ -364,6 +366,12 @@ describe('main', { timeout: 30_000 }, () => {
       ['project', 'rename', 'site', 'web'],
       ['project', 'rename', 'Not An Alias', 'Nor This'],
       ['project', 'rename', 'site', 'site'],
+      ['project', 'move', 'site', 'work/site'],
+      ['project', 'move', 'Not An Alias', '~/work/My Site'],
+      ['project', 'move', 'site', '.'],
+      ['project', 'move', 'site', './-site'],
+      ['project', 'default', 'site'],
+      ['project', 'default', 'Not An Alias'],
       ['service', 'install'],
       ['service', 'install', '--dev'],
       ['service', 'uninstall'],
@@ -465,6 +473,25 @@ describe('main', { timeout: 30_000 }, () => {
       ['project rename with an option behind the aliases', ['project', 'rename', 'site', 'web', '--force']],
       ['project rename with a new alias that begins like an option', ['project', 'rename', 'site', '-web']],
       ['project rename in capitals', ['project', 'Rename', 'site', 'web']],
+      ['project move without an alias', ['project', 'move']],
+      ['project move without a directory', ['project', 'move', 'site']],
+      ['project move with a third argument', ['project', 'move', 'site', 'work/site', 'more']],
+      ['project move with an empty alias', ['project', 'move', '', 'work/site']],
+      ['project move with an empty directory', ['project', 'move', 'site', '']],
+      ['project move with an option for the directory', ['project', 'move', 'site', '--force']],
+      [
+        'project move with an option behind the directory',
+        ['project', 'move', 'site', 'work/site', '--force'],
+      ],
+      ['project move with a directory that begins like an option', ['project', 'move', 'site', '-site']],
+      ['project move with two dashes', ['project', 'move', 'site', '--', 'work/site']],
+      ['project move in capitals', ['project', 'Move', 'site', 'work/site']],
+      ['project default without an alias', ['project', 'default']],
+      ['project default with two aliases', ['project', 'default', 'site', 'other']],
+      ['project default with an empty alias', ['project', 'default', '']],
+      ['project default with an option', ['project', 'default', '--force']],
+      ['project default with an alias that begins like an option', ['project', 'default', '-site']],
+      ['project default in capitals', ['project', 'Default', 'site']],
       ['project with two forms', ['project', 'list', 'remove']],
       ['service without a subcommand', ['service']],
       ['service with an unknown subcommand', ['service', 'reload']],
@@ -898,6 +925,19 @@ function stubSystemd(
 }
 
 /**
+ * The home directories whose lock a command looked at in the test that runs, on a wiring that
+ * was not given what is found there. A command that goes on where the lock cannot be judged
+ * would pass over the failure of the wiring, so the look is noted and fails the test afterwards.
+ */
+const unforeseenLooks: string[] = [];
+afterEach(() => {
+  assert.deepEqual(unforeseenLooks.splice(0), [], 'the lock of the daemon is not to be looked at here');
+});
+
+/** What a command that looks at the lock of the daemon finds on a machine where no daemon runs. */
+const noDaemon: Wiring['daemon'] = async () => undefined;
+
+/**
  * The wiring of a test: nothing of the machine may be touched and no module loaded, except
  * what the test puts in.
  */
@@ -913,7 +953,10 @@ function testWiring(parts: Partial<Omit<Wiring, 'modules'>> & { modules?: Partia
     sandbox: async () => assert.fail('the sandbox is not to be tried here'),
     agentVersion: () => assert.fail('no agent binary is to be asked here'),
     runDaemon: async () => assert.fail('the daemon is not to be run here'),
-    daemon: async () => assert.fail('the lock of the daemon is not to be looked at here'),
+    daemon: async (home) => {
+      unforeseenLooks.push(home);
+      return assert.fail('the lock of the daemon is not to be looked at here');
+    },
     signals: {
       on: () => assert.fail('no signal is to be held here'),
       off: () => assert.fail('no signal is to be held here'),
@@ -1078,10 +1121,18 @@ describe('service', { timeout: 30_000 }, () => {
     const home = homeWithRelease();
     const { installDir, stateDir } = bridgePaths(home);
     const stub = stubLaunchd();
-    const result = await runReal(['service', 'install'], testWiring({ launchd: stub.launchd }), {
-      root: programRoot(),
-      env: { HOME: home, PATH: ':/opt/node/bin:relative:/usr/bin:/opt/node/bin:./x:/bin:', [MARKER]: MARKER },
-    });
+    const result = await runReal(
+      ['service', 'install'],
+      testWiring({ launchd: stub.launchd, daemon: noDaemon }),
+      {
+        root: programRoot(),
+        env: {
+          HOME: home,
+          PATH: ':/opt/node/bin:relative:/usr/bin:/opt/node/bin:./x:/bin:',
+          [MARKER]: MARKER,
+        },
+      },
+    );
 
     assert.equal(result.code, EXIT.ok);
     const spec: ServiceSpec = {
@@ -1146,10 +1197,14 @@ describe('service', { timeout: 30_000 }, () => {
     for (const home of [scratch(), homeWithRelease()]) {
       const root = programRoot();
       const stub = stubLaunchd();
-      const result = await runReal(['service', 'install', '--dev'], testWiring({ launchd: stub.launchd }), {
-        root,
-        env: { HOME: home, PATH: '/usr/bin:/bin', LANG: 'ko_KR.UTF-8' },
-      });
+      const result = await runReal(
+        ['service', 'install', '--dev'],
+        testWiring({ launchd: stub.launchd, daemon: noDaemon }),
+        {
+          root,
+          env: { HOME: home, PATH: '/usr/bin:/bin', LANG: 'ko_KR.UTF-8' },
+        },
+      );
       assert.equal(result.code, EXIT.ok);
       const spec: ServiceSpec = {
         label: 'slack-agent-bridge',
@@ -1173,7 +1228,7 @@ describe('service', { timeout: 30_000 }, () => {
   it('install: leaves a LANG that cannot be passed on out of the definition', async () => {
     const stub = stubLaunchd();
     const home = scratch();
-    await runReal(['service', 'install', '--dev'], testWiring({ launchd: stub.launchd }), {
+    await runReal(['service', 'install', '--dev'], testWiring({ launchd: stub.launchd, daemon: noDaemon }), {
       root: programRoot(),
       env: { HOME: home, PATH: '/usr/bin', LANG: 'C\n' },
     });
@@ -1195,7 +1250,7 @@ describe('service', { timeout: 30_000 }, () => {
 
     const installWith = async (path: string): Promise<unknown> => {
       const stub = stubLaunchd();
-      const wiring = testWiring({ launchd: stub.launchd, node: join(versioned, 'node') });
+      const wiring = testWiring({ launchd: stub.launchd, daemon: noDaemon, node: join(versioned, 'node') });
       const result = await runReal(['service', 'install', '--dev'], wiring, {
         root: programRoot(),
         env: { HOME: scratch(), PATH: path },
@@ -1240,13 +1295,17 @@ describe('service', { timeout: 30_000 }, () => {
             if (called === method) saidBefore = [...out];
           },
         });
-        const result = await runReal(['service', ...action], testWiring({ launchd: stub.launchd }), {
-          root: programRoot(),
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
-          print: (line) => {
-            out.push(line);
+        const result = await runReal(
+          ['service', ...action],
+          testWiring({ launchd: stub.launchd, daemon: noDaemon }),
+          {
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+            print: (line) => {
+              out.push(line);
+            },
           },
-        });
+        );
 
         assert.equal(result.code, EXIT.ok);
         assert.deepEqual(out, lines);
@@ -1296,12 +1355,16 @@ describe('service', { timeout: 30_000 }, () => {
             if (called === 'start') saidBefore = [...out];
           },
         });
-        const result = await runReal(['service', 'start'], testWiring({ launchd: stub.launchd }), {
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
-          print: (line) => {
-            out.push(line);
+        const result = await runReal(
+          ['service', 'start'],
+          testWiring({ launchd: stub.launchd, daemon: noDaemon }),
+          {
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+            print: (line) => {
+              out.push(line);
+            },
           },
-        });
+        );
 
         assert.equal(result.code, EXIT.ok);
         assert.deepEqual(out, lines);
@@ -1371,9 +1434,13 @@ describe('service', { timeout: 30_000 }, () => {
 
     const startOver = async (looks: readonly Look[], home: string) => {
       const adapter = adapterOver(looks);
-      const result = await runReal(['service', 'start'], testWiring({ launchd: adapter.launchd }), {
-        env: { HOME: home, PATH: '/usr/bin:/bin' },
-      });
+      const result = await runReal(
+        ['service', 'start'],
+        testWiring({ launchd: adapter.launchd, daemon: noDaemon }),
+        {
+          env: { HOME: home, PATH: '/usr/bin:/bin' },
+        },
+      );
       return { ...result, loads: adapter.loads };
     };
 
@@ -1462,9 +1529,13 @@ describe('service', { timeout: 30_000 }, () => {
     ];
     for (const [action, methods] of sequences) {
       const stub = stubLaunchd({ status: { loaded: true, running: true } });
-      const result = await runReal(['service', action], testWiring({ launchd: stub.launchd }), {
-        env: { HOME: '/home/user' },
-      });
+      const result = await runReal(
+        ['service', action],
+        testWiring({ launchd: stub.launchd, daemon: noDaemon }),
+        {
+          env: { HOME: '/home/user' },
+        },
+      );
       assert.equal(result.code, EXIT.ok, action);
       assert.deepEqual(
         stub.calls,
@@ -1629,10 +1700,14 @@ describe('service', { timeout: 30_000 }, () => {
       it(`service ${action.join(' ')}: ${err[0]}`, async () => {
         const home = scratch();
         arrange(home);
-        const result = await runReal(['service', ...action], testWiring({ launchd: adapterWith(answers) }), {
-          root: programRoot(),
-          env: { HOME: home, PATH: path },
-        });
+        const result = await runReal(
+          ['service', ...action],
+          testWiring({ launchd: adapterWith(answers), daemon: noDaemon }),
+          {
+            root: programRoot(),
+            env: { HOME: home, PATH: path },
+          },
+        );
         assert.equal(result.code, EXIT.failed);
         assert.deepEqual(result.err, err);
         assert.deepEqual(result.out, out);
@@ -1811,10 +1886,14 @@ describe('service', { timeout: 30_000 }, () => {
     for (const [action, method, error, lines] of cases) {
       it(`service ${action.join(' ')}, when ${method} fails: ${lines[0]}`, async () => {
         const stub = stubLaunchd({ fail: { [method]: error } });
-        const result = await runReal(['service', ...action], testWiring({ launchd: stub.launchd }), {
-          root: programRoot(),
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
-        });
+        const result = await runReal(
+          ['service', ...action],
+          testWiring({ launchd: stub.launchd, daemon: noDaemon }),
+          {
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          },
+        );
         assert.equal(result.code, EXIT.failed);
         assert.deepEqual(result.err, lines);
         assert.deepEqual(result.out, []);
@@ -2746,6 +2825,8 @@ describe('project', { timeout: 30_000 }, () => {
     listed: Pick<ProjectDeps, 'home'>[];
     removed: { deps: Pick<ProjectDeps, 'home'>; alias: string }[];
     renamed: { deps: Pick<ProjectDeps, 'home'>; alias: string; to: string }[];
+    moved: { deps: ProjectDeps; alias: string; directory: string }[];
+    madeDefault: { deps: Pick<ProjectDeps, 'home'>; alias: string }[];
     /** How often the command loaded the module of the forms. */
     loaded: number;
   };
@@ -2762,7 +2843,15 @@ describe('project', { timeout: 30_000 }, () => {
     fields: Partial<CliIo> = {},
     cwd?: () => string,
   ) => {
-    const seen: Seen = { added: [], listed: [], removed: [], renamed: [], loaded: 0 };
+    const seen: Seen = {
+      added: [],
+      listed: [],
+      removed: [],
+      renamed: [],
+      moved: [],
+      madeDefault: [],
+      loaded: 0,
+    };
     const end = (): ProjectResult => {
       if (result instanceof Error) throw result;
       return result;
@@ -2791,6 +2880,14 @@ describe('project', { timeout: 30_000 }, () => {
                 seen.renamed.push({ deps, alias, to });
                 return end();
               },
+              moveProject(deps, alias, directory) {
+                seen.moved.push({ deps, alias, directory });
+                return end();
+              },
+              setDefaultProject(deps, alias) {
+                seen.madeDefault.push({ deps, alias });
+                return end();
+              },
             };
           },
         },
@@ -2807,7 +2904,10 @@ describe('project', { timeout: 30_000 }, () => {
       named.seen.added.map(({ deps, directory, alias }) => [deps.home, directory, alias]),
       [['/home/user', 'work/My Site', 'Not An Alias']],
     );
-    assert.deepEqual([named.seen.listed, named.seen.removed, named.seen.renamed], [[], [], []]);
+    assert.deepEqual(
+      [named.seen.listed, named.seen.removed, named.seen.renamed, named.seen.moved, named.seen.madeDefault],
+      [[], [], [], [], []],
+    );
 
     const unnamed = await projectWith(['add', '~/work/site']);
     assert.deepEqual(
@@ -2836,21 +2936,30 @@ describe('project', { timeout: 30_000 }, () => {
     const { code, seen } = await projectWith(['list']);
     assert.equal(code, EXIT.ok);
     assert.deepEqual(seen.listed, [{ home: '/home/user' }]);
-    assert.deepEqual([seen.added, seen.removed, seen.renamed], [[], [], []]);
+    assert.deepEqual(
+      [seen.added, seen.removed, seen.renamed, seen.moved, seen.madeDefault],
+      [[], [], [], [], []],
+    );
   });
 
   it('remove: hands the form the home of the account and the alias as it was typed', async () => {
     const { code, seen } = await projectWith(['remove', 'Not An Alias']);
     assert.equal(code, EXIT.ok);
     assert.deepEqual(seen.removed, [{ deps: { home: '/home/user' }, alias: 'Not An Alias' }]);
-    assert.deepEqual([seen.added, seen.listed, seen.renamed], [[], [], []]);
+    assert.deepEqual(
+      [seen.added, seen.listed, seen.renamed, seen.moved, seen.madeDefault],
+      [[], [], [], [], []],
+    );
   });
 
   it('rename: hands the form the home of the account and the two aliases as they were typed, the old one first', async () => {
     const { code, seen } = await projectWith(['rename', 'Not An Alias', 'Nor This']);
     assert.equal(code, EXIT.ok);
     assert.deepEqual(seen.renamed, [{ deps: { home: '/home/user' }, alias: 'Not An Alias', to: 'Nor This' }]);
-    assert.deepEqual([seen.added, seen.listed, seen.removed], [[], [], []]);
+    assert.deepEqual(
+      [seen.added, seen.listed, seen.removed, seen.moved, seen.madeDefault],
+      [[], [], [], [], []],
+    );
 
     // The same alias twice is the form's to refuse: the command line hands both on.
     const twice = await projectWith(['rename', 'site', 'site']);
@@ -2860,6 +2969,42 @@ describe('project', { timeout: 30_000 }, () => {
     );
   });
 
+  it('move: hands the form the home of the account, and the alias and the directory as they were typed, the alias first', async () => {
+    const { code, seen } = await projectWith(['move', 'Not An Alias', 'work/My Site']);
+    assert.equal(code, EXIT.ok);
+    assert.deepEqual(
+      seen.moved.map(({ deps, alias, directory }) => [deps.home, alias, directory]),
+      [['/home/user', 'Not An Alias', 'work/My Site']],
+    );
+    assert.deepEqual(
+      [seen.added, seen.listed, seen.removed, seen.renamed, seen.madeDefault],
+      [[], [], [], [], []],
+    );
+  });
+
+  it('move: asks for the directory the command was started in only when the form does, and hands on what the process says', async () => {
+    // The wiring of the test fails when the directory is asked for: the command itself never asks.
+    const { seen } = await projectWith(['move', 'site', 'work/site'], undefined, {}, () => '/started/here');
+    assert.equal(seen.moved[0]?.deps.cwd(), '/started/here');
+
+    const failure = Object.assign(new Error(MARKER), { code: 'ENOENT' });
+    const gone = await projectWith(['move', 'site', 'work/site'], undefined, {}, () => {
+      throw failure;
+    });
+    assert.equal(gone.code, EXIT.ok, 'the form was not kept from running');
+    assert.throws(
+      () => gone.seen.moved[0]?.deps.cwd(),
+      (error: unknown) => error === failure,
+    );
+  });
+
+  it('default: hands the form the home of the account and the alias as it was typed', async () => {
+    const { code, seen } = await projectWith(['default', 'Not An Alias']);
+    assert.equal(code, EXIT.ok);
+    assert.deepEqual(seen.madeDefault, [{ deps: { home: '/home/user' }, alias: 'Not An Alias' }]);
+    assert.deepEqual([seen.added, seen.listed, seen.removed, seen.renamed, seen.moved], [[], [], [], [], []]);
+  });
+
   describe('prints the lines the form says and exits by how the form ended', () => {
     const lines = ['첫째 줄입니다.', '둘째 줄입니다.'];
     const forms: readonly (readonly string[])[] = [
@@ -2867,6 +3012,8 @@ describe('project', { timeout: 30_000 }, () => {
       ['list'],
       ['remove', 'site'],
       ['rename', 'site', 'web'],
+      ['move', 'site', 'work/site'],
+      ['default', 'site'],
     ];
     for (const form of forms) {
       it(`${form[0]}: to the standard output and with 0 when the form did what it was asked`, async () => {
@@ -2903,10 +3050,14 @@ describe('project', { timeout: 30_000 }, () => {
     const LOG_CHANNEL = 'C0000000001';
     const RESTART =
       '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.';
-    const BACKED_UP = '이전 설정은 config.json.bak으로 남겼습니다.';
+    const BACKED_UP = '이전 설정은 config.json.prev로 남겼습니다.';
     const THREADS =
       '이전 별칭으로 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. ' +
       '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.';
+    const MOVED_THREADS =
+      '이전 디렉터리에서 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. ' +
+      '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.';
+    const FIRST_CHOICE = '기본 프로젝트는 프로젝트를 묻는 카드에서 첫 번째 선택지입니다.';
 
     /** A home directory that is set up: a configuration with one project, and the directory of it. */
     const homeWithProject = (): { home: string; file: string } => {
@@ -3043,6 +3194,86 @@ describe('project', { timeout: 30_000 }, () => {
       assert.deepEqual(readdirOf(join(home, 'bookmarks')), []);
     });
 
+    it('moves a project to a directory that is written relative to where the command was started, and says what it did and what becomes of its threads', async () => {
+      const { home, file } = homeWithProject();
+      mkdirSync(join(home, 'work', 'Book Marks'), { recursive: true });
+
+      const moved = await realProject(['move', 'agent-scratch', 'Book Marks'], home, join(home, 'work'));
+      const listed = await realProject(['list'], home, home);
+
+      assert.deepEqual(
+        [moved.code, moved.out, moved.err],
+        [
+          EXIT.ok,
+          [
+            '프로젝트의 디렉터리를 바꿨습니다. 별칭: agent-scratch, 이전 디렉터리: ~/agent-scratch, 새 디렉터리: ~/work/Book Marks',
+            BACKED_UP,
+            RESTART,
+            MOVED_THREADS,
+          ],
+          [],
+        ],
+      );
+      assert.deepEqual(
+        [listed.code, listed.out, listed.err],
+        [EXIT.ok, ['agent-scratch: ~/work/Book Marks (기본)'], []],
+      );
+      assert.deepEqual(projectsIn(file), { 'agent-scratch': { path: '~/work/Book Marks' } });
+      assert.deepEqual(readdirOf(join(home, 'work', 'Book Marks')), []);
+      assert.deepEqual(readdirOf(join(home, 'agent-scratch')), []);
+    });
+
+    it('names another project the default one, and says what it did and what the default project is for', async () => {
+      const { home, file } = homeWithProject();
+      mkdirSync(join(home, 'bookmarks'));
+      await realProject(['add', 'bookmarks'], home, home);
+
+      const named = await realProject(['default', 'bookmarks'], home, home);
+      const listed = await realProject(['list'], home, home);
+      // What was the default project is one that can be removed now.
+      const removed = await realProject(['remove', 'agent-scratch'], home, home);
+
+      assert.deepEqual(
+        [named.code, named.out, named.err],
+        [
+          EXIT.ok,
+          [
+            '기본 프로젝트를 바꿨습니다. 별칭: bookmarks, 디렉터리: ~/bookmarks',
+            BACKED_UP,
+            RESTART,
+            FIRST_CHOICE,
+          ],
+          [],
+        ],
+      );
+      assert.deepEqual(
+        [listed.code, listed.out, listed.err],
+        [EXIT.ok, ['agent-scratch: ~/agent-scratch', 'bookmarks: ~/bookmarks (기본)'], []],
+      );
+      assert.equal(removed.code, EXIT.ok);
+      assert.equal(JSON.parse(readFileSync(file, 'utf8')).defaults.project, 'bookmarks');
+      assert.deepEqual(projectsIn(file), { bookmarks: { path: '~/bookmarks' } });
+    });
+
+    it('keeps its backup as config.json.prev, and leaves a config.json.bak of init --force as it is', async () => {
+      const { home, file } = homeWithProject();
+      mkdirSync(join(home, 'bookmarks'));
+      const before = readFileSync(file, 'utf8');
+      const kept = `${file}.bak`;
+      writeFileSync(kept, 'what init --force kept\n', { mode: 0o600 });
+
+      const added = await realProject(['add', 'bookmarks'], home, home);
+
+      assert.equal(added.code, EXIT.ok);
+      assert.deepEqual(readdirOf(dirname(file)).sort(), [
+        'config.json',
+        'config.json.bak',
+        'config.json.prev',
+      ]);
+      assert.equal(readFileSync(`${file}.prev`, 'utf8'), before);
+      assert.equal(readFileSync(kept, 'utf8'), 'what init --force kept\n');
+    });
+
     it('says why it refuses in one Korean line on the error output, exits with 1 and leaves the configuration as it was', async () => {
       const { home, file } = homeWithProject();
       mkdirSync(join(home, '북마크'));
@@ -3070,7 +3301,7 @@ describe('project', { timeout: 30_000 }, () => {
         [
           ['remove', 'agent-scratch'],
           '기본 프로젝트는 지울 수 없습니다. ' +
-            '지우려면 먼저 config.json의 defaults.project가 다른 프로젝트를 가리키게 고쳐 주세요. ' +
+            '지우려면 먼저 project default <별칭>으로 다른 프로젝트를 기본 프로젝트로 정해 주세요. ' +
             '별칭을 바꾸려면 project rename agent-scratch <새 별칭>을 실행해 주세요.',
         ],
         [['rename', 'nothing', 'practice'], '등록되지 않은 별칭입니다. 등록된 별칭: agent-scratch'],
@@ -3084,6 +3315,14 @@ describe('project', { timeout: 30_000 }, () => {
             '숫자만으로 된 이름과 다음 낱말은 쓸 수 없습니다: ' +
             'claude, codex, ask, auto, http, https, ftp, file, mailto, ws, wss, ssh, git, localhost',
         ],
+        [['move', 'nothing', '북마크'], '등록되지 않은 별칭입니다. 등록된 별칭: agent-scratch'],
+        [['move', 'agent-scratch', 'nowhere'], '프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.'],
+        [
+          ['move', 'agent-scratch', 'agent-scratch'],
+          '새 디렉터리가 지금 디렉터리와 같아 바꿀 것이 없습니다. 다른 디렉터리를 적어 주세요.',
+        ],
+        [['default', 'nothing'], '등록되지 않은 별칭입니다. 등록된 별칭: agent-scratch'],
+        [['default', 'agent-scratch'], '이미 기본 프로젝트여서 바꿀 것이 없습니다. 다른 별칭을 적어 주세요.'],
       ];
       for (const [args, line] of refusals) {
         const { code, out, err } = await realProject(args, home, home);
@@ -3096,7 +3335,14 @@ describe('project', { timeout: 30_000 }, () => {
 
     it('names init in a home directory that is not set up, and exits with 1', async () => {
       const home = scratch();
-      for (const args of [['add', home], ['list'], ['remove', 'site'], ['rename', 'site', 'web']]) {
+      for (const args of [
+        ['add', home],
+        ['list'],
+        ['remove', 'site'],
+        ['rename', 'site', 'web'],
+        ['move', 'site', home],
+        ['default', 'site'],
+      ]) {
         const { code, out, err } = await realProject(args, home, home);
         assert.deepEqual(
           [code, out, err],
@@ -3110,6 +3356,7 @@ describe('project', { timeout: 30_000 }, () => {
     it('never prints an identifier of the workspace, of the owner or of a channel', async () => {
       const { home } = homeWithProject();
       mkdirSync(join(home, 'bookmarks'));
+      mkdirSync(join(home, 'work'));
       const lines: string[] = [];
       for (const args of [
         ['list'],
@@ -3120,13 +3367,18 @@ describe('project', { timeout: 30_000 }, () => {
         ['rename', 'bookmarks', 'bm'],
         ['list'],
         ['remove', 'agent-scratch'],
+        ['move', 'bm', 'nowhere'],
+        ['move', 'bm', 'work'],
+        ['default', 'bm'],
+        ['default', 'bm'],
+        ['default', 'agent-scratch'],
         ['remove', 'bm'],
         ['remove', 'bm'],
       ]) {
         const { out, err } = await realProject(args, home, home);
         lines.push(...out, ...err);
       }
-      assert.equal(lines.length > 17, true, 'the forms said what they did');
+      assert.equal(lines.length > 31, true, 'the forms said what they did');
       for (const line of lines) {
         for (const id of [TEAM, OWNER, LOG_CHANNEL]) assert.equal(line.includes(id), false, line);
       }
@@ -3319,7 +3571,9 @@ describe('deploy', { timeout: 30_000 }, () => {
         sleep: async () => {},
       });
 
-    const started = await runReal(['service', 'start'], testWiring({ launchd: stuck }), { env });
+    const started = await runReal(['service', 'start'], testWiring({ launchd: stuck, daemon: noDaemon }), {
+      env,
+    });
     assert.equal(started.code, EXIT.failed);
     assert.deepEqual(started.err, [
       '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
@@ -3916,16 +4170,24 @@ describe('a service whose definition names a Node binary that is not there', { t
       it(name, async () => {
         const env = { HOME: arrange(), PATH: '/usr/bin:/bin' };
         const starting = stubLaunchd();
-        const started = await runReal(['service', 'start'], testWiring({ launchd: starting.launchd }), {
-          env,
-        });
+        const started = await runReal(
+          ['service', 'start'],
+          testWiring({ launchd: starting.launchd, daemon: noDaemon }),
+          {
+            env,
+          },
+        );
         assert.deepEqual([started.code, started.out, started.err], [EXIT.ok, ['서비스를 시작했습니다.'], []]);
         assert.deepEqual(asked(starting), ['status', 'start']);
 
         const restarting = stubLaunchd();
-        const restarted = await runReal(['service', 'restart'], testWiring({ launchd: restarting.launchd }), {
-          env,
-        });
+        const restarted = await runReal(
+          ['service', 'restart'],
+          testWiring({ launchd: restarting.launchd, daemon: noDaemon }),
+          {
+            env,
+          },
+        );
         assert.deepEqual(
           [restarted.code, restarted.out, restarted.err],
           [EXIT.ok, ['서비스를 다시 시작했습니다.'], []],
@@ -3947,6 +4209,7 @@ describe('a service whose definition names a Node binary that is not there', { t
       const stub = stubLaunchd({ status: { loaded: true, running: true } });
       const wiring = testWiring({
         launchd: stub.launchd,
+        daemon: noDaemon,
         modules: {
           deploy: async () => ({
             deploy: async () => ({ outcome: 'deployed', sha: SHA, version: '1.2.3+0123456', started: true }),
@@ -4090,7 +4353,7 @@ describe('service on Linux', { timeout: 30_000 }, () => {
       [MARKER]: MARKER,
     };
     const stub = stubSystemd();
-    const result = await runReal(['service', 'install'], linuxWiring(stub.systemd), {
+    const result = await runReal(['service', 'install'], linuxWiring(stub.systemd, { daemon: noDaemon }), {
       ...LINUX,
       root: programRoot(),
       env,
@@ -4118,7 +4381,10 @@ describe('service on Linux', { timeout: 30_000 }, () => {
 
     // The same command on macOS hands launchd the very same definition.
     const mac = stubLaunchd();
-    await runReal(['service', 'install'], testWiring({ launchd: mac.launchd }), { root: programRoot(), env });
+    await runReal(['service', 'install'], testWiring({ launchd: mac.launchd, daemon: noDaemon }), {
+      root: programRoot(),
+      env,
+    });
     assert.deepEqual(mac.calls.at(-1)?.argument, spec);
   });
 
@@ -4152,12 +4418,20 @@ describe('service on Linux', { timeout: 30_000 }, () => {
         it(`service ${action.join(' ')} when the service says ${JSON.stringify(status)}`, async () => {
           const fields = { root: programRoot(), env: { HOME: scratch(), PATH: '/usr/bin:/bin' } };
           const mac = stubLaunchd({ status });
-          const onMac = await runReal(['service', ...action], testWiring({ launchd: mac.launchd }), fields);
+          const onMac = await runReal(
+            ['service', ...action],
+            testWiring({ launchd: mac.launchd, daemon: noDaemon }),
+            fields,
+          );
           const linux = stubSystemd({ status });
-          const onLinux = await runReal(['service', ...action], linuxWiring(linux.systemd), {
-            ...fields,
-            ...LINUX,
-          });
+          const onLinux = await runReal(
+            ['service', ...action],
+            linuxWiring(linux.systemd, { daemon: noDaemon }),
+            {
+              ...fields,
+              ...LINUX,
+            },
+          );
 
           assert.deepEqual([onLinux.code, onLinux.out, onLinux.err], [onMac.code, onMac.out, onMac.err]);
           // An install goes on to look at lingering, which launchd does not have.
@@ -4200,14 +4474,18 @@ describe('service on Linux', { timeout: 30_000 }, () => {
             if (called === method) saidBefore = [...out];
           },
         });
-        const result = await runReal(['service', ...action], linuxWiring(stub.systemd), {
-          ...LINUX,
-          root: programRoot(),
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
-          print: (line) => {
-            out.push(line);
+        const result = await runReal(
+          ['service', ...action],
+          linuxWiring(stub.systemd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+            print: (line) => {
+              out.push(line);
+            },
           },
-        });
+        );
         assert.equal(result.code, EXIT.ok);
         assert.deepEqual(out, lines);
         const waits = lines.filter((line) => line === WAITS || line === WAITS_FOR_SERVICE);
@@ -4241,7 +4519,7 @@ describe('service on Linux', { timeout: 30_000 }, () => {
           runtimeDir,
           sleep: async () => {},
         });
-      const result = await runReal(['service', 'start'], linuxWiring(systemd), {
+      const result = await runReal(['service', 'start'], linuxWiring(systemd, { daemon: noDaemon }), {
         ...LINUX,
         env: { HOME: home, PATH: '/usr/bin:/bin' },
       });
@@ -4326,12 +4604,6 @@ describe('service on Linux', { timeout: 30_000 }, () => {
         action: ['status'],
         answers: { show: { code: 1 } },
         err: ['서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 1).'],
-      },
-      {
-        // A machine without systemd: the program is not there.
-        action: ['status'],
-        answers: { show: { code: 127 } },
-        err: ['서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 127).'],
       },
       {
         action: ['status'],
@@ -4426,11 +4698,15 @@ describe('service on Linux', { timeout: 30_000 }, () => {
       it(`service ${action.join(' ')}: ${err[0]}`, async () => {
         const home = scratch();
         arrange(home);
-        const result = await runReal(['service', ...action], linuxWiring(systemdOver(answers).systemd), {
-          ...LINUX,
-          root: programRoot(),
-          env: { HOME: home, PATH: path },
-        });
+        const result = await runReal(
+          ['service', ...action],
+          linuxWiring(systemdOver(answers).systemd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            root: programRoot(),
+            env: { HOME: home, PATH: path },
+          },
+        );
         assert.equal(result.code, EXIT.failed);
         assert.deepEqual(result.err, err);
         assert.deepEqual(result.out, out);
@@ -4628,11 +4904,15 @@ describe('service on Linux', { timeout: 30_000 }, () => {
     for (const [action, method, error, lines] of cases) {
       it(`service ${action.join(' ')}, when ${method} fails: ${lines[0]}`, async () => {
         const stub = stubSystemd({ fail: { [method]: error } });
-        const result = await runReal(['service', ...action], linuxWiring(stub.systemd), {
-          ...LINUX,
-          root: programRoot(),
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
-        });
+        const result = await runReal(
+          ['service', ...action],
+          linuxWiring(stub.systemd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          },
+        );
         assert.equal(result.code, EXIT.failed);
         assert.deepEqual(result.err, lines);
         assert.deepEqual(result.out, []);
@@ -4666,11 +4946,15 @@ describe('service on Linux', { timeout: 30_000 }, () => {
           unreachable: true,
         });
         const stub = stubSystemd({ fail: { [method]: error } });
-        const result = await runReal(['service', ...action], linuxWiring(stub.systemd), {
-          ...LINUX,
-          root: programRoot(),
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
-        });
+        const result = await runReal(
+          ['service', ...action],
+          linuxWiring(stub.systemd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          },
+        );
         assert.deepEqual([result.code, result.out, result.err], [EXIT.failed, [], [UNREACHABLE]]);
         assert.equal(asked(stub).at(-1), method, 'nothing more is asked of it');
       });
@@ -4693,7 +4977,7 @@ describe('service on Linux', { timeout: 30_000 }, () => {
         };
         for (const [action] of ACTIONS) {
           const { systemd, asked: acts } = systemdOver(everything);
-          const result = await runReal(['service', ...action], linuxWiring(systemd), {
+          const result = await runReal(['service', ...action], linuxWiring(systemd, { daemon: noDaemon }), {
             ...LINUX,
             root: programRoot(),
             env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
@@ -4763,6 +5047,190 @@ describe('service on Linux', { timeout: 30_000 }, () => {
     });
   });
 
+  describe('on a machine without systemd: says in one line that there is none to register the bridge with and how the bridge is run by hand, and exits with 1', () => {
+    const NO_SYSTEMD =
+      '이 머신에는 브리지를 서비스로 등록할 systemd가 없습니다. 직접 실행하려면 node src/cli.ts run을 쓰면 됩니다.';
+    /** What a runner answers for a program that is not there: nothing was started. */
+    const NOT_THERE = { code: 127, stdout: '', stderr: '' };
+    /** A machine on which neither systemctl nor loginctl is there. */
+    const WITHOUT_SYSTEMD: SystemctlAnswers = {
+      show: NOT_THERE,
+      'daemon-reload': NOT_THERE,
+      enable: NOT_THERE,
+      disable: NOT_THERE,
+      start: NOT_THERE,
+      stop: NOT_THERE,
+      restart: NOT_THERE,
+      'reset-failed': NOT_THERE,
+      loginctl: NOT_THERE,
+    };
+    /** Every form of the command. */
+    const FORMS: readonly (readonly string[])[] = [
+      ['install'],
+      ['install', '--dev'],
+      ['uninstall'],
+      ['restart'],
+      ['stop'],
+      ['start'],
+      ['status'],
+    ];
+
+    for (const action of FORMS) {
+      it(`service ${action.join(' ')}, where systemctl cannot be started at all`, async () => {
+        const home = releasedHome();
+        const before = everythingBelow(home);
+        const { systemd, asked: acts } = systemdOver(WITHOUT_SYSTEMD);
+        const result = await runReal(['service', ...action], linuxWiring(systemd, { daemon: noDaemon }), {
+          ...LINUX,
+          root: programRoot(),
+          env: { HOME: home, PATH: '/usr/bin:/bin' },
+        });
+
+        assert.deepEqual([result.code, result.out, result.err], [EXIT.failed, [], [NO_SYSTEMD]]);
+        // The first thing the form asks finds it out, and nothing is asked after that.
+        assert.deepEqual(acts, action[0] === 'restart' ? ['restart'] : []);
+        assert.equal(existsSync(unitPath(home, DEFAULT_SERVICE_LABEL)), false, 'no unit was installed');
+        // Nothing is left behind either: no directory for a unit or for the output of a daemon.
+        assert.deepEqual(everythingBelow(home), before, 'nothing below the home directory was touched');
+      });
+    }
+
+    it('says so beside a bridge that was started by hand as well, which is how the bridge runs on such a machine: nobody is told to stop it', async () => {
+      for (const action of [['install'], ['install', '--dev'], ['start'], ['restart']]) {
+        const { systemd } = systemdOver(WITHOUT_SYSTEMD);
+        const result = await runReal(
+          ['service', ...action],
+          linuxWiring(systemd, { daemon: async () => 4242 }),
+          { ...LINUX, root: programRoot(), env: { HOME: releasedHome(), PATH: '/usr/bin:/bin' } },
+        );
+        assert.deepEqual(
+          [result.code, result.out, result.err],
+          [EXIT.failed, [], [NO_SYSTEMD]],
+          action.join(' '),
+        );
+      }
+    });
+
+    it('is one line of Korean that names the command, and no exit code of systemctl', () => {
+      assert.match(NO_SYSTEMD, HANGUL);
+      assert.equal(/[\n\r]/.test(NO_SYSTEMD), false);
+      assert.equal(NO_SYSTEMD.includes('node src/cli.ts run'), true);
+      assert.equal(/종료 코드|systemctl|127/.test(NO_SYSTEMD), false);
+    });
+
+    describe('says so whatever the form was about to ask the user manager', () => {
+      /** Every form of the command, and each thing it asks the user manager that can find no systemctl. */
+      const asks: readonly (readonly [
+        readonly string[],
+        SystemdMethod,
+        'show' | 'stop' | 'start' | 'restart' | 'enable' | 'daemon-reload' | 'disable',
+      ])[] = [
+        [['install', '--dev'], 'status', 'show'],
+        [['install', '--dev'], 'install', 'daemon-reload'],
+        [['install', '--dev'], 'install', 'enable'],
+        [['uninstall'], 'status', 'show'],
+        [['uninstall'], 'uninstall', 'disable'],
+        [['stop'], 'status', 'show'],
+        [['stop'], 'stop', 'stop'],
+        [['start'], 'status', 'show'],
+        [['start'], 'start', 'start'],
+        [['restart'], 'restart', 'restart'],
+        [['status'], 'status', 'show'],
+      ];
+      for (const [action, method, verb] of asks) {
+        it(`service ${action.join(' ')}, when ${method} finds no systemctl for ${verb}`, async () => {
+          const error = new SystemdError(`a message that says something else ${MARKER}`, verb, 127);
+          const stub = stubSystemd({ fail: { [method]: error } });
+          const result = await runReal(
+            ['service', ...action],
+            linuxWiring(stub.systemd, { daemon: noDaemon }),
+            { ...LINUX, root: programRoot(), env: { HOME: scratch(), PATH: '/usr/bin:/bin' } },
+          );
+          assert.deepEqual([result.code, result.out, result.err], [EXIT.failed, [], [NO_SYSTEMD]]);
+          assert.equal(asked(stub).at(-1), method, 'nothing more is asked of it');
+        });
+      }
+    });
+
+    it('reads that from the fields of the error of the systemd adapter, never from a message', async () => {
+      const others: readonly (readonly [unknown, string])[] = [
+        [
+          new SystemdError('systemctl: command not found (exit 127)', 'show', 1),
+          '서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 1).',
+        ],
+        [
+          new SystemdError(MARKER, 'show', 126),
+          '서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 126).',
+        ],
+        [new SystemdError(MARKER, 'show'), '서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 ?).'],
+        [
+          Object.assign(new Error(MARKER), { name: 'SystemdError', verb: 'show', code: 127 }),
+          '서비스 상태를 확인하지 못했습니다 (SystemdError).',
+        ],
+        // launchctl is no program of systemd: its exit code says nothing about one.
+        [
+          new LaunchdError(MARKER, 'print', 127),
+          '서비스 상태를 확인하지 못했습니다 (launchctl print 종료 코드 127).',
+        ],
+        [Object.assign(new Error(MARKER), { code: 127 }), '서비스 상태를 확인하지 못했습니다 (Error).'],
+      ];
+      for (const [error, line] of others) {
+        const stub = stubSystemd({ fail: { status: error } });
+        const result = await runReal(['service', 'status'], linuxWiring(stub.systemd), {
+          ...LINUX,
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+        });
+        assert.deepEqual([result.code, result.err], [EXIT.failed, [line]]);
+      }
+    });
+
+    it('says what is decided before the user manager is asked as on every machine: an install without a release, a start from a unit whose binary is gone', async () => {
+      // Nobody is asked, so no systemctl is missed: the lines are those of a machine that has one.
+      const systemd: Wiring['systemd'] = () => assert.fail('the user manager is not to be asked');
+      const install = await runReal(['service', 'install'], linuxWiring(systemd), {
+        ...LINUX,
+        root: programRoot(),
+        env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+      });
+      assert.deepEqual(
+        [install.code, install.err],
+        [
+          EXIT.failed,
+          [
+            '현재 릴리스가 없어 서비스를 설치하지 않았습니다.',
+            '먼저 deploy를 실행하세요. 시험해 보려면 service install --dev를 쓸 수 있습니다.',
+          ],
+        ],
+      );
+      const home = homeWithUnit(releaseEntry, join(scratch(), 'node'));
+      const start = await runReal(['service', 'start'], linuxWiring(systemd), {
+        ...LINUX,
+        env: { HOME: home, PATH: '/usr/bin:/bin' },
+      });
+      assert.deepEqual(
+        [start.code, start.err[0]],
+        [EXIT.failed, '서비스 정의에 적힌 Node 실행 파일이 없어 서비스를 시작하지 않았습니다.'],
+      );
+    });
+
+    it('is a line of Linux alone: on macOS a launchctl that cannot be started is named with what it exited with', async () => {
+      const home = releasedHome();
+      for (const action of FORMS) {
+        const launchd: Wiring['launchd'] = (ofHome) =>
+          createLaunchdService({ run: async () => NOT_THERE, uid: 501, home: ofHome, sleep: async () => {} });
+        const result = await runReal(['service', ...action], testWiring({ launchd, daemon: noDaemon }), {
+          root: programRoot(),
+          env: { HOME: home, PATH: '/usr/bin:/bin' },
+        });
+        const command = `service ${action.join(' ')}`;
+        assert.equal(result.code, EXIT.failed, command);
+        assert.deepEqual(result.out, [], command);
+        assert.match(result.err[0] ?? '', /^서비스.* \(launchctl [a-z]+ 종료 코드 127\)\.$/, command);
+        assert.equal(result.err.includes(NO_SYSTEMD), false, command);
+      }
+    });
+  });
+
   describe('install sees to lingering, once the service is installed', () => {
     const INSTALLED = ['서비스를 설치했습니다.', '이 디렉터리의 코드로 실행합니다.'];
     const TURNED_ON = '부팅할 때 브리지가 시작되도록 이 계정의 lingering을 켰습니다.';
@@ -4818,11 +5286,15 @@ describe('service on Linux', { timeout: 30_000 }, () => {
     for (const [name, logind, said, methods] of rows) {
       it(name, async () => {
         const stub = stubSystemd(logind);
-        const result = await runReal(['service', 'install', '--dev'], linuxWiring(stub.systemd), {
-          ...LINUX,
-          root: programRoot(),
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
-        });
+        const result = await runReal(
+          ['service', 'install', '--dev'],
+          linuxWiring(stub.systemd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          },
+        );
         // The service is installed whatever logind says.
         assert.deepEqual([result.code, result.out, result.err], [EXIT.ok, [...INSTALLED, ...said], []]);
         assert.deepEqual(asked(stub), ['status', 'install', ...methods]);
@@ -4841,11 +5313,15 @@ describe('service on Linux', { timeout: 30_000 }, () => {
           lingering: async () => answer as never,
           enableLinger: async () => answer as never,
         });
-        const result = await runReal(['service', 'install', '--dev'], linuxWiring(odd), {
-          ...LINUX,
-          root: programRoot(),
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
-        });
+        const result = await runReal(
+          ['service', 'install', '--dev'],
+          linuxWiring(odd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          },
+        );
         assert.deepEqual(result.out, [...INSTALLED, NOT_AT_BOOT], String(answer));
       }
     });
@@ -4854,7 +5330,7 @@ describe('service on Linux', { timeout: 30_000 }, () => {
       const stub = stubSystemd({ linger: 'off' });
       const result = await runReal(
         ['service', 'install', '--dev'],
-        linuxWiring(stub.systemd, { uid: 1000 }),
+        linuxWiring(stub.systemd, { uid: 1000, daemon: noDaemon }),
         { ...LINUX, root: programRoot(), env: { HOME: scratch(), PATH: '/usr/bin:/bin' } },
       );
       assert.match(result.out.at(-1) ?? '', /: sudo loginctl enable-linger 1000$/);
@@ -4863,11 +5339,15 @@ describe('service on Linux', { timeout: 30_000 }, () => {
     it('looks at lingering only after an install that succeeded', async () => {
       for (const method of ['status', 'install'] as const) {
         const stub = stubSystemd({ linger: 'off', fail: { [method]: new SystemdError(MARKER, 'show', 1) } });
-        const result = await runReal(['service', 'install', '--dev'], linuxWiring(stub.systemd), {
-          ...LINUX,
-          root: programRoot(),
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
-        });
+        const result = await runReal(
+          ['service', 'install', '--dev'],
+          linuxWiring(stub.systemd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          },
+        );
         assert.equal(result.code, EXIT.failed);
         assert.equal(asked(stub).at(-1), method);
         assert.deepEqual(result.out, []);
@@ -4878,7 +5358,7 @@ describe('service on Linux', { timeout: 30_000 }, () => {
       for (const [action] of ACTIONS) {
         if (action[0] === 'install') continue;
         const stub = stubSystemd({ linger: 'off', status: RUNNING });
-        await runReal(['service', ...action], linuxWiring(stub.systemd), {
+        await runReal(['service', ...action], linuxWiring(stub.systemd, { daemon: noDaemon }), {
           ...LINUX,
           env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
         });
@@ -4898,11 +5378,15 @@ describe('service on Linux', { timeout: 30_000 }, () => {
     for (const [variables, dir] of dirs) {
       for (const [action] of ACTIONS) {
         const stub = stubSystemd({ status: RUNNING });
-        const result = await runReal(['service', ...action], linuxWiring(stub.systemd), {
-          ...LINUX,
-          root: programRoot(),
-          env: { HOME: scratch(), PATH: '/usr/bin:/bin', ...variables },
-        });
+        const result = await runReal(
+          ['service', ...action],
+          linuxWiring(stub.systemd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin', ...variables },
+          },
+        );
         assert.equal(result.code, EXIT.ok, action.join(' '));
         assert.deepEqual(stub.runtimeDirs, [dir], action.join(' '));
       }
@@ -5016,10 +5500,14 @@ describe('service on Linux', { timeout: 30_000 }, () => {
       for (const [name, arrange] of homes) {
         const home = arrange();
         const starting = stubSystemd();
-        const started = await runReal(['service', 'start'], linuxWiring(starting.systemd), {
-          ...LINUX,
-          env: env(home),
-        });
+        const started = await runReal(
+          ['service', 'start'],
+          linuxWiring(starting.systemd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            env: env(home),
+          },
+        );
         assert.deepEqual(
           [started.code, started.out, started.err],
           [EXIT.ok, ['서비스를 시작했습니다.'], []],
@@ -5027,10 +5515,14 @@ describe('service on Linux', { timeout: 30_000 }, () => {
         );
         assert.deepEqual(asked(starting), ['status', 'start'], name);
         const restarting = stubSystemd();
-        const restarted = await runReal(['service', 'restart'], linuxWiring(restarting.systemd), {
-          ...LINUX,
-          env: env(home),
-        });
+        const restarted = await runReal(
+          ['service', 'restart'],
+          linuxWiring(restarting.systemd, { daemon: noDaemon }),
+          {
+            ...LINUX,
+            env: env(home),
+          },
+        );
         assert.equal(restarted.code, EXIT.ok, name);
         assert.deepEqual(asked(restarting), ['restart'], name);
       }
@@ -5043,15 +5535,19 @@ describe('service on Linux', { timeout: 30_000 }, () => {
       const unitOnMac = homeWithUnit(releaseEntry, gone);
       for (const action of ['start', 'restart'] as const) {
         const linux = stubSystemd();
-        const onLinux = await runReal(['service', action], linuxWiring(linux.systemd), {
+        const onLinux = await runReal(['service', action], linuxWiring(linux.systemd, { daemon: noDaemon }), {
           ...LINUX,
           env: env(plistOnLinux),
         });
         assert.deepEqual([onLinux.code, onLinux.err], [EXIT.ok, []], action);
         const mac = stubLaunchd();
-        const onMac = await runReal(['service', action], testWiring({ launchd: mac.launchd }), {
-          env: env(unitOnMac),
-        });
+        const onMac = await runReal(
+          ['service', action],
+          testWiring({ launchd: mac.launchd, daemon: noDaemon }),
+          {
+            env: env(unitOnMac),
+          },
+        );
         assert.deepEqual([onMac.code, onMac.err], [EXIT.ok, []], action);
       }
       // Each is found by the platform whose service manager it belongs to.
@@ -5068,6 +5564,383 @@ describe('service on Linux', { timeout: 30_000 }, () => {
       assert.match(mac.err[0] ?? '', /^서비스 정의에 적힌 Node 실행 파일이 없어 /);
     });
   });
+});
+
+// ----------------------------------------------------------------------------- a bridge that runs by hand
+
+describe('service beside a bridge that was started by hand', { timeout: 30_000 }, () => {
+  /** The process of the bridge that holds the lock of the daemon. */
+  const PID = 4242;
+  const STOP_IT = 'node src/cli.ts run을 실행한 곳에서 그 브리지를 멈춘 뒤 다시 실행해 주세요.';
+  /** What each of the three forms says that it did not do. */
+  const NOT_DONE = {
+    install: '서비스를 설치하지 않았습니다.',
+    start: '서비스를 시작하지 않았습니다.',
+    restart: '서비스를 다시 시작하지 않았습니다.',
+  } as const;
+  type Held = keyof typeof NOT_DONE;
+  /** The two lines of the refusal. */
+  const refusal = (form: Held, pid: number = PID): string[] => [
+    `직접 실행한 브리지(pid ${pid})가 실행 중이어서 ${NOT_DONE[form]}`,
+    STOP_IT,
+  ];
+
+  /** The forms that have the service start a daemon: they look at the lock first. */
+  const HELD: readonly (readonly [Held, ...string[]])[] = [
+    ['install'],
+    ['install', '--dev'],
+    ['start'],
+    ['restart'],
+  ];
+  /** The forms that start nothing: they are not held up. */
+  const NOT_HELD: readonly (readonly [form: string, asks: readonly string[]])[] = [
+    ['uninstall', ['status', 'uninstall']],
+    ['stop', ['status', 'stop']],
+    ['status', ['status']],
+  ];
+
+  /** A machine whose service manager records what it is asked. */
+  type Machine = {
+    /** What the service manager was asked, in order. */
+    asked(): string[];
+    /**
+     * Runs one form of the command for the account of `home`.
+     * @param daemon What the look at the lock finds; a form that looks without one fails its test.
+     */
+    run(
+      action: readonly string[],
+      home: string,
+      daemon?: Wiring['daemon'],
+    ): Promise<Recorded & { code: number }>;
+  };
+  /** What the service manager of a test answers: how the service stands, and what it fails at. */
+  type Answers = { status: ServiceStatus; fail?: { status: unknown } };
+  /** The two platforms, each with a service manager that answers as the test says. */
+  const PLATFORMS: readonly (readonly [name: 'macOS' | 'Linux', machine: (answers: Answers) => Machine])[] = [
+    [
+      'macOS',
+      (answers) => {
+        const stub = stubLaunchd(answers);
+        return {
+          asked: () => stub.calls.map((call) => call.method),
+          run: (action, home, daemon) =>
+            runReal(
+              ['service', ...action],
+              testWiring({ launchd: stub.launchd, ...(daemon === undefined ? {} : { daemon }) }),
+              { root: programRoot(), env: { HOME: home, PATH: '/usr/bin:/bin' } },
+            ),
+        };
+      },
+    ],
+    [
+      'Linux',
+      (answers) => {
+        const stub = stubSystemd(answers);
+        return {
+          asked: () => stub.calls.map((call) => call.method),
+          run: (action, home, daemon) =>
+            runReal(
+              ['service', ...action],
+              linuxWiring(stub.systemd, daemon === undefined ? {} : { daemon }),
+              { platform: 'linux', root: programRoot(), env: { HOME: home, PATH: '/usr/bin:/bin' } },
+            ),
+        };
+      },
+    ],
+  ];
+
+  /** How a service stands that does not run the daemon of the lock. */
+  const NOT_ITS_OWN: readonly (readonly [string, ServiceStatus])[] = [
+    ['the service is not loaded', { loaded: false }],
+    ['the service runs another process', { loaded: true, running: true, pid: 5151 }],
+    [
+      'the service is between two starts of a daemon that exits at once',
+      { loaded: true, running: false, lastExitCode: 3 },
+    ],
+    ['the service is letting go of another process', { loaded: true, running: false, pid: 5151 }],
+  ];
+  /** How a service stands that runs the daemon of the lock, or cannot be told from one that does. */
+  const ITS_OWN: readonly (readonly [string, ServiceStatus])[] = [
+    ['the service runs the very daemon that holds the lock', { loaded: true, running: true, pid: PID }],
+    [
+      'the service is letting go of the very daemon that holds the lock',
+      { loaded: true, running: false, pid: PID },
+    ],
+    ['the service runs a daemon and does not name its process', { loaded: true, running: true }],
+  ];
+
+  for (const [platform, machineOf] of PLATFORMS) {
+    describe(`on ${platform}`, () => {
+      describe('install, start and restart change nothing, say that a bridge started by hand is running, with its process id, and that it has to be stopped where it runs, and exit with 1', () => {
+        for (const [form, ...options] of HELD) {
+          for (const [name, status] of NOT_ITS_OWN) {
+            it(`service ${[form, ...options].join(' ')}, where ${name}`, async () => {
+              const home = releasedHome();
+              const before = everythingBelow(home);
+              const machine = machineOf({ status });
+              const looks: string[] = [];
+
+              const result = await machine.run([form, ...options], home, async (of) => {
+                looks.push(of);
+                return PID;
+              });
+
+              assert.deepEqual([result.code, result.out, result.err], [EXIT.failed, [], refusal(form)]);
+              assert.deepEqual(looks, [home], 'the lock is looked at once, for the home of the account');
+              assert.deepEqual(
+                machine.asked(),
+                ['status'],
+                'the service manager is asked how the service stands, and nothing else',
+              );
+              assert.deepEqual(everythingBelow(home), before, 'nothing below the home directory was touched');
+              for (const line of result.err) assert.match(line, HANGUL);
+            });
+          }
+        }
+      });
+
+      describe('install, start and restart go on where the service runs the daemon that holds the lock', () => {
+        for (const [form, ...options] of HELD) {
+          for (const [name, status] of ITS_OWN) {
+            it(`service ${[form, ...options].join(' ')}, where ${name}`, async () => {
+              const beside = machineOf({ status });
+              const alone = machineOf({ status });
+
+              const found = await beside.run([form, ...options], releasedHome(), async () => PID);
+              const none = await alone.run([form, ...options], releasedHome(), noDaemon);
+
+              assert.deepEqual([found.code, found.out, found.err], [none.code, none.out, none.err]);
+              assert.deepEqual([found.code, found.err], [EXIT.ok, []]);
+              assert.deepEqual(
+                beside.asked(),
+                ['status', ...alone.asked()],
+                'one look at the service, and then what the form asks where no daemon runs',
+              );
+            });
+          }
+        }
+      });
+
+      describe('install, start and restart go on as where no daemon runs, where the lock names none or does not let it tell', () => {
+        const refused = (code: string) => (): Promise<never> =>
+          Promise.reject(Object.assign(new Error(`${code}: ${MARKER}`), { code }));
+        const locks: readonly (readonly [string, Wiring['daemon']])[] = [
+          ['the lock was left over by a daemon that is gone', noDaemon],
+          ['the account may not read the lock', refused('EACCES')],
+          ['a directory is under the name of the lock', refused('EISDIR')],
+          ['the look at the lock fails in a way nobody foresaw', () => Promise.reject(new TypeError(MARKER))],
+          [
+            'the look at the lock throws',
+            () => {
+              throw new RangeError(MARKER);
+            },
+          ],
+        ];
+        for (const [form, ...options] of HELD) {
+          for (const [name, daemon] of locks) {
+            it(`service ${[form, ...options].join(' ')}, where ${name}`, async () => {
+              // A service that is not loaded: beside a daemon that was found, the form would refuse.
+              const looked = machineOf({ status: { loaded: false } });
+              const alone = machineOf({ status: { loaded: false } });
+
+              const result = await looked.run([form, ...options], releasedHome(), daemon);
+              const none = await alone.run([form, ...options], releasedHome(), noDaemon);
+
+              assert.deepEqual([result.code, result.out, result.err], [none.code, none.out, none.err]);
+              assert.deepEqual([result.code, result.err], [EXIT.ok, []]);
+              assert.deepEqual(
+                looked.asked(),
+                alone.asked(),
+                'the service manager is asked what it is asked as ever',
+              );
+              assert.equal(result.out.join('\n').includes(MARKER), false);
+            });
+          }
+        }
+      });
+
+      it('install, start and restart go on where the service manager does not say how the service stands, and say what they find themselves', async () => {
+        const failure =
+          platform === 'macOS' ? new LaunchdError(MARKER, 'print', 1) : new SystemdError(MARKER, 'show', 1);
+        const exit = platform === 'macOS' ? 'launchctl print 종료 코드 1' : 'systemctl show 종료 코드 1';
+        const rows: readonly (readonly [readonly string[], readonly string[], readonly string[], number])[] =
+          [
+            [
+              ['install', '--dev'],
+              ['status', 'status'],
+              [`서비스를 설치하지 못했습니다 (${exit}).`],
+              EXIT.failed,
+            ],
+            [['start'], ['status', 'status'], [`서비스를 시작하지 못했습니다 (${exit}).`], EXIT.failed],
+            // A restart asks nothing about the service before it restarts it.
+            [['restart'], ['status', 'restart'], [], EXIT.ok],
+          ];
+        for (const [action, asks, err, code] of rows) {
+          const machine = machineOf({ status: { loaded: false }, fail: { status: failure } });
+          const result = await machine.run(action, releasedHome(), async () => PID);
+          assert.deepEqual([result.code, result.err], [code, err], action.join(' '));
+          assert.deepEqual(machine.asked(), asks, action.join(' '));
+        }
+      });
+
+      describe('uninstall, stop and status are not held up: they do not look at the lock', () => {
+        for (const [form, asks] of NOT_HELD) {
+          for (const [name, status] of [...NOT_ITS_OWN, ...ITS_OWN]) {
+            it(`service ${form}, where ${name}`, async () => {
+              const machine = machineOf({ status });
+              // Not given what the look at the lock would find: a form that looked would fail the test.
+              const result = await machine.run([form], releasedHome());
+
+              assert.deepEqual(result.err, []);
+              assert.deepEqual(machine.asked(), asks);
+              assert.equal(result.out.join('\n').includes('직접 실행한'), false);
+            });
+          }
+        }
+      });
+
+      it('a form that is refused anyway is refused for that, and does not look at the lock: an install without a release, a start and a restart from a definition whose binary is gone', async () => {
+        const looks: string[] = [];
+        const live: Wiring['daemon'] = async (of) => {
+          looks.push(of);
+          return PID;
+        };
+        const machine = machineOf({ status: { loaded: false } });
+
+        const install = await machine.run(['install'], scratch(), live);
+        assert.deepEqual(
+          [install.code, install.err[0]],
+          [EXIT.failed, '현재 릴리스가 없어 서비스를 설치하지 않았습니다.'],
+        );
+        const gone = join(scratch(), 'node');
+        const home =
+          platform === 'macOS' ? homeWithService(releaseEntry, gone) : homeWithUnit(releaseEntry, gone);
+        for (const form of ['start', 'restart'] as const) {
+          const result = await machine.run([form], home, live);
+          assert.deepEqual(
+            [result.code, result.err[0]],
+            [EXIT.failed, `서비스 정의에 적힌 Node 실행 파일이 없어 ${NOT_DONE[form]}`],
+            form,
+          );
+        }
+        assert.deepEqual(looks, [], 'the lock was not looked at');
+        assert.deepEqual(machine.asked(), [], 'and the service manager was asked nothing');
+      });
+
+      it('a start is told of the bridge first also where no service is installed, which only the service manager can say, and that none is installed once the bridge is stopped', async () => {
+        // The adapter of the platform over a service manager that knows no service, on a machine
+        // without a definition: the start itself finds that nothing is installed.
+        const wiringWith = (daemon: Wiring['daemon']): Wiring =>
+          platform === 'macOS'
+            ? testWiring({
+                launchd: (home) =>
+                  createLaunchdService({
+                    run: async () => ({ code: 113, stdout: '', stderr: '' }),
+                    uid: 501,
+                    home,
+                    sleep: async () => {},
+                  }),
+                daemon,
+              })
+            : linuxWiring(systemdOver({}).systemd, { daemon });
+        const fields: Partial<CliIo> = {
+          platform: platform === 'macOS' ? 'darwin' : 'linux',
+          env: { HOME: releasedHome(), PATH: '/usr/bin:/bin' },
+        };
+
+        const beside = await runReal(
+          ['service', 'start'],
+          wiringWith(async () => PID),
+          fields,
+        );
+        const stopped = await runReal(['service', 'start'], wiringWith(noDaemon), fields);
+
+        assert.deepEqual([beside.code, beside.out, beside.err], [EXIT.failed, [], refusal('start')]);
+        assert.deepEqual(
+          [stopped.code, stopped.out, stopped.err],
+          [
+            EXIT.failed,
+            [],
+            ['서비스가 설치되어 있지 않아 시작하지 못했습니다.', '먼저 service install을 실행해 주세요.'],
+          ],
+        );
+      });
+
+      it('names the process the lock names, and none where the lock names none', async () => {
+        const named: readonly (readonly [number, string])[] = [
+          [1, '직접 실행한 브리지(pid 1)가 실행 중이어서 서비스를 시작하지 않았습니다.'],
+          [2 ** 31 - 1, '직접 실행한 브리지(pid 2147483647)가 실행 중이어서 서비스를 시작하지 않았습니다.'],
+          [Number.NaN, '직접 실행한 브리지가 실행 중이어서 서비스를 시작하지 않았습니다.'],
+          [0, '직접 실행한 브리지가 실행 중이어서 서비스를 시작하지 않았습니다.'],
+          [-4242, '직접 실행한 브리지가 실행 중이어서 서비스를 시작하지 않았습니다.'],
+          [1.5, '직접 실행한 브리지가 실행 중이어서 서비스를 시작하지 않았습니다.'],
+        ];
+        for (const [pid, line] of named) {
+          const machine = machineOf({ status: { loaded: false } });
+          const result = await machine.run(['start'], releasedHome(), async () => pid);
+          assert.deepEqual(
+            [result.code, result.out, result.err],
+            [EXIT.failed, [], [line, STOP_IT]],
+            String(pid),
+          );
+        }
+      });
+
+      it('judges the lock of the account as the daemon judges it, and leaves it as it is', async () => {
+        const home = releasedHome();
+        const { stateDir } = bridgePaths(home);
+        const lockFile = join(stateDir, LOCK_FILE);
+        mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+        const bootId = (await createProcessPort().bootId()) ?? null;
+        const lockOf = (pid: number, boot: string | null = bootId): string =>
+          `${JSON.stringify({ pid, bootId: boot, startedAt: '2026-01-01T00:00:00.000Z' })}\n`;
+        const child = spawn('/bin/sh', ['-c', 'exit 0'], { stdio: 'ignore', env: { PATH: '/usr/bin:/bin' } });
+        await new Promise<void>((resolveExit, reject) => {
+          child.once('error', reject);
+          child.once('exit', () => resolveExit());
+        });
+        assert.ok(child.pid !== undefined);
+        const STARTED = [EXIT.ok, ['서비스를 시작했습니다.'], []];
+        /** The lock is judged by the wiring of the real process, as `init --force` has it judged. */
+        const { daemon } = processWiring();
+
+        // The first process of the system plays the bridge that runs by hand: it exists, and it is not this process.
+        const locks: readonly (readonly [string, string, readonly unknown[]])[] = [
+          ['a lock of this boot whose process exists', lockOf(1), [EXIT.failed, [], refusal('start', 1)]],
+          [
+            'a lock that names no boot and a process that exists',
+            lockOf(1, null),
+            [EXIT.failed, [], refusal('start', 1)],
+          ],
+          ['a lock whose process is gone', lockOf(child.pid), STARTED],
+          ['a lock with the id of this very process, which is no daemon', lockOf(process.pid), STARTED],
+          ['a text that is no lock', 'pid=1\n', STARTED],
+          // Only a machine that tells its boot can tell that a lock is of an earlier one.
+          [
+            'a lock of an earlier boot',
+            lockOf(1, 'boot-before'),
+            bootId === null ? [EXIT.failed, [], refusal('start', 1)] : STARTED,
+          ],
+        ];
+        for (const [name, lock, outcome] of locks) {
+          writeFileSync(lockFile, lock, { mode: 0o600 });
+          const machine = machineOf({ status: { loaded: false } });
+          const result = await machine.run(['start'], home, daemon);
+          assert.deepEqual([result.code, result.out, result.err], outcome, name);
+          assert.equal(readFileSync(lockFile, 'utf8'), lock, `${name}: the lock is left as it was`);
+          assert.deepEqual(readdirOf(stateDir), [LOCK_FILE], `${name}: nothing is put beside it`);
+        }
+
+        // What lies under the name of the lock says nothing about a daemon: the form goes on.
+        rmSync(lockFile);
+        mkdirSync(lockFile, { mode: 0o700 });
+        const unreadable = machineOf({ status: { loaded: false } });
+        const result = await unreadable.run(['start'], home, daemon);
+        assert.deepEqual([result.code, result.out, result.err], STARTED);
+        assert.deepEqual(readdirOf(lockFile), []);
+      });
+    });
+  }
 });
 
 // ----------------------------------------------------------------------------- deploy and doctor on Linux
@@ -5210,7 +6083,10 @@ describe('deploy on Linux', { timeout: 30_000 }, () => {
     /** A systemd that keeps starting a daemon that exits, whatever it is asked. */
     const stuck = systemdOver({ show: { stdout: SHOWS['between two starts'] } }).systemd;
 
-    const started = await runReal(['service', 'start'], linuxWiring(stuck), { platform: 'linux', env });
+    const started = await runReal(['service', 'start'], linuxWiring(stuck, { daemon: noDaemon }), {
+      platform: 'linux',
+      env,
+    });
     assert.equal(started.code, EXIT.failed);
     assert.deepEqual(started.err, [
       '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
@@ -5599,6 +6475,7 @@ describe('the next steps init names', { timeout: 30_000 }, () => {
       const wiring = testWiring({
         launchd: stubLaunchd().launchd,
         systemd: stubSystemd().systemd,
+        daemon: noDaemon,
         signals: new EventEmitter(),
         modules: {
           doctor: async () => ({
@@ -5665,6 +6542,8 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
           listProjects: () => ({ outcome: 'done', lines: [] }),
           removeProject: () => ({ outcome: 'refused', lines: ['등록되지 않은 별칭입니다.'] }),
           renameProject: () => ({ outcome: 'done', lines: ['별칭을 바꿨습니다.'] }),
+          moveProject: () => ({ outcome: 'done', lines: ['디렉터리를 바꿨습니다.'] }),
+          setDefaultProject: () => ({ outcome: 'refused', lines: ['이미 기본 프로젝트입니다.'] }),
         }),
         deploy: async () => ({ deploy: async () => ({ outcome: 'refused', reason: 'dirty' }) as const }),
       },
@@ -5677,6 +6556,8 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
       ['project', 'list'],
       ['project', 'remove', 'site'],
       ['project', 'rename', 'site', 'web'],
+      ['project', 'move', 'site', 'work/site'],
+      ['project', 'default', 'site'],
       ['service', 'install', '--dev'],
       ['service', 'uninstall'],
       ['service', 'restart'],
@@ -5748,6 +6629,8 @@ describe('the environment of the process, on Linux', { timeout: 30_000 }, () => 
           listProjects: () => ({ outcome: 'done', lines: [] }),
           removeProject: () => ({ outcome: 'refused', lines: ['등록되지 않은 별칭입니다.'] }),
           renameProject: () => ({ outcome: 'done', lines: ['별칭을 바꿨습니다.'] }),
+          moveProject: () => ({ outcome: 'done', lines: ['디렉터리를 바꿨습니다.'] }),
+          setDefaultProject: () => ({ outcome: 'refused', lines: ['이미 기본 프로젝트입니다.'] }),
         }),
         deploy: async () => ({ deploy: async () => ({ outcome: 'refused', reason: 'dirty' }) as const }),
       },
@@ -5761,6 +6644,8 @@ describe('the environment of the process, on Linux', { timeout: 30_000 }, () => 
       [['init', '--force'], false],
       [['project', 'add', 'work/site', 'site'], false],
       [['project', 'list'], false],
+      [['project', 'move', 'site', 'work/site'], false],
+      [['project', 'default', 'site'], false],
       [['service', 'install', '--dev'], true],
       [['service', 'uninstall'], true],
       [['service', 'restart'], true],
@@ -7173,6 +8058,8 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
       ['project', 'remove', 'one', 'two'],
       ['project', 'rename', 'one'],
       ['project', 'rename', 'one', 'two', 'three'],
+      ['project', 'move', 'one'],
+      ['project', 'default'],
     ]) {
       assert.deepEqual(
         await program(args, { HOME: home }),
@@ -7214,7 +8101,7 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
         code: 0,
         stdout: [
           '프로젝트를 등록했습니다. 별칭: bookmarks, 디렉터리: ~/work/bookmarks',
-          '이전 설정은 config.json.bak으로 남겼습니다.',
+          '이전 설정은 config.json.prev로 남겼습니다.',
           '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.',
           '',
         ].join('\n'),
@@ -7226,8 +8113,8 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
       stdout: 'agent-scratch: ~/agent-scratch (기본)\nbookmarks: ~/work/bookmarks\n',
       stderr: '',
     });
-    assert.deepEqual(readdirOf(configDir).sort(), ['config.json', 'config.json.bak']);
-    assert.equal(readFileSync(join(configDir, 'config.json.bak'), 'utf8'), before);
+    assert.deepEqual(readdirOf(configDir).sort(), ['config.json', 'config.json.prev']);
+    assert.equal(readFileSync(join(configDir, 'config.json.prev'), 'utf8'), before);
     // Nothing but the configuration was touched: no state, no release, no service.
     assert.deepEqual(readdirOf(home).sort(), ['.config', 'agent-scratch', 'work']);
   });
@@ -7250,7 +8137,7 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
       code: 0,
       stdout: [
         '프로젝트의 별칭을 바꿨습니다. 이전 별칭: scratch, 새 별칭: agent-scratch, 디렉터리: ~/agent-scratch',
-        '이전 설정은 config.json.bak으로 남겼습니다.',
+        '이전 설정은 config.json.prev로 남겼습니다.',
         '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.',
         '이전 별칭으로 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. 새 작업은 스레드 밖의 새 메시지로 시작해 주세요.',
         '',
@@ -7262,15 +8149,87 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
       stdout: 'agent-scratch: ~/agent-scratch (기본)\n',
       stderr: '',
     });
-    assert.equal(readFileSync(join(configDir, 'config.json.bak'), 'utf8'), before);
+    assert.equal(readFileSync(join(configDir, 'config.json.prev'), 'utf8'), before);
     assert.deepEqual(await program(['project', 'rename', 'agent-scratch', 'agent-scratch'], { HOME: home }), {
       code: 1,
       stdout: '',
       stderr: '새 별칭이 지금 별칭과 같아 바꿀 것이 없습니다. 다른 별칭을 적어 주세요.\n',
     });
     // Nothing but the configuration was touched: no state, no release, no service.
-    assert.deepEqual(readdirOf(configDir).sort(), ['config.json', 'config.json.bak']);
+    assert.deepEqual(readdirOf(configDir).sort(), ['config.json', 'config.json.prev']);
     assert.deepEqual(readdirOf(home).sort(), ['.config', 'agent-scratch']);
+  });
+
+  it('project move and project default: give a project the directory the program was started in and make another the default one, keep a backup of their own beside the one of init --force, and exit with 0', async () => {
+    const home = scratch();
+    const { configDir } = bridgePaths(home);
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    mkdirSync(join(home, 'agent-scratch'));
+    mkdirSync(join(home, 'work', 'site'), { recursive: true });
+    mkdirSync(join(home, 'sites', 'web'), { recursive: true });
+    const before = JSON.stringify({
+      machine: { name: 'test' },
+      slack: { teamId: 'T0000000001', ownerUserId: 'U0000000001' },
+      defaults: { agent: 'claude', project: 'scratch' },
+      projects: {
+        scratch: { path: '~/agent-scratch' },
+        site: { path: '~/work/site', instructions: false, allowWrite: ['~/caches'] },
+      },
+      agents: { claude: { model: 'a-model', region: 'us-east-1' } },
+    });
+    writeFileSync(join(configDir, 'config.json'), before, { mode: 0o644 });
+    // What `init --force` left of the configuration it replaced.
+    writeFileSync(join(configDir, 'config.json.bak'), 'what init --force kept\n', { mode: 0o600 });
+
+    assert.deepEqual(
+      await program(['project', 'move', 'site', '.'], { HOME: home }, join(home, 'sites', 'web')),
+      {
+        code: 0,
+        stdout: [
+          '프로젝트의 디렉터리를 바꿨습니다. 별칭: site, 이전 디렉터리: ~/work/site, 새 디렉터리: ~/sites/web',
+          '이전 설정은 config.json.prev로 남겼습니다.',
+          '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.',
+          '이전 디렉터리에서 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. 새 작업은 스레드 밖의 새 메시지로 시작해 주세요.',
+          '',
+        ].join('\n'),
+        stderr: '',
+      },
+    );
+    assert.equal(readFileSync(join(configDir, 'config.json.prev'), 'utf8'), before);
+    assert.deepEqual(await program(['project', 'default', 'site'], { HOME: home }), {
+      code: 0,
+      stdout: [
+        '기본 프로젝트를 바꿨습니다. 별칭: site, 디렉터리: ~/sites/web',
+        '이전 설정은 config.json.prev로 남겼습니다.',
+        '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.',
+        '기본 프로젝트는 프로젝트를 묻는 카드에서 첫 번째 선택지입니다.',
+        '',
+      ].join('\n'),
+      stderr: '',
+    });
+    assert.deepEqual(await program(['project', 'list'], { HOME: home }), {
+      code: 0,
+      stdout: 'scratch: ~/agent-scratch\nsite: ~/sites/web (기본)\n',
+      stderr: '',
+    });
+    assert.deepEqual(await program(['project', 'move', 'site', '~/sites/web'], { HOME: home }), {
+      code: 1,
+      stdout: '',
+      stderr: '새 디렉터리가 지금 디렉터리와 같아 바꿀 것이 없습니다. 다른 디렉터리를 적어 주세요.\n',
+    });
+    // The project has the settings it had, and the default project is the one that was named.
+    const written = JSON.parse(readFileSync(join(configDir, 'config.json'), 'utf8'));
+    assert.deepEqual(written.projects.site, {
+      path: '~/sites/web',
+      instructions: false,
+      allowWrite: ['~/caches'],
+    });
+    assert.deepEqual(written.defaults, { agent: 'claude', project: 'site' });
+    // Nothing but the configuration and the command's own backup was touched: what `init`
+    // kept is as it was, and there is no state, no release and no service.
+    assert.deepEqual(readdirOf(configDir).sort(), ['config.json', 'config.json.bak', 'config.json.prev']);
+    assert.equal(readFileSync(join(configDir, 'config.json.bak'), 'utf8'), 'what init --force kept\n');
+    assert.deepEqual(readdirOf(home).sort(), ['.config', 'agent-scratch', 'sites', 'work']);
   });
 
   it('run without HOME: says so and exits with 1', async () => {

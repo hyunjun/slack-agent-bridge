@@ -40,7 +40,15 @@ import {
   runInit,
   secretLine,
 } from '../../src/init.ts';
-import { addProject } from '../../src/project.ts';
+import type { ProjectResult } from '../../src/project.ts';
+import {
+  addProject,
+  listProjects,
+  moveProject,
+  removeProject,
+  renameProject,
+  setDefaultProject,
+} from '../../src/project.ts';
 
 /** Hard limit of one test: a conversation that waits for ever fails instead of hanging. */
 const LIMIT = { timeout: 20_000 };
@@ -719,7 +727,8 @@ describe('runInit: step 1, already set up', () => {
   describe('with force says after the line about the backup that the other projects of the old configuration are not in the new one, where the old one can be read and holds one', () => {
     const BACKED_UP = '이전 설정은 config.json.bak으로 남겼습니다.';
     const OTHER_PROJECTS =
-      '이전 설정에 있던 다른 프로젝트는 새 설정에 없으니 project add 명령으로 다시 등록하세요.';
+      '이전 설정에 있던 다른 프로젝트는 새 설정에 없습니다. ' +
+      '그 프로젝트들과 설정은 config.json.bak에 남아 있으니, project add 명령으로 다시 등록하세요.';
     const NEXT_STEPS: readonly string[] = [
       '다음 단계: doctor 명령으로 이 머신을 점검하세요.',
       '그다음: deploy 명령으로 릴리스를 만드세요.',
@@ -853,6 +862,69 @@ describe('runInit: step 1, already set up', () => {
         assert.deepEqual(Object.keys(readConfigFile(m.files.config, { home: m.home }).projects), [
           'agent-scratch',
           'website',
+        ]);
+      },
+    );
+
+    it(
+      'names a place that stays: through every project command that follows, config.json.bak is the file init left, with the other projects and their settings',
+      LIMIT,
+      async () => {
+        const m = machine({ answers: FRESH, force: true });
+        const settings = {
+          instructions: false,
+          allowWrite: ['~/.npm'],
+          secretNames: ['.env', 'credentials.json'],
+        };
+        const settled = { ...website, ...settings };
+        const old = withProjects({ 'agent-scratch': scratch, website: settled, notes: { path: '~/notes' } });
+        place(m.files.config, old);
+        for (const name of ['projects/website', 'notes', 'sites/web']) {
+          mkdirSync(join(m.home, name), { recursive: true });
+        }
+        assert.equal((await runInit(m.deps)).outcome, 'configured');
+        assert.equal(m.shown.includes(OTHER_PROJECTS), true);
+        /** The file `init` left: which file it is, its mode, the moment it was written and what it holds. */
+        const kept = (): string => {
+          const stat = statSync(m.files.backup);
+          return `${stat.ino} ${(stat.mode & 0o777).toString(8)} ${stat.mtimeMs} ${readFileSync(m.files.backup, 'utf8')}`;
+        };
+        const left = kept();
+        assert.equal(readFileSync(m.files.backup, 'utf8'), old);
+
+        // The projects are registered again, and one after another is changed in every way the command has.
+        const deps = { home: m.home, cwd: () => m.home };
+        const commands: readonly (readonly [what: string, run: () => ProjectResult])[] = [
+          ['add', () => addProject(deps, '~/projects/website')],
+          ['add another', () => addProject(deps, '~/notes')],
+          ['add what is registered', () => addProject(deps, '~/notes')],
+          ['list', () => listProjects(deps)],
+          ['rename', () => renameProject(deps, 'notes', 'memo')],
+          ['move', () => moveProject(deps, 'website', '~/sites/web')],
+          ['default', () => setDefaultProject(deps, 'website')],
+          ['remove', () => removeProject(deps, 'memo')],
+          ['remove the default', () => removeProject(deps, 'website')],
+        ];
+        for (const [what, run] of commands) {
+          const before = readFileSync(m.files.config, 'utf8');
+          const result = run();
+          // What `init` left is the file it was: it was neither written nor renamed nor replaced.
+          assert.equal(kept(), left, what);
+          // A command that wrote kept the configuration before it under a name of its own.
+          if (readFileSync(m.files.config, 'utf8') !== before) {
+            assert.equal(result.lines.includes('이전 설정은 config.json.prev로 남겼습니다.'), true, what);
+            assert.equal(readFileSync(`${m.files.config}.prev`, 'utf8'), before, what);
+          }
+        }
+
+        // The settings the other projects had are still there to be read.
+        assert.deepEqual(JSON.parse(readFileSync(m.files.backup, 'utf8')).projects.website, settled);
+        assert.deepEqual(readdirSync(m.files.dir).sort(), [
+          'agent.env',
+          'config.json',
+          'config.json.bak',
+          'config.json.prev',
+          'slack.env',
         ]);
       },
     );

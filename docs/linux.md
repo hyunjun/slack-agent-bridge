@@ -141,8 +141,10 @@ node src/cli.ts service status
   실행할 명령(`sudo loginctl enable-linger <uid>`)을 알려 줍니다. 꺼져 있으면 브리지는 그 계정이 로그인할 때 시작하고
   로그아웃하면 멈춥니다. `doctor`의 "부팅 시 시작" 항목이 지금 상태를 말해 줍니다. `service uninstall`은 lingering을
   그대로 둡니다.
-- **손으로 띄워 둔 브리지(`node src/cli.ts run`)가 있으면 `service install` 전에 멈추세요.** 그 데몬이 잠금을 쥐고
-  있어서, 서비스의 데몬이 10초마다 종료 코드 3으로 끝나기를 되풀이합니다.
+- **직접 실행한 브리지(`node src/cli.ts run`)가 떠 있으면 먼저 멈춥니다.** 그 브리지가 도는 동안에는
+  `service install`, `service start`, `service restart`가 아무것도 바꾸지 않고 그렇게 알려 줍니다. `deploy`는 그것을
+  살피지 않으니, 서비스가 이미 설치된 머신에서 직접 실행한 브리지를 띄운 채 배포하지 마세요(새 버전이 연결되기를
+  기다리다 되돌립니다).
 - **`su`나 `sudo -u`로 들어온 셸**에서는 그 계정의 사용자 관리자에 닿지 못할 수 있습니다(그 계정으로 로그인한 세션이
   없고 lingering도 꺼져 있을 때). 그러면 `service` 명령이 한 줄로 그렇게 말하고 끝납니다. 그 계정으로 직접 로그인하거나
   lingering을 켠 뒤 다시 실행합니다.
@@ -150,7 +152,8 @@ node src/cli.ts service status
   비공개 저장소는 `gh`를 설치해 로그인하거나 `deploy --no-ci-check`를 씁니다.
 - `service stop`으로 멈춘 서비스는 사용자 관리자가 다시 시작될 때(부팅, 로그인) 다시 올라옵니다. `service restart`는
   멈춰 있던 서비스도 시작합니다.
-- systemd가 없는 Linux(컨테이너 등)에서는 `tmux` 같은 데서 `node src/cli.ts run`으로 직접 실행합니다.
+- systemd가 없는 Linux(컨테이너 등)에서는 `service` 명령이 그렇게 말하고 끝납니다. `tmux` 같은 데서
+  `node src/cli.ts run`으로 직접 실행합니다.
 
 ## 서버에서 테스트를 돌릴 때
 

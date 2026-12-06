@@ -11,6 +11,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -24,9 +25,18 @@ import { afterEach, describe, it } from 'node:test';
 import { createLaunch, createProjects, LaunchError } from '../../src/adapters/launch.ts';
 import { createPathIo } from '../../src/adapters/path-io.ts';
 import { ConfigError, parseConfig, readConfigFile } from '../../src/config.ts';
+import { projectChoiceCard } from '../../src/core/render.ts';
 import type { SessionRecord } from '../../src/core/types.ts';
 import type { ProjectDeps, ProjectResult } from '../../src/project.ts';
-import { AT_WORK_MS, addProject, listProjects, removeProject, renameProject } from '../../src/project.ts';
+import {
+  AT_WORK_MS,
+  addProject,
+  listProjects,
+  moveProject,
+  removeProject,
+  renameProject,
+  setDefaultProject,
+} from '../../src/project.ts';
 
 /** Hard limit of one test: a form that waits for a file fails its test instead of hanging. */
 const LIMIT = { timeout: 60_000 };
@@ -70,7 +80,8 @@ const registeredUnderAnother = (alias: string): string =>
   `별칭을 바꾸려면 project rename ${alias} <새 별칭>을 실행해 주세요.`;
 const registeredUnusable = (alias: string): string =>
   `이미 등록된 디렉터리입니다 (별칭: ${alias}). 그 프로젝트는 지금 쓸 수 없습니다. ` +
-  `project list로 이유를 확인하고, 등록을 바꾸려면 project remove ${alias}로 지운 뒤 다시 등록해 주세요.`;
+  `project list로 이유를 확인하고, 디렉터리를 옮겼다면 project move ${alias} <디렉터리>를, ` +
+  `더 쓰지 않는 등록이라면 project remove ${alias}를 실행해 주세요.`;
 
 const NO_DEFAULT_ALIAS =
   '디렉터리 이름으로는 별칭을 정할 수 없습니다. project add <디렉터리> <별칭>처럼 별칭을 함께 적어 주세요.';
@@ -86,9 +97,11 @@ const notRegistered = (aliases: readonly string[]): string =>
   `등록되지 않은 별칭입니다. 등록된 별칭: ${aliases.join(', ')}`;
 const isDefault = (alias: string): string =>
   '기본 프로젝트는 지울 수 없습니다. ' +
-  '지우려면 먼저 config.json의 defaults.project가 다른 프로젝트를 가리키게 고쳐 주세요. ' +
+  '지우려면 먼저 project default <별칭>으로 다른 프로젝트를 기본 프로젝트로 정해 주세요. ' +
   `별칭을 바꾸려면 project rename ${alias} <새 별칭>을 실행해 주세요.`;
 const SAME_ALIAS = '새 별칭이 지금 별칭과 같아 바꿀 것이 없습니다. 다른 별칭을 적어 주세요.';
+const SAME_DIRECTORY = '새 디렉터리가 지금 디렉터리와 같아 바꿀 것이 없습니다. 다른 디렉터리를 적어 주세요.';
+const SAME_DEFAULT = '이미 기본 프로젝트여서 바꿀 것이 없습니다. 다른 별칭을 적어 주세요.';
 
 const NOT_WRITTEN = /^설정 파일을 쓰지 못했습니다 \([A-Z][A-Z0-9_]*\)\. 설정은 바뀌지 않았습니다\.$/;
 const BUSY =
@@ -101,12 +114,20 @@ const removed = (alias: string, directory: string): string =>
 const UNTOUCHED = '디렉터리와 그 안의 파일은 그대로 두었습니다.';
 const renamed = (from: string, to: string, directory: string): string =>
   `프로젝트의 별칭을 바꿨습니다. 이전 별칭: ${from}, 새 별칭: ${to}, 디렉터리: ${directory}`;
-const BACKED_UP = '이전 설정은 config.json.bak으로 남겼습니다.';
+const moved = (alias: string, from: string, to: string): string =>
+  `프로젝트의 디렉터리를 바꿨습니다. 별칭: ${alias}, 이전 디렉터리: ${from}, 새 디렉터리: ${to}`;
+const madeDefault = (alias: string, directory: string): string =>
+  `기본 프로젝트를 바꿨습니다. 별칭: ${alias}, 디렉터리: ${directory}`;
+const BACKED_UP = '이전 설정은 config.json.prev로 남겼습니다.';
 const RESTART =
   '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.';
 const THREADS =
   '이전 별칭으로 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. ' +
   '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.';
+const MOVED_THREADS =
+  '이전 디렉터리에서 시작한 스레드는 데몬을 다시 시작한 뒤에는 이어갈 수 없습니다. ' +
+  '새 작업은 스레드 밖의 새 메시지로 시작해 주세요.';
+const FIRST_CHOICE = '기본 프로젝트는 프로젝트를 묻는 카드에서 첫 번째 선택지입니다.';
 
 // ----------------------------------------------------------------------------- the machine of a test
 
@@ -133,6 +154,9 @@ const CONFIG = `{
   "machine": { "name": "테스트 머신" }
 }
 `;
+
+/** What `init --force` left in `config.json.bak`, where a test puts one there: no form changes it. */
+const KEPT_BY_INIT = '{ "kept": "the configuration init --force replaced" }\n';
 
 /** The text of `config.json` as the command writes it. */
 const textOf = (json: unknown): string => `${JSON.stringify(json, null, 2)}\n`;
@@ -161,6 +185,23 @@ function withAlias(text: string, alias: string, to: string): string {
     Object.entries(json.projects).map(([key, project]) => [key === alias ? to : key, project]),
   );
   if (json.defaults.project === alias) json.defaults.project = to;
+  return textOf(json);
+}
+
+/**
+ * A configuration that was read from `text`, with the project of `alias` in the directory
+ * `path`: where it stood among the projects, with every other setting it has.
+ */
+function withDirectory(text: string, alias: string, path: string): string {
+  const json = JSON.parse(text);
+  json.projects[alias].path = path;
+  return textOf(json);
+}
+
+/** A configuration that was read from `text`, with the project of `alias` as its default project. */
+function withDefault(text: string, alias: string): string {
+  const json = JSON.parse(text);
+  json.defaults.project = alias;
   return textOf(json);
 }
 
@@ -197,6 +238,8 @@ type Machine = {
   dir: string;
   file: string;
   backup: string;
+  /** Where `init --force` keeps the configuration it replaced: no file of the command. */
+  kept: string;
   /** The command is started in the home directory unless the test says otherwise. */
   deps: ProjectDeps;
 };
@@ -225,7 +268,14 @@ function machine(config: string | null = CONFIG): Machine {
   }
   mkdirSync(join(home, 'agent-scratch'));
   mkdirSync(join(home, 'projects', 'website'), { recursive: true });
-  return { home, dir, file, backup: `${file}.bak`, deps: { home, cwd: () => home } };
+  return {
+    home,
+    dir,
+    file,
+    backup: `${file}.prev`,
+    kept: `${file}.bak`,
+    deps: { home, cwd: () => home },
+  };
 }
 
 /**
@@ -279,7 +329,7 @@ function touched(before: Record<string, string>, after: Record<string, string>):
 }
 
 /** What the command changes when it does what it was asked: its two files. */
-const ITS_OWN: readonly string[] = [`${CONFIG_DIR}/config.json`, `${CONFIG_DIR}/config.json.bak`];
+const ITS_OWN: readonly string[] = [`${CONFIG_DIR}/config.json`, `${CONFIG_DIR}/config.json.prev`];
 
 /** The project of an alias as the daemon will open it: where its working directory really is. */
 function opened(m: Machine, alias: string): string {
@@ -299,7 +349,7 @@ function opened(m: Machine, alias: string): string {
  * directory, started in that directory: it prints what the form returned.
  */
 const FORM_SCRIPT = [
-  `import { addProject, listProjects, removeProject, renameProject } from ${JSON.stringify(new URL('../../src/project.ts', import.meta.url).href)};`,
+  `import { addProject, listProjects, moveProject, removeProject, renameProject, setDefaultProject } from ${JSON.stringify(new URL('../../src/project.ts', import.meta.url).href)};`,
   'const [form, home, ...args] = process.argv.slice(1);',
   'const deps = { home, cwd: () => home };',
   'const forms = {',
@@ -307,12 +357,14 @@ const FORM_SCRIPT = [
   '  list: () => listProjects(deps),',
   '  remove: () => removeProject(deps, args[0]),',
   '  rename: () => renameProject(deps, args[0], args[1]),',
+  '  move: () => moveProject(deps, args[0], args[1]),',
+  '  default: () => setDefaultProject(deps, args[0]),',
   '};',
   'process.stdout.write(JSON.stringify(forms[form]()));',
 ].join('\n');
 
 /** The forms of the command, by the word that names each. */
-type Form = 'add' | 'list' | 'remove' | 'rename';
+type Form = 'add' | 'list' | 'remove' | 'rename' | 'move' | 'default';
 
 /**
  * One form of the command for the account of `home`, started in that directory, in a process of
@@ -361,7 +413,7 @@ function chflags(flag: 'uchg' | 'nouchg', path: string): void {
 }
 
 /**
- * The four forms, each with arguments it would take on the machine of a test: as it is run
+ * The six forms, each with arguments it would take on the machine of a test: as it is run
  * here, and as the same arguments are typed for a process of its own.
  */
 const FORMS: readonly (readonly [
@@ -373,6 +425,8 @@ const FORMS: readonly (readonly [
   ['list', (deps) => listProjects(deps), []],
   ['remove', (deps) => removeProject(deps, 'website'), ['website']],
   ['rename', (deps) => renameProject(deps, 'website', 'site'), ['website', 'site']],
+  ['move', (deps) => moveProject(deps, 'website', '~/projects'), ['website', '~/projects']],
+  ['default', (deps) => setDefaultProject(deps, 'website'), ['website']],
 ];
 
 // ----------------------------------------------------------------------------- add
@@ -590,7 +644,7 @@ describe('addProject: a directory that is registered', () => {
       assert.deepEqual(readdirSync(m.dir).sort(), [
         'agent.env',
         'config.json',
-        'config.json.bak',
+        'config.json.prev',
         'slack.env',
       ]);
     },
@@ -1044,7 +1098,7 @@ describe('addProject: a directory or an alias that is refused', () => {
     }
 
     it(
-      'names a way that works: the registration is removed and the directory registered where it is',
+      'names a way that works for a directory that was moved: its project is moved there, and keeps every setting it has',
       LIMIT,
       () => {
         const m = machine();
@@ -1053,10 +1107,36 @@ describe('addProject: a directory or an alias that is refused', () => {
         symlinkSync(join(m.home, 'moved', 'website'), join(m.home, 'projects', 'website'));
         assert.deepEqual(addProject(m.deps, '~/moved/website').lines, [registeredUnusable('website')]);
 
-        assert.equal(removeProject(m.deps, 'website').outcome, 'done');
-        assert.deepEqual(addProject(m.deps, '~/moved/website').lines[0], added('website', '~/moved/website'));
+        assert.equal(moveProject(m.deps, 'website', '~/moved/website').outcome, 'done');
 
         assert.equal(opened(m, 'website'), join(m.home, 'moved', 'website'));
+        assert.equal(readFileSync(m.file, 'utf8'), withDirectory(CONFIG, 'website', '~/moved/website'));
+        assert.deepEqual(listProjects(m.deps).lines, [
+          'scratch: ~/agent-scratch (기본)',
+          'website: ~/moved/website',
+        ]);
+      },
+    );
+
+    it(
+      'names a way that works for a registration that is no longer wanted: it is removed, and the directory can be registered anew',
+      LIMIT,
+      () => {
+        const m = machine();
+        rmSync(join(m.home, 'projects', 'website'), { recursive: true });
+        mkdirSync(join(m.home, 'moved', 'website'), { recursive: true });
+        symlinkSync(join(m.home, 'moved', 'website'), join(m.home, 'projects', 'website'));
+        assert.deepEqual(addProject(m.deps, '~/moved/website', 'site').lines, [
+          registeredUnusable('website'),
+        ]);
+
+        assert.equal(removeProject(m.deps, 'website').outcome, 'done');
+
+        assert.deepEqual(
+          addProject(m.deps, '~/moved/website', 'site').lines[0],
+          added('site', '~/moved/website'),
+        );
+        assert.equal(opened(m, 'site'), join(m.home, 'moved', 'website'));
       },
     );
 
@@ -1320,6 +1400,21 @@ describe('removeProject', () => {
     assert.equal(removeProject(m.deps, 'scratch').outcome, 'done');
     assert.deepEqual(listProjects(m.deps).lines, ['website: ~/projects/website (기본)']);
   });
+
+  it(
+    'names a way that works for a default project that is to go: another project is made the default one, and it is removed',
+    LIMIT,
+    () => {
+      const m = machine();
+      assert.deepEqual(removeProject(m.deps, 'scratch').lines, [isDefault('scratch')]);
+
+      assert.equal(setDefaultProject(m.deps, 'website').outcome, 'done');
+
+      assert.equal(removeProject(m.deps, 'scratch').lines[0], removed('scratch', '~/agent-scratch'));
+      assert.deepEqual(listProjects(m.deps).lines, ['website: ~/projects/website (기본)']);
+      assert.equal(readConfigFile(m.file, { home: m.home }).defaults.project, 'website');
+    },
+  );
 
   it(
     'names a way that works for a default project that is only to get another alias: it is renamed, and is the default project still',
@@ -1644,6 +1739,930 @@ describe('renameProject', () => {
   );
 });
 
+// ----------------------------------------------------------------------------- move
+
+describe('moveProject: a directory that is taken', () => {
+  type Row = {
+    what: string;
+    /** What the test puts into the home directory before the command runs. */
+    arrange?: (home: string) => void;
+    /** The project that moves; `website` unless the row says otherwise. */
+    alias?: 'scratch' | 'website';
+    /** The directory as it is typed. `outside` is a directory that is not below the home directory. */
+    directory: (home: string, outside: string) => string;
+    /** Where the command is started; the home directory unless the row says otherwise. */
+    cwd?: (home: string) => string;
+    /** The directory as `config.json` holds it afterwards; `~/sites/web` unless the row says otherwise. */
+    written?: (home: string, outside: string) => string;
+    /** Where the working directory of the project really is afterwards; `sites/web` below the home directory unless the row says otherwise. */
+    at?: (home: string, outside: string) => string;
+  };
+
+  const table: readonly Row[] = [
+    {
+      what: 'a directory below the home directory, by its absolute path: written with ~',
+      directory: (home) => join(home, 'sites', 'web'),
+    },
+    { what: 'a directory that is typed with ~', directory: () => '~/sites/web' },
+    {
+      what: 'a directory that is typed relative to where the command was started',
+      directory: () => 'sites/web',
+    },
+    {
+      what: 'a relative directory with separators and dots that name nothing',
+      directory: () => './/sites/./web/',
+    },
+    {
+      what: 'a directory beside the one the command was started in',
+      directory: () => '../sites/web',
+      cwd: (home) => join(home, 'projects'),
+    },
+    {
+      what: 'the directory the command was started in, by a dot',
+      directory: () => '.',
+      cwd: (home) => join(home, 'sites', 'web'),
+    },
+    {
+      what: 'a ".." behind a symbolic link that leads back to the same place',
+      arrange: (home) => symlinkSync(join(home, 'projects'), join(home, 'jump')),
+      directory: () => 'jump/../sites/web',
+    },
+    {
+      what: 'a directory outside the home directory: written by its absolute path',
+      directory: (_home, outside) => outside,
+      written: (_home, outside) => outside,
+      at: (_home, outside) => outside,
+    },
+    {
+      what: 'a directory whose name makes no alias: the project keeps the alias it has',
+      arrange: (home) => mkdirSync(join(home, '북마크')),
+      directory: () => '~/북마크',
+      written: () => '~/북마크',
+      at: (home) => join(home, '북마크'),
+    },
+    {
+      what: 'a directory inside the one the project has',
+      arrange: (home) => mkdirSync(join(home, 'projects', 'website', 'docs')),
+      directory: () => 'projects/website/docs',
+      written: () => '~/projects/website/docs',
+      at: (home) => join(home, 'projects', 'website', 'docs'),
+    },
+    {
+      what: 'the directory above the one the project has',
+      directory: () => '~/projects',
+      written: () => '~/projects',
+      at: (home) => join(home, 'projects'),
+    },
+    {
+      what: 'a directory inside the one of another project',
+      arrange: (home) => mkdirSync(join(home, 'agent-scratch', 'inside')),
+      directory: () => '~/agent-scratch/inside',
+      written: () => '~/agent-scratch/inside',
+      at: (home) => join(home, 'agent-scratch', 'inside'),
+    },
+    {
+      what: 'a directory that holds the one of another project',
+      alias: 'scratch',
+      directory: () => '~/projects',
+      written: () => '~/projects',
+      at: (home) => join(home, 'projects'),
+    },
+    {
+      what: 'the default project: it is the default project still',
+      alias: 'scratch',
+      directory: () => '~/sites/web',
+    },
+    {
+      what: 'the place its directory was moved to, where a symbolic link was left behind: its own registration does not stand in the way',
+      arrange: (home) => {
+        rmSync(join(home, 'projects', 'website'), { recursive: true });
+        symlinkSync(join(home, 'sites', 'web'), join(home, 'projects', 'website'));
+      },
+      directory: () => '~/sites/web',
+    },
+    {
+      what: 'a project whose directory is gone',
+      arrange: (home) => rmSync(join(home, 'projects', 'website'), { recursive: true }),
+      directory: () => 'sites/web',
+    },
+  ];
+
+  for (const row of table) {
+    it(row.what, LIMIT, () => {
+      const m = machine();
+      mkdirSync(join(m.home, 'sites', 'web'), { recursive: true });
+      const outside = join(newHome(), 'Shared Site');
+      mkdirSync(outside);
+      place(m.kept, KEPT_BY_INIT);
+      row.arrange?.(m.home);
+      const cwd = row.cwd?.(m.home) ?? m.home;
+      const alias = row.alias ?? 'website';
+      const before = snapshot(m.home);
+
+      const result = moveProject({ home: m.home, cwd: () => cwd }, alias, row.directory(m.home, outside));
+
+      const from = alias === 'website' ? '~/projects/website' : '~/agent-scratch';
+      const path = row.written?.(m.home, outside) ?? '~/sites/web';
+      assert.deepEqual(result, {
+        outcome: 'done',
+        lines: [moved(alias, from, path), BACKED_UP, RESTART, MOVED_THREADS],
+      });
+      // The project stands where it stood, with every setting it has, and everything else is what it was.
+      assert.equal(readFileSync(m.file, 'utf8'), withDirectory(CONFIG, alias, path));
+      // The file as it was is beside it under the command's own name, and what `init --force`
+      // kept is as it was: nothing else of the home directory was touched.
+      assert.equal(readFileSync(m.backup, 'utf8'), CONFIG);
+      assert.equal(readFileSync(m.kept, 'utf8'), KEPT_BY_INIT);
+      assert.deepEqual(touched(before, snapshot(m.home)), ITS_OWN);
+      // The daemon reads the file and opens the project where the directory really is.
+      assert.equal(opened(m, alias), row.at?.(m.home, outside) ?? join(m.home, 'sites', 'web'));
+    });
+  }
+
+  it(
+    'asks for the directory the command was started in only for a directory that is typed relative, and never for an alias that is not registered',
+    LIMIT,
+    () => {
+      const m = machine();
+      mkdirSync(join(m.home, 'sites', 'web'), { recursive: true });
+      const nowhere = (): string => assert.fail('the directory the command was started in was asked for');
+      const deps: ProjectDeps = { home: m.home, cwd: nowhere };
+
+      const absolute = moveProject(deps, 'website', join(m.home, 'sites', 'web'));
+      const withTilde = moveProject(deps, 'scratch', '~/sites/../projects');
+      const unknown = moveProject(deps, `no-${MARKER}`, 'sites/web');
+
+      assert.deepEqual(
+        [absolute.lines[0], withTilde.lines[0], unknown.lines[0]],
+        [
+          moved('website', '~/projects/website', '~/sites/web'),
+          moved('scratch', '~/agent-scratch', '~/projects'),
+          notRegistered(['scratch', 'website']),
+        ],
+      );
+    },
+  );
+
+  it('keeps every key and its order, and every setting of the project but its directory', LIMIT, () => {
+    const m = machine();
+    mkdirSync(join(m.home, 'sites', 'web'), { recursive: true });
+    const had = readConfigFile(m.file, { home: m.home }).projects.website;
+
+    moveProject(m.deps, 'website', 'sites/web');
+
+    const before = JSON.parse(CONFIG);
+    const after = JSON.parse(readFileSync(m.file, 'utf8'));
+    assert.deepEqual(Object.keys(after), [
+      'notify',
+      'agents',
+      'projects',
+      'limits',
+      'defaults',
+      'slack',
+      'machine',
+    ]);
+    assert.deepEqual(Object.keys(after.projects), ['scratch', 'website']);
+    assert.deepEqual(Object.keys(after.projects.website), [
+      'secretNames',
+      'path',
+      'instructions',
+      'allowWrite',
+      'network',
+    ]);
+    assert.equal(after.limits.dailyTokenCap, 20_000_000);
+    assert.deepEqual({ ...after, projects: before.projects }, before, 'nothing but the projects differs');
+    assert.deepEqual(after.projects, {
+      scratch: before.projects.scratch,
+      website: { ...before.projects.website, path: '~/sites/web' },
+    });
+    assert.deepEqual(after.defaults, before.defaults, 'the default project is not touched');
+    // The daemon finds the project with the settings it had, in its new directory.
+    assert.deepEqual(readConfigFile(m.file, { home: m.home }).projects.website, {
+      ...had,
+      path: join(m.home, 'sites', 'web'),
+    });
+  });
+
+  it(
+    'creates nothing in the directory the project moves to, and leaves the old directory and what is in it alone',
+    LIMIT,
+    () => {
+      const m = machine();
+      mkdirSync(join(m.home, 'sites', 'web'), { recursive: true, mode: 0o755 });
+      chmodSync(join(m.home, 'sites', 'web'), 0o755);
+      writeFileSync(join(m.home, 'sites', 'web', 'README.md'), 'mine\n');
+      writeFileSync(join(m.home, 'projects', 'website', 'index.html'), '<p>mine</p>\n');
+      const before = [snapshot(join(m.home, 'sites')), snapshot(join(m.home, 'projects'))];
+
+      assert.equal(moveProject(m.deps, 'website', 'sites/web').outcome, 'done');
+
+      assert.deepEqual([snapshot(join(m.home, 'sites')), snapshot(join(m.home, 'projects'))], before);
+      assert.equal(modeOf(join(m.home, 'sites', 'web')), '755');
+    },
+  );
+
+  it(
+    'gives a directory back and sets the old one free: moved twice, the configuration holds what it held',
+    LIMIT,
+    () => {
+      const m = machine();
+      mkdirSync(join(m.home, 'sites', 'web'), { recursive: true });
+
+      assert.equal(moveProject(m.deps, 'website', 'sites/web').outcome, 'done');
+      // The directory the project had is one another project can take.
+      assert.equal(moveProject(m.deps, 'scratch', '~/projects/website').outcome, 'done');
+      const once = readFileSync(m.file, 'utf8');
+      assert.equal(moveProject(m.deps, 'scratch', '~/agent-scratch').outcome, 'done');
+      assert.equal(moveProject(m.deps, 'website', '~/projects/website').outcome, 'done');
+
+      assert.equal(readFileSync(m.file, 'utf8'), textOf(JSON.parse(CONFIG)));
+      assert.equal(readFileSync(m.backup, 'utf8'), withDirectory(once, 'scratch', '~/agent-scratch'));
+    },
+  );
+
+  it(
+    'judges the directory as the working directory of the project that moves there: with the names that project has for files of secrets',
+    LIMIT,
+    () => {
+      // `website` names `credentials.json` a file of secrets, `plain` names none, and `scratch`
+      // has the names of every project that names none of its own.
+      const json = JSON.parse(CONFIG);
+      json.projects.plain = { path: '~/plain', secretNames: [] };
+      const m = machine(textOf(json));
+      for (const name of ['plain', 'work/credentials.json', 'work/.env']) {
+        mkdirSync(join(m.home, name), { recursive: true });
+      }
+
+      assert.deepEqual(moveProject(m.deps, 'website', 'work/credentials.json').lines, [PROTECTED]);
+      assert.deepEqual(moveProject(m.deps, 'scratch', 'work/.env').lines, [PROTECTED]);
+      assert.equal(moveProject(m.deps, 'scratch', 'work/credentials.json').outcome, 'done');
+      assert.equal(moveProject(m.deps, 'plain', 'work/.env').outcome, 'done');
+
+      // What was taken is what the bridge opens, and no line of the list says otherwise.
+      assert.equal(opened(m, 'scratch'), join(m.home, 'work', 'credentials.json'));
+      assert.equal(opened(m, 'plain'), join(m.home, 'work', '.env'));
+      assert.deepEqual(listProjects(m.deps).lines, [
+        'scratch: ~/work/credentials.json (기본)',
+        'website: ~/projects/website',
+        'plain: ~/work/.env',
+      ]);
+    },
+  );
+
+  it(
+    'looks at the directory and not at what the project may write to beside it: a project that could not be opened over that is moved, and cannot be opened over it still',
+    LIMIT,
+    () => {
+      const m = machine();
+      mkdirSync(join(m.home, 'sites', 'web'), { recursive: true });
+      symlinkSync(join(m.home, 'agent-scratch'), join(m.home, '.npm'));
+      const reason =
+        '프로젝트의 추가 쓰기 디렉터리의 경로가 심볼릭 링크를 거칩니다. 실제 경로를 적어 주세요.';
+      assert.deepEqual(listProjects(m.deps).lines.at(-1), `website: ~/projects/website ✖ ${reason}`);
+
+      assert.equal(
+        moveProject(m.deps, 'website', 'sites/web').lines[0],
+        moved('website', '~/projects/website', '~/sites/web'),
+      );
+
+      assert.deepEqual(listProjects(m.deps).lines.at(-1), `website: ~/sites/web ✖ ${reason}`);
+    },
+  );
+
+  describe('says of the threads what holds: with the new configuration no session is opened that was started in the old directory, and its thread is told that the place of the project has changed', () => {
+    const rows: readonly (readonly [what: string, arrange: (home: string) => void])[] = [
+      ['the old directory stands where it stood', () => {}],
+      [
+        'the directory was moved away, and a symbolic link was left where it stood',
+        (home) => {
+          rmSync(join(home, 'sites', 'web'), { recursive: true });
+          renameSync(join(home, 'projects', 'website'), join(home, 'sites', 'web'));
+          symlinkSync(join(home, 'sites', 'web'), join(home, 'projects', 'website'));
+        },
+      ],
+      ['the old directory is gone', (home) => rmSync(join(home, 'projects', 'website'), { recursive: true })],
+    ];
+    for (const [what, arrange] of rows) {
+      it(what, LIMIT, () => {
+        const m = machine();
+        mkdirSync(join(m.home, 'sites', 'web'), { recursive: true });
+        const launchOf = (): ReturnType<typeof createLaunch> =>
+          createLaunch({
+            config: readConfigFile(m.file, { home: m.home }),
+            env: { home: m.home },
+            io: createPathIo({ home: m.home }),
+            base: { path: '/usr/bin:/bin', home: m.home, tmpdir: join(m.home, 'tmp') },
+            agentSecrets: {},
+            logger: { info: () => {}, warn: () => {}, error: () => {} },
+          });
+        /** A session of a thread as `state.json` keeps it, started in the project `website` in that directory. */
+        const session = (cwd: string): SessionRecord => ({
+          id: 'ses_1',
+          thread: { channel: 'D0000000001', threadTs: '1700000000.000100' },
+          agent: 'claude',
+          project: 'website',
+          cwd,
+          mode: 'ask',
+          phase: 'dormant',
+          title: 'a task',
+          waiting: [],
+          createdAt: 0,
+          activeAt: 0,
+          processGroups: [],
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+        });
+        const old = join(m.home, 'projects', 'website');
+        const now = join(m.home, 'sites', 'web');
+        // The session was started while the project was where the configuration had it.
+        assert.equal(launchOf()(session(old)).fence.cwd, old);
+        arrange(m.home);
+
+        assert.equal(moveProject(m.deps, 'website', '~/sites/web').lines.at(-1), MOVED_THREADS);
+
+        assert.throws(
+          () => launchOf()(session(old)),
+          (error: unknown) =>
+            error instanceof LaunchError &&
+            error.message ===
+              '이 작업을 시작한 뒤 프로젝트의 위치가 바뀌었습니다. 새 작업으로 시작해 주세요.',
+        );
+        // A task that a new message starts runs under the same alias, in the new directory.
+        assert.equal(launchOf()(session(now)).fence.cwd, now);
+      });
+    }
+  });
+});
+
+describe('moveProject: an alias or a directory that is refused', () => {
+  type Row = {
+    what: string;
+    arrange?: (home: string) => void;
+    /** The alias as it is typed; `website` unless the row says otherwise. */
+    alias?: string;
+    directory: (home: string) => string;
+    cwd?: () => string;
+    says: string;
+    /** Where the row cannot be checked: the reason. */
+    skip?: (home: string) => string | undefined;
+  };
+
+  const NOT_REGISTERED = notRegistered(['scratch', 'website']);
+  const aliases: readonly Row[] = [
+    ...[`no-${MARKER}`, 'Website', '', 'constructor', 'toString', '__proto__', '~/projects/website'].map(
+      (alias): Row => ({
+        what: `the alias ${JSON.stringify(alias)}, which is not registered`,
+        alias,
+        directory: () => '~/sites/web',
+        says: NOT_REGISTERED,
+      }),
+    ),
+    // What is wrong with the alias of the project is said before anything about the directory.
+    {
+      what: 'an alias that is not registered, for a directory that is not there',
+      alias: `no-${MARKER}`,
+      directory: () => `no-such-${MARKER}`,
+      says: NOT_REGISTERED,
+    },
+    {
+      what: 'an alias that is not registered, for the directory of a project',
+      alias: `no-${MARKER}`,
+      directory: () => '~/agent-scratch',
+      says: NOT_REGISTERED,
+    },
+    {
+      what: 'an alias that is not registered, where the system does not say where the command was started',
+      alias: `no-${MARKER}`,
+      directory: () => 'sites/web',
+      cwd: () => {
+        throw Object.assign(new Error(`ENOENT: uv_cwd ${MARKER}`), { code: 'ENOENT' });
+      },
+      says: NOT_REGISTERED,
+    },
+  ];
+
+  const directories: readonly Row[] = [
+    { what: 'a place where nothing is', directory: () => 'nowhere', says: NOT_A_DIRECTORY },
+    { what: 'a place below one where nothing is', directory: () => '~/no/such/place', says: NOT_A_DIRECTORY },
+    {
+      what: 'a file',
+      arrange: (home) => writeFileSync(join(home, 'notes.txt'), 'notes\n'),
+      directory: () => 'notes.txt',
+      says: NOT_A_DIRECTORY,
+    },
+    {
+      what: 'a symbolic link to a directory',
+      arrange: (home) => symlinkSync(join(home, 'sites', 'web'), join(home, 'link')),
+      directory: () => 'link',
+      says: THROUGH_A_LINK,
+    },
+    {
+      what: 'a directory below a symbolic link',
+      arrange: (home) => symlinkSync(join(home, 'sites'), join(home, 'link')),
+      directory: (home) => join(home, 'link', 'web'),
+      says: THROUGH_A_LINK,
+    },
+    {
+      what: 'a symbolic link that leads nowhere',
+      arrange: (home) => symlinkSync(join(home, 'missing'), join(home, 'link')),
+      directory: () => 'link',
+      says: THROUGH_A_LINK,
+    },
+    { what: 'the home directory, by its sign', directory: () => '~', says: HOME_OR_ABOVE },
+    { what: 'the home directory, by its path', directory: (home) => home, says: HOME_OR_ABOVE },
+    { what: 'the directory above the home directory', directory: () => '~/..', says: HOME_OR_ABOVE },
+    { what: 'the root', directory: () => '/', says: HOME_OR_ABOVE },
+    {
+      what: 'a protected path',
+      arrange: (home) => mkdirSync(join(home, '.ssh')),
+      directory: () => '~/.ssh',
+      says: PROTECTED,
+    },
+    {
+      what: 'the configuration directory of the bridge',
+      directory: () => '~/.config/slack-agent-bridge',
+      says: PROTECTED,
+    },
+    {
+      what: 'a directory that is named as a file of secrets is',
+      arrange: (home) => mkdirSync(join(home, 'work', '.env'), { recursive: true }),
+      directory: () => 'work/.env',
+      says: PROTECTED,
+    },
+    {
+      what: 'a directory that holds the configuration directory of the bridge',
+      directory: () => '~/.config',
+      says: HOLDS_THE_BRIDGE,
+    },
+    {
+      what: 'a directory that holds the state directory of the bridge',
+      directory: () => '~/.local/state',
+      says: HOLDS_THE_BRIDGE,
+    },
+    {
+      what: 'a directory that holds another protected path',
+      arrange: (home) => mkdirSync(join(home, 'Library', 'Keychains'), { recursive: true }),
+      directory: () => '~/Library',
+      says: PATH_RULE,
+    },
+    {
+      what: 'a directory whose name holds a character of a pattern',
+      arrange: (home) => mkdirSync(join(home, 'site[1]')),
+      directory: () => 'site[1]',
+      says: PATH_RULE,
+    },
+    {
+      what: 'a directory whose name holds a line break',
+      arrange: (home) => mkdirSync(join(home, 'two\nlines')),
+      directory: () => 'two\nlines',
+      says: PATH_RULE,
+    },
+    {
+      what: 'a ".." behind a symbolic link that leads elsewhere: the system and the text name two places',
+      arrange: (home) => {
+        mkdirSync(join(home, 'elsewhere', 'deep'), { recursive: true });
+        mkdirSync(join(home, 'elsewhere', 'target'));
+        mkdirSync(join(home, 'target'));
+        symlinkSync(join(home, 'elsewhere', 'deep'), join(home, 'jump'));
+      },
+      directory: () => 'jump/../target',
+      says: BEHIND_A_LINK,
+    },
+    {
+      what: 'a ".." behind a symbolic link that leads to itself: the system finds no place at all',
+      arrange: (home) => {
+        mkdirSync(join(home, 'target'));
+        symlinkSync(join(home, 'loop'), join(home, 'loop'));
+      },
+      directory: () => 'loop/../target',
+      says: BEHIND_A_LINK,
+    },
+    {
+      what: 'a directory whose content the account cannot list, as the list and doctor say of a project',
+      arrange: (home) => {
+        mkdirSync(join(home, 'locked'));
+        chmodSync(join(home, 'locked'), 0o300);
+      },
+      directory: () => 'locked',
+      says: '디렉터리의 내용을 읽을 수 없습니다 (EACCES).',
+      skip: () => (NOTHING_DENIED === false ? undefined : NOTHING_DENIED),
+    },
+    { what: 'an empty word', directory: () => '', says: NOT_RESOLVED },
+    { what: 'a path that holds a NUL', directory: () => 'book\0marks', says: NOT_RESOLVED },
+    {
+      what: 'a relative directory when the system does not say where the command was started',
+      directory: () => 'sites/web',
+      cwd: () => {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, uv_cwd ${MARKER}`), {
+          code: 'ENOENT',
+        });
+      },
+      says: '현재 디렉터리를 알 수 없어 상대 경로를 쓸 수 없습니다 (ENOENT). 절대 경로로 적어 주세요.',
+    },
+    {
+      what: 'a relative directory when where the command was started is no absolute path',
+      directory: () => 'sites/web',
+      cwd: () => 'somewhere/relative',
+      says: '현재 디렉터리를 알 수 없어 상대 경로를 쓸 수 없습니다. 절대 경로로 적어 주세요.',
+    },
+  ];
+
+  // The directory the configuration names for the project, written in whatever way.
+  const itsOwn: readonly Row[] = [
+    {
+      what: 'by the path the configuration has',
+      directory: () => '~/projects/website',
+      says: SAME_DIRECTORY,
+    },
+    {
+      what: 'by its absolute path',
+      directory: (home) => join(home, 'projects', 'website'),
+      says: SAME_DIRECTORY,
+    },
+    {
+      what: 'by another spelling of its path',
+      directory: () => 'projects/./website//',
+      says: SAME_DIRECTORY,
+    },
+    {
+      what: 'by a path with dots that lead back to it',
+      directory: () => '~/agent-scratch/../projects/website',
+      says: SAME_DIRECTORY,
+    },
+    {
+      what: 'in another case, where the volume takes the two names for one',
+      directory: () => '~/Projects/Website',
+      says: SAME_DIRECTORY,
+      skip: (home) =>
+        createPathIo({ home }).caseInsensitive ? undefined : 'this volume tells the two names apart',
+    },
+    {
+      what: 'by the path the configuration has, where a symbolic link stands there now',
+      arrange: (home) => {
+        rmSync(join(home, 'projects', 'website'), { recursive: true });
+        symlinkSync(join(home, 'sites', 'web'), join(home, 'projects', 'website'));
+      },
+      directory: () => '~/projects/website',
+      says: SAME_DIRECTORY,
+    },
+    {
+      what: 'by the path the configuration has, where nothing is there any more',
+      arrange: (home) => rmSync(join(home, 'projects', 'website'), { recursive: true }),
+      directory: () => 'projects/website',
+      says: SAME_DIRECTORY,
+    },
+    {
+      what: 'for the default project',
+      alias: 'scratch',
+      directory: () => '~/agent-scratch',
+      says: SAME_DIRECTORY,
+    },
+  ];
+
+  const ofAnother: readonly Row[] = [
+    {
+      what: 'by the path the configuration has',
+      directory: () => '~/agent-scratch',
+      says: registered('scratch'),
+    },
+    {
+      what: 'for the default project',
+      alias: 'scratch',
+      directory: (home) => join(home, 'projects', 'website'),
+      says: registered('website'),
+    },
+    {
+      what: 'through a symbolic link: it is judged by the place it really is',
+      arrange: (home) => symlinkSync(join(home, 'agent-scratch'), join(home, 'practice')),
+      directory: () => 'practice',
+      says: registered('scratch'),
+    },
+    {
+      what: 'in another case, where the volume takes the two names for one',
+      directory: () => '~/Agent-Scratch',
+      says: registered('scratch'),
+      skip: (home) =>
+        createPathIo({ home }).caseInsensitive ? undefined : 'this volume tells the two names apart',
+    },
+    {
+      what: 'of a project that cannot be worked in: its alias is not one to use as it is',
+      arrange: (home) => {
+        rmSync(join(home, 'agent-scratch'), { recursive: true });
+        mkdirSync(join(home, 'moved', 'scratch'), { recursive: true });
+        symlinkSync(join(home, 'moved', 'scratch'), join(home, 'agent-scratch'));
+      },
+      directory: () => '~/moved/scratch',
+      says: registeredUnusable('scratch'),
+    },
+  ];
+
+  const groups: readonly (readonly [string, readonly Row[]])[] = [
+    ['an alias that is not registered', aliases],
+    ['a directory the bridge or the configuration does not take', directories],
+    ['the directory the project has', itsOwn],
+    ['the directory of another project', ofAnother],
+  ];
+  for (const [group, rows] of groups) {
+    describe(group, () => {
+      for (const row of rows) {
+        it(`${row.what}: one line says why, and nothing on disk is changed`, LIMIT, (t) => {
+          const m = machine();
+          mkdirSync(join(m.home, 'sites', 'web'), { recursive: true });
+          place(m.backup, 'an older backup\n');
+          place(m.kept, KEPT_BY_INIT);
+          row.arrange?.(m.home);
+          const reason = row.skip?.(m.home);
+          if (reason !== undefined) {
+            t.skip(reason);
+            return;
+          }
+          const before = snapshot(m.home);
+
+          const result = moveProject(
+            { home: m.home, cwd: row.cwd ?? (() => m.home) },
+            row.alias ?? 'website',
+            row.directory(m.home),
+          );
+
+          assert.deepEqual(result, { outcome: 'refused', lines: [row.says] });
+          assert.deepEqual(snapshot(m.home), before);
+          assert.equal(readFileSync(m.file, 'utf8'), CONFIG);
+          assert.equal(readFileSync(m.backup, 'utf8'), 'an older backup\n');
+          assert.equal(readFileSync(m.kept, 'utf8'), KEPT_BY_INIT);
+        });
+      }
+    });
+  }
+
+  it(
+    'refuses the directory the project has through a symbolic link by its path, not as the place it is',
+    LIMIT,
+    () => {
+      const m = machine();
+      symlinkSync(join(m.home, 'projects', 'website'), join(m.home, 'site'));
+      const before = snapshot(m.home);
+
+      assert.deepEqual(moveProject(m.deps, 'website', 'site'), {
+        outcome: 'refused',
+        lines: [THROUGH_A_LINK],
+      });
+      assert.deepEqual(snapshot(m.home), before);
+    },
+  );
+
+  it(
+    'refuses a directory by the place it really is where the home directory is reached through a link, and takes it by its real path',
+    LIMIT,
+    () => {
+      // The configuration compares paths as they are written, and takes these by their real paths.
+      const real = machine();
+      const link = join(newHome(), 'home');
+      symlinkSync(real.home, link);
+      mkdirSync(join(real.home, 'sites', 'web'), { recursive: true });
+      mkdirSync(join(real.home, '.ssh', 'keys'), { recursive: true });
+      const deps: ProjectDeps = { home: link, cwd: () => real.home };
+      const before = snapshot(real.home);
+
+      assert.deepEqual(moveProject(deps, 'website', real.home), {
+        outcome: 'refused',
+        lines: [HOME_OR_ABOVE],
+      });
+      assert.deepEqual(moveProject(deps, 'website', join(real.home, '.ssh', 'keys')), {
+        outcome: 'refused',
+        lines: [PROTECTED],
+      });
+      // Below the home directory as it is written, the path goes through the link.
+      assert.deepEqual(moveProject(deps, 'website', '~/sites/web'), {
+        outcome: 'refused',
+        lines: [THROUGH_A_LINK],
+      });
+      assert.deepEqual(snapshot(real.home), before);
+
+      // By its real path the directory is taken, and that path is what the configuration holds.
+      const result = moveProject(deps, 'website', 'sites/web');
+      assert.equal(result.lines[0], moved('website', '~/projects/website', join(real.home, 'sites', 'web')));
+      assert.equal(
+        readFileSync(real.file, 'utf8'),
+        withDirectory(CONFIG, 'website', join(real.home, 'sites', 'web')),
+      );
+    },
+  );
+});
+
+// ----------------------------------------------------------------------------- default
+
+describe('setDefaultProject', () => {
+  it(
+    'makes the project the default one, changes nothing else, and keeps the file as it was beside it',
+    LIMIT,
+    () => {
+      const m = machine();
+      place(m.kept, KEPT_BY_INIT);
+      const before = snapshot(m.home);
+
+      const result = setDefaultProject(m.deps, 'website');
+
+      assert.deepEqual(result, {
+        outcome: 'done',
+        lines: [madeDefault('website', '~/projects/website'), BACKED_UP, RESTART, FIRST_CHOICE],
+      });
+      assert.equal(readFileSync(m.file, 'utf8'), withDefault(CONFIG, 'website'));
+      const written = JSON.parse(readFileSync(m.file, 'utf8'));
+      assert.deepEqual(written.defaults, { project: 'website', agent: 'claude' });
+      assert.deepEqual(Object.keys(written.defaults), ['project', 'agent']);
+      // Every project is what it was, where it stood.
+      assert.deepEqual(written.projects, JSON.parse(CONFIG).projects);
+      assert.deepEqual(Object.keys(written.projects), ['scratch', 'website']);
+      // The file as it was is beside it under the command's own name, and what `init --force`
+      // kept is as it was: nothing else of the home directory was touched.
+      assert.equal(readFileSync(m.backup, 'utf8'), CONFIG);
+      assert.equal(readFileSync(m.kept, 'utf8'), KEPT_BY_INIT);
+      assert.deepEqual([modeOf(m.file), modeOf(m.backup)], ['600', '600']);
+      assert.deepEqual(touched(before, snapshot(m.home)), ITS_OWN);
+      // The daemon reads the file, and its default project is the one that was named.
+      const config = readConfigFile(m.file, { home: m.home });
+      assert.equal(config.defaults.project, 'website');
+      assert.deepEqual(Object.keys(config.projects), ['scratch', 'website']);
+      assert.deepEqual(listProjects(m.deps).lines, [
+        'scratch: ~/agent-scratch',
+        'website: ~/projects/website (기본)',
+      ]);
+    },
+  );
+
+  it(
+    'changes nothing but the default project: every other key stays, in its order, and a number is written as a number',
+    LIMIT,
+    () => {
+      const m = machine();
+
+      setDefaultProject(m.deps, 'website');
+
+      const before = JSON.parse(CONFIG);
+      const after = JSON.parse(readFileSync(m.file, 'utf8'));
+      assert.deepEqual(Object.keys(after), [
+        'notify',
+        'agents',
+        'projects',
+        'limits',
+        'defaults',
+        'slack',
+        'machine',
+      ]);
+      assert.deepEqual(Object.keys(after.projects.website), [
+        'secretNames',
+        'path',
+        'instructions',
+        'allowWrite',
+        'network',
+      ]);
+      assert.deepEqual(Object.keys(after.slack), ['ownerUserId', 'teamId', 'logChannelId']);
+      assert.equal(after.limits.dailyTokenCap, 20_000_000);
+      assert.deepEqual(
+        { ...after, defaults: before.defaults },
+        before,
+        'nothing but the default project differs',
+      );
+    },
+  );
+
+  describe('names any project of the configuration, and leaves every project where it stands', () => {
+    const rows: readonly (readonly [what: string, alias: string, directory: string])[] = [
+      ['the first', 'one', '~/one'],
+      ['one whose directory is gone', 'gone', '~/gone'],
+      ['the last', 'two', '~/two'],
+      ['one whose alias is a name every object has', 'constructor', '~/built'],
+    ];
+    for (const [what, alias, directory] of rows) {
+      it(what, LIMIT, () => {
+        const json = JSON.parse(CONFIG);
+        json.projects = {
+          one: { path: '~/one' },
+          scratch: json.projects.scratch,
+          gone: { path: '~/gone' },
+          constructor: { path: '~/built' },
+          two: { path: '~/two' },
+        };
+        const m = machine(textOf(json));
+        place(m.kept, KEPT_BY_INIT);
+        const before = snapshot(m.home);
+
+        assert.deepEqual(setDefaultProject(m.deps, alias), {
+          outcome: 'done',
+          lines: [madeDefault(alias, directory), BACKED_UP, RESTART, FIRST_CHOICE],
+        });
+
+        assert.equal(readFileSync(m.file, 'utf8'), withDefault(textOf(json), alias));
+        assert.equal(readFileSync(m.backup, 'utf8'), textOf(json));
+        assert.deepEqual(touched(before, snapshot(m.home)), ITS_OWN);
+        const config = readConfigFile(m.file, { home: m.home });
+        assert.equal(config.defaults.project, alias);
+        assert.deepEqual(Object.keys(config.projects), ['one', 'scratch', 'gone', 'constructor', 'two']);
+      });
+    }
+  });
+
+  it('names a project that cannot be worked in like any other, and makes no directory for it', LIMIT, () => {
+    const m = machine();
+    rmSync(join(m.home, 'projects', 'website'), { recursive: true });
+    const before = snapshot(m.home);
+
+    assert.equal(setDefaultProject(m.deps, 'website').lines[0], madeDefault('website', '~/projects/website'));
+
+    assert.deepEqual(touched(before, snapshot(m.home)), ITS_OWN);
+    assert.deepEqual(listProjects(m.deps).lines, [
+      'scratch: ~/agent-scratch',
+      `website: ~/projects/website (기본) ✖ ${NOT_A_DIRECTORY}`,
+    ]);
+  });
+
+  it('names one project and then the other again: the configuration holds what it held', LIMIT, () => {
+    const m = machine();
+
+    assert.equal(setDefaultProject(m.deps, 'website').outcome, 'done');
+    assert.deepEqual(setDefaultProject(m.deps, 'website'), { outcome: 'refused', lines: [SAME_DEFAULT] });
+    assert.equal(setDefaultProject(m.deps, 'scratch').lines[0], madeDefault('scratch', '~/agent-scratch'));
+
+    assert.equal(readFileSync(m.file, 'utf8'), textOf(JSON.parse(CONFIG)));
+    assert.equal(readFileSync(m.backup, 'utf8'), withDefault(CONFIG, 'website'));
+  });
+
+  it(
+    'follows a project that was renamed: the default project is named by the alias it has now',
+    LIMIT,
+    () => {
+      const m = machine();
+
+      assert.equal(renameProject(m.deps, 'website', 'site').outcome, 'done');
+      assert.deepEqual(setDefaultProject(m.deps, 'website').lines, [notRegistered(['scratch', 'site'])]);
+      assert.equal(setDefaultProject(m.deps, 'site').outcome, 'done');
+
+      assert.deepEqual(listProjects(m.deps).lines, [
+        'scratch: ~/agent-scratch',
+        'site: ~/projects/website (기본)',
+      ]);
+    },
+  );
+
+  describe('refuses with one line that says why, and changes nothing on disk', () => {
+    const NOT_REGISTERED = notRegistered(['scratch', 'website']);
+    const rows: readonly (readonly [what: string, alias: string, says: string])[] = [
+      ['an alias that is not registered', `no-${MARKER}`, NOT_REGISTERED],
+      ['an alias in another case', 'Website', NOT_REGISTERED],
+      ['an empty alias', '', NOT_REGISTERED],
+      ['a name every object has', 'constructor', NOT_REGISTERED],
+      ['another name every object has', 'toString', NOT_REGISTERED],
+      ['the prototype', '__proto__', NOT_REGISTERED],
+      ['a path in the place of an alias', '~/projects/website', NOT_REGISTERED],
+      ['the project that is the default one already', 'scratch', SAME_DEFAULT],
+    ];
+    for (const [what, alias, says] of rows) {
+      it(what, LIMIT, () => {
+        const m = machine();
+        place(m.backup, 'an older backup\n');
+        place(m.kept, KEPT_BY_INIT);
+        const before = snapshot(m.home);
+
+        assert.deepEqual(setDefaultProject(m.deps, alias), { outcome: 'refused', lines: [says] });
+        assert.deepEqual(snapshot(m.home), before);
+        assert.equal(readFileSync(m.file, 'utf8'), CONFIG);
+        assert.equal(readFileSync(m.backup, 'utf8'), 'an older backup\n');
+        assert.equal(readFileSync(m.kept, 'utf8'), KEPT_BY_INIT);
+      });
+    }
+  });
+
+  it(
+    'says of the default project what holds: on the card that asks for a project it is the first choice',
+    LIMIT,
+    () => {
+      const m = machine();
+      assert.equal(setDefaultProject(m.deps, 'website').lines.at(-1), FIRST_CHOICE);
+
+      const projects = createProjects({
+        config: readConfigFile(m.file, { home: m.home }),
+        env: { home: m.home },
+        io: createPathIo({ home: m.home }),
+        base: { path: '/usr/bin:/bin', home: m.home, tmpdir: join(m.home, 'tmp') },
+        agentSecrets: {},
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+      });
+      // The card as the bridge makes it: from the projects of the configuration and its default one.
+      const { offered } = projectChoiceCard({
+        choiceId: 'choice_1',
+        home: m.home,
+        defaultAlias: projects.defaultAlias,
+        projects: projects.aliases.map((alias) => ({ alias, cwd: projects.open(alias).cwd })),
+      });
+
+      // The configuration has the project second, and the card offers it first.
+      assert.deepEqual(projects.aliases, ['scratch', 'website']);
+      assert.deepEqual(offered, ['website', 'scratch']);
+    },
+  );
+});
+
 // ----------------------------------------------------------------------------- the configuration
 
 describe('every form: a configuration that is not there or cannot be read as one', () => {
@@ -1809,6 +2828,13 @@ describe('writing: the configuration is replaced as a whole', () => {
       ['website', 'site'],
       withAlias(CONFIG, 'website', 'site'),
     ],
+    [
+      'move',
+      (m) => moveProject(m.deps, 'website', '~/projects'),
+      ['website', '~/projects'],
+      withDirectory(CONFIG, 'website', '~/projects'),
+    ],
+    ['default', (m) => setDefaultProject(m.deps, 'website'), ['website'], withDefault(CONFIG, 'website')],
   ];
 
   for (const [name, run, args, text] of WRITERS) {
@@ -1866,6 +2892,33 @@ describe('writing: the configuration is replaced as a whole', () => {
         },
       );
 
+      it(
+        'keeps what the file held under a name of its own, config.json.prev, and leaves config.json.bak as it is: there init --force keeps the configuration it replaced',
+        LIMIT,
+        () => {
+          const m = machine();
+          place(m.kept, KEPT_BY_INIT, 0o644);
+          const before = snapshot(m.home);
+
+          assert.equal(run(m).outcome, 'done');
+
+          assert.equal(m.backup, join(m.dir, 'config.json.prev'));
+          assert.equal(readFileSync(m.backup, 'utf8'), CONFIG);
+          // The file `init` left is the file it was, with what it held, its mode and its time: it
+          // was neither written nor renamed nor put back.
+          assert.equal(m.kept, join(m.dir, 'config.json.bak'));
+          assert.deepEqual(touched(before, snapshot(m.home)), ITS_OWN);
+          assert.equal(readFileSync(m.kept, 'utf8'), KEPT_BY_INIT);
+          assert.deepEqual(readdirSync(m.dir).sort(), [
+            'agent.env',
+            'config.json',
+            'config.json.bak',
+            'config.json.prev',
+            'slack.env',
+          ]);
+        },
+      );
+
       it('replaces a symbolic link in the place of config.json, and writes nothing through it', LIMIT, () => {
         const m = machine(null);
         const kept = join(m.home, 'kept', 'bridge.json');
@@ -1905,7 +2958,7 @@ describe('writing: the configuration is replaced as a whole', () => {
           assert.deepEqual(readdirSync(m.dir).sort(), [
             'agent.env',
             'config.json',
-            'config.json.bak',
+            'config.json.prev',
             'slack.env',
           ]);
         },
@@ -1930,7 +2983,7 @@ describe('writing: the configuration is replaced as a whole', () => {
           assert.deepEqual(readdirSync(m.dir).sort(), [
             'agent.env',
             'config.json',
-            'config.json.bak',
+            'config.json.prev',
             'slack.env',
           ]);
         },
@@ -1970,7 +3023,7 @@ describe('writing: the configuration is replaced as a whole', () => {
           assert.deepEqual(readdirSync(m.dir).sort(), [
             'agent.env',
             'config.json',
-            'config.json.bak',
+            'config.json.prev',
             'slack.env',
           ]);
         }
@@ -2053,6 +3106,7 @@ describe('writing: the configuration is replaced as a whole', () => {
           it(what, { ...LIMIT, skip: skip ?? false }, () => {
             const m = machine();
             place(m.backup, 'an older backup\n');
+            place(m.kept, KEPT_BY_INIT);
             block(m);
             let before: Record<string, string>;
             let result: ProjectResult;
@@ -2130,23 +3184,40 @@ describe('writing: the configuration is replaced as a whole', () => {
     'with several commands at once, each says what became of its own change, and no change of one that said done is lost',
     LIMIT,
     async () => {
-      const m = machine();
+      // Two projects more than the machine of a test has, so that every form has a project of
+      // its own to change: what one command does is nothing another one is refused over.
+      const json = JSON.parse(CONFIG);
+      json.projects.notes = { path: '~/notes' };
+      json.projects.archive = { path: '~/archive' };
+      const m = machine(textOf(json));
+      place(m.kept, KEPT_BY_INIT);
       const names = ['one', 'two', 'three', 'four', 'five'];
-      for (const name of names) mkdirSync(join(m.home, name));
+      for (const name of [...names, 'notes', 'archive', 'moved-notes']) mkdirSync(join(m.home, name));
+      const kept = snapshot(m.home)[`${CONFIG_DIR}/config.json.bak`];
 
       const results = await Promise.all([
         ...names.map((name) => meanwhile('add', m.home, [name])),
         meanwhile('remove', m.home, ['website']),
         meanwhile('rename', m.home, ['scratch', 'practice']),
+        meanwhile('move', m.home, ['notes', '~/moved-notes']),
+        meanwhile('default', m.home, ['archive']),
       ]);
 
       const config = readConfigFile(m.file, { home: m.home });
       const aliases = Object.keys(config.projects);
-      const asked = [...names.map((name) => `add ${name}`), 'remove website', 'rename scratch practice'];
+      const asked = [
+        ...names.map((name) => `add ${name}`),
+        'remove website',
+        'rename scratch practice',
+        'move notes ~/moved-notes',
+        'default archive',
+      ];
       const changes = [
         ...names.map((name) => aliases.includes(name)),
         !aliases.includes('website'),
         aliases.includes('practice') && !aliases.includes('scratch'),
+        config.projects.notes?.path === join(m.home, 'moved-notes'),
+        config.defaults.project === 'archive',
       ];
       for (const [index, result] of results.entries()) {
         const label = `${asked[index]}: ${result.lines[0]}`;
@@ -2160,17 +3231,72 @@ describe('writing: the configuration is replaced as a whole', () => {
         results.some((result) => result.outcome === 'done'),
         true,
       );
-      // The default project is there under one of its two aliases, and is the default project.
+      // The project that was the default one is there under one of its two aliases, and it is
+      // the default project still unless the command that names another one has written.
       assert.equal(aliases.includes('scratch') !== aliases.includes('practice'), true);
-      assert.equal(config.defaults.project, aliases.includes('practice') ? 'practice' : 'scratch');
-      // Every command is through: what is left is the configuration and the one before it.
+      const first = aliases.includes('practice') ? 'practice' : 'scratch';
+      assert.equal(config.defaults.project, results.at(-1)?.outcome === 'done' ? 'archive' : first);
+      // The project that was moved is in one of its two directories, with nothing else changed.
+      assert.equal(
+        config.projects.notes?.path,
+        join(m.home, results.at(-2)?.outcome === 'done' ? 'moved-notes' : 'notes'),
+      );
+      // Every command is through: what is left is the configuration and the one before it,
+      // beside what `init --force` kept, which is the file it was.
       assert.deepEqual(readdirSync(m.dir).sort(), [
         'agent.env',
         'config.json',
         'config.json.bak',
+        'config.json.prev',
         'slack.env',
       ]);
       assert.doesNotThrow(() => readConfigFile(m.backup, { home: m.home }));
+      assert.equal(snapshot(m.home)[`${CONFIG_DIR}/config.json.bak`], kept);
+    },
+  );
+
+  it(
+    'keeps through one command after another the configuration of the command before as config.json.prev, and config.json.bak as init --force left it',
+    LIMIT,
+    () => {
+      const m = machine();
+      place(m.kept, KEPT_BY_INIT);
+      mkdirSync(join(m.home, 'bookmarks'));
+      mkdirSync(join(m.home, 'sites', 'web'), { recursive: true });
+      const kept = snapshot(m.home)[`${CONFIG_DIR}/config.json.bak`];
+      /** One command after another, each with whether it writes the configuration. */
+      const commands: readonly (readonly [what: string, run: () => ProjectResult, writes: boolean])[] = [
+        ['add', () => addProject(m.deps, 'bookmarks'), true],
+        ['add what is registered', () => addProject(m.deps, 'bookmarks'), false],
+        ['list', () => listProjects(m.deps), false],
+        ['rename', () => renameProject(m.deps, 'bookmarks', 'marks'), true],
+        ['move', () => moveProject(m.deps, 'website', 'sites/web'), true],
+        ['move to where it is', () => moveProject(m.deps, 'website', 'sites/web'), false],
+        ['default', () => setDefaultProject(m.deps, 'marks'), true],
+        ['default again', () => setDefaultProject(m.deps, 'marks'), false],
+        ['remove', () => removeProject(m.deps, 'scratch'), true],
+        ['remove the default', () => removeProject(m.deps, 'marks'), false],
+      ];
+
+      let previous = '';
+      for (const [what, run, writes] of commands) {
+        const before = readFileSync(m.file, 'utf8');
+        run();
+        assert.equal(readFileSync(m.file, 'utf8') !== before, writes, what);
+        if (writes) previous = before;
+        // The command's own backup is the configuration before the last command that wrote.
+        assert.equal(readFileSync(m.backup, 'utf8'), previous, what);
+        assert.equal(snapshot(m.home)[`${CONFIG_DIR}/config.json.bak`], kept, what);
+      }
+
+      assert.deepEqual(listProjects(m.deps).lines, ['website: ~/sites/web', 'marks: ~/bookmarks (기본)']);
+      assert.deepEqual(readdirSync(m.dir).sort(), [
+        'agent.env',
+        'config.json',
+        'config.json.bak',
+        'config.json.prev',
+        'slack.env',
+      ]);
     },
   );
 });
@@ -2216,6 +3342,25 @@ describe('what the forms say', () => {
       { asked: 'rename to a taken alias', result: renameProject(d, 'bookmarks', 'website') },
       { asked: 'rename to the same alias', result: renameProject(d, 'bookmarks', 'bookmarks') },
       { asked: 'rename', result: renameProject(d, 'bookmarks', 'marks') },
+      { asked: 'move nothing', result: moveProject(d, `no-${MARKER}`, `to-${MARKER}`) },
+      { asked: 'move to nowhere', result: moveProject(d, 'marks', `no-such-${MARKER}`) },
+      { asked: 'move to a link', result: moveProject(d, 'marks', 'link') },
+      { asked: 'move to a path the configuration refuses', result: moveProject(d, 'marks', 'site[1]') },
+      { asked: 'move with dots behind a link', result: moveProject(d, 'marks', 'jump/../북마크') },
+      { asked: 'move to the same directory', result: moveProject(d, 'marks', 'bookmarks') },
+      {
+        asked: 'move to the directory of another project',
+        result: moveProject(d, 'marks', '~/agent-scratch'),
+      },
+      {
+        asked: 'move without where it was started',
+        result: moveProject({ ...d, cwd: () => MARKER }, 'marks', '북마크'),
+      },
+      { asked: 'move', result: moveProject(d, 'marks', '북마크') },
+      { asked: 'default nothing', result: setDefaultProject(d, `no-${MARKER}`) },
+      { asked: 'default again', result: setDefaultProject(d, 'scratch') },
+      { asked: 'default', result: setDefaultProject(d, 'marks') },
+      { asked: 'default back', result: setDefaultProject(d, 'scratch') },
       { asked: 'remove the default', result: removeProject(d, 'scratch') },
       { asked: 'remove nothing', result: removeProject(d, `no-${MARKER}`) },
       { asked: 'remove', result: removeProject(d, 'marks') },
@@ -2240,7 +3385,16 @@ describe('what the forms say', () => {
       const said = everything();
       assert.deepEqual(
         said.filter(({ result }) => result.outcome === 'done').map(({ asked }) => asked),
-        ['list', 'add', 'rename', 'remove', 'list with a project that is gone'],
+        [
+          'list',
+          'add',
+          'rename',
+          'move',
+          'default',
+          'default back',
+          'remove',
+          'list with a project that is gone',
+        ],
       );
       for (const { asked, result } of said) {
         if (result.outcome === 'refused') assert.equal(result.lines.length, 1, asked);

@@ -37,7 +37,7 @@ import {
   runDoctor,
 } from '../../src/doctor.ts';
 import { type Health, healthFile, removeHealth, writeHealth } from '../../src/health.ts';
-import { addProject, listProjects, removeProject } from '../../src/project.ts';
+import { listProjects, moveProject, removeProject } from '../../src/project.ts';
 import { writeRelease } from '../../src/release.ts';
 
 /** Planted values that no result may hold. Assembled at run time: no token-shaped literal sits in this file. */
@@ -991,8 +991,8 @@ describe('the projects check', () => {
 
   /** The commands that mend a project that cannot be used, each with what it is for. */
   const MEND =
-    'project list로 이유를 확인하고, 등록을 지우려면 project remove <별칭>을, ' +
-    '디렉터리가 실제로 있는 곳을 등록하려면 project add <디렉터리>를 실행해 주세요.';
+    'project list로 이유를 확인해 주세요. 디렉터리를 옮겼다면 project move <별칭> <디렉터리>를 실행하고' +
+    '(프로젝트의 설정은 그대로 남습니다), 더 쓰지 않는 등록이라면 project remove <별칭>으로 지워 주세요.';
 
   it('passes when every project opens and its directory can be listed', async () => {
     const machine = fixture({ config: twoProjects });
@@ -1034,16 +1034,23 @@ describe('the projects check', () => {
       const report = await runDoctor(machine.deps);
       const result = resultOf(report, 'projects');
       assert.deepEqual([result.status, result.hint], ['fail', MEND], what);
-      for (const command of ['project list', 'project remove <별칭>', 'project add <디렉터리>']) {
+      for (const command of ['project list', 'project move <별칭> <디렉터리>', 'project remove <별칭>']) {
         assert.equal(result.hint?.includes(command), true, `${what}: ${command}`);
       }
+      // A project that is removed and added again loses its settings: the hint names no such way.
+      assert.equal(result.hint?.includes('project add'), false, what);
       // The report prints the hint as it is, on a line of its own below the check.
       assert.equal(formatReport(report).split('\n').includes(`  ${MEND}`), true, what);
     }
   });
 
-  it('names commands that mend: the list shows the reason of the check, and the directory registered where it really is passes it', async () => {
-    const machine = fixture({ config: twoProjects });
+  it('names commands that mend: the list shows the reason of the check, and the project moved to where its directory really is passes it with every setting it had', async () => {
+    const settings = { instructions: false, network: { allowedDomains: ['registry.npmjs.org'] } };
+    const machine = fixture({
+      config: validConfig({
+        projects: { scratch: { path: '~/scratch' }, site: { path: '~/work/site', ...settings } },
+      }),
+    });
     // The directory of the project was moved, and a link was left where it had been.
     mkdirSync(join(machine.home, 'moved', 'site'), { recursive: true });
     mkdirSync(join(machine.home, 'work'));
@@ -1059,11 +1066,23 @@ describe('the projects check', () => {
       'scratch: ~/scratch (기본)',
       'site: ~/work/site ✖ 프로젝트 디렉터리의 경로가 심볼릭 링크를 거칩니다. 실제 경로를 적어 주세요.',
     ]);
-    assert.equal(removeProject(deps, 'site').outcome, 'done');
-    assert.equal(addProject(deps, '~/moved/site').outcome, 'done');
+    assert.equal(moveProject(deps, 'site', '~/moved/site').outcome, 'done');
 
     const mended = await check(machine, 'projects');
     assert.deepEqual([mended.status, mended.detail, mended.hint], ['ok', '2개: scratch, site', undefined]);
+    const written = JSON.parse(readFileSync(join(machine.configDir, 'config.json'), 'utf8'));
+    assert.deepEqual(written.projects.site, { path: '~/moved/site', ...settings });
+  });
+
+  it('names a command that mends for a registration that is no longer wanted: once it is removed, the check passes', async () => {
+    const machine = fixture({ config: twoProjects });
+    const failed = await check(machine, 'projects');
+    assert.deepEqual([failed.status, failed.hint], ['fail', MEND]);
+
+    assert.equal(removeProject({ home: machine.home }, 'site').outcome, 'done');
+
+    const mended = await check(machine, 'projects');
+    assert.deepEqual([mended.status, mended.detail, mended.hint], ['ok', '1개: scratch', undefined]);
   });
 
   it('fails for a project the bridge would refuse as a working directory', async () => {
