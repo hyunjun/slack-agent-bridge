@@ -1182,7 +1182,8 @@ describe('the sandbox check', () => {
     const reason = 'a user and PID namespace inside bubblewrap: bwrap exited with status 1';
     const rows: readonly (readonly [NodeJS.Platform, RegExp])[] = [
       ['darwin', /sandbox-exec/],
-      ['linux', /bubblewrap.*docs\/linux\.md/],
+      // Every distribution needs the two programs; what else it needs (AppArmor on Ubuntu) the document says.
+      ['linux', /bubblewrap.*socat.*docs\/linux\.md.*배포판/],
       ['win32', /macOS와 Linux/],
       ['constructor' as NodeJS.Platform, /macOS와 Linux/],
     ];

@@ -751,7 +751,8 @@ async function checkClaudeBinary(machine: Machine): Promise<Outcome> {
 
 const SANDBOX_HINTS: Readonly<Record<string, string>> = {
   darwin: '/usr/bin/sandbox-exec이 실행되는지 확인해 주세요.',
-  linux: 'bubblewrap과 socat을 설치하고 docs/linux.md의 AppArmor 설정을 따라 주세요.',
+  linux:
+    'bubblewrap과 socat이 설치되어 있는지 확인하고, docs/linux.md에서 이 배포판의 준비 사항을 따라 주세요.',
 };
 
 async function checkSandbox(machine: Machine): Promise<Outcome> {
