@@ -18,10 +18,13 @@
  *    events can be handed to it, and what waited for chat leaves. It throws when the tokens
  *    belong to another workspace than the configuration names; nothing is taken then and
  *    nothing is ever sent with those tokens: what the previous run left to say stays in the
- *    store, for a start that can work. The owner is told that the bridge is up, in the
+ *    store, for a start that can work. The bridge takes up the tasks the previous run left
+ *    waiting for their project: each has the lifetime of an approval (`limits.approvalTtlSec`),
+ *    counted from the message that asked for it. The owner is told that the bridge is up, in the
  *    conversation of their direct messages with the bot, once the bridge knows which that is
  *    (from the first direct message on), and at most once in `ANNOUNCE_EVERY_MS`.
- * 4. `close()`: the bridge takes no more events. The caller closes the connection after it.
+ * 4. `close()`: the bridge takes no more events, and the timers of the tasks that wait for their
+ *    project are stopped. The caller closes the connection after it.
  * 5. `stop()`: every agent is stopped, and killed when it has not ended after
  *    `SHUTDOWN_AGENTS_MS`. A `recover()` that is still under way is waited for, however early
  *    the stop comes: the runtime is not over before what the previous run left running is
@@ -345,6 +348,8 @@ export function createRuntime(parts: RuntimeParts): Runtime {
         agents: Object.keys(drivers) as AgentKind[],
         defaultAgent: config.defaults.agent,
         autoAvailable: sandbox.ok,
+        // A task waits for the owner to choose its project as long as a request waits for an answer.
+        approvalTtlMs: limits.approvalTtlMs,
         maxRunningTurns: limits.maxRunningTurns,
       });
       // A runtime that was stopped tells nobody that it is up: the word could not leave.

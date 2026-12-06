@@ -413,9 +413,11 @@ function buttonElement(button: Button): types.Button {
  * The card is within `CARD_LIMITS`: `post` and `update` refuse any other before they get here.
  * The layout needs that to stay inside what Slack documents for a message. A section holds 3,000
  * characters: a line of `lineLength`, or a header of `headerLength` in which every character had
- * to be escaped. An actions block holds 25 elements, more than a card has `buttons`. A message
- * holds 50 blocks, and the largest card makes 49: the header, `lines` lines, the buttons, and
- * seven blocks of code, because `pieces` cuts `codeLength` characters into no more than that.
+ * to be escaped. An actions block holds 25 elements, which is as many as a card has `buttons`,
+ * and every element of a message needs an action id of its own: a card whose buttons share one
+ * is refused before it gets here, like any other card outside `CARD_LIMITS`. A message holds 50
+ * blocks, and the largest card makes 49: the header, `lines` lines, the buttons, and seven
+ * blocks of code, because `pieces` cuts `codeLength` characters into no more than that.
  */
 function cardBlocks(card: Card): SlackBlock[] {
   const blocks: SlackBlock[] = [];

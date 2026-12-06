@@ -19,6 +19,7 @@ import {
   answerCutNote,
   approvalCard,
   approvalResolved,
+  type ChoiceOutcome,
   cancelledBeforeStart,
   cardMessage,
   controlCard,
@@ -34,10 +35,16 @@ import {
   type Lost,
   mentionPrefix,
   notices,
+  noUsableProjectText,
   type OpenRefusal,
   openFailedCard,
+  PROJECTS_OFFERED,
+  type ProjectChoice,
+  type ProjectChoiceView,
   type ProjectsView,
   plainTextCard,
+  projectChoiceCard,
+  projectChoiceEnded,
   projectsText,
   restartCard,
   type SessionView,
@@ -143,6 +150,7 @@ const EVERY_NOTICE: { readonly [Name in keyof typeof notices]: () => Card } = {
   undelivered: () => notices.undelivered(2),
   dailyCapReached: () => notices.dailyCapReached(20_000_123, 20_000_000),
   projectUnavailable: () => notices.projectUnavailable('bookmarks', 'the directory does not exist'),
+  projectNotChosen: () => notices.projectNotChosen(),
   agentUnavailable: () => notices.agentUnavailable('codex', ['claude']),
   attachmentsIgnored: () => notices.attachmentsIgnored(),
   approvalUnshowable: () => notices.approvalUnshowable('npm test'),
@@ -220,6 +228,24 @@ function session(overrides: Partial<SessionView> = {}): SessionView {
   };
 }
 
+/** The id of a task that waits for its project, as the buttons of its card carry it. */
+const CHOICE = 'choice_0000000001';
+
+/** A machine with three projects, registered in another order than the default comes in. */
+function choiceView(overrides: Partial<ProjectChoiceView> = {}): ProjectChoiceView {
+  return {
+    choiceId: CHOICE,
+    home: HOME,
+    defaultAlias: 'scratch',
+    projects: [
+      { alias: 'website', cwd: `${HOME}/projects/website` },
+      { alias: 'scratch', cwd: `${HOME}/agent-scratch` },
+      { alias: 'site', cwd: '/srv/site' },
+    ],
+    ...overrides,
+  };
+}
+
 function activity(overrides: Partial<ActivityView> = {}): ActivityView {
   return { sessionId: SESSION, mode: 'ask', phase: 'running', steps: [], elapsedMs: 65_000, ...overrides };
 }
@@ -252,10 +278,23 @@ function assertInertMarkup(value: string, label: string): void {
   assert.doesNotMatch(value, INVISIBLE, `${label}: an invisible character`);
 }
 
+/** The action id of a project button: what such an id starts with, a dot, and the place of its project. */
+const PROJECT_BUTTON = /^project\.choose\.(?:0|[1-9]\d*)$/;
+
 function assertButton(candidate: Button, label: string): void {
-  assert.ok((Object.values(ACTIONS) as string[]).includes(candidate.actionId), `${label}: unknown action`);
+  const names = PROJECT_BUTTON.test(candidate.actionId);
+  const fixed = (Object.values(ACTIONS) as string[]).includes(candidate.actionId);
+  assert.ok(names || fixed, `${label}: unknown action`);
+  assert.notEqual(
+    candidate.actionId,
+    ACTIONS.chooseProject,
+    `${label}: a project button that names no project`,
+  );
   assert.ok(candidate.label.trim() !== '' && candidate.label.length <= LABEL_SHOWN_WHOLE, `${label}: label`);
-  assert.match(candidate.label, HANGUL, `${label}: label is not Korean`);
+  // A project button is labelled with the alias of its project, as the configuration spells it,
+  // on one visible line. Every other label is written by the renderer, in Korean.
+  if (names) assert.doesNotMatch(candidate.label, INVISIBLE, `${label}: label holds what cannot be seen`);
+  else assert.match(candidate.label, HANGUL, `${label}: label is not Korean`);
   assert.notEqual(candidate.value, '', `${label}: a button without an id`);
   if (candidate.confirm !== undefined) {
     const { title, text: body, confirm, deny } = candidate.confirm;
@@ -375,7 +414,14 @@ describe('ACTIONS', () => {
       setAsk: 'session.set_ask',
       resume: 'session.resume',
       startFresh: 'session.fresh',
+      chooseProject: 'project.choose',
+      cancelChoice: 'project.cancel',
     });
+  });
+
+  it('offers one project less than a card has buttons: the last button cancels', () => {
+    assert.equal(CARD_LIMITS.buttons, 25);
+    assert.equal(PROJECTS_OFFERED, 24);
   });
 });
 
@@ -2410,6 +2456,442 @@ describe('unpostableCard', () => {
 
 // ----------------------------------------------------------------------------- buttons and their ids
 
+// ----------------------------------------------------------------------------- the choice of a project
+
+describe('projectChoiceCard', () => {
+  const QUESTION = '이 작업을 어느 프로젝트에서 실행할까요?';
+  const CANCEL: Button = { actionId: ACTIONS.cancelChoice, value: CHOICE, label: '취소' };
+
+  /** `count` projects that can be used, named `p-1` and so on, in directories below the home directory. */
+  function usable(count: number, from = 1): ProjectChoiceView['projects'] {
+    return Array.from({ length: count }, (_, index) => ({
+      alias: `p-${index + from}`,
+      cwd: `${HOME}/code/p-${index + from}`,
+    }));
+  }
+
+  /** `count` projects that cannot be used, named `gone-1` and so on, each with its reason. */
+  function broken(count: number, reason = 'the directory does not exist'): ProjectChoiceView['projects'] {
+    return Array.from({ length: count }, (_, index) => ({
+      alias: `gone-${index + 1}`,
+      cwd: '',
+      problem: reason,
+    }));
+  }
+
+  /** The line that counts the projects a card does not list, where some of them can be chosen. */
+  const rest = (count: string): string =>
+    `나머지 ${count}개는 메시지 앞에 \`[별칭]\`을 붙여 고릅니다. 전체 목록은 \`!projects\`로 봅니다.`;
+
+  /** The same where none of them can be used. */
+  const restUnusable = (count: string): string =>
+    `나머지 ${count}개는 지금 쓸 수 없습니다. 전체 목록은 \`!projects\`로 봅니다.`;
+
+  it('asks the question, lists every project with its directory and has a button for each, the default first and primary, and a last one that cancels', () => {
+    const { card, offered } = projectChoiceCard(choiceView());
+    assert.deepEqual(card, {
+      fallback: QUESTION,
+      lines: [
+        QUESTION,
+        '`scratch` (기본) · `~/agent-scratch`',
+        '`website` · `~/projects/website`',
+        '`site` · `/srv/site`',
+      ],
+      buttons: [
+        { actionId: 'project.choose.0', value: CHOICE, label: 'scratch', style: 'primary' },
+        { actionId: 'project.choose.1', value: CHOICE, label: 'website' },
+        { actionId: 'project.choose.2', value: CHOICE, label: 'site' },
+        CANCEL,
+      ],
+    });
+    assert.deepEqual(offered, ['scratch', 'website', 'site']);
+    assertCard(card, 'project choice');
+  });
+
+  it('names the project of a button by its place among the aliases it offers, never by the alias', () => {
+    for (const projects of [usable(1), usable(2), usable(7), [...broken(2), ...usable(3)]]) {
+      const { card, offered } = projectChoiceCard(choiceView({ projects, defaultAlias: 'p-2' }));
+      const buttons = card.buttons ?? [];
+      assert.deepEqual(
+        buttons.map((candidate) => candidate.actionId),
+        [...offered.map((_, place) => `${ACTIONS.chooseProject}.${place}`), ACTIONS.cancelChoice],
+      );
+      // The label of a button is the alias at its place, and its line is the line at that place.
+      for (const [place, alias] of offered.entries()) {
+        assert.equal(buttons[place]?.label, alias);
+        assert.ok(card.lines[place + 1]?.startsWith(`\`${alias}\``), card.lines[place + 1]);
+      }
+      // Every button carries the id of the waiting task and nothing else.
+      for (const candidate of buttons) assert.equal(candidate.value, CHOICE);
+      assert.equal(new Set(buttons.map((candidate) => candidate.actionId)).size, buttons.length);
+    }
+  });
+
+  it('offers the others in the order of the configuration, behind the default', () => {
+    const projects = usable(5);
+    assert.deepEqual(projectChoiceCard(choiceView({ projects, defaultAlias: 'p-4' })).offered, [
+      'p-4',
+      'p-1',
+      'p-2',
+      'p-3',
+      'p-5',
+    ]);
+    assert.deepEqual(projectChoiceCard(choiceView({ projects, defaultAlias: 'p-1' })).offered, [
+      'p-1',
+      'p-2',
+      'p-3',
+      'p-4',
+      'p-5',
+    ]);
+  });
+
+  it('makes no button primary when the default is none of the projects it offers', () => {
+    const cases: readonly (readonly [name: string, view: ProjectChoiceView])[] = [
+      ['a default that is no project', choiceView({ defaultAlias: 'nowhere' })],
+      ['no default', choiceView({ defaultAlias: '' })],
+      [
+        'a default that cannot be used',
+        choiceView({
+          projects: [
+            { alias: 'scratch', cwd: '', problem: 'the directory does not exist' },
+            { alias: 'site', cwd: '/srv/site' },
+          ],
+        }),
+      ],
+    ];
+    for (const [name, view] of cases) {
+      const { card } = projectChoiceCard(view);
+      assert.ok((card.buttons ?? []).length >= 2, name);
+      assert.deepEqual(
+        (card.buttons ?? []).filter((candidate) => candidate.style !== undefined),
+        [],
+        name,
+      );
+    }
+  });
+
+  it('lists a project that cannot be used below the ones it offers, with the reason in place of the directory, and gives it no button', () => {
+    const { card, offered } = projectChoiceCard(
+      choiceView({
+        projects: [
+          { alias: 'gone', cwd: `${HOME}/gone`, problem: '프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.' },
+          { alias: 'site', cwd: '/srv/site' },
+          { alias: 'scratch', cwd: '', problem: 'line one\nline two' },
+          { alias: 'wordless', cwd: '/srv/wordless', problem: ' \n' },
+        ],
+      }),
+    );
+    assert.deepEqual(card.lines, [
+      QUESTION,
+      '`site` · `/srv/site`',
+      '`gone` · ⚠️ 사용할 수 없음: 프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.',
+      // The default is marked also where it cannot be used.
+      '`scratch` (기본) · ⚠️ 사용할 수 없음: line one line two',
+      '`wordless` · ⚠️ 사용할 수 없음',
+    ]);
+    assert.deepEqual(offered, ['site']);
+    assert.deepEqual(card.buttons, [{ actionId: 'project.choose.0', value: CHOICE, label: 'site' }, CANCEL]);
+    assert.ok(
+      !text(card).includes('/srv/wordless') && !text(card).includes('~/gone'),
+      'no directory is shown',
+    );
+    assertCard(card, 'project choice with unusable projects');
+  });
+
+  it('takes only an absent problem for none: a project with any other is not offered', () => {
+    const absent = [{ alias: 'site', cwd: '/srv/site', problem: undefined as unknown as string }];
+    assert.deepEqual(projectChoiceCard(choiceView({ projects: absent })).offered, ['site']);
+    for (const problem of ['', ' ', ZERO_WIDTH_SPACE, null, 0, false, {}, ['broken']]) {
+      const projects = [{ alias: 'site', cwd: '/srv/site', problem: problem as string }];
+      const { card, offered } = projectChoiceCard(choiceView({ projects }));
+      assert.deepEqual(offered, [], written(problem));
+      assert.deepEqual(card.lines, [QUESTION, '`site` · ⚠️ 사용할 수 없음'], written(problem));
+      assert.deepEqual(card.buttons, [CANCEL], written(problem));
+    }
+  });
+
+  it('offers as many projects as it has buttons for, and says in one line how many more there are and how they are chosen', () => {
+    const fits = projectChoiceCard(choiceView({ projects: usable(PROJECTS_OFFERED), defaultAlias: 'p-1' }));
+    assert.equal(fits.offered.length, PROJECTS_OFFERED);
+    assert.equal(fits.card.lines.length, 1 + PROJECTS_OFFERED, 'nothing is left to count');
+    assert.equal(fits.card.buttons?.length, CARD_LIMITS.buttons);
+
+    const { card, offered } = projectChoiceCard(choiceView({ projects: usable(31), defaultAlias: 'p-30' }));
+    assert.equal(offered.length, PROJECTS_OFFERED);
+    assert.deepEqual(
+      offered.slice(0, 3),
+      ['p-30', 'p-1', 'p-2'],
+      'the default is offered though it stands late',
+    );
+    assert.equal(offered.at(-1), 'p-23');
+    assert.equal(card.buttons?.length, CARD_LIMITS.buttons);
+    assert.equal(card.buttons?.at(-1)?.actionId, ACTIONS.cancelChoice);
+    assert.equal(card.lines.length, 1 + PROJECTS_OFFERED + 1);
+    assert.equal(card.lines.at(-1), rest('7'));
+    assert.ok(!text(card).includes('`p-24`'), 'a project that is not offered is not listed');
+    assertCard(card, 'project choice with more projects than buttons');
+  });
+
+  it('counts the projects it has no line for with the ones it has no button for', () => {
+    // Thirty that can be used and thirty that cannot: 24 are offered, 13 more have a line.
+    const { card, offered } = projectChoiceCard(
+      choiceView({ projects: [...broken(30), ...usable(30)], defaultAlias: 'p-1' }),
+    );
+    assert.equal(offered.length, PROJECTS_OFFERED);
+    assert.equal(card.lines.length, CARD_LIMITS.lines - 1, 'a line is left for a mention');
+    assert.equal(card.lines[PROJECTS_OFFERED], '`p-24` · `~/code/p-24`');
+    assert.equal(
+      card.lines[PROJECTS_OFFERED + 1],
+      '`gone-1` · ⚠️ 사용할 수 없음: the directory does not exist',
+    );
+    assert.equal(card.lines.at(-2), '`gone-13` · ⚠️ 사용할 수 없음: the directory does not exist');
+    assert.equal(card.lines.at(-1), rest('23'), 'six that can be used and seventeen that cannot');
+    assertCard(card, 'project choice with more projects than lines');
+  });
+
+  it('says of the projects it does not list that they cannot be used when none of them can', () => {
+    const { card, offered } = projectChoiceCard(
+      choiceView({ projects: [...usable(2), ...broken(40)], defaultAlias: 'p-1' }),
+    );
+    assert.deepEqual(offered, ['p-1', 'p-2']);
+    assert.equal(card.lines.length, CARD_LIMITS.lines - 1);
+    assert.equal(card.lines.at(-1), restUnusable('5'));
+    assertCard(card, 'project choice with many unusable projects');
+  });
+
+  it('stays inside what a card may hold whatever the configuration holds, and counts what it leaves out', () => {
+    const long = '<&>'.repeat(5000);
+    const configurations: readonly (readonly [name: string, projects: ProjectChoiceView['projects']])[] = [
+      [
+        'long aliases and paths',
+        Array.from({ length: 5000 }, (_, i) => ({ alias: `${i}${long}`, cwd: `/${long}` })),
+      ],
+      [
+        'long reasons',
+        Array.from({ length: 5000 }, (_, i) => ({ alias: `${i}${long}`, cwd: '', problem: long })),
+      ],
+      [
+        'both',
+        Array.from({ length: 5000 }, (_, i) =>
+          i % 2 === 0
+            ? { alias: `${i}${long}`, cwd: `/${long}` }
+            : { alias: `${i}${long}`, cwd: '', problem: long },
+        ),
+      ],
+    ];
+    for (const [name, projects] of configurations) {
+      const { card, offered } = projectChoiceCard(choiceView({ projects, defaultAlias: `0${long}` }));
+      assertCard(card, name);
+      assert.ok(card.lines.length <= CARD_LIMITS.lines - 1, `${name}: ${card.lines.length} lines`);
+      assert.ok((card.buttons ?? []).length <= CARD_LIMITS.buttons, name);
+      assert.ok(offered.length <= PROJECTS_OFFERED, name);
+      // A line is written whole or not at all: none is as long as a line may be, so none was cut to fit.
+      for (const line of card.lines)
+        assert.ok(line.length < CARD_LIMITS.lineLength / 2, `${name}: ${line.length}`);
+      // Every project is listed or counted: the last line names how many the card leaves out.
+      const listed = card.lines.length - 2;
+      const counted = /^나머지 ([\d,]+)개는 /.exec(card.lines.at(-1) ?? '')?.[1];
+      assert.equal(counted, grouped(projects.length - listed), name);
+      // Every project that is offered has its line and its button.
+      assert.equal((card.buttons ?? []).length, offered.length + 1, name);
+    }
+  });
+
+  it('shows aliases, directories and reasons as inert text on one line each', () => {
+    const { card, offered } = projectChoiceCard(
+      choiceView({
+        defaultAlias: 'a`b',
+        home: undefined,
+        projects: [
+          { alias: 'a`b', cwd: `/srv/a\`b\n<@U0000000002>${RIGHT_TO_LEFT_OVERRIDE}` },
+          { alias: '<!channel>', cwd: '<https://evil.example|click>' },
+          { alias: 'odd', cwd: '', problem: `${HOSTILE}\n*bold* \`code\`` },
+        ],
+      }),
+    );
+    assert.deepEqual(card.lines.slice(1, 3), [
+      '`aˋb` (기본) · `/srv/aˋb &lt;@U0000000002&gt;`',
+      '`&lt;!channel&gt;` · `&lt;https://evil.example|click&gt;`',
+    ]);
+    assert.ok(
+      card.lines[3]?.startsWith(
+        '`odd` · ⚠️ 사용할 수 없음: x &lt;!channel&gt; &lt;!here&gt; &lt;@U0000000001&gt;',
+      ),
+    );
+    // The aliases are offered as the configuration spells them: the bridge opens a project by that spelling.
+    assert.deepEqual(offered, ['a`b', '<!channel>']);
+    assertCard(card, 'project choice with hostile names');
+  });
+
+  it('labels a project button with the alias on one visible line, cut where it gets long', () => {
+    const labelOf = (alias: string): string | undefined =>
+      projectChoiceCard(choiceView({ projects: [{ alias, cwd: '/srv/x' }] })).card.buttons?.[0]?.label;
+    assert.equal(labelOf('my_app-2'), 'my_app-2', 'an alias is shown as it is spelled');
+    assert.equal(labelOf(`web${ZERO_WIDTH_SPACE}site\nnow`), 'website now');
+    assert.equal(labelOf('a'.repeat(60)), 'a'.repeat(60));
+    assert.equal(labelOf('a'.repeat(61)), `${'a'.repeat(59)}…`);
+    assert.equal(labelOf(ZERO_WIDTH_SPACE), '(비어 있음)', 'an alias that shows nothing still has a label');
+  });
+
+  it('offers no project without an alias a button could name, and counts it', () => {
+    const projects = [
+      { alias: '', cwd: '/srv/nameless' },
+      { alias: 7 as unknown as string, cwd: '/srv/seven' },
+      { alias: 'site', cwd: '/srv/site' },
+    ];
+    const { card, offered } = projectChoiceCard(choiceView({ projects }));
+    assert.deepEqual(offered, ['site']);
+    assert.deepEqual(card.lines, [QUESTION, '`site` · `/srv/site`', restUnusable('2')]);
+  });
+
+  it('shows whole paths when the home directory is not known', () => {
+    const { card } = projectChoiceCard(choiceView({ home: undefined }));
+    assert.equal(card.lines[1], `\`scratch\` (기본) · \`${HOME}/agent-scratch\``);
+  });
+
+  it('has the cancel button alone when no project can be used, and offers nothing', () => {
+    const { card, offered } = projectChoiceCard(choiceView({ projects: broken(2) }));
+    assert.deepEqual(offered, []);
+    assert.deepEqual(card.buttons, [CANCEL]);
+    assert.equal(card.lines.length, 3);
+    const none = projectChoiceCard(choiceView({ projects: [] }));
+    assert.deepEqual(none.card.lines, [QUESTION]);
+    assert.deepEqual(none.offered, []);
+  });
+
+  it('has no button and offers nothing without an id a button can carry, and lists the same', () => {
+    const complete = projectChoiceCard(choiceView()).card;
+    const { buttons: _buttons, ...rest } = complete;
+    for (const choiceId of ['', 'x'.repeat(CARD_LIMITS.buttonValueLength + 1), undefined, 7, null]) {
+      const { card, offered } = projectChoiceCard(choiceView({ choiceId: choiceId as string }));
+      assert.deepEqual(card, rest, written(choiceId));
+      assert.deepEqual(offered, [], written(choiceId));
+    }
+  });
+
+  it('never shows anything of the task: it is built from the configuration and the id alone', () => {
+    const view = choiceView();
+    assert.deepEqual(Object.keys(view).sort(), ['choiceId', 'defaultAlias', 'home', 'projects']);
+    assert.deepEqual(
+      projectChoiceCard(view),
+      projectChoiceCard(structuredClone(view)),
+      'the same card from the same input',
+    );
+  });
+
+  it('neither changes what it is handed nor hands out what two cards share', () => {
+    const freeze = <Value>(value: Value): Value => {
+      if (typeof value === 'object' && value !== null && !Object.isFrozen(value)) {
+        Object.freeze(value);
+        for (const part of Object.values(value)) freeze(part);
+      }
+      return value;
+    };
+    const view = freeze(choiceView());
+    const first = projectChoiceCard(view);
+    first.offered.push('changed');
+    first.card.lines.push('changed');
+    first.card.buttons?.pop();
+    const second = projectChoiceCard(view);
+    assert.deepEqual(second.offered, ['scratch', 'website', 'site']);
+    assert.equal(second.card.lines.includes('changed'), false);
+    assert.equal(second.card.buttons?.length, 4);
+  });
+});
+
+describe('projectChoiceEnded', () => {
+  const lines: readonly (readonly [outcome: ChoiceOutcome, line: string])[] = [
+    ['chosen', '`website` 프로젝트에서 시작합니다.'],
+    ['cancelled', '취소했습니다. 작업을 시작하지 않았습니다.'],
+    ['retracted', '메시지가 수정되거나 삭제되어 작업을 시작하지 않았습니다.'],
+    ['expired', '프로젝트를 고르지 않아 작업을 시작하지 않았습니다. 메시지를 다시 보내 주세요.'],
+    ['unavailable', '에이전트를 실행할 수 없어 작업을 시작하지 않았습니다.'],
+    [
+      'unshowable',
+      '프로젝트 선택 카드를 게시하지 못해 작업을 시작하지 않았습니다. 메시지 앞에 `[별칭]`을 붙여 다시 보내 주세요. 별칭은 `!projects`로 봅니다.',
+    ],
+    ['over', '이 선택은 이미 끝났습니다.'],
+  ];
+
+  for (const [outcome, line] of lines) {
+    it(`${outcome}: is one line, which is the fallback, without a button`, () => {
+      const card = projectChoiceEnded(outcome, 'website');
+      assert.deepEqual(card, { fallback: line, lines: [line] });
+      assertCard(card, outcome);
+      // The one mark a line may hold is the one a command is typed with.
+      assert.doesNotMatch(line, /!(?!projects`)/, 'no exclamation mark of its own');
+    });
+  }
+
+  it('has a line of its own for every way a choice ends', () => {
+    // A way to end that is added to the type without a line here does not compile.
+    const every: Record<ChoiceOutcome, true> = {
+      chosen: true,
+      cancelled: true,
+      retracted: true,
+      expired: true,
+      unavailable: true,
+      unshowable: true,
+      over: true,
+    };
+    assert.deepEqual(lines.map(([outcome]) => outcome).sort(), Object.keys(every).sort());
+    assert.equal(new Set(lines.map(([, line]) => line)).size, lines.length);
+    // Only the line of a choice that was made says that the task starts.
+    for (const [outcome, line] of lines)
+      assert.equal(line.includes('시작합니다'), outcome === 'chosen', outcome);
+    // Every other way it ends says that the task was not started, but the line that claims nothing.
+    for (const [outcome, line] of lines) {
+      const notStarted = outcome !== 'chosen' && outcome !== 'over';
+      assert.equal(line.includes('작업을 시작하지 않았습니다'), notStarted, outcome);
+    }
+  });
+
+  it('names the project only where one was chosen', () => {
+    for (const [outcome] of lines) {
+      const named = text(projectChoiceEnded(outcome, 'website')).includes('website');
+      assert.equal(named, outcome === 'chosen', outcome);
+    }
+  });
+
+  it('shows the alias of the chosen project as inert code on one line', () => {
+    const card = projectChoiceEnded('chosen', 'a`b\n<!channel>');
+    assert.equal(card.lines[0], '`aˋb &lt;!channel&gt;` 프로젝트에서 시작합니다.');
+    assertCard(card, 'chosen with a hostile alias');
+    assert.equal(projectChoiceEnded('chosen').lines[0], '(비어 있음) 프로젝트에서 시작합니다.');
+    assert.equal(
+      projectChoiceEnded('chosen', 7 as unknown as string).lines[0],
+      '(비어 있음) 프로젝트에서 시작합니다.',
+    );
+  });
+
+  it('reads an outcome it does not know as over, never as chosen', () => {
+    const over = projectChoiceEnded('over');
+    for (const word of [
+      '',
+      'surprise',
+      'CHOSEN',
+      'constructor',
+      '__proto__',
+      'toString',
+      undefined,
+      null,
+      7,
+      {},
+    ]) {
+      assert.deepEqual(projectChoiceEnded(word as ChoiceOutcome, 'website'), over, written(word));
+    }
+  });
+
+  it('has room for the mention of the owner that the line of a time that ran out carries', () => {
+    const card = withMention(projectChoiceEnded('expired'), LONGEST_OWNER);
+    assert.equal(cardProblem(card), undefined);
+    assert.deepEqual(card.lines, [
+      `<@${LONGEST_OWNER}>`,
+      '프로젝트를 고르지 않아 작업을 시작하지 않았습니다. 메시지를 다시 보내 주세요.',
+    ]);
+  });
+});
+
 describe('a button', () => {
   const longest = 'x'.repeat(CARD_LIMITS.buttonValueLength);
 
@@ -2428,6 +2910,7 @@ describe('a button', () => {
       restart: restartCard(id, { cut: true, undelivered: 0 }),
       'cannot continue': notices.cannotContinue(id),
       'daily cap with messages kept': notices.dailyCapReached(2, 1, { sessionId: id, undelivered: 1 }),
+      'project choice': projectChoiceCard(choiceView({ choiceId: id })).card,
     };
   }
 
@@ -2965,6 +3448,15 @@ describe('notices', () => {
     assertCard(card, 'project unavailable with markup');
     const long = notices.projectUnavailable('x', '가'.repeat(5000)).lines[1] ?? '';
     assert.ok(long.length <= 304 && long.endsWith('…'), String(long.length));
+  });
+
+  it('project not chosen: says that the task has not started and where its project is chosen', () => {
+    const card = notices.projectNotChosen();
+    assert.deepEqual(card, {
+      fallback: '아직 작업을 시작하지 않았습니다.',
+      lines: ['아직 작업을 시작하지 않았습니다.', '위 카드에서 프로젝트를 골라 주세요.'],
+    });
+    assertCard(card, 'project not chosen');
   });
 
   it('agent unavailable: names the agent that was asked for and lists the ones this machine runs', () => {
@@ -3604,6 +4096,21 @@ describe('helpText', () => {
     );
   });
 
+  it('says what becomes of a direct message that names no project: with one project it runs there, with several the owner is asked', () => {
+    const lines = helpText().split('\n');
+    const chosen = lines.indexOf('- `<별칭>:` 또는 `[별칭]`: 프로젝트 선택');
+    assert.ok(chosen > 0, 'the directive that chooses a project is described');
+    assert.equal(
+      lines[chosen + 1],
+      '- 프로젝트를 고르지 않은 DM은 등록된 프로젝트가 하나면 그 프로젝트에서 실행하고, 여러 개면 어느 프로젝트에서 실행할지 버튼으로 묻습니다(기본 프로젝트가 첫 버튼).',
+    );
+    // It promises no project to a message that names none on a machine with several.
+    assert.equal(
+      lines.some((line) => line.includes('기본 프로젝트에서 실행')),
+      false,
+    );
+  });
+
   it('says of the mode command that it shows the current mode when it is typed without an argument', () => {
     const line = helpText()
       .split('\n')
@@ -4142,7 +4649,10 @@ describe('projectsText', () => {
     ],
   };
   const HOW_TO_CHOOSE = '새 작업 메시지를 `<별칭>:` 또는 `[별칭]`으로 시작하면 그 프로젝트에서 실행합니다.';
+  /** What becomes of a direct message that names no project: on a machine with one project, and with several. */
   const DEFAULT_FOR_DM = '프로젝트를 고르지 않은 DM은 기본 프로젝트에서 실행합니다.';
+  const ASKED_FOR_DM = '프로젝트를 고르지 않은 DM에는 어느 프로젝트에서 실행할지 버튼으로 묻습니다.';
+  const DEFAULT_FIRST = '기본 프로젝트가 첫 버튼입니다.';
 
   it('lists every project with its directory, marks the default and says how one is chosen', () => {
     assert.deepEqual(projectsText(view).split('\n'), [
@@ -4152,8 +4662,26 @@ describe('projectsText', () => {
       '- `bookmarks`: `~/programming/bookmarks`',
       '- `site`: `/srv/site`',
       '',
-      `${HOW_TO_CHOOSE} ${DEFAULT_FOR_DM}`,
+      `${HOW_TO_CHOOSE} ${ASKED_FOR_DM} ${DEFAULT_FIRST}`,
     ]);
+  });
+
+  it('says that a direct message without a project runs in the default project only where that is the one project', () => {
+    const last = (projects: ProjectsView['projects']): string =>
+      projectsText({ ...view, projects })
+        .split('\n')
+        .at(-1) ?? '';
+    const [scratch, bookmarks, site] = view.projects;
+    assert.ok(scratch !== undefined && bookmarks !== undefined && site !== undefined);
+    assert.equal(last([scratch]), `${HOW_TO_CHOOSE} ${DEFAULT_FOR_DM}`);
+    // With a second project nothing runs in the default by itself: the owner is asked.
+    assert.equal(last([scratch, bookmarks]), `${HOW_TO_CHOOSE} ${ASKED_FOR_DM} ${DEFAULT_FIRST}`);
+    assert.equal(last([scratch, bookmarks, site]), `${HOW_TO_CHOOSE} ${ASKED_FOR_DM} ${DEFAULT_FIRST}`);
+    // A project that cannot be used is registered all the same.
+    assert.equal(
+      last([scratch, { alias: 'gone', cwd: '', problem: 'the directory does not exist' }]),
+      `${HOW_TO_CHOOSE} ${ASKED_FOR_DM} ${DEFAULT_FIRST}`,
+    );
   });
 
   it('lists a project that cannot be used with the reason in place of its directory', () => {
@@ -4260,7 +4788,11 @@ describe('projectsText', () => {
       const text = projectsText({ ...view, defaultAlias });
       assert.ok(text.startsWith('**머신 `mbp` 프로젝트** · 3개\n'), text.slice(0, 60));
       assert.ok(!text.includes('기본'), JSON.stringify(defaultAlias));
-      assert.ok(text.endsWith(`\n\n${HOW_TO_CHOOSE}`));
+      // With several projects the owner is asked all the same, and no button is promised to be first.
+      assert.ok(text.endsWith(`\n\n${HOW_TO_CHOOSE} ${ASKED_FOR_DM}`));
+      const [only] = view.projects;
+      assert.ok(only !== undefined);
+      assert.ok(projectsText({ ...view, defaultAlias, projects: [only] }).endsWith(`\n\n${HOW_TO_CHOOSE}`));
       // A project whose alias is as blank as the default that was not named is not the default either.
       const blank = projectsText({
         ...view,
@@ -4327,7 +4859,7 @@ describe('projectsText', () => {
     const text = projectsText({ machine: '다'.repeat(5000), defaultAlias: '라'.repeat(5000), projects });
     assert.equal(outgoingProblem({ kind: 'markdown', text }), undefined);
     assert.ok(text.includes('… 외 4,960개 프로젝트'), 'the projects that are not listed are counted');
-    assert.ok(text.endsWith(`\n\n${HOW_TO_CHOOSE} ${DEFAULT_FOR_DM}`));
+    assert.ok(text.endsWith(`\n\n${HOW_TO_CHOOSE} ${ASKED_FOR_DM} ${DEFAULT_FIRST}`));
   });
 
   it('fits into one message however many projects cannot be used and however long their reasons are', () => {
@@ -4341,6 +4873,73 @@ describe('projectsText', () => {
     assert.equal(text.split('\n').filter((line) => line.includes(': ⚠️ 사용할 수 없음: `')).length, 40);
     assert.ok(text.includes('… 외 4,960개 프로젝트'), 'the projects that are not listed are counted');
     assert.ok(!text.includes('나'), 'a project that cannot be used shows no directory');
+    assert.equal(neutralizeMarkdown(text), text);
+  });
+});
+
+describe('noUsableProjectText', () => {
+  const HEAD = '쓸 수 있는 프로젝트가 없어 작업을 시작하지 못했습니다.';
+  const view: ProjectsView = {
+    machine: 'mbp',
+    home: HOME,
+    defaultAlias: 'scratch',
+    projects: [
+      { alias: 'scratch', cwd: '', problem: '프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.' },
+      { alias: 'site', cwd: '/srv/site', problem: 'line one\nline `two` <!channel>' },
+      { alias: 'wordless', cwd: '', problem: ' ' },
+    ],
+  };
+
+  it('says that no project can be used and that the task was not started, and lists each project with its reason', () => {
+    const text = noUsableProjectText(view);
+    assert.deepEqual(text.split('\n'), [
+      HEAD,
+      '',
+      '- `scratch` (기본): ⚠️ 사용할 수 없음: `프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.`',
+      '- `site`: ⚠️ 사용할 수 없음: `line one line ˋtwoˋ <!channel>`',
+      '- `wordless`: ⚠️ 사용할 수 없음',
+    ]);
+    assert.equal(neutralizeMarkdown(text), text);
+    assert.doesNotMatch(text, /!(?!channel)/, 'no exclamation mark of its own');
+  });
+
+  it('lists the projects exactly as the answer to !projects lists them', () => {
+    const listed = (text: string): string[] => text.split('\n').filter((line) => line.startsWith('- '));
+    assert.deepEqual(listed(noUsableProjectText(view)), listed(projectsText(view)));
+    const mixed: ProjectsView = {
+      ...view,
+      projects: [...view.projects, { alias: 'fine', cwd: `${HOME}/fine` }],
+    };
+    assert.deepEqual(listed(noUsableProjectText(mixed)), listed(projectsText(mixed)));
+  });
+
+  it('lists forty projects and counts the rest', () => {
+    const projects = Array.from({ length: 57 }, (_, index) => ({
+      alias: `project-${index + 1}`,
+      cwd: '',
+      problem: 'the sandbox does not work',
+    }));
+    const text = noUsableProjectText({ ...view, projects });
+    assert.ok(
+      text.endsWith('\n- `project-40`: ⚠️ 사용할 수 없음: `the sandbox does not work`\n… 외 17개 프로젝트'),
+    );
+    assert.ok(!text.includes('`project-41`'));
+  });
+
+  it('says so when no project is configured', () => {
+    assert.equal(noUsableProjectText({ ...view, projects: [] }), `${HEAD}\n\n등록된 프로젝트가 없습니다.`);
+  });
+
+  it('fits into one message however many projects there are and however long their reasons are', () => {
+    const projects = Array.from({ length: 5000 }, (_, index) => ({
+      alias: `${index}${'가'.repeat(5000)}`,
+      cwd: '',
+      problem: '<&`>'.repeat(5000),
+    }));
+    const text = noUsableProjectText({ machine: 'mbp', defaultAlias: 'scratch', projects });
+    assert.equal(outgoingProblem({ kind: 'markdown', text }), undefined);
+    assert.ok(text.startsWith(`${HEAD}\n\n- `));
+    assert.ok(text.includes('… 외 4,960개 프로젝트'), 'the projects that are not listed are counted');
     assert.equal(neutralizeMarkdown(text), text);
   });
 });
@@ -4418,6 +5017,20 @@ describe('every card', () => {
       ['stopping activity', activityCard(activity({ steps: steps(2), stopping: true }))],
       ['unpostable', unpostableCard(SESSION)],
       ['queued', notices.queued(2)],
+      ['project choice', projectChoiceCard(choiceView()).card],
+      [
+        'project choice with a project that cannot be used',
+        projectChoiceCard(
+          choiceView({ projects: [{ alias: 'gone', cwd: '', problem: 'the directory does not exist' }] }),
+        ).card,
+      ],
+      ['project chosen', projectChoiceEnded('chosen', 'website')],
+      ['project choice cancelled', projectChoiceEnded('cancelled')],
+      ['project choice retracted', projectChoiceEnded('retracted')],
+      ['project choice expired', projectChoiceEnded('expired')],
+      ['project choice without an agent', projectChoiceEnded('unavailable')],
+      ['project choice without a card', projectChoiceEnded('unshowable')],
+      ['project choice over', projectChoiceEnded('over')],
     ];
     for (const [name, card] of cards) {
       assertCard(card, name);
@@ -4541,6 +5154,48 @@ describe('every card', () => {
       (shown) => statusText({ machine: 'mbp', version: shown, sessions: [] }),
     ],
     ['the version of the bridge', 40, (shown) => versionText({ machine: 'mbp', version: shown })],
+    [
+      'the alias of a project on the card that asks for one',
+      60,
+      (shown) =>
+        projectChoiceCard(choiceView({ projects: [{ alias: shown, cwd: '/srv/x' }] })).card.lines[1] ?? '',
+    ],
+    [
+      'the alias on a button of that card',
+      60,
+      (shown) =>
+        projectChoiceCard(choiceView({ projects: [{ alias: shown, cwd: '/srv/x' }] })).card.buttons?.[0]
+          ?.label ?? '',
+    ],
+    [
+      'the directory of a project on that card',
+      200,
+      (shown) =>
+        projectChoiceCard(choiceView({ home: undefined, projects: [{ alias: 'x', cwd: shown }] })).card
+          .lines[1] ?? '',
+    ],
+    [
+      'the reason a project on that card cannot be used',
+      160,
+      (shown) =>
+        projectChoiceCard(choiceView({ projects: [{ alias: 'x', cwd: '', problem: shown }] })).card
+          .lines[1] ?? '',
+    ],
+    [
+      'the alias of the project a task starts in',
+      60,
+      (shown) => projectChoiceEnded('chosen', shown).lines[0] ?? '',
+    ],
+    [
+      'the reason no project can be used',
+      160,
+      (shown) =>
+        noUsableProjectText({
+          machine: 'mbp',
+          defaultAlias: 'x',
+          projects: [{ alias: 'x', cwd: '', problem: shown }],
+        }),
+    ],
   ];
 
   for (const [what, limit, show] of shownWhole) {
@@ -4899,6 +5554,51 @@ const STRANGE_CARDS: Readonly<Record<string, readonly ((s: Strange) => Card)[]>>
   restartCard: [(s) => restartCard(s.id, { cut: s.flag, undelivered: s.number })],
   plainTextCard: [(s) => plainTextCard(s.text)],
   unpostableCard: [(s) => unpostableCard(s.id)],
+  projectChoiceEnded: [
+    (s) => projectChoiceEnded(s.word as ChoiceOutcome, s.text),
+    (s) => projectChoiceEnded('chosen', s.text),
+    (s) => projectChoiceEnded(s.word as ChoiceOutcome),
+  ],
+};
+
+/**
+ * The card that asks for a project, with every input drawn from a `Strange`. It is the one card
+ * that grows with what it is handed, so it is held to bounds of its own (`assertProjectChoice`).
+ */
+const STRANGE_PROJECT_CARDS: Readonly<Record<string, readonly ((s: Strange) => ProjectChoice)[]>> = {
+  projectChoiceCard: [
+    // Every project can be used.
+    (s) =>
+      projectChoiceCard({
+        choiceId: s.id,
+        home: s.text,
+        defaultAlias: s.text,
+        projects: listOf(s, { alias: s.text, cwd: s.text }),
+      }),
+    // No project can be used: its reason stands in place of the directory.
+    (s) =>
+      projectChoiceCard({
+        choiceId: s.id,
+        defaultAlias: s.word,
+        projects: listOf(s, { alias: s.word, cwd: s.text, problem: s.text }),
+      }),
+    // Projects of both kinds, with aliases of their own, on a card whose buttons can carry the id.
+    (s) => {
+      /** An alias no other project has; what is no text adds nothing to it. */
+      const alias = (index: number, value: unknown): string =>
+        `${index}${typeof value === 'string' ? value : ''}`;
+      return projectChoiceCard({
+        choiceId: APPROVAL,
+        home: HOME,
+        defaultAlias: alias(2, s.text),
+        projects: Array.from({ length: Math.min(s.entries, 200) }, (_, index) =>
+          index % 3 === 1
+            ? { alias: alias(index, s.word), cwd: s.text, problem: s.text }
+            : { alias: alias(index, s.text), cwd: s.text },
+        ),
+      });
+    },
+  ],
 };
 
 /** Every notice, each with every input drawn from a `Strange`. A notice without an entry does not compile. */
@@ -4929,6 +5629,7 @@ const STRANGE_NOTICES: { readonly [Name in keyof typeof notices]: (s: Strange) =
   dailyCapReached: (s) =>
     notices.dailyCapReached(s.number, s.number, { sessionId: s.id, undelivered: s.number }),
   projectUnavailable: (s) => notices.projectUnavailable(s.text, s.text),
+  projectNotChosen: () => notices.projectNotChosen(),
   agentUnavailable: (s) => notices.agentUnavailable(s.text, listOf(s, s.text as AgentKind)),
   attachmentsIgnored: () => notices.attachmentsIgnored(),
   approvalUnshowable: (s) => notices.approvalUnshowable(s.text),
@@ -4994,6 +5695,21 @@ const STRANGE_MARKDOWN: Readonly<Record<string, readonly ((s: Strange) => string
         projects: listOf(s, { alias: s.word, cwd: s.text, problem: s.text }),
       }),
   ],
+  noUsableProjectText: [
+    (s) =>
+      noUsableProjectText({
+        machine: s.text,
+        home: s.text,
+        defaultAlias: s.text,
+        projects: listOf(s, { alias: s.text, cwd: s.text, problem: s.text }),
+      }),
+    (s) =>
+      noUsableProjectText({
+        machine: s.text,
+        defaultAlias: s.word,
+        projects: listOf(s, { alias: s.word, cwd: s.text, problem: s.word }),
+      }),
+  ],
   versionText: [(s) => versionText({ machine: s.text, version: s.text })],
   answerCutNote: [(s) => answerCutNote(s.number)],
   answerAsFile: [() => answerAsFile()],
@@ -5028,6 +5744,36 @@ function assertBounded(card: Card, label: string): void {
   const shown = [card.fallback, card.header ?? '', ...card.lines, card.code ?? ''];
   const size = shown.reduce((sum, part) => sum + part.length, 0);
   assert.ok(size <= CARD_LIMITS.codeLength + 1000, `${label}: a card of ${size} characters`);
+}
+
+/**
+ * What must hold for the card that asks for a project whatever it was built from: it fits, also
+ * with a mention, and it is inert; it has a line to spare and no more buttons than a card may
+ * have; it offers no more projects than it has buttons for; its buttons are those of the aliases
+ * it offers, in that order, then the one that cancels; and every button carries the same id.
+ */
+function assertProjectChoice(choice: ProjectChoice, label: string): void {
+  const { card, offered } = choice;
+  assertCard(card, label);
+  assert.ok(card.lines.length <= CARD_LIMITS.lines - 1, `${label}: ${card.lines.length} lines`);
+  assert.equal(card.code, undefined, label);
+  assert.equal(card.header, undefined, label);
+  const buttons = card.buttons ?? [];
+  assert.ok(buttons.length <= CARD_LIMITS.buttons, `${label}: ${buttons.length} buttons`);
+  assert.ok(
+    Array.isArray(offered) && offered.length <= PROJECTS_OFFERED,
+    `${label}: ${offered.length} offered`,
+  );
+  for (const alias of offered) assert.ok(typeof alias === 'string' && alias !== '', `${label}: an alias`);
+  const expected =
+    buttons.length === 0
+      ? []
+      : [...offered.map((_, place) => `${ACTIONS.chooseProject}.${place}`), ACTIONS.cancelChoice];
+  assert.deepEqual(actionIds(card), expected, `${label}: the buttons`);
+  if (buttons.length === 0) assert.deepEqual(offered, [], `${label}: nothing is offered without a button`);
+  assert.ok(new Set(buttons.map((candidate) => candidate.value)).size <= 1, `${label}: one id`);
+  // A project that is offered has a line of its own: the question, a line each, and what follows.
+  assert.ok(card.lines.length >= 1 + offered.length, `${label}: a line for every project that is offered`);
 }
 
 /** The notice that has a fourth line, where it tells of messages that wait. Every other notice has three at most. */
@@ -5094,6 +5840,11 @@ function everyBuilder(): (readonly [name: string, check: (input: Strange, label:
   for (const [name, variants] of Object.entries(STRANGE_CARDS)) {
     for (const [index, build] of variants.entries()) {
       builders.push([`${name} ${index + 1}`, (input, label) => assertBounded(build(input), label)]);
+    }
+  }
+  for (const [name, variants] of Object.entries(STRANGE_PROJECT_CARDS)) {
+    for (const [index, build] of variants.entries()) {
+      builders.push([`${name} ${index + 1}`, (input, label) => assertProjectChoice(build(input), label)]);
     }
   }
   for (const [name, build] of Object.entries(STRANGE_NOTICES)) {
@@ -5194,6 +5945,7 @@ describe('every builder, whatever it is handed', () => {
       .map(([name]) => name);
     const accounted = [
       ...Object.keys(STRANGE_CARDS),
+      ...Object.keys(STRANGE_PROJECT_CARDS),
       ...Object.keys(STRANGE_MARKDOWN),
       ...TAKE_A_CARD,
       ...BUILD_NO_MESSAGE,
@@ -5219,6 +5971,15 @@ describe('every builder, whatever it is handed', () => {
       for (const [index, build] of builders.entries()) {
         for (const [label, input] of inputs)
           assertBounded(build(input), `${name} ${index + 1} with ${label}`);
+      }
+    });
+  }
+
+  for (const [name, builders] of Object.entries(STRANGE_PROJECT_CARDS)) {
+    it(`${name} builds a card that fits into one chat message, whatever the configuration holds`, () => {
+      for (const [index, build] of builders.entries()) {
+        for (const [label, input] of inputs)
+          assertProjectChoice(build(input), `${name} ${index + 1} with ${label}`);
       }
     });
   }
@@ -5284,7 +6045,9 @@ describe('every builder, whatever it is handed', () => {
       assert.equal(helpText(given), helpText(none), label);
       assert.equal(statusText(given), statusText(none), label);
       assert.equal(projectsText(given), projectsText(none), label);
+      assert.equal(noUsableProjectText(given), noUsableProjectText(none), label);
       assert.equal(versionText(given), versionText(none), label);
+      assert.deepEqual(projectChoiceCard(given), projectChoiceCard(none), label);
     }
 
     const cards = [
@@ -5296,9 +6059,17 @@ describe('every builder, whatever it is handed', () => {
       restartCard(SESSION, none),
     ];
     for (const [index, card] of cards.entries()) assertBounded(card, `card ${index + 1} without fields`);
-    for (const markdown of [helpText(none), statusText(none), projectsText(none), versionText(none)]) {
+    for (const markdown of [
+      helpText(none),
+      statusText(none),
+      projectsText(none),
+      noUsableProjectText(none),
+      versionText(none),
+    ]) {
       assertMarkdown(markdown, 'a text without fields');
     }
+    assertProjectChoice(projectChoiceCard(none), 'a project choice without fields');
+    assert.deepEqual(projectChoiceCard(none).offered, [], 'without fields no project is offered');
 
     // Without fields nothing is known, and nothing is offered that needs to be known.
     assert.equal(controlCard(none).buttons, undefined);
@@ -5428,6 +6199,17 @@ describe('every builder, whatever it is handed', () => {
           }),
         }),
         `projects of ${label}`,
+      );
+      assertMarkdown(
+        noUsableProjectText({
+          machine: name(),
+          defaultAlias: name(),
+          projects: Array.from({ length: draw(next, [0, 1, 3]) }, () => {
+            reasons.push(made());
+            return { alias: name(), cwd: name(), problem: reasons.at(-1) ?? '' };
+          }),
+        }),
+        `no usable project of ${label}`,
       );
       assertMarkdown(versionText({ machine: name(), version: name() }), `version of ${label}`);
       assertMarkdown(helpText({ machine: name() }), `help of ${label}`);

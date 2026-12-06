@@ -90,10 +90,11 @@ export type OwnerMessage = {
   text: string;
   /**
    * Only on the message a session began with: the choices that message made besides its text
-   * (agent, project, mode), written in one fixed form by the bridge. It lets the bridge tell an
-   * edit that changes what was asked for from one that changes nothing, and it is how the
-   * session knows the message it began with when that message is taken back (any value that is
-   * not undefined marks it). Never shown, never sent to an agent.
+   * (agent, project, mode), written in one fixed form by the bridge. The project is the one the
+   * owner chose with a button where the message named none. It lets the bridge tell an edit that
+   * changes what was asked for from one that changes nothing, and it is how the session knows
+   * the message it began with when that message is taken back (any value that is not undefined
+   * marks it). Never shown, never sent to an agent.
    */
   directives?: string;
   /**
@@ -112,7 +113,7 @@ export type OwnerMessage = {
 export type Button = {
   /** Says what the button does. Unique within one card. */
   actionId: string;
-  /** An approval id or a session id, never text to act on. */
+  /** An approval id, a session id or the id of a task that waits for its project, never text to act on. */
   value: string;
   label: string;
   style?: 'primary' | 'danger';
@@ -174,7 +175,8 @@ export const CARD_LIMITS = {
   lineLength: 3000,
   /** Characters of `code`. */
   codeLength: 12_000,
-  buttons: 5,
+  /** Buttons of one card: what one actions block of the chat service holds. */
+  buttons: 25,
   /** Characters of a button's `actionId`. */
   actionIdLength: 255,
   /** Characters of a button's `value`. */
@@ -442,4 +444,32 @@ export type ApprovalRecord = {
    * request the policy refuses at once never becomes an approval and has no record.
    */
   rule?: string;
+};
+
+/**
+ * A task that waits for the owner to choose its project: a direct message that named none, on a
+ * machine with several. It is no session yet, and nothing of it has reached an agent.
+ */
+export type ChoiceRecord = {
+  /** Random and unguessable; the only thing a button of the card carries. */
+  id: string;
+  /** The thread the message starts. A thread holds at most one such record. */
+  thread: ThreadRef;
+  /**
+   * The message as a session will be handed it: the chat timestamp of the message as its id, and
+   * the prompt. What it chooses besides the prompt is written down when the task starts.
+   */
+  message: { id: string; text: string };
+  /** The agent the message named. Absent when it named none: the default at the start applies. */
+  agent?: AgentKind;
+  /** The mode the message named. Absent when it named none: the default at the start applies. */
+  mode?: Mode;
+  /**
+   * The aliases the card offers, in the order of its buttons. A project button names one of them
+   * by its place in this list, and a place the list does not have names nothing.
+   */
+  offered: string[];
+  /** The message with the buttons, once the outbox has said where it is. */
+  card?: MessageRef;
+  createdAt: number;
 };

@@ -12,6 +12,7 @@ import { buildChildEnv } from '../../src/adapters/env.ts';
 import type { ConnectionState, SlackAdapter, SlackAdapterOptions } from '../../src/adapters/slack.ts';
 import { createSlackAdapter, SLACK_ERROR_CODES } from '../../src/adapters/slack.ts';
 import { FILE_NAME_LIMIT, fileProblem, outgoingProblem } from '../../src/core/cards.ts';
+import { ACTIONS, projectChoiceCard } from '../../src/core/render.ts';
 import type { Button, Card, Inbound, Outgoing } from '../../src/core/types.ts';
 import { CARD_LIMITS, MARKDOWN_LIMIT } from '../../src/core/types.ts';
 import type { ChatErrorCode, Logger } from '../../src/ports.ts';
@@ -874,6 +875,76 @@ describe('Slack adapter: outbound', () => {
     // Slack documents no size for preformatted text; the adapter keeps a block to that of a section.
     assert.ok(longest(code) <= DOCUMENTED.sectionText);
   });
+
+  it(
+    'sends a card with 25 buttons as one actions block with 25 elements, and a click on the last one comes back with its action id and value',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter, inbound } = await setup(t);
+      await adapter.start();
+      // The card with the most buttons the bridge has: the one that asks for the project of a
+      // task, on a machine with more projects than a card has buttons for.
+      const choiceId = 'choice-0123456789abcdef';
+      const asked = projectChoiceCard({
+        choiceId,
+        home: '/Users/you',
+        defaultAlias: 'p01',
+        projects: Array.from({ length: 30 }, (_, index) => {
+          const alias = `p${String(index + 1).padStart(2, '0')}`;
+          return { alias, cwd: `/Users/you/work/${alias}` };
+        }),
+      });
+
+      const ref = await adapter.chat.post(THREAD, card(asked.card));
+
+      const blocks = blocksOf(fake, 'chat.postMessage');
+      const buttons = buttonsOf(blocks);
+      assert.equal(blocks.filter((block) => block.type === 'actions').length, 1);
+      assert.equal(buttons.length, 25);
+      assert.equal(buttons.length, CARD_LIMITS.buttons);
+      assert.equal(buttons.length, DOCUMENTED.actionsElements);
+      assert.deepEqual(
+        buttons.map((button) => [button.action_id, button.value, button.text.text]),
+        [
+          ...asked.offered.map((alias, index) => [`${ACTIONS.chooseProject}.${index}`, choiceId, alias]),
+          [ACTIONS.cancelChoice, choiceId, '취소'],
+        ],
+      );
+      assert.equal(asked.offered.length, 24);
+      // Every element of a message needs an action id of its own.
+      assert.equal(new Set(buttons.map((button) => button.action_id)).size, buttons.length);
+
+      // The click carries what the fake received for the button, not what the card was made with.
+      const last = buttons.at(-1);
+      assert.ok(last !== undefined);
+      const clicked = fake.sendEnvelope(
+        'interactive',
+        blockActions({
+          messageTs: ref.ts,
+          threadTs: THREAD.threadTs,
+          actionId: last.action_id,
+          value: last.value,
+          actionTs: '1700000100.000001',
+        }),
+      );
+      assert.ok((await fake.waitForAck(clicked)) !== undefined, 'the click was not acknowledged');
+      await fake.barrier();
+
+      assert.deepEqual(inbound, [
+        {
+          kind: 'action',
+          teamId: IDS.team,
+          userId: IDS.owner,
+          appId: IDS.app,
+          on: { channel: IDS.dm, ts: ref.ts },
+          threadTs: THREAD.threadTs,
+          actionId: ACTIONS.cancelChoice,
+          value: choiceId,
+          actionTs: '1700000100.000001',
+        },
+      ]);
+    },
+  );
 
   it('updates a message in place: a card replaces the blocks, Markdown goes alone', LIMIT, async (t) => {
     const { fake, adapter } = await setup(t);

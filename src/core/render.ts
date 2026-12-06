@@ -11,12 +11,16 @@
  *   line with `&`, `<` and `>` escaped, so it cannot mention anyone, broadcast to a channel, or
  *   show a link whose target is hidden.
  * - `Card.header`, button labels and confirm dialogs are plain text written in this file. They hold
- *   no agent text; the machine name in a header is reduced to plain characters.
+ *   no agent text; the machine name in a header is reduced to plain characters. The one label
+ *   that is not written here is that of a project button: the alias of the project as the
+ *   configuration spells it, on one visible line.
  * - `Card.code` is raw text with invisible characters removed (`sanitizeCode`). The adapter shows
  *   it preformatted and must make sure nothing in it (a run of backticks, an angle bracket) is
  *   read as markup.
- * - A button carries an approval id or a session id, never text to act on. A mode button names the
- *   mode it switches TO, and the one that switches to automatic asks for confirmation.
+ * - A button carries an approval id, a session id or the id of a task that waits for its project,
+ *   never text to act on. A mode button names the mode it switches TO, and the one that switches
+ *   to automatic asks for confirmation. A project button names its project by a number in its
+ *   action id, never by the alias.
  * - A live mention is written in two places only, `withMention` (cards) and `mentionPrefix`
  *   (Markdown). Both take the owner's user id from the bridge's configuration, accept nothing that
  *   is not shaped like a user id, and never take text from an agent. Every other `<` this file
@@ -37,13 +41,15 @@
  *   empty or longer than `CARD_LIMITS.buttonValueLength`: a cut id would name something else.
  * - Each builder bounds what else it shows: a header holds a name of at most 60 characters, `code`
  *   stays within `CARD_LIMITS.codeLength`, and the lines and buttons of a card are a fixed few.
+ *   The card that asks for a project is the one that grows with the configuration: it lists and
+ *   offers as many projects as fit, and counts the others in a line of its own.
  * - Header, lines and code together stay within `CARD_LIMITS.totalLength`, with room for the line
  *   of a mention. An answer shown as plain text is the one card that fills its code, and it is
  *   cut with that in mind.
  * - No card grows with the length of a turn.
- * - A Markdown text built here (`helpText`, `statusText`, `projectsText`, `versionText`,
- *   `answerCutNote`, `answerAsFile`) stays within `MARKDOWN_LIMIT`: a list leaves out entries from
- *   its end, and counts them, until it fits.
+ * - A Markdown text built here (`helpText`, `statusText`, `projectsText`, `noUsableProjectText`,
+ *   `versionText`, `answerCutNote`, `answerAsFile`) stays within `MARKDOWN_LIMIT`: a list leaves
+ *   out entries from its end, and counts them, until it fits.
  *
  * This holds whatever the arguments of a builder hold: text of any length and content, numbers
  * that are negative or not finite, lists of any length, and a state, kind or mode this version
@@ -78,7 +84,11 @@ import type {
 } from './types.ts';
 import { CARD_LIMITS, MARKDOWN_LIMIT } from './types.ts';
 
-/** Action ids of every button the bridge posts. */
+/**
+ * Action ids of every button the bridge posts. A project button is the one whose id is not fixed:
+ * `chooseProject`, a dot, and the place of its project among the ones its card offers, counted
+ * from zero (`project.choose.0`). Every button of one card needs an action id of its own.
+ */
 export const ACTIONS = {
   approve: 'approval.approve',
   deny: 'approval.deny',
@@ -88,7 +98,12 @@ export const ACTIONS = {
   setAsk: 'session.set_ask',
   resume: 'session.resume',
   startFresh: 'session.fresh',
+  chooseProject: 'project.choose',
+  cancelChoice: 'project.cancel',
 } as const;
+
+/** How many projects one card offers at most: a button each, and the last button of the card cancels. */
+export const PROJECTS_OFFERED = CARD_LIMITS.buttons - 1;
 
 /**
  * Longest request detail shown inside an approval card, measured as the chat service counts
@@ -1435,6 +1450,208 @@ export function unpostableCard(sessionId: string): Card {
   ]);
 }
 
+// ----------------------------------------------------------------------------- the choice of a project
+
+/** One project as the configuration has it, with why it cannot be used right now, if it cannot. */
+type ListedProject = { alias: string; cwd: string; problem?: string };
+
+/** What the card that asks for a project shows. */
+export type ProjectChoiceView = {
+  /** The id of the record of the waiting task; the only thing the buttons carry. */
+  choiceId: string;
+  /** Home directory of the account the bridge runs as; paths inside it are shown as `~/...`. */
+  home?: string;
+  /** The default project of the configuration: offered first, as the primary button. */
+  defaultAlias: string;
+  /**
+   * Every configured project with its working directory, in the order of the configuration.
+   * `problem`: present when the project cannot be used right now, with the reason; such a
+   * project is listed with the reason in place of its directory and is not offered.
+   */
+  projects: readonly ListedProject[];
+};
+
+/** The card that asks for a project, and the aliases it offers, in the order of its buttons. */
+export type ProjectChoice = { card: Card; offered: string[] };
+
+const CHOICE_QUESTION = '이 작업을 어느 프로젝트에서 실행할까요?';
+
+/**
+ * The line about the projects a card does not list. Where one of them can be used it says how
+ * such a project is chosen; either way it says where all of them are listed.
+ */
+function restLine(rest: number, choosable: boolean): string {
+  const listed = `전체 목록은 ${codeSpan('!projects')}로 봅니다.`;
+  return choosable
+    ? `나머지 ${count(rest)}개는 메시지 앞에 ${codeSpan('[별칭]')}을 붙여 고릅니다. ${listed}`
+    : `나머지 ${count(rest)}개는 지금 쓸 수 없습니다. ${listed}`;
+}
+
+/** The lines of one card that name a project: the question, the line about the rest and the line of a mention take the others. */
+const PROJECT_LINES = CARD_LIMITS.lines - 3;
+
+/** The room the lines that name a project have together, beside the question, the line about the rest and a mention. */
+const PROJECT_LINES_ROOM =
+  CARD_LIMITS.totalLength -
+  CHOICE_QUESTION.length -
+  restLine(Number.MAX_SAFE_INTEGER, true).length -
+  MENTION_LIMIT -
+  1;
+
+/** Whether a project can be offered: it can be used, and it has an alias a button can name it by. */
+function isOfferable(project: ListedProject): boolean {
+  return project.problem === undefined && typeof project.alias === 'string' && project.alias !== '';
+}
+
+/** What stands in place of the directory of a project that cannot be used, in a line of a card. */
+function unusableLine(problem: unknown): string {
+  const reason = inertLine(textOf(problem), 160);
+  return reason === '' ? '⚠️ 사용할 수 없음' : `⚠️ 사용할 수 없음: ${reason}`;
+}
+
+/** The line of one project on the card: its alias, and its directory or why it cannot be used. */
+function projectLine(project: ListedProject, home: string | undefined, isDefault: boolean): string {
+  const place =
+    project.problem === undefined
+      ? codeSpan(displayPath(project.cwd, home), PATH_LIMIT)
+      : unusableLine(project.problem);
+  return `${codeSpan(project.alias, 60)}${isDefault ? ' (기본)' : ''} · ${place}`;
+}
+
+/** The label of a project button: the alias on one visible line, cut where it gets long. */
+function projectLabel(alias: string): string {
+  return clip(oneLine(alias), 60) || '(비어 있음)';
+}
+
+/**
+ * The card that asks the owner in which project a task is to run.
+ *
+ * Guarantees:
+ * - It asks the question, which is also the fallback, and never repeats the message of the task.
+ * - Every project it offers has a line of its own, with the alias and the directory (relative to
+ *   home as `~/...` when it lies inside it), and a button labelled with the alias. The buttons
+ *   stand in the order of the lines: the default project first, as the primary button, then the
+ *   others in the order of the configuration. `offered` holds the aliases in that order, as the
+ *   configuration spells them, and the action id of a button is `ACTIONS.chooseProject`, a dot
+ *   and the place of its alias in `offered`. One last button cancels (`ACTIONS.cancelChoice`).
+ *   Every button carries `choiceId` and nothing else.
+ * - A project with a `problem` is listed below the offered ones, with the reason on one inert
+ *   line of at most 160 characters in place of its directory, and gets no button.
+ * - At most `PROJECTS_OFFERED` projects are offered, and no more lines are written than the card
+ *   has room for, together with the line of a mention: `cardProblem` finds nothing wrong with the
+ *   card, whatever the configuration holds. A project that is not listed is never dropped
+ *   silently: one last line counts the projects the card does not list and says where all of
+ *   them are listed, and, where one of them can be used, that it is chosen by its alias in front
+ *   of the message.
+ * - Aliases, directories and reasons are text of the configuration and of the system, and are
+ *   inert in the lines like every such text.
+ * - Without an id a button can carry (`choiceId` is no text, empty, or too long) the card has no
+ *   button and offers nothing: `offered` is empty. Its lines are the same.
+ */
+export function projectChoiceCard(view: ProjectChoiceView): ProjectChoice {
+  const fields = fieldsOf(view);
+  const projects = recordsOf(fields.projects);
+  const id = textOf(fields.choiceId);
+  const carries = id !== '' && id.length <= BUTTON_VALUE_LIMIT;
+  const named = typeof fields.defaultAlias === 'string' && fields.defaultAlias !== '';
+  const isDefault = (project: ListedProject): boolean => named && project.alias === fields.defaultAlias;
+  const offerable = projects.filter(isOfferable);
+  const candidates = [...offerable.filter(isDefault), ...offerable.filter((project) => !isDefault(project))];
+
+  const lines: string[] = [];
+  let room = PROJECT_LINES_ROOM;
+  /** Write the line of a project when the card has room for it. */
+  const listed = (project: ListedProject): boolean => {
+    const line = projectLine(project, fields.home, isDefault(project));
+    if (lines.length >= PROJECT_LINES || line.length > room) return false;
+    lines.push(line);
+    room -= line.length;
+    return true;
+  };
+
+  /** The aliases of the projects that have a line and can be used, in the order of their lines. */
+  const usable: string[] = [];
+  for (const project of candidates) {
+    if (usable.length >= PROJECTS_OFFERED || !listed(project)) break;
+    usable.push(project.alias);
+  }
+  for (const project of projects) {
+    if (project.problem !== undefined && !listed(project)) break;
+  }
+
+  // A button that cannot carry the id is left out, and a project without a button is not offered.
+  const offered = carries ? usable : [];
+  const buttons: Button[] = offered.map((alias, index) => ({
+    actionId: `${ACTIONS.chooseProject}.${index}`,
+    value: id,
+    label: projectLabel(alias),
+    ...(index === 0 && named && alias === fields.defaultAlias ? { style: 'primary' as const } : {}),
+  }));
+  if (carries) buttons.push({ actionId: ACTIONS.cancelChoice, value: id, label: '취소' });
+
+  const rest = projects.length - lines.length;
+  const card = buildCard({
+    fallback: CHOICE_QUESTION,
+    lines: [
+      CHOICE_QUESTION,
+      ...lines,
+      rest > 0 ? restLine(rest, offerable.length > usable.length) : undefined,
+    ],
+    buttons,
+  });
+  return { card, offered };
+}
+
+/** How the choice of a project ended, or that it is over when somebody still clicks. */
+export type ChoiceOutcome =
+  /** The owner chose a project and the task started there. */
+  | 'chosen'
+  /** The owner cancelled: with the button, or with a stop in the thread. */
+  | 'cancelled'
+  /** The message of the task was edited or deleted. */
+  | 'retracted'
+  /** Nobody chose in time. */
+  | 'expired'
+  /** The agent of the task cannot be run on this machine any more. */
+  | 'unavailable'
+  /** The card that asks could not be posted, so the owner had nothing to choose on. */
+  | 'unshowable'
+  /** The choice ended earlier, in whatever way: what a click on a card that still shows its buttons is told. */
+  | 'over';
+
+const CHOICE_OVER = '이 선택은 이미 끝났습니다.';
+
+const CHOICE_ENDED: Readonly<Record<Exclude<ChoiceOutcome, 'chosen'>, string>> = {
+  cancelled: '취소했습니다. 작업을 시작하지 않았습니다.',
+  retracted: '메시지가 수정되거나 삭제되어 작업을 시작하지 않았습니다.',
+  expired: '프로젝트를 고르지 않아 작업을 시작하지 않았습니다. 메시지를 다시 보내 주세요.',
+  unavailable: '에이전트를 실행할 수 없어 작업을 시작하지 않았습니다.',
+  unshowable:
+    '프로젝트 선택 카드를 게시하지 못해 작업을 시작하지 않았습니다. 메시지 앞에 `[별칭]`을 붙여 다시 보내 주세요. 별칭은 `!projects`로 봅니다.',
+  over: CHOICE_OVER,
+};
+
+/**
+ * The one line that takes the place of the card that asked for a project, or stands in the
+ * thread where that card has no place.
+ *
+ * Guarantees: one line, which is also the fallback; no buttons, no code. `chosen` names the
+ * project as inert inline code and says that the task starts there; every other outcome says in
+ * fixed words that the task was not started and why. `expired` asks for the message to be sent
+ * again, and `unshowable` for it to be sent again with the alias of its project in front, which
+ * needs no card, and says where the aliases are listed. `over` claims nothing about how the
+ * choice ended. An outcome this version does not know reads as `over`, never as chosen.
+ *
+ * @param alias The project that was chosen; only `chosen` shows it.
+ */
+export function projectChoiceEnded(outcome: ChoiceOutcome, alias?: string): Card {
+  const line =
+    outcome === 'chosen'
+      ? `${codeSpan(alias as string, 60)} 프로젝트에서 시작합니다.`
+      : own(CHOICE_ENDED, outcome, CHOICE_OVER);
+  return buildCard({ fallback: line, lines: [line] });
+}
+
 // ----------------------------------------------------------------------------- notices and help
 
 type CommandHelp = { name: string; usage: string; also?: readonly string[]; text: string };
@@ -1747,6 +1964,14 @@ export const notices = {
   },
 
   /**
+   * Something was sent into the thread of a task that still waits for its project: nothing of it
+   * was passed on, and the notice says where the project is chosen.
+   */
+  projectNotChosen(): Card {
+    return notice('아직 작업을 시작하지 않았습니다.', ['위 카드에서 프로젝트를 골라 주세요.']);
+  },
+
+  /**
    * A directive asked for an agent this machine cannot run, so nothing was started.
    * @param agent The agent as it was asked for.
    * @param available The agents this machine can run, by the word that selects them.
@@ -1998,7 +2223,9 @@ export type HelpOptions = {
  * The answer to `!help`, as Markdown.
  *
  * Guarantees: describes how a task starts and continues, the directives (and that a colon needs a
- * space after it to count), every available command with its Korean synonym, and the two modes.
+ * space after it to count), what becomes of a direct message that names no project (with one
+ * project it runs there, with several the owner is asked with buttons, the default first), every
+ * available command with its Korean synonym, and the two modes.
  * Static apart from the machine name, which is shown as inline code. Agents and commands are named
  * from the lists in this file, each once and only when the caller says it is available, so nothing
  * the caller hands over is printed but the machine name. The text is a fixed point of
@@ -2027,6 +2254,7 @@ export function helpText(options: HelpOptions = {}): string {
     agents.length === 0 ? undefined : `- ${agents.join(' ')}: 에이전트 선택`,
     '- `ask:` `auto:`: 시작 모드 선택',
     '- `<별칭>:` 또는 `[별칭]`: 프로젝트 선택',
+    '- 프로젝트를 고르지 않은 DM은 등록된 프로젝트가 하나면 그 프로젝트에서 실행하고, 여러 개면 어느 프로젝트에서 실행할지 버튼으로 묻습니다(기본 프로젝트가 첫 버튼).',
     '- 콜론 뒤는 띄어 씁니다(`auto: 고쳐줘`). `auto:complete`처럼 붙여 쓰면 지시어가 아니라 본문으로 읽습니다.',
     '',
     '**명령**',
@@ -2164,7 +2392,10 @@ export type ProjectsView = {
   machine: string;
   /** Home directory of the account the bridge runs as; paths inside it are shown as `~/...`. */
   home?: string;
-  /** The project a direct message without a directive runs in. */
+  /**
+   * The default project of the configuration: the first choice of a direct message that names
+   * no project, and the project it runs in where it is the only one.
+   */
   defaultAlias: string;
   /**
    * Every configured project with its working directory, in the order they are to be listed.
@@ -2172,7 +2403,7 @@ export type ProjectsView = {
    * of the configuration says it; such a project is listed as unusable, with the reason when it
    * has words, in place of a directory.
    */
-  projects: readonly { alias: string; cwd: string; problem?: string }[];
+  projects: readonly ListedProject[];
 };
 
 /** What stands in place of the directory of a project that cannot be used; nothing for one that can. */
@@ -2183,6 +2414,28 @@ function unusable(problem: unknown): string | undefined {
 }
 
 /**
+ * The first `PROJECTS_SHOWN` projects of a view as the entries of a list: the alias, the default
+ * marked, and the directory or, for a project that cannot be used, the reason in its place.
+ */
+function projectEntries(view: ProjectsView, projects: readonly ListedProject[]): string[] {
+  const named = oneLine(view.defaultAlias) !== '';
+  return projects.slice(0, PROJECTS_SHOWN).map((project) => {
+    const mark = named && project.alias === view.defaultAlias ? ' (기본)' : '';
+    const directory = unusable(project.problem) ?? markdownCode(displayPath(project.cwd, view.home), 120);
+    return `- ${markdownCode(project.alias, 60)}${mark}: ${directory}`;
+  });
+}
+
+/** What becomes of a direct message that names no project, on a machine with that many projects and that default. */
+function withoutProject(projects: number, named: boolean): string | undefined {
+  if (projects > 1) {
+    const first = named ? ' 기본 프로젝트가 첫 버튼입니다.' : '';
+    return `프로젝트를 고르지 않은 DM에는 어느 프로젝트에서 실행할지 버튼으로 묻습니다.${first}`;
+  }
+  return named ? '프로젝트를 고르지 않은 DM은 기본 프로젝트에서 실행합니다.' : undefined;
+}
+
+/**
  * The answer to `!projects`, as Markdown.
  *
  * Guarantees: names the machine, counts the projects, names the default one and lists at most 40
@@ -2190,8 +2443,10 @@ function unusable(problem: unknown): string | undefined {
  * default marked; the rest are counted, not dropped silently. A project with a `problem` is
  * listed as unusable with the reason, on one inert line of at most 160 characters, in place of
  * its directory; a problem that is blank, or no text, is none. It ends with how a project is
- * chosen. Aliases, paths and reasons are inert, and the text is a fixed point of
- * `neutralizeMarkdown` whatever they hold. The text fits into one message.
+ * chosen, and with what becomes of a direct message that names none: with one project it runs
+ * there, and with several the owner is asked with buttons, the default project first. Aliases,
+ * paths and reasons are inert, and the text is a fixed point of `neutralizeMarkdown` whatever
+ * they hold. The text fits into one message.
  */
 export function projectsText(view: ProjectsView): string {
   const fields = fieldsOf(view);
@@ -2204,22 +2459,35 @@ export function projectsText(view: ProjectsView): string {
     `${count(projects.length)}개`,
     named ? `기본 ${markdownCode(fields.defaultAlias, 60)}` : undefined,
   ];
-  const entries = projects.slice(0, PROJECTS_SHOWN).map((project) => {
-    const mark = named && project.alias === fields.defaultAlias ? ' (기본)' : '';
-    const directory = unusable(project.problem) ?? markdownCode(displayPath(project.cwd, fields.home), 120);
-    return `- ${markdownCode(project.alias, 60)}${mark}: ${directory}`;
-  });
   const how = [
     '새 작업 메시지를 `<별칭>:` 또는 `[별칭]`으로 시작하면 그 프로젝트에서 실행합니다.',
-    named ? '프로젝트를 고르지 않은 DM은 기본 프로젝트에서 실행합니다.' : undefined,
+    withoutProject(projects.length, named),
   ];
   return listText(
     head.filter((part) => part !== undefined).join(' · '),
-    entries,
+    projectEntries(fields, projects),
     projects.length,
     '프로젝트',
     ['', how.filter((part) => part !== undefined).join(' ')],
   );
+}
+
+/**
+ * What a task is told that names no project on a machine where none of the projects can be used
+ * right now, as Markdown.
+ *
+ * Guarantees: says that no project can be used and that the task was not started, and lists the
+ * projects as `projectsText` lists them: at most 40, each with its alias and, in place of its
+ * directory, the reason it cannot be used; the rest are counted, not dropped silently. Aliases
+ * and reasons are inert, and the text is a fixed point of `neutralizeMarkdown` whatever they
+ * hold. The text fits into one message.
+ */
+export function noUsableProjectText(view: ProjectsView): string {
+  const fields = fieldsOf(view);
+  const projects = recordsOf(fields.projects);
+  const head = '쓸 수 있는 프로젝트가 없어 작업을 시작하지 못했습니다.';
+  if (projects.length === 0) return inertMarkdown(`${head}\n\n등록된 프로젝트가 없습니다.`);
+  return listText(head, projectEntries(fields, projects), projects.length, '프로젝트');
 }
 
 /** What `versionText` reports. */

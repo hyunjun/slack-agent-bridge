@@ -50,7 +50,10 @@ function message({ text, surface = 'channel', reply = false, hasFiles = false }:
   };
 }
 
-/** What one machine knows: whether the thread holds one of its sessions, and its channel binding. */
+/**
+ * What one machine knows: whether the thread is one of its own (it holds one of its sessions, or
+ * a task of its waits there for the owner to choose its project), and its channel binding.
+ */
 type Machine = { owns?: boolean; bound?: string };
 
 function context(selfUserId: string, { owns = false, bound }: Machine = {}): RouterContext {
@@ -133,7 +136,7 @@ const rows: Record<string, Row[]> = {
       b: 'not_delivered',
     },
     {
-      name: 'no project is filled in: a direct message falls back to the default project later',
+      name: 'no project is filled in: what a direct message without one runs in is for the bridge to say',
       message: { surface: 'dm', text: 'fix it' },
       a: { bound, expect: newTask(dmTop, { prompt: 'fix it' }) },
       b: 'not_delivered',
@@ -456,6 +459,20 @@ const rows: Record<string, Row[]> = {
       name: 'no session and no mention',
       message: { surface: 'dm', reply: true, text: 'one more thing' },
       a: { expect: notice(dmThread, 'no_session') },
+      b: 'not_delivered',
+    },
+    {
+      // The thread is the bot's own although no session lives in it yet: what the reply leads to
+      // there is for the bridge to say, and the router hands it over like any other.
+      name: 'a reply in the thread of a task that waits for its project',
+      message: { surface: 'dm', reply: true, text: 'and the docs', hasFiles: true },
+      a: { owns: true, expect: followUp(dmThread, 'and the docs', true) },
+      b: 'not_delivered',
+    },
+    {
+      name: 'a command in the thread of a task that waits for its project',
+      message: { surface: 'dm', reply: true, text: '!stop all' },
+      a: { owns: true, expect: command('thread', dmThread, { name: 'stop', args: ['all'] }) },
       b: 'not_delivered',
     },
     {
@@ -853,6 +870,26 @@ describe('route: details', () => {
     route(message({ reply: true, text: 'continue' }), ctx);
     route(message({ text: `${A} fix it` }), ctx);
     assert.deepEqual(asked, [{ ownsThread: channelThread }, { boundProject: CHANNEL }]);
+  });
+
+  it('takes the word of the context for which threads are its own, whatever makes them so', () => {
+    // The bridge owns a thread that holds a session and one in which a task waits for its
+    // project; the router asks once for the thread of a reply and routes by the answer alone.
+    const waiting: ThreadRef = { channel: DM_A, threadTs: ROOT_TS };
+    const asked: ThreadRef[] = [];
+    const ctx: RouterContext = {
+      ...context(BOT_A),
+      ownsThread: (thread) => {
+        asked.push(thread);
+        return thread.channel === waiting.channel && thread.threadTs === waiting.threadTs;
+      },
+    };
+    const reply = message({ surface: 'dm', reply: true, text: 'one more thing' });
+    assert.deepEqual(route(reply, ctx), followUp(dmThread, 'one more thing'));
+    assert.deepEqual(asked, [waiting]);
+    // A new message at top level is no reply: nobody is asked whose thread it starts.
+    assert.equal(route(message({ surface: 'dm', text: 'fix it' }), ctx).kind, 'new_task');
+    assert.deepEqual(asked, [waiting]);
   });
 
   it('does not look up a binding for a direct message, a command or an explicit project', () => {

@@ -25,6 +25,7 @@ import {
   helpText,
   notices,
   openFailedCard,
+  projectChoiceEnded,
   projectsText,
   restartCard,
   statusText,
@@ -762,8 +763,9 @@ describe('The receipt', SUITE, () => {
     world.driver.script(agent.script);
     const open = world.driver.holdNextOpen();
 
-    // A new task, and a reply while its agent is still starting.
-    const task = await world.owner.dm(PROMPT);
+    // A new task, and a reply while its agent is still starting. The machine has a second
+    // project, so the task names the one it runs in.
+    const task = await world.owner.dm(`scratch: ${PROMPT}`);
     assert.deepEqual(reactions(world, task), [RECEIPT_EMOJI], 'the receipt of a new task is there at once');
     const taken: Sent[] = [task];
     /** A reply that finds the task in `phase`. Its receipt is there at once, whatever else waits to be sent. */
@@ -794,7 +796,8 @@ describe('The receipt', SUITE, () => {
     }
     assert.deepEqual(
       world.driver.sessions.flatMap((session) => session.sends.map((sent) => sent.text)),
-      taken.map((sent) => sent.text),
+      // The first message is handed over without the directive that names its project.
+      taken.map((sent) => (sent === task ? PROMPT : sent.text)),
       'what carries the receipt is what the agent was handed',
     );
 
@@ -885,7 +888,8 @@ describe('A new task', SUITE, () => {
 
     type Row = { typed: string; mode?: Mode; project?: string; prompt?: string };
     const rows: Row[] = [
-      // Nothing chosen: the default agent, the default project, and ask.
+      // Nothing chosen: the default agent and ask. The machine has several projects, so the
+      // project is asked for, and the owner chooses the default one, which is offered first.
       { typed: work },
       // One directive of each family, a project by its word and in brackets.
       { typed: `claude: ${work}` },
@@ -921,6 +925,18 @@ describe('A new task', SUITE, () => {
     for (const row of rows) {
       const task = await world.owner.dm(row.typed);
       await world.catchUp();
+      // A message that names no project starts nothing by itself: the thread asks, the owner
+      // clicks the first button, and the line that names the project stands where the card was.
+      const asked = row.project === undefined;
+      if (asked) {
+        assert.equal(world.sessions.find(task.thread), undefined, row.typed);
+        const card = spoken(world, task, 0);
+        assert.deepEqual(actionIds(card).slice(0, 1), [`${ACTIONS.chooseProject}.0`], world.transcript(task));
+        assert.equal(card.buttons[0]?.label, 'scratch', 'the default project is the first choice');
+        await world.owner.click(card, `${ACTIONS.chooseProject}.0`);
+        await world.catchUp();
+        assert.deepEqual(spoken(world, task, 0).card, projectChoiceEnded('chosen', 'scratch'), row.typed);
+      }
       const mode = row.mode ?? 'ask';
       const project = row.project ?? 'scratch';
       const prompt = row.prompt ?? work;
@@ -939,7 +955,7 @@ describe('A new task', SUITE, () => {
         { agent: 'claude', mode, project, cwd, title: prompt.split('\n', 1)[0] },
         row.typed,
       );
-      assert.deepEqual(spoken(world, task, 0).card, header(world, record, mode), row.typed);
+      assert.deepEqual(spoken(world, task, asked ? 1 : 0).card, header(world, record, mode), row.typed);
       const agent = world.driver.session(record.id);
       assert.deepEqual(
         {
@@ -1036,7 +1052,7 @@ describe('A new task', SUITE, () => {
     assert.deepEqual(world.driver.opened, []);
 
     // The project beside it is not affected.
-    const other = await world.owner.dm(PROMPT);
+    const other = await world.owner.dm(`scratch: ${PROMPT}`);
     await world.catchUp();
     assert.equal(at(world, other, -1).text, ANSWER, world.transcript(other));
   });
@@ -1132,7 +1148,7 @@ describe('Commands', SUITE, () => {
     const world = await createWorld({ projects: ['scratch', 'docs'], version: VERSION });
     const agent = answersWhenReleased(ANSWER);
     world.driver.script(agent.script);
-    const task = await world.owner.dm(PROMPT);
+    const task = await world.owner.dm(`scratch: ${PROMPT}`);
     await world.catchUp();
     const sessionId = world.session(task).id;
     const calls = structuredClone(world.driver.session(sessionId).calls);
@@ -1769,11 +1785,11 @@ describe('Edits and deletions', SUITE, () => {
     const blocker = answersWhenReleased(ANSWER);
     world.driver.scriptNext(blocker.script);
     world.driver.script(plainAnswer((message) => echoed(message.text)));
-    await world.owner.dm('please tidy the drawer on the left');
+    await world.owner.dm('scratch: please tidy the drawer on the left');
     await world.catchUp();
 
     // A task that is to run in automatic mode waits for a place, and a reply waits with it.
-    const task = await world.owner.dm(`auto: ${PROMPT}`);
+    const task = await world.owner.dm(`auto: scratch: ${PROMPT}`);
     await world.owner.reply(task, 'and please sort the receipts as well');
     await world.catchUp();
     const record = world.session(task);
@@ -1815,15 +1831,16 @@ describe('Edits and deletions', SUITE, () => {
     const blocker = answersWhenReleased(ANSWER);
     world.driver.scriptNext(blocker.script);
     world.driver.script(plainAnswer((message) => echoed(message.text)));
-    await world.owner.dm('please tidy the drawer on the left');
+    await world.owner.dm('scratch: please tidy the drawer on the left');
     await world.catchUp();
 
     /** How the first message reads after the edit, and whether it then still asks for the same. */
     type Row = { edited: (prompt: string) => string; same: boolean; switched?: boolean };
     const rows: Row[] = [
       // The chat service reports an edit when it adds the preview of a link: nothing was changed.
+      // The message names no project, and still asks for the one the owner chose for it.
       { edited: (prompt) => prompt, same: true },
-      // What the message chose by default, spelled out.
+      // What the task runs with, spelled out: the default agent and mode, and the chosen project.
       { edited: (prompt) => `ask: ${prompt}`, same: true },
       { edited: (prompt) => `claude: scratch: ${prompt}`, same: true },
       { edited: (prompt) => `[Scratch]  ${prompt}  `, same: true },
@@ -1847,15 +1864,20 @@ describe('Edits and deletions', SUITE, () => {
       const prompt = `please tidy shelf number ${index + 1} of the cupboard`;
       const task = await world.owner.dm(prompt);
       await world.catchUp();
+      // The machine has several projects: the task begins when the owner has chosen the default
+      // one on the card, and the line that says so stands in front of its header.
+      await world.owner.click(spoken(world, task, 0), `${ACTIONS.chooseProject}.0`);
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, projectChoiceEnded('chosen', 'scratch'));
       if (row.switched === true) {
-        await world.owner.click(spoken(world, task, 0), ACTIONS.setAuto);
+        await world.owner.click(spoken(world, task, 1), ACTIONS.setAuto);
         await world.catchUp();
       }
       const waiting = world.session(task);
       assert.equal(waiting.phase, 'queued', world.transcript(task));
       // The header of a task that waits shows the mode that holds for it, too.
       assert.deepEqual(
-        spoken(world, task, 0).card,
+        spoken(world, task, 1).card,
         header(world, waiting, row.switched === true ? 'auto' : 'ask'),
         world.transcript(task),
       );

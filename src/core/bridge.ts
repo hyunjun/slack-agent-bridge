@@ -8,9 +8,10 @@
  * rejects. A click it acknowledges before it hands the click over (`SlackAdapterOptions.onInbound`
  * in `adapters/slack.ts`): a click for which `handle` rejects is lost, and the owner clicks
  * again. The claim of an event is a write of its own, made before anything acts on the event;
- * what the runner writes for it follows in the runner's own batch. A crash between the two
- * leaves a message that was claimed and not carried out: it has no receipt, which tells the
- * owner to send it again.
+ * what the runner writes for it follows in the runner's own batch, and what the bridge keeps of
+ * a task that waits for its project in a batch of the bridge. A crash between the two leaves a
+ * message that was claimed and not carried out: it has no receipt, which tells the owner to
+ * send it again.
  *
  * ## A message
  *
@@ -25,24 +26,29 @@
  *    the owner went without a receipt for longer than the receipt promises and may have sent it
  *    again. Its thread is told that it came late and was not carried out.
  *    Otherwise act on the intent:
- *    - `new_task`: the agent is the directive's, else the default; the project the directive's,
- *      else the default project; the mode the directive's, else `ask`, and `ask` with a notice
- *      when the directive says `auto` on a machine where that is not available. `Projects.open`
- *      gives the working directory. Then `Sessions.begin` with a new record (the title is the
- *      first line of the prompt, cut to `TITLE_KEPT`) and the prompt. The message carries what
- *      it chose besides the prompt as `directives`: the agent, the project and the mode of the
- *      record, written as a JSON array in that order. Step 5 compares an edit with them; they
- *      are never shown and never handed to an agent. A task that cannot start (an agent this
- *      machine does not run, a project that cannot be opened) gets one notice in its thread and
- *      no record.
+ *    - `new_task`: the agent is the directive's, else the default; the project is the
+ *      directive's. Without one it is the default project where the machine has no other, and
+ *      on a machine with several projects the task is not started: it waits for the owner to
+ *      choose one (see "A task that waits for its project"). The mode is the directive's, else
+ *      `ask`, and `ask` with a notice when the directive says `auto` on a machine where that is
+ *      not available. `Projects.open` gives the working directory. Then `Sessions.begin` with a
+ *      new record (the title is the first line of the prompt, cut to `TITLE_KEPT`) and the
+ *      prompt. The message carries what it chose besides the prompt as `directives`: the agent,
+ *      the project and the mode of the record, written as a JSON array in that order. Step 5
+ *      compares an edit with them; they are never shown and never handed to an agent. A task
+ *      that cannot start (an agent this machine does not run, a project that cannot be opened)
+ *      gets one notice in its thread and no record.
  *    - `follow_up`: the text goes to the session of the thread as `message`.
  *    - `command`: see below.
  *    - `notice`: the matching notice is posted into the thread.
  *    A `new_task` and a `follow_up` that were accepted get the receipt reaction, once the
- *    session has the message. When files were dropped from the message, the thread is told.
+ *    session has the message; a `new_task` that waits for its project gets it once its record
+ *    is written, before any session has it. When files were dropped from the message, the
+ *    thread is told.
  * 5. An edit or a deletion: when the message is still waiting in the session of its thread and,
- *    for an edit, does not ask for the same any more, the session gets `retract`. Anything else
- *    is dropped. An edited message asks for the same when the text it would hand over now is the
+ *    for an edit, does not ask for the same any more, the session gets `retract`. Any other is
+ *    dropped, except that of the message of a task that waits for its project (see the end of
+ *    this step). An edited message asks for the same when the text it would hand over now is the
  *    text that is waiting and, for the message a session began with (the one that carries
  *    `directives`), it would begin the same task: routed and resolved as in step 4, it is a
  *    `new_task` that can start, with the same agent, project and mode. So an edit that changes
@@ -52,9 +58,152 @@
  *    (an agent this machine does not run, a project that cannot be opened). The three are
  *    compared with what the waiting message chose, not with the record: a mode the owner
  *    switched with a button or a command does not touch the message, and no edit is taken for a
- *    change because of it. (The chat service also reports an edit when it adds a link preview to
- *    a message; the message then asks for the same. The deletion of a message that has replies
- *    is likely to arrive as an edit that replaces its text.)
+ *    change because of it. A message that names no project, on a machine with several, asks for
+ *    the project its task runs in, which is the one the owner chose on the card: the first
+ *    message of such a task is taken back only for another text, agent or mode, or for a
+ *    directive that names another project. (The chat service also reports an edit when it adds
+ *    a link preview to a message; the message then asks for the same. The deletion of a message
+ *    that has replies is likely to arrive as an edit that replaces its text.) An edit or a
+ *    deletion of the message of a task that still waits for its project ends that wait: see
+ *    "In the thread of a waiting task".
+ *
+ * ## A task that waits for its project
+ *
+ * A `new_task` that names no project, on a machine whose configuration registers more than one,
+ * is not started: the owner is asked in which project it is to run. With one project the task
+ * runs there, with a directive in the project it names, and a task in a channel always has its
+ * project (the router sees to that).
+ *
+ * What refuses a start whatever the project is refuses this one as well, with the same notice
+ * and without a card: an agent this machine does not run. When none of the projects can be
+ * opened there is nothing to choose: the thread is told so, with every project and the reason
+ * it cannot be used, nothing is kept and the message gets no receipt.
+ *
+ * Otherwise one `Store.batch` holds two things: the record of the waiting task (`ChoiceRecord`)
+ * and the card that asks (`projectChoiceCard`), handed to the outbox as a durable post into the
+ * thread the message starts. When that is written the message gets its receipt and, where files
+ * were dropped from it, the notice about them. When it cannot be written, nothing is kept, the
+ * message gets no receipt, so that the owner sends it again, and the log says so. A record the
+ * store does not take ends the batch before the card is handed over. When it is the write at
+ * the end of the batch that fails, the outbox has the card by then and sends it all the same
+ * (`outbox.ts`): it is a card whose record is gone, and is treated as one (see "Where the line
+ * goes"). A process that dies after the receipt leaves the record and the card in the store,
+ * and the next start posts the card once (`Outbox.recover`).
+ *
+ * The record keeps the thread, the message as a session will be handed it (its chat timestamp
+ * as the id, and the prompt), the agent and the mode only where the message named them, so
+ * that the defaults of the moment of the start apply otherwise, the aliases the card offers in
+ * the order of its buttons, and when it was made. A message starts one thread and is claimed
+ * once, so a thread holds at most one record. Should the message of a thread that holds a
+ * record or a session ever arrive as new once more (its claim was forgotten), it starts nothing
+ * and gets no receipt.
+ *
+ * ### A click on the card
+ *
+ * The value of every button of the card is the id of the record. A project button has the
+ * action id `ACTIONS.chooseProject`, a dot and the place of its project among the aliases the
+ * record offers, counted from zero (`project.choose.0`); the cancel button is
+ * `ACTIONS.cancelChoice`. A log line names a project button `project.choose`, without the
+ * number. After `authorize` and the claim, which are those of every click, the first of these
+ * that applies decides:
+ *
+ * 1. No record has that id (the choice was made, cancelled, or its time ran out): the clicked
+ *    message is replaced by the line that says that this choice is over. Nothing else happens.
+ * 2. The clicked message is not in the thread of the record, judged as for a session button:
+ *    logged and dropped.
+ * 3. The thread of the record holds a session: the task has started (see below). The record is
+ *    removed, and the clicked message is replaced by the line that says that the choice is over.
+ * 4. The time of the record is over: the choice ends as "Time" says, and the line takes the
+ *    place of the clicked message.
+ * 5. The cancel button: the choice ends, with the line that says that the task was cancelled
+ *    and not started.
+ * 6. A project button whose number names none of the aliases the record offers: logged and
+ *    dropped; the record stays.
+ * 7. A project button: the task starts exactly as a new message with a directive for that
+ *    project would start at this moment, through the same code: the agent and the mode of the
+ *    record, else the defaults of now; `Projects.open` now; `Sessions.begin` with the message
+ *    of the record and its `directives`; the notice about automatic mode now.
+ *    - It began: the choice ends, with the line that names the project. The message has its
+ *      receipt already; whatever the session says from here on is as for any task.
+ *    - The project cannot be opened now: the thread is told why, with the notice a task in that
+ *      project gets. The record and the card stay, for another project or a cancel.
+ *    - The agent cannot be run now (the configuration changed over a restart): the thread is
+ *      told with the notice for that, and the choice ends, with the line that says that the
+ *      task was not started.
+ *    - `Sessions.begin` throws: nothing changes, the owner clicks again, and the log says so.
+ *
+ * The record of a task that began is removed after `Sessions.begin`, in a write of its own.
+ * When that write fails, or the process dies in between, the record is still there while its
+ * thread holds a session. Such a record is over without a word: nothing ever starts from it, a
+ * click on its card gets the line that the choice is over, and it is removed when it is next
+ * looked at (a click, its timer, the start of the bridge). So a task that was kept starts at
+ * most once.
+ *
+ * ### In the thread of a waiting task
+ *
+ * The thread holds no session while its task waits, and it counts as a thread of this bot
+ * (`RouterContext.ownsThread`), so what is typed there is routed as in the thread of a session:
+ *
+ * - A reply that would be a follow-up gets one notice: the task has not started yet, and its
+ *   project is chosen on the card above. The reply gets no receipt and is not kept.
+ * - `!stop`, with or without `all`, cancels the choice as the cancel button does; with `all`
+ *   every busy session is stopped as well, as anywhere. Typed anywhere else, `!stop` and
+ *   `!stop all` leave the tasks that wait alone.
+ * - `!mode` and `!new` show their usage for wrong arguments, as anywhere, and otherwise get the
+ *   notice of a reply.
+ * - Every other command is answered as anywhere.
+ * - A deletion of the message that waits ends the choice, and so does an edit, unless the
+ *   message still asks for the same: routed as a new message it is a `new_task` with the same
+ *   prompt that still names no project, and it names the agent and the mode the record holds
+ *   (none, where the record holds none). The line says that the message was edited or deleted
+ *   and that the task was not started. A link preview, which the chat service reports as an
+ *   edit a moment after the message, changes nothing.
+ *
+ * ### Time
+ *
+ * A choice is open until `approvalTtlMs` has passed since its record was made, by the clock of
+ * the bridge. Whoever looks at a record after that ends it: its timer (one for every record,
+ * set for what is left; one that finds the time not over, because the clock was set back, waits
+ * for the rest), a click, and a reply, a command, an edit or a deletion in its thread, and the
+ * start of the bridge. The line says that the task was not started because no project was
+ * chosen and that the message is to be sent again, and it mentions the owner. What looked at
+ * the record gets nothing more for it: a reply, `!stop`, `!mode` and `!new` are answered by
+ * that line alone.
+ *
+ * When the bridge is created it reads the records the previous run left, before it takes its
+ * first event. A record whose thread holds a session is removed without a word, one whose time
+ * is over ends as above, and every other is waited for again, with a timer for what is left of
+ * its time: its buttons work as before. `close` stops the timers and leaves the records in the
+ * store for the next start.
+ *
+ * ### Where the line goes
+ *
+ * A choice ends in one `Store.batch`: its record is removed, and the line that says how it
+ * ended (`projectChoiceEnded`) is handed to the outbox as durable. So the line is in the store
+ * with the removal of the record or not at all: a run that goes away before the line was sent
+ * leaves it to the next (`Outbox.recover`), and no line is said twice. When the record cannot
+ * be removed, nothing was said and nothing has changed: the choice is as open as it was, and
+ * the log says so. When it is the write at the end of the batch that fails, the outbox has the
+ * line and sends it all the same, so the record is removed once more, in a write of its own.
+ *
+ * The line takes the place of the card where the place of the card is known: the clicked
+ * message for a click, otherwise the place the record holds. The record learns that place when
+ * the outbox reports the post of the card, in the same run, and only while the record is still
+ * there. Where the place is not known when the choice ends (the card is still on its way, or a
+ * restart came between the record and the post), the line is posted into the thread as a
+ * message of its own. A card that arrives after its record is gone is replaced, when its post
+ * reports, by the line that says that the choice is over, unless the line of its end has taken
+ * its place already (a click that was faster than the report). A card whose place nobody
+ * learned keeps its buttons, and a click on it gets that line then. These two replacements are
+ * not durable: a card that keeps its buttons starts nothing.
+ *
+ * A card the outbox gives up in the run that made it (the chat service refused it, or its thread
+ * is gone) leaves the owner nothing to choose on. The choice ends then, whatever is left of its
+ * time: the line, posted into the thread, says that the card could not be posted and that the
+ * message is to be sent again with the alias of its project in front, which asks nobody. (A
+ * record whose thread holds a session is removed without a word here as well.) A card the
+ * outbox was stopped with is in the store, and the next run posts it; what becomes of a card
+ * that a later run posts from the store nobody is told, and its choice ends with its time.
  *
  * ## A click
  *
@@ -75,11 +224,13 @@
  *   timestamp, equals the thread's). It goes to the session as `stop` (reason `owner`),
  *   `set_mode` (without announcement), `resume` or `fresh`. A button whose session is not known
  *   any more answers in the thread of the click that there is no task there.
+ * - A button of the card that asks for a project: see "A click on the card".
  * - Any other action is logged and dropped.
  *
  * ## Commands
  *
- * In the thread of a session a command concerns that session.
+ * In the thread of a session a command concerns that session. In the thread of a task that
+ * waits for its project it concerns that task: see "In the thread of a waiting task".
  *
  * | command             | in a session's thread                  | elsewhere                               |
  * | ------------------- | -------------------------------------- | --------------------------------------- |
@@ -111,9 +262,10 @@
  * ## The receipt
  *
  * The reaction `eyes` is the owner's proof that this machine has taken the message: it was
- * handed to its session. It does not say that the message is being carried out: on a day whose
- * token cap is used up the session answers with the cap notice, and the message carries the
- * receipt all the same. A message without it after ten seconds was not received.
+ * handed to its session, or it is kept until the owner has chosen its project. It does not say
+ * that the message is being carried out: on a day whose token cap is used up the session
+ * answers with the cap notice, and the message carries the receipt all the same. A message
+ * without it after ten seconds was not received.
  *
  * ## Also kept
  *
@@ -127,17 +279,21 @@ import type { DenyReason, OwnerIdentity } from './authz.ts';
 import { authorize } from './authz.ts';
 import type { Command, Task, UnknownCommand } from './directives.ts';
 import { AVAILABLE_COMMANDS } from './directives.ts';
-import type { Outbox } from './outbox.ts';
-import type { ProjectsView, StatusView } from './render.ts';
+import type { Delivery, Outbox } from './outbox.ts';
+import type { ChoiceOutcome, ProjectsView, StatusView } from './render.ts';
 import {
   ACTIONS,
   approvalResolved,
   cardMessage,
   helpText,
   notices,
+  noUsableProjectText,
+  projectChoiceCard,
+  projectChoiceEnded,
   projectsText,
   statusText,
   versionText,
+  withMention,
 } from './render.ts';
 import type { Intent, RouterContext } from './router.ts';
 import { route } from './router.ts';
@@ -145,6 +301,7 @@ import type { OwnerInput, Sessions } from './sessions.ts';
 import type {
   AgentKind,
   Card,
+  ChoiceRecord,
   Inbound,
   InboundAction,
   InboundMessage,
@@ -171,9 +328,13 @@ export const OWNER_DM_KEY = 'owner.dm';
 
 /** The projects of this machine, as far as the bridge needs them to start a session. */
 export type Projects = {
-  /** Every configured alias. */
+  /** Every configured alias, in the order of the configuration. */
   readonly aliases: readonly string[];
-  /** The project a direct message without a directive runs in. */
+  /**
+   * The default project of the configuration. A direct message without a directive runs in it
+   * where it is the only project; on a machine with several it starts nothing by itself and is
+   * the first project the owner is offered.
+   */
   readonly defaultAlias: string;
   /**
    * The working directory of a project: the place the configuration names, an existing directory
@@ -205,6 +366,12 @@ export type BridgeDeps = {
   defaultAgent: AgentKind;
   /** False on a machine whose sandbox does not work; a task that asks for `auto` starts in `ask`. */
   autoAvailable: boolean;
+  /**
+   * How long a task waits for the owner to choose its project, in milliseconds: the lifetime of
+   * an approval (the limit `approvalTtlSec`). What is no number of at least zero is no time at
+   * all, and such a choice is over when it is next looked at.
+   */
+  approvalTtlMs: number;
   /** Shown by `!status`. */
   maxRunningTurns?: number;
 };
@@ -220,7 +387,10 @@ export interface Bridge {
   handle(inbound: Inbound): Promise<void>;
   /**
    * Stop taking events: afterwards `handle` rejects without storing or posting anything, so a
-   * message that arrives during a shutdown gets no receipt and counts as not received.
+   * message that arrives during a shutdown gets no receipt and counts as not received. The
+   * timers of the tasks that wait for their project are stopped; their records stay in the store
+   * for the next start. What the outbox still reports of a card that was on its way is taken as
+   * before: the record learns the place of its card, and a card that was given up ends its choice.
    */
   close(): void;
 }
@@ -266,6 +436,30 @@ type Choices =
   /** A project that cannot be opened; `problem` says why, in words fit for the owner. */
   | { missing: 'project'; project: string; problem: string };
 
+/**
+ * What became of an attempt to begin a session. `started` is false where nothing began: the
+ * agent or the project cannot be used, of which the thread was told, or the runner refused.
+ */
+type Begun =
+  | { started: true; session: string; agent: AgentKind; project: string; mode: Mode; autoRefused: boolean }
+  | { started: false; reason: 'agent_unavailable' | 'project_unavailable' | 'not_begun' };
+
+/**
+ * What a look at the record of a waiting task found. `started`: its thread holds a session, so
+ * the task began and the record was left behind. `expired`: its time was over. Either way the
+ * record is over and the look has dealt with it.
+ */
+type Standing = 'open' | 'started' | 'expired';
+
+/**
+ * The task that waits for its project in a thread, as a message in that thread finds it:
+ * `record` while the choice is open, `over` when its time had run out and the look ended it.
+ */
+type Waiting = { record?: ChoiceRecord; over: boolean };
+
+/** A thread in which no task waits for its project. */
+const NOTHING_WAITS: Waiting = { over: false };
+
 /** Busy: the phases in which a session has work under way, which is what `!stop` stops. */
 const BUSY: ReadonlySet<SessionPhase> = new Set<SessionPhase>([
   'queued',
@@ -283,11 +477,25 @@ const SESSION_BUTTONS: ReadonlyMap<string, OwnerInput> = new Map<string, OwnerIn
   [ACTIONS.startFresh, { type: 'fresh' }],
 ]);
 
-/** The action id of every button the bridge posts: the only ones a log line repeats. */
-const KNOWN_ACTIONS: ReadonlySet<string> = new Set<string>(Object.values(ACTIONS));
+/** What the action id of a project button starts with: the place of its project follows. */
+const PROJECT_BUTTON = `${ACTIONS.chooseProject}.`;
+
+/** A place among the offered projects as a button names it: a whole number, written without a sign or a leading zero. */
+const PLACE = /^(?:0|[1-9]\d{0,3})$/;
+
+/**
+ * The action id of every button the bridge posts under a fixed id: the only ones a log line
+ * repeats. A project button is named by what its id starts with (`actionName`).
+ */
+const KNOWN_ACTIONS: ReadonlySet<string> = new Set<string>(
+  Object.values(ACTIONS).filter((actionId) => actionId !== ACTIONS.chooseProject),
+);
 
 /** What the id of a session starts with. */
 const SESSION_ID_PREFIX = 's';
+
+/** What the id of the record of a task that waits for its project starts with. */
+const CHOICE_ID_PREFIX = 'choice';
 
 /** How the commands that take a fixed form are typed, as the notices about them show it. */
 const MODE_USAGE = '!mode ask|auto';
@@ -311,16 +519,28 @@ const ID_SHAPED = /^[\w.:-]{1,80}$/;
  * Guarantees:
  * - `handle` never throws, and rejects only as its comment says.
  * - Nothing is stored, posted or handed to a session for an event that `authorize` refuses,
- *   except the `retract` of step 5.
+ *   except what step 5 does for an edit or a deletion of a message the owner wrote: the
+ *   `retract`, and the end of a task that waits for its project.
  * - A message leads to at most one action, however often the chat service delivers it, and so
  *   does a click.
  * - A `!command` is never handed to an agent, and neither is the value of a button.
  * - A click reaches a session only for an open approval of that session, or from a message in
- *   that session's thread.
+ *   that session's thread. A click starts a task only from a message in the thread of a task
+ *   that waits there, in a project the card of that task offers.
+ * - A task that was kept until its project is chosen starts at most once.
  * - A log line names things (ids, kinds, reasons) and never quotes a message or a button value.
  */
 export function createBridge(deps: BridgeDeps): Bridge {
   let closed = false;
+
+  /** What cancels the timer of every task that waits for its project, by the id of its record. */
+  const timers = new Map<string, () => void>();
+
+  /**
+   * The cards whose post has not reported yet, by the id of their record, each with whether the
+   * line of its end has taken the place of the card meanwhile.
+   */
+  const arriving = new Map<string, boolean>();
 
   // --------------------------------------------------------------------------- saying and logging
 
@@ -420,7 +640,9 @@ export function createBridge(deps: BridgeDeps): Bridge {
   function routing(): RouterContext {
     return {
       selfUserId: deps.selfUserId,
-      ownsThread: (thread) => deps.sessions.find(thread) !== undefined,
+      // A thread is this bot's while it holds a session, and while a task waits there for its project.
+      ownsThread: (thread) =>
+        deps.sessions.find(thread) !== undefined || deps.store.findChoiceByThread(thread) !== undefined,
       // No channel is bound to a project in this version: `!bind` is not available yet.
       boundProject: () => undefined,
       aliases: deps.projects.aliases,
@@ -495,18 +717,44 @@ export function createBridge(deps: BridgeDeps): Bridge {
   ): void {
     const { task, thread } = intent;
     const place = placeOf(message);
+    if (asksForProject(task)) {
+      askForProject(message, intent, now);
+      return;
+    }
+    const begun = begin(thread, { id: message.ref.ts, text: task.prompt }, task, now, place);
+    if (!begun.started) return;
+    deps.outbox.react(refOf(message.ref), RECEIPT_EMOJI);
+    if (begun.autoRefused) say(thread, cardMessage(notices.autoUnavailable()));
+    if (intent.attachmentsIgnored) say(thread, cardMessage(notices.attachmentsIgnored()));
+    const { session, agent, project, mode } = begun;
+    log('info', 'bridge: a task was started', { ...place, session, agent, project, mode });
+  }
+
+  /**
+   * Begin the session of a task in `thread` with its first message, as step 4 says. One function
+   * for a message that starts its task at once and for the click that chooses the project of a
+   * task that waited. A task that cannot start is told why in its thread, and the log says so.
+   * @param fields What a log line names the event by.
+   */
+  function begin(
+    thread: ThreadRef,
+    message: { id: string; text: string },
+    task: Task,
+    now: number,
+    fields: Record<string, unknown>,
+  ): Begun {
     const chosen = choicesOf(task);
     if (chosen.missing === 'agent') {
       const { agent } = chosen;
       say(thread, cardMessage(notices.agentUnavailable(agent, deps.agents)));
-      log('warn', 'bridge: a task was not started', { ...place, reason: 'agent_unavailable', agent });
-      return;
+      log('warn', 'bridge: a task was not started', { ...fields, reason: 'agent_unavailable', agent });
+      return { started: false, reason: 'agent_unavailable' };
     }
     if (chosen.missing === 'project') {
       const { project } = chosen;
       say(thread, cardMessage(notices.projectUnavailable(project, chosen.problem)));
-      log('warn', 'bridge: a task was not started', { ...place, reason: 'project_unavailable', project });
-      return;
+      log('warn', 'bridge: a task was not started', { ...fields, reason: 'project_unavailable', project });
+      return { started: false, reason: 'project_unavailable' };
     }
     const { agent, project, cwd, mode, autoRefused } = chosen;
     const record: SessionRecord = {
@@ -527,25 +775,29 @@ export function createBridge(deps: BridgeDeps): Bridge {
       costUsd: 0,
     };
     try {
-      deps.sessions.begin(record, {
-        id: message.ref.ts,
-        text: task.prompt,
-        directives: directivesOf(chosen),
-      });
+      deps.sessions.begin(record, { id: message.id, text: message.text, directives: directivesOf(chosen) });
     } catch (error) {
-      // Nothing was started, and the message gets no receipt: the owner sends it again.
-      log('warn', 'bridge: a task was not started', { ...place, reason: 'not_begun', error: nameOf(error) });
-      return;
+      // Nothing was started. A message gets no receipt for it, and the owner sends it again; a
+      // task that waited goes on waiting, and the owner clicks again.
+      log('warn', 'bridge: a task was not started', { ...fields, reason: 'not_begun', error: nameOf(error) });
+      return { started: false, reason: 'not_begun' };
     }
-    deps.outbox.react(refOf(message.ref), RECEIPT_EMOJI);
-    if (autoRefused) say(thread, cardMessage(notices.autoUnavailable()));
-    if (intent.attachmentsIgnored) say(thread, cardMessage(notices.attachmentsIgnored()));
-    log('info', 'bridge: a task was started', { ...place, session: record.id, agent, project, mode });
+    return { started: true, session: record.id, agent, project, mode, autoRefused };
   }
 
   /**
-   * What a task chooses besides its prompt, as step 4 says. One function for a new message and
-   * for the edit of a waiting one, which is judged as the new message it would be.
+   * Whether a task has to wait for the owner to choose its project: it names none, and this
+   * machine has more than one. A task in a channel always names one (the router sees to that).
+   */
+  function asksForProject(task: Task): boolean {
+    return task.project === undefined && deps.projects.aliases.length > 1;
+  }
+
+  /**
+   * What a task chooses besides its prompt, as step 4 says. One function for a new message, for
+   * the edit of a waiting one, which is judged as the new message it would be, and for the task
+   * whose project the owner has just chosen. A task that names no project is asked for here only
+   * where it does not wait for one (`asksForProject`): it runs in the default project.
    */
   function choicesOf(task: Task): Choices {
     const agent = task.agent ?? deps.defaultAgent;
@@ -575,8 +827,18 @@ export function createBridge(deps: BridgeDeps): Bridge {
     const place = placeOf(message);
     const session = deps.sessions.find(intent.thread);
     if (session === undefined) {
-      // The router asked the same question a moment ago and was told that the thread has a session.
-      log('warn', 'bridge: the session of a thread is gone', place);
+      const waiting = waitingIn(intent.thread);
+      if (waiting.record !== undefined) {
+        // Nothing has started that the reply could go on with, and it is not kept for later.
+        say(intent.thread, cardMessage(notices.projectNotChosen()));
+        log('info', 'bridge: a reply came for a task that waits for its project', {
+          ...place,
+          choice: idOf(waiting.record.id),
+        });
+      } else if (!waiting.over) {
+        // The router asked the same question a moment ago and was told that the thread has a session.
+        log('warn', 'bridge: the session of a thread is gone', place);
+      }
       return;
     }
     if (!hand(session.id, { type: 'message', message: { id: message.ref.ts, text: intent.text } })) return;
@@ -603,10 +865,13 @@ export function createBridge(deps: BridgeDeps): Bridge {
   // --------------------------------------------------------------------------- commands
 
   /**
-   * Carry out a command. It concerns the session that lives in `thread`, if one does; `thread` is
-   * also where it is answered.
+   * Carry out a command. It concerns the session that lives in `thread`, if one does, or the task
+   * that waits there for its project; `thread` is also where it is answered.
    */
   function runCommand(thread: ThreadRef, command: Command | UnknownCommand): void {
+    const session = deps.sessions.find(thread);
+    // Any command in the thread of a task that waits for its project looks at that task.
+    const waiting = session === undefined ? waitingIn(thread) : NOTHING_WAITS;
     if ('unknown' in command) {
       say(thread, cardMessage(notices.unknownCommand(command.unknown, AVAILABLE_COMMANDS)));
       return;
@@ -615,7 +880,6 @@ export function createBridge(deps: BridgeDeps): Bridge {
       say(thread, cardMessage(notices.commandUnavailable(command.name)));
       return;
     }
-    const session = deps.sessions.find(thread);
     switch (command.name) {
       case 'help':
         say(
@@ -633,13 +897,13 @@ export function createBridge(deps: BridgeDeps): Bridge {
         say(thread, markdown(versionText({ machine: deps.machine, version: deps.version })));
         return;
       case 'stop':
-        stop(thread, command.args, session);
+        stop(thread, command.args, session, waiting);
         return;
       case 'mode':
-        switchMode(thread, command.args, session);
+        switchMode(thread, command.args, session, waiting);
         return;
       case 'new':
-        startAfresh(thread, command.args, session);
+        startAfresh(thread, command.args, session, waiting);
         return;
       default:
         // Listed as available and without a branch here: not carried out either.
@@ -682,13 +946,25 @@ export function createBridge(deps: BridgeDeps): Bridge {
    *
    * In the thread of a session the session answers. Elsewhere the bridge does, in the thread of
    * the command, as for every command: the sessions it stops say so in threads of their own.
+   *
+   * In the thread of a task that waits for its project the stop cancels that choice, as the cancel
+   * button of its card does, and the line that ends the choice is the answer: without `all`
+   * nothing else is stopped and nothing else is said, also where the look at the task found its
+   * time over.
    */
-  function stop(thread: ThreadRef, args: readonly string[], session: SessionRecord | undefined): void {
+  function stop(
+    thread: ThreadRef,
+    args: readonly string[],
+    session: SessionRecord | undefined,
+    waiting: Waiting,
+  ): void {
     const everything = args[0] === 'all';
     if (!everything && session !== undefined) {
       hand(session.id, { type: 'stop', reason: 'owner' });
       return;
     }
+    if (waiting.record !== undefined) end(waiting.record, 'cancelled', waiting.record.card);
+    if (!everything && (waiting.record !== undefined || waiting.over)) return;
     const busy = deps.sessions.list().filter((task) => BUSY.has(task.phase));
     if (!everything && busy.length > 1) {
       say(thread, cardMessage(notices.severalBusy(busy.length)));
@@ -705,14 +981,19 @@ export function createBridge(deps: BridgeDeps): Bridge {
    * `!mode`. Arguments that are neither none nor exactly one of `ask` and `auto` change nothing
    * and show the usage, wherever they were typed.
    */
-  function switchMode(thread: ThreadRef, args: readonly string[], session: SessionRecord | undefined): void {
+  function switchMode(
+    thread: ThreadRef,
+    args: readonly string[],
+    session: SessionRecord | undefined,
+    waiting: Waiting,
+  ): void {
     const [word] = args;
     const wanted: Mode | undefined =
       args.length === 1 && (word === 'ask' || word === 'auto') ? word : undefined;
     if (args.length > 0 && wanted === undefined) {
       say(thread, cardMessage(notices.usage(MODE_USAGE)));
     } else if (session === undefined) {
-      say(thread, cardMessage(notices.needsThread('!mode')));
+      withoutSession(thread, waiting, '!mode');
     } else if (wanted === undefined) {
       say(thread, cardMessage(notices.modeIs(session.mode)));
     } else {
@@ -724,26 +1005,50 @@ export function createBridge(deps: BridgeDeps): Bridge {
    * `!new`. It drops a conversation, so it does that only when it was typed alone: with anything
    * behind it, nothing changes and the usage is shown.
    */
-  function startAfresh(thread: ThreadRef, args: readonly string[], session: SessionRecord | undefined): void {
+  function startAfresh(
+    thread: ThreadRef,
+    args: readonly string[],
+    session: SessionRecord | undefined,
+    waiting: Waiting,
+  ): void {
     if (args.length > 0) say(thread, cardMessage(notices.usage(NEW_USAGE)));
-    else if (session === undefined) say(thread, cardMessage(notices.needsThread(NEW_USAGE)));
+    else if (session === undefined) withoutSession(thread, waiting, NEW_USAGE);
     else hand(session.id, { type: 'fresh' });
+  }
+
+  /**
+   * Answer a command that concerns one session where the thread holds none. A task that waits
+   * there for its project has not started: the answer is the notice a reply gets. One whose time
+   * was found over has been answered by the line that ended it. Anywhere else the command needs
+   * the thread of a task.
+   */
+  function withoutSession(thread: ThreadRef, waiting: Waiting, usage: string): void {
+    if (waiting.record !== undefined) say(thread, cardMessage(notices.projectNotChosen()));
+    else if (!waiting.over) say(thread, cardMessage(notices.needsThread(usage)));
   }
 
   // --------------------------------------------------------------------------- an edit or a deletion
 
   /**
-   * Step 5. Nothing is stored and nothing is posted here: the session says what a retraction
-   * leads to, and a retraction that is delivered twice finds nothing waiting the second time.
+   * Step 5. For a message that waits in a session nothing is stored and nothing is posted here:
+   * the session says what a retraction leads to, and a retraction that is delivered twice finds
+   * nothing waiting the second time. For the message of a task that waits for its project the
+   * bridge ends the choice itself, and a change that is delivered twice finds no record the
+   * second time.
    */
   function takeChange(change: InboundMessage): void {
     if (!isMessage(change)) {
       log('warn', 'bridge: a message that is not shaped as one was dropped', {});
       return;
     }
-    const session = deps.sessions.find(threadOf(change));
-    const waiting = session?.waiting.find((held) => held.id === change.ref.ts);
-    if (session === undefined || waiting === undefined) return;
+    const thread = threadOf(change);
+    const session = deps.sessions.find(thread);
+    if (session === undefined) {
+      changeOfWaitingTask(change, thread);
+      return;
+    }
+    const waiting = session.waiting.find((held) => held.id === change.ref.ts);
+    if (waiting === undefined) return;
     // The chat service reports an edit for more than a change of the text (a link preview that
     // was added, for one). Only what the message asks for decides.
     if (change.subtype === 'message_changed' && asksTheSame(change, waiting)) return;
@@ -756,17 +1061,52 @@ export function createBridge(deps: BridgeDeps): Bridge {
   }
 
   /**
+   * An edit or a deletion in a thread that holds no session: when it is about the message of the
+   * task that waits there for its project, the choice ends, unless an edit leaves the message
+   * asking for the same.
+   */
+  function changeOfWaitingTask(change: InboundMessage, thread: ThreadRef): void {
+    const record = deps.store.findChoiceByThread(thread);
+    if (record === undefined || record.message.id !== change.ref.ts) return;
+    if (lookAt(record, record.card) !== 'open') return;
+    // The chat service reports an edit for more than a change of the text (a link preview that
+    // was added, for one). Only what the message asks for decides.
+    if (change.subtype === 'message_changed' && stillWaits(change, record)) return;
+    end(record, 'retracted', record.card);
+  }
+
+  /**
+   * Whether a message, as it reads now, is still the one a task waits with: routed as a new
+   * message is, it is a new task with the same prompt that names no project and names the agent
+   * and the mode the record holds. A record that holds none is met by a message that names none.
+   */
+  function stillWaits(message: InboundMessage, record: ChoiceRecord): boolean {
+    const intent = route(message, routing());
+    if (intent.kind !== 'new_task') return false;
+    const { task } = intent;
+    return (
+      task.prompt === record.message.text &&
+      task.project === undefined &&
+      task.agent === record.agent &&
+      task.mode === record.mode
+    );
+  }
+
+  /**
    * Whether a message, as it reads now, still asks for what is waiting. A message that waits
    * without `directives` (a reply) does when it would hand over the same text. The message a
    * session began with carries what it chose: it does when, routed as a new message is, it would
    * begin a task with the same prompt and the same choices. A task that cannot start begins
-   * nothing.
+   * nothing. A message that names no project, on a machine that would ask for one, asks for the
+   * project that was chosen for it: the one its `directives` name.
    */
   function asksTheSame(message: InboundMessage, waiting: OwnerMessage): boolean {
     if (waiting.directives === undefined) return textHandedOver(message) === waiting.text;
     const intent = route(message, routing());
     if (intent.kind !== 'new_task' || intent.task.prompt !== waiting.text) return false;
-    const chosen = choicesOf(intent.task);
+    const { task } = intent;
+    const project = asksForProject(task) ? projectIn(waiting.directives) : undefined;
+    const chosen = choicesOf(project === undefined ? task : { ...task, project });
     return chosen.missing === undefined && directivesOf(chosen) === waiting.directives;
   }
 
@@ -799,7 +1139,9 @@ export function createBridge(deps: BridgeDeps): Bridge {
     const input = SESSION_BUTTONS.get(action.actionId);
     if (APPROVAL_CHOICES.has(action.actionId)) approvalClick(action, what);
     else if (input !== undefined) sessionClick(action, input, what);
-    else log('warn', 'bridge: a click on a button this version does not know was dropped', what);
+    else if (action.actionId === ACTIONS.cancelChoice || offerOf(action.actionId) !== undefined) {
+      choiceClick(action, what);
+    } else log('warn', 'bridge: a click on a button this version does not know was dropped', what);
   }
 
   function approvalClick(action: InboundAction, what: Record<string, unknown>): void {
@@ -854,6 +1196,351 @@ export function createBridge(deps: BridgeDeps): Bridge {
     }
   }
 
+  /** A click on the card that asks for a project: the steps of "A click on the card". */
+  function choiceClick(action: InboundAction, what: Record<string, unknown>): void {
+    const record = isText(action.value) ? deps.store.getChoice(action.value) : undefined;
+    if (record === undefined) {
+      replaceClicked(action, projectChoiceEnded('over'));
+      log('info', 'bridge: a click named no task that waits for its project', what);
+      return;
+    }
+    const named = { ...what, choice: idOf(record.id) };
+    const clicked = threadOfClick(action);
+    if (clicked === undefined || !sameThread(clicked, record.thread)) {
+      log('warn', 'bridge: a click from outside the thread of its task did not count', named);
+      return;
+    }
+    const on = refOf(action.on);
+    const standing = lookAt(record, on);
+    if (standing === 'started') replaceClicked(action, projectChoiceEnded('over'));
+    if (standing !== 'open') return;
+    if (action.actionId === ACTIONS.cancelChoice) {
+      end(record, 'cancelled', on);
+      return;
+    }
+    const alias = record.offered[offerOf(action.actionId) ?? -1];
+    if (alias === undefined) {
+      log('warn', 'bridge: a click named a project its card does not offer', named);
+      return;
+    }
+    startChosen(record, alias, on, named);
+  }
+
+  /**
+   * Start the task of `record` in the project the owner chose, as a new message with a directive
+   * for that project would start now: step 7 of "A click on the card".
+   */
+  function startChosen(
+    record: ChoiceRecord,
+    alias: string,
+    on: MessageRef,
+    fields: Record<string, unknown>,
+  ): void {
+    const task: Task = {
+      ...(record.agent !== undefined && { agent: record.agent }),
+      ...(record.mode !== undefined && { mode: record.mode }),
+      project: alias,
+      prompt: record.message.text,
+    };
+    const { thread } = record;
+    const begun = begin(thread, record.message, task, deps.clock.now(), fields);
+    if (!begun.started) {
+      // A project that cannot be opened leaves the choice open, and so does a runner that refused.
+      if (begun.reason === 'agent_unavailable') end(record, 'unavailable', on);
+      return;
+    }
+    end(record, 'chosen', on, begun.project);
+    if (begun.autoRefused) say(thread, cardMessage(notices.autoUnavailable()));
+    const { session, agent, project, mode } = begun;
+    log('info', 'bridge: a task was started', { ...fields, session, agent, project, mode });
+  }
+
+  // --------------------------------------------------------------------------- a task that waits for its project
+
+  /**
+   * Keep a new task until the owner has chosen its project, and ask: the record and the card in
+   * one write, then the receipt. See "A task that waits for its project".
+   */
+  function askForProject(
+    message: InboundMessage,
+    intent: Extract<Intent, { kind: 'new_task' }>,
+    now: number,
+  ): void {
+    const { task, thread } = intent;
+    const place = placeOf(message);
+    const agent = task.agent ?? deps.defaultAgent;
+    if (!deps.agents.includes(agent)) {
+      say(thread, cardMessage(notices.agentUnavailable(agent, deps.agents)));
+      log('warn', 'bridge: a task was not started', { ...place, reason: 'agent_unavailable', agent });
+      return;
+    }
+    // A thread holds one task. The claim of a message keeps it from arriving as new twice; this
+    // holds also where that claim was forgotten.
+    if (deps.sessions.find(thread) !== undefined || deps.store.findChoiceByThread(thread) !== undefined) {
+      log('warn', 'bridge: a task was not started', { ...place, reason: 'thread_taken' });
+      return;
+    }
+    const view = projectsView();
+    const usable = view.projects.some((project) => project.problem === undefined);
+    const id = usable ? deps.ids.next(CHOICE_ID_PREFIX) : '';
+    const { card, offered } = projectChoiceCard({ ...view, choiceId: id });
+    if (offered.length === 0) {
+      say(thread, markdown(noUsableProjectText(view)));
+      log('warn', 'bridge: a task was not started', { ...place, reason: 'no_project_usable' });
+      return;
+    }
+    const record: ChoiceRecord = {
+      id,
+      thread: { channel: thread.channel, threadTs: thread.threadTs },
+      message: { id: message.ref.ts, text: task.prompt },
+      ...(task.agent !== undefined && { agent: task.agent }),
+      ...(task.mode !== undefined && { mode: task.mode }),
+      offered,
+      createdAt: now,
+    };
+    const to: PostTarget = { channel: thread.channel, threadTs: thread.threadTs };
+    let posted: Promise<Delivery> | undefined;
+    try {
+      deps.store.batch(() => {
+        deps.store.putChoice(record);
+        posted = deps.outbox.post(to, cardMessage(card), { durable: true });
+      });
+    } catch (error) {
+      // Nothing is kept, and the message gets no receipt: the owner sends it again. A card the
+      // outbox was handed before the write failed is sent all the same, and has no record.
+      log('error', 'bridge: a task that waits for its project could not be kept', {
+        ...place,
+        error: nameOf(error),
+      });
+      if (posted !== undefined) watchCard(id, thread, posted);
+      return;
+    }
+    deps.outbox.react(refOf(message.ref), RECEIPT_EMOJI);
+    if (intent.attachmentsIgnored) say(thread, cardMessage(notices.attachmentsIgnored()));
+    arm(record);
+    if (posted !== undefined) watchCard(id, thread, posted);
+    log('info', 'bridge: a task waits for its project', {
+      ...place,
+      choice: idOf(id),
+      offered: offered.length,
+    });
+  }
+
+  /** Wait for the outbox to say what became of the card of a waiting task. */
+  function watchCard(id: string, thread: ThreadRef, posted: Promise<Delivery>): void {
+    arriving.set(id, false);
+    Promise.resolve(posted)
+      .then((delivery) => cardArrived(id, thread, delivery))
+      .catch((error: unknown) => {
+        arriving.delete(id);
+        log('error', 'bridge: the card of a waiting task could not be followed', {
+          choice: idOf(id),
+          error: nameOf(error),
+        });
+      });
+  }
+
+  /**
+   * The outbox reports the post of a card. The record learns where its card is, while there is a
+   * record; a card whose record is gone is replaced by the line that says that the choice is
+   * over, unless the line of its end stands in its place already. A card the outbox gave up ends
+   * its choice.
+   */
+  function cardArrived(id: string, thread: ThreadRef, delivery: Delivery): void {
+    const replaced = arriving.get(id) === true;
+    arriving.delete(id);
+    if (delivery.ok !== true) {
+      // A card the outbox was stopped with is in the store, and the next run posts it.
+      if (delivery.reason !== 'stopped') cardGivenUp(id, delivery.reason);
+      return;
+    }
+    if (!namesMessage(delivery.ref)) return;
+    const card = refOf(delivery.ref);
+    const record = deps.store.getChoice(id);
+    if (record !== undefined) {
+      deps.store.putChoice({ ...record, card });
+      return;
+    }
+    if (replaced) return;
+    const to: PostTarget = { channel: thread.channel, threadTs: thread.threadTs };
+    unawaited(deps.outbox.update(card, cardMessage(projectChoiceEnded('over')), to));
+    log('info', 'bridge: the card of a task arrived after its choice was over', { choice: idOf(id) });
+  }
+
+  /**
+   * The outbox gave the card of a waiting task up: the chat service refused it, or its thread is
+   * gone. The owner has nothing to choose on, so the choice ends, whatever is left of its time,
+   * and the thread is told that the card could not be posted.
+   */
+  function cardGivenUp(id: string, reason: string): void {
+    log('warn', 'bridge: the card of a waiting task could not be posted', { choice: idOf(id), reason });
+    const record = deps.store.getChoice(id);
+    if (record === undefined) return;
+    // A record whose thread holds a session is over without a word, here as anywhere.
+    if (deps.sessions.find(record.thread) !== undefined) forget(record);
+    else end(record, 'unshowable', undefined);
+  }
+
+  /**
+   * The task that waits for its project in a thread that holds no session, for a message in
+   * that thread. The look ends a choice whose time is over.
+   */
+  function waitingIn(thread: ThreadRef): Waiting {
+    const record = deps.store.findChoiceByThread(thread);
+    if (record === undefined) return NOTHING_WAITS;
+    const standing = lookAt(record, record.card);
+    return standing === 'open' ? { record, over: false } : { over: standing === 'expired' };
+  }
+
+  /**
+   * Look at the record of a waiting task and deal with one that is over: a record whose thread
+   * holds a session is removed without a word, and one whose time is over ends with its line.
+   * @param place Where the card is, as far as whoever looks knows: the line of an end takes its place.
+   */
+  function lookAt(record: ChoiceRecord, place: MessageRef | undefined): Standing {
+    if (deps.sessions.find(record.thread) !== undefined) {
+      forget(record);
+      return 'started';
+    }
+    if (deps.clock.now() - record.createdAt < lifetime()) return 'open';
+    end(record, 'expired', place);
+    return 'expired';
+  }
+
+  /** How long a choice is open. What is no time of at least zero is no time at all. */
+  function lifetime(): number {
+    const ttl: unknown = deps.approvalTtlMs;
+    return typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0 ? ttl : 0;
+  }
+
+  /** Remove the record of a task that has started: there is nothing to say about it. */
+  function forget(record: ChoiceRecord): void {
+    try {
+      deps.store.removeChoice(record.id);
+    } catch (error) {
+      // It stays over without a word, and is removed when it is next looked at.
+      log('warn', 'bridge: the record of a task that has started could not be removed', {
+        choice: idOf(record.id),
+        error: nameOf(error),
+      });
+      return;
+    }
+    disarm(record.id);
+    log('info', 'bridge: the record of a task that has started was removed', { choice: idOf(record.id) });
+  }
+
+  /**
+   * End a choice: the record is removed and the line that says how it ended is handed to the
+   * outbox, in one write. See "Where the line goes".
+   * @param place Where the card is, when that is known: the line takes its place. Otherwise the
+   *   line is posted into the thread.
+   * @param alias The project that was chosen, for the line of `chosen`.
+   * @returns False when nothing was said and nothing has changed: the record could not be removed.
+   */
+  function end(
+    record: ChoiceRecord,
+    how: Exclude<ChoiceOutcome, 'over'>,
+    place: MessageRef | undefined,
+    alias?: string,
+  ): boolean {
+    const fields = { choice: idOf(record.id), how };
+    const line = how === 'expired' ? mentioning(projectChoiceEnded(how)) : projectChoiceEnded(how, alias);
+    const to: PostTarget = { channel: record.thread.channel, threadTs: record.thread.threadTs };
+    let said = false;
+    try {
+      deps.store.batch(() => {
+        deps.store.removeChoice(record.id);
+        if (place === undefined) unawaited(deps.outbox.post(to, cardMessage(line), { durable: true }));
+        else unawaited(deps.outbox.update(refOf(place), cardMessage(line), to, { durable: true }));
+        said = true;
+      });
+    } catch (error) {
+      log('error', 'bridge: the end of a choice could not be written', { ...fields, error: nameOf(error) });
+      if (!said) return false;
+      // The outbox sends the line it was handed whatever became of the write: the record must
+      // not stay behind a line that says the choice is over.
+      try {
+        deps.store.removeChoice(record.id);
+      } catch {
+        return true;
+      }
+    }
+    disarm(record.id);
+    // A card that is still on its way has its line already when it arrives.
+    if (place !== undefined && arriving.has(record.id)) arriving.set(record.id, true);
+    log('info', 'bridge: a choice ended', fields);
+    return true;
+  }
+
+  /** A line with a mention of the owner in front of it; the line as it is when the owner cannot be mentioned. */
+  function mentioning(line: Card): Card {
+    try {
+      return withMention(line, deps.owner.ownerUserId);
+    } catch {
+      return line;
+    }
+  }
+
+  /** Set the timer of a waiting task for what is left of its time. */
+  function arm(record: ChoiceRecord): void {
+    disarm(record.id);
+    const { id } = record;
+    const left = Math.max(0, record.createdAt + lifetime() - deps.clock.now());
+    const cancel = deps.clock.after(left, () => {
+      timers.delete(id);
+      try {
+        timeUp(id);
+      } catch (error) {
+        log('error', 'bridge: the timer of a waiting task failed', {
+          choice: idOf(id),
+          error: nameOf(error),
+        });
+      }
+    });
+    timers.set(id, cancel);
+  }
+
+  function disarm(id: string): void {
+    timers.get(id)?.();
+    timers.delete(id);
+  }
+
+  /** The timer of a waiting task has fired: its time is over, unless the clock was set back. */
+  function timeUp(id: string): void {
+    if (closed) return;
+    const record = deps.store.getChoice(id);
+    // A timer that fires before the time is over, because the clock was set back, waits for the rest.
+    if (record !== undefined && lookAt(record, record.card) === 'open') arm(record);
+  }
+
+  /**
+   * Take up the tasks the previous run left waiting, before the first event: see "Time". One
+   * record that cannot be dealt with does not keep the others from being looked at.
+   */
+  function wake(): void {
+    let records: ChoiceRecord[];
+    try {
+      records = deps.store.listChoices();
+    } catch (error) {
+      log('error', 'bridge: the tasks that wait for their project could not be read', {
+        error: nameOf(error),
+      });
+      return;
+    }
+    for (const record of records) {
+      try {
+        if (lookAt(record, record.card) === 'open') arm(record);
+      } catch (error) {
+        log('error', 'bridge: a task that waits for its project could not be taken up', {
+          choice: idOf(record.id),
+          error: nameOf(error),
+        });
+      }
+    }
+  }
+
+  wake();
+
   return {
     handle(inbound) {
       // Closed: every event is turned away before it is looked at, whoever sent it, so that the
@@ -870,6 +1557,8 @@ export function createBridge(deps: BridgeDeps): Bridge {
     },
     close() {
       closed = true;
+      for (const cancel of timers.values()) cancel();
+      timers.clear();
     },
   };
 }
@@ -980,6 +1669,30 @@ function directivesOf(chosen: { agent: AgentKind; project: string; mode: Mode })
   return JSON.stringify([chosen.agent, chosen.project, chosen.mode]);
 }
 
+/**
+ * The project in what the first message of a task chose, as `directivesOf` wrote it; undefined
+ * when that cannot be read.
+ */
+function projectIn(directives: string): string | undefined {
+  try {
+    const chose: unknown = JSON.parse(directives);
+    const project: unknown = Array.isArray(chose) ? chose[1] : undefined;
+    return isText(project) ? project : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The place among the offered projects that the action id of a project button names; undefined
+ * for any other action id.
+ */
+function offerOf(actionId: string): number | undefined {
+  if (!actionId.startsWith(PROJECT_BUTTON)) return undefined;
+  const place = actionId.slice(PROJECT_BUTTON.length);
+  return PLACE.test(place) ? Number(place) : undefined;
+}
+
 /** A text of `render.ts` as a message. */
 function markdown(text: string): Outgoing {
   return { kind: 'markdown', text };
@@ -1012,8 +1725,9 @@ function placeOf(inbound: Inbound): { channel?: string; ts?: string } {
   return namesMessage(place) ? { channel: idOf(place.channel), ts: idOf(place.ts) } : {};
 }
 
-/** The id of a button the bridge posts, or a word for any other. */
+/** The id of a button the bridge posts, a project button without its number, or a word for any other. */
 function actionName(actionId: string): string {
+  if (offerOf(actionId) !== undefined) return ACTIONS.chooseProject;
   return KNOWN_ACTIONS.has(actionId) ? actionId : 'unknown';
 }
 

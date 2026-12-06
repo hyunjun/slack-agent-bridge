@@ -27,14 +27,15 @@ import { dirname } from 'node:path';
 import { z } from 'zod';
 
 import { NotRegularFileError, readRegularFile } from '../config.ts';
-import type { ApprovalRecord, SessionRecord, ThreadRef } from '../core/types.ts';
+import type { ApprovalRecord, ChoiceRecord, SessionRecord, ThreadRef } from '../core/types.ts';
 import type { Clock, PendingPost, Store } from '../ports.ts';
 
 /**
  * Version of the snapshot layout this build reads and writes. Raise it together with a migration
  * whenever a snapshot that a released build wrote under the current version would no longer load.
  * A field that may be absent and a further value of a state need neither: every snapshot of the
- * version stays valid.
+ * version stays valid. The list of the tasks that wait for their project (`choices`) is such a
+ * field: a snapshot without it holds none.
  */
 export const SCHEMA_VERSION = 1;
 
@@ -180,6 +181,19 @@ const pendingPostSchema = z.strictObject({
   createdAt: z.number(),
 });
 
+/** A task that waits for the owner to choose its project. */
+const choiceSchema = z.strictObject({
+  id: z.string(),
+  thread: threadRefSchema,
+  // The message as a session will be handed it: its id and its text, and nothing it chose.
+  message: z.strictObject({ id: z.string(), text: z.string() }),
+  agent: z.enum(['claude', 'codex']).optional(),
+  mode: z.enum(['ask', 'auto']).optional(),
+  offered: z.array(z.string()),
+  card: messageRefSchema.optional(),
+  createdAt: z.number(),
+});
+
 const claimSchema = z.strictObject({ key: z.string(), at: z.number() });
 const valueSchema = z.strictObject({ key: z.string(), value: z.string() });
 
@@ -190,6 +204,9 @@ const snapshotSchema = z.strictObject({
   approvals: z.array(approvalSchema),
   pendingPosts: z.array(pendingPostSchema),
   values: z.array(valueSchema),
+  // Absent in a snapshot that holds no such task: a build that does not know the list writes
+  // none, and reads only a snapshot without it.
+  choices: z.array(choiceSchema).optional(),
 });
 
 type Snapshot = z.output<typeof snapshotSchema>;
@@ -220,6 +237,7 @@ type _SnapshotMirrorsSharedTypes = [
   Assert<Mirrors<typeof sessionSchema, SessionRecord>>,
   Assert<Mirrors<typeof approvalSchema, ApprovalRecord>>,
   Assert<Mirrors<typeof pendingPostSchema, PendingPost>>,
+  Assert<Mirrors<typeof choiceSchema, ChoiceRecord>>,
 ];
 
 // ----------------------------------------------------------------------------- migrations
@@ -274,6 +292,7 @@ type State = {
   readonly approvals: ReadonlyMap<string, ApprovalRecord>;
   readonly pendingPosts: ReadonlyMap<string, PendingPost>;
   readonly values: ReadonlyMap<string, string>;
+  readonly choices: ReadonlyMap<string, ChoiceRecord>;
 };
 
 function emptyState(): State {
@@ -283,6 +302,7 @@ function emptyState(): State {
     approvals: new Map(),
     pendingPosts: new Map(),
     values: new Map(),
+    choices: new Map(),
   };
 }
 
@@ -313,6 +333,7 @@ function stateFromSnapshot(snapshot: Snapshot): State {
       'values',
       snapshot.values.map((entry) => [entry.key, entry.value] as const),
     ),
+    choices: indexUnique('choices', (snapshot.choices ?? []).map(byId)),
   };
 }
 
@@ -324,6 +345,8 @@ function snapshotFromState(state: State): Snapshot {
     approvals: [...state.approvals.values()],
     pendingPosts: [...state.pendingPosts.values()],
     values: [...state.values].map(([key, value]) => ({ key, value })),
+    // Written only while a task waits for its project: see `snapshotSchema`.
+    ...(state.choices.size > 0 ? { choices: [...state.choices.values()] } : {}),
   };
 }
 
@@ -643,6 +666,33 @@ class SnapshotStore implements Store {
     if (pendingPosts !== undefined) this.#commit({ pendingPosts });
   }
 
+  getChoice(id: string): ChoiceRecord | undefined {
+    return copy(this.#state.choices.get(id));
+  }
+
+  findChoiceByThread(thread: ThreadRef): ChoiceRecord | undefined {
+    let latest: ChoiceRecord | undefined;
+    for (const choice of this.#state.choices.values()) {
+      if (!sameThread(choice.thread, thread)) continue;
+      if (latest === undefined || choice.createdAt >= latest.createdAt) latest = choice;
+    }
+    return copy(latest);
+  }
+
+  listChoices(): ChoiceRecord[] {
+    return copy([...this.#state.choices.values()]);
+  }
+
+  putChoice(record: ChoiceRecord): void {
+    const stored = storable(choiceSchema, record, 'choice record');
+    this.#commit({ choices: new Map(this.#state.choices).set(stored.id, stored) });
+  }
+
+  removeChoice(id: string): void {
+    const choices = without(this.#state.choices, id);
+    if (choices !== undefined) this.#commit({ choices });
+  }
+
   getValue(key: string): string | undefined {
     return this.#state.values.get(key);
   }
@@ -684,16 +734,21 @@ class SnapshotStore implements Store {
  * - Records go in and come out as deep copies, identical to what a restart would read back. A
  *   record a restart would refuse (a non-finite number, an unknown key, a process group below 2,
  *   a waiting message without a text, an offer that is not a choice, a pending post that sends
- *   neither a message nor a file) is refused with a `TypeError` and changes nothing, inside a
- *   batch as outside one.
+ *   neither a message nor a file, a task that waits for its project without the message it began
+ *   with or with an agent or a mode this version does not know) is refused with a `TypeError`
+ *   and changes nothing, inside a batch as outside one.
  * - Lists keep insertion order, also across a restart; replacing a record keeps its position. For
  *   the pending posts this is the order in which they are sent again after a restart.
- * - `removeSession`, `removeApproval` and `removePendingPost` delete one record by id and are on disk
- *   before they return, like every other mutation outside a batch. Removing an id the store does
- *   not hold does nothing and writes nothing. A record put again after its removal goes to the end
- *   of its list.
+ * - `removeSession`, `removeApproval`, `removePendingPost` and `removeChoice` delete one record by
+ *   id and are on disk before they return, like every other mutation outside a batch. Removing an
+ *   id the store does not hold does nothing and writes nothing. A record put again after its
+ *   removal goes to the end of its list.
  * - `findSessionByThread` returns the most recently created session of that thread that is still
- *   stored.
+ *   stored, and `findChoiceByThread` the most recently created task that waits for its project
+ *   there.
+ * - The tasks that wait for their project are kept across a restart like every other record. A
+ *   snapshot that holds none is written without their list, so that a build that does not know
+ *   the list reads it, and a snapshot without the list is loaded as one that holds none.
  */
 export function createStore(options: StoreOptions): Store {
   return new SnapshotStore(options);

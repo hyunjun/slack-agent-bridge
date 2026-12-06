@@ -7,6 +7,7 @@ import type {
   AgentEvent,
   AgentKind,
   ApprovalRecord,
+  ChoiceRecord,
   Fence,
   MessageRef,
   Mode,
@@ -283,6 +284,15 @@ export interface Store {
   listApprovals(): ApprovalRecord[];
   putApproval(record: ApprovalRecord): void;
   removeApproval(id: string): void;
+
+  /** A task that waits for its project, by the id of its record. */
+  getChoice(id: string): ChoiceRecord | undefined;
+  /** The task that waits for its project in a thread: of several, the one that was made last. */
+  findChoiceByThread(thread: ThreadRef): ChoiceRecord | undefined;
+  /** In the order they were put. */
+  listChoices(): ChoiceRecord[];
+  putChoice(record: ChoiceRecord): void;
+  removeChoice(id: string): void;
 
   /** In the order they were put. */
   listPendingPosts(): PendingPost[];

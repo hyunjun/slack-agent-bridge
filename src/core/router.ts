@@ -5,7 +5,8 @@
  * its own, so they are deterministic and built so that at most one bot acts on a message:
  *
  * - The addressee of a message is its FIRST mention. A bot mentioned later is not addressed.
- * - A thread belongs to at most one bot: the one whose session started from the thread's first message.
+ * - A thread belongs to at most one bot: the one whose session started from the thread's first
+ *   message, or whose task waits there, not started yet, for the owner to choose its project.
  * - In a channel a bot acts only when it is the addressee, or when nobody is addressed inside a
  *   thread it owns. A direct message reaches one bot only, so it needs no addressee.
  *
@@ -29,7 +30,12 @@ import type { InboundMessage, ThreadRef } from './types.ts';
 export type RouterContext = {
   /** This bot's own user id. While it is empty the bot handles nothing. */
   selfUserId: string;
-  /** Whether a session of this machine lives in the thread. */
+  /**
+   * Whether the thread is this machine's: a session of this machine lives in it, or a task of
+   * this machine waits there for the owner to choose its project. A reply in such a thread is
+   * routed the same way in both cases; what it leads to where no session lives yet is for the
+   * bridge to say.
+   */
   ownsThread(thread: ThreadRef): boolean;
   /**
    * The project alias this machine bound the channel to, if any. A binding that names none of
@@ -42,9 +48,9 @@ export type RouterContext = {
 
 /** A one-line reply that explains why nothing was started. */
 export type Notice =
-  /** Addressed inside a channel thread that holds no session of this machine. */
+  /** Addressed inside a channel thread that is not this machine's. */
   | 'foreign_thread'
-  /** A reply inside a direct-message thread that holds no session. */
+  /** A reply inside a direct-message thread that is not this machine's: it holds no session and no task that waits. */
   | 'no_session'
   /** A channel task that names no project, in a channel this machine has no binding for. */
   | 'needs_binding'

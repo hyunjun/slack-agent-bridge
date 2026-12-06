@@ -34,6 +34,7 @@ import type {
   ApprovalChoice,
   ApprovalRecord,
   ApprovalState,
+  ChoiceRecord,
   OwnerMessage,
   SessionRecord,
 } from '../../src/core/types.ts';
@@ -162,6 +163,38 @@ function cardPost(id: string): PendingPost {
       },
     },
     createdAt: T0 + 30,
+  };
+}
+
+/**
+ * A task that waits for the owner to choose its project, with everything such a record can hold:
+ * the agent and the mode its message named, and the place of its card.
+ */
+function choice(overrides: Partial<ChoiceRecord> = {}): ChoiceRecord {
+  return {
+    id: 'c-1',
+    thread: { channel: 'D0000000001', threadTs: '1700000005.000100' },
+    message: { id: '1700000005.000100', text: 'fix the tests\nand say which of them failed' },
+    agent: 'codex',
+    mode: 'auto',
+    offered: ['scratch', 'website'],
+    card: { channel: 'D0000000001', ts: '1700000005.000200' },
+    createdAt: T0 + 600,
+    ...overrides,
+  };
+}
+
+/**
+ * A waiting task as it is written first: its message named neither an agent nor a mode, and the
+ * card that asks is not posted yet.
+ */
+function bareChoice(id = 'c-2'): ChoiceRecord {
+  return {
+    id,
+    thread: { channel: 'D0000000001', threadTs: '1700000006.000100' },
+    message: { id: '1700000006.000100', text: 'then the docs' },
+    offered: ['scratch'],
+    createdAt: T0 + 700,
   };
 }
 
@@ -376,7 +409,7 @@ function omit(record: object, key: string): Record<string, unknown> {
 
 type Malformed = {
   name: string;
-  collection: 'sessions' | 'approvals' | 'pendingPosts';
+  collection: 'sessions' | 'approvals' | 'pendingPosts' | 'choices';
   record: Record<string, unknown>;
   /** What the refusal says: the field it is about, or the key it does not know. */
   complaint: RegExp;
@@ -394,11 +427,16 @@ function badPost(name: string, change: Record<string, unknown>, complaint: RegEx
   return { name, collection: 'pendingPosts', record: { ...markdownPost('p-9'), ...change }, complaint };
 }
 
+function badChoice(name: string, change: Record<string, unknown>, complaint: RegExp): Malformed {
+  return { name, collection: 'choices', record: { ...choice(), ...change }, complaint };
+}
+
 /**
  * Records that are malformed in the messages that wait, in what an approval is bound to and
- * offers, or in what a pending post sends, replaces and falls back to. Each of them is refused
- * when it is put and when a file that holds it is loaded: a restart must not hand an agent a
- * message nobody typed, count a click on a button no card had, or post what is not a message.
+ * offers, in what a pending post sends, replaces and falls back to, or in what a task that waits
+ * for its project keeps. Each of them is refused when it is put and when a file that holds it is
+ * loaded: a restart must not hand an agent a message nobody typed, count a click on a button no
+ * card had, post what is not a message, or start a task with an agent or in a mode nobody chose.
  */
 const MALFORMED: readonly Malformed[] = [
   {
@@ -614,6 +652,87 @@ const MALFORMED: readonly Malformed[] = [
   ),
   badPost('a pending post whose session is not named by a string', { sessionId: 7 }, /\bsessionId$/m),
   badPost('a pending post whose session is null', { sessionId: null }, /\bsessionId$/m),
+  {
+    name: 'a waiting task without the message it began with',
+    collection: 'choices',
+    record: omit(choice(), 'message'),
+    complaint: /\bmessage$/m,
+  },
+  badChoice('a waiting task whose message is a bare text', { message: 'fix the tests' }, /\bmessage$/m),
+  badChoice('a waiting task whose message is null', { message: null }, /\bmessage$/m),
+  badChoice(
+    'a waiting task whose message has no text',
+    { message: { id: '1700000005.000100' } },
+    /\bmessage\.text$/m,
+  ),
+  badChoice(
+    'a waiting task whose message has no id',
+    { message: { text: 'fix the tests' } },
+    /\bmessage\.id$/m,
+  ),
+  badChoice(
+    'a waiting task whose message carries what a first message chose',
+    { message: { id: '1700000005.000100', text: 'fix the tests', directives: '["claude","scratch","ask"]' } },
+    /Unrecognized key: "directives"/,
+  ),
+  ...['gemini', 'Claude', ''].map((agent) =>
+    badChoice(`a waiting task for the unknown agent ${JSON.stringify(agent)}`, { agent }, /\bagent$/m),
+  ),
+  badChoice('a waiting task whose agent is null', { agent: null }, /\bagent$/m),
+  ...['yolo', 'AUTO', ''].map((mode) =>
+    badChoice(`a waiting task in the unknown mode ${JSON.stringify(mode)}`, { mode }, /\bmode$/m),
+  ),
+  badChoice('a waiting task whose mode is null', { mode: null }, /\bmode$/m),
+  {
+    name: 'a waiting task without the aliases it offers',
+    collection: 'choices',
+    record: omit(choice(), 'offered'),
+    complaint: /\boffered$/m,
+  },
+  badChoice('a waiting task that offers one alias instead of a list', { offered: 'scratch' }, /\boffered$/m),
+  badChoice('a waiting task whose offers are null', { offered: null }, /\boffered$/m),
+  badChoice('a waiting task that offers what is no alias', { offered: ['scratch', 7] }, /\boffered\[1\]$/m),
+  badChoice(
+    'a waiting task that offers a list inside its list',
+    { offered: [['scratch']] },
+    /\boffered\[0\]$/m,
+  ),
+  badChoice(
+    'a waiting task whose card is named by its timestamp alone',
+    { card: '1700000005.000200' },
+    /\bcard$/m,
+  ),
+  badChoice('a waiting task whose card is null', { card: null }, /\bcard$/m),
+  badChoice(
+    'a waiting task whose card has no timestamp',
+    { card: { channel: 'D0000000001' } },
+    /\bcard\.ts$/m,
+  ),
+  badChoice(
+    'a waiting task whose card is a thread instead of a message',
+    { card: { channel: 'D0000000001', threadTs: '1700000005.000100' } },
+    /Unrecognized key: "threadTs"/,
+  ),
+  {
+    name: 'a waiting task without a thread',
+    collection: 'choices',
+    record: omit(choice(), 'thread'),
+    complaint: /\bthread$/m,
+  },
+  badChoice(
+    'a waiting task whose thread is a message instead of a thread',
+    { thread: { channel: 'D0000000001', ts: '1700000005.000100' } },
+    /\bthread\b/m,
+  ),
+  {
+    name: 'a waiting task that does not say when it was made',
+    collection: 'choices',
+    record: omit(choice(), 'createdAt'),
+    complaint: /\bcreatedAt$/m,
+  },
+  badChoice('a waiting task made at a time in a string', { createdAt: '1700000000600' }, /\bcreatedAt$/m),
+  badChoice('a waiting task that names its project', { project: 'scratch' }, /Unrecognized key: "project"/),
+  badChoice('a waiting task with a state', { state: 'pending' }, /Unrecognized key: "state"/),
 ];
 
 /** How a record of each collection is put. */
@@ -621,6 +740,7 @@ const PUT: Record<Malformed['collection'], (store: Store, record: Record<string,
   sessions: (store, record) => store.putSession(record as SessionRecord),
   approvals: (store, record) => store.putApproval(record as ApprovalRecord),
   pendingPosts: (store, record) => store.putPendingPost(record as PendingPost),
+  choices: (store, record) => store.putChoice(record as ChoiceRecord),
 };
 
 function deepFreeze<Value>(value: Value): Value {
@@ -991,6 +1111,198 @@ for (const variant of variants) {
 
         assert.deepEqual(store.listApprovals(), []);
         assert.deepEqual(store.listSessions(), [session({ id: 'a-1' })], 'a session with the same id stays');
+      });
+    });
+
+    describe('tasks that wait for their project', () => {
+      it('stores, replaces and lists records in insertion order', () => {
+        const { store } = open();
+        assert.equal(store.getChoice('c-1'), undefined);
+        assert.deepEqual(store.listChoices(), []);
+
+        store.putChoice(choice({ id: 'c-1' }));
+        store.putChoice(bareChoice('c-2'));
+        store.putChoice(choice({ id: 'c-1', createdAt: T0 + 999 }));
+
+        assert.deepEqual(store.getChoice('c-1'), choice({ id: 'c-1', createdAt: T0 + 999 }));
+        assert.deepEqual(store.getChoice('c-2'), bareChoice('c-2'));
+        assert.deepEqual(
+          store.listChoices().map((record) => [record.id, record.createdAt]),
+          [
+            ['c-1', T0 + 999],
+            ['c-2', T0 + 700],
+          ],
+          'a replaced record keeps its place',
+        );
+      });
+
+      it('stores a record as it is written first, and again once it knows where its card is', () => {
+        const { store } = open();
+        const first = bareChoice();
+        store.putChoice(first);
+        assert.deepEqual(store.getChoice('c-2'), first);
+        for (const key of ['agent', 'mode', 'card']) {
+          assert.equal(key in (store.getChoice('c-2') ?? {}), false, `no ${key} is made up`);
+        }
+
+        const placed: ChoiceRecord = { ...first, card: { channel: 'D0000000001', ts: '1700000006.000200' } };
+        store.putChoice(placed);
+        assert.deepEqual(store.getChoice('c-2'), placed);
+        assert.deepEqual(store.listChoices(), [placed]);
+      });
+
+      for (const agent of ['claude', 'codex'] as const) {
+        for (const mode of ['ask', 'auto'] as const) {
+          it(`stores a task whose message named the agent ${agent} and the mode ${mode}`, () => {
+            const { store } = open();
+            store.putChoice(choice({ agent, mode }));
+            assert.deepEqual(store.getChoice('c-1'), choice({ agent, mode }));
+          });
+        }
+      }
+
+      it('stores what a task offers in the order of its buttons, also when it offers nothing', () => {
+        const { store } = open();
+        for (const offered of [[], ['scratch'], ['website', 'scratch', 'docs'], ['a', 'a']]) {
+          store.putChoice(choice({ offered: [...offered] }));
+          assert.deepEqual(store.getChoice('c-1')?.offered, offered);
+        }
+      });
+
+      it('finds the task that waits in a thread, and of several the one that was made last', () => {
+        const { store } = open();
+        const thread = { channel: 'D0000000001', threadTs: '1700000007.000100' };
+        assert.equal(store.findChoiceByThread(thread), undefined);
+
+        store.putChoice(choice({ id: 'older', thread, createdAt: T0 + 1 }));
+        store.putChoice(choice({ id: 'elsewhere', createdAt: T0 + 3 }));
+        store.putChoice(choice({ id: 'newer', thread, createdAt: T0 + 2 }));
+
+        assert.equal(store.findChoiceByThread(thread)?.id, 'newer');
+        assert.equal(store.findChoiceByThread(choice().thread)?.id, 'elsewhere');
+        assert.equal(store.findChoiceByThread({ ...thread, channel: 'C0000000002' }), undefined);
+        assert.equal(
+          store.findChoiceByThread({ ...thread, threadTs: '1700000007.000200' }),
+          undefined,
+          'another thread of the same conversation',
+        );
+      });
+
+      it('finds a task by its thread whatever lives in that thread besides', () => {
+        const { store } = open();
+        const { thread } = choice();
+        store.putSession(session({ id: 's-9', thread }));
+        assert.equal(store.findChoiceByThread(thread), undefined, 'a session is no waiting task');
+        store.putChoice(choice());
+        assert.deepEqual(store.findChoiceByThread(thread), choice());
+        assert.equal(store.findSessionByThread(thread)?.id, 's-9', 'and a waiting task is no session');
+      });
+
+      it('removes a record and keeps the order of the others', () => {
+        const { store } = open();
+        const ids = () => store.listChoices().map((record) => record.id);
+        for (const id of ['c-3', 'c-1', 'c-2']) store.putChoice(choice({ id }));
+
+        store.removeChoice('c-1');
+
+        assert.equal(store.getChoice('c-1'), undefined);
+        assert.deepEqual(ids(), ['c-3', 'c-2']);
+
+        store.putChoice(choice({ id: 'c-1' }));
+        assert.deepEqual(ids(), ['c-3', 'c-2', 'c-1'], 'a record added again goes to the end');
+      });
+
+      it('no longer finds a removed task by its thread', () => {
+        const { store } = open();
+        const { thread } = choice();
+        store.putChoice(choice({ id: 'older', createdAt: T0 + 1 }));
+        store.putChoice(choice({ id: 'newer', createdAt: T0 + 2 }));
+
+        store.removeChoice('newer');
+        assert.equal(store.findChoiceByThread(thread)?.id, 'older');
+
+        store.removeChoice('older');
+        assert.equal(store.findChoiceByThread(thread), undefined);
+      });
+
+      it('ignores the removal of an id it does not hold', () => {
+        const { store } = open();
+        store.putChoice(choice({ id: 'c-1' }));
+        store.putSession(session({ id: 'c-1' }));
+
+        store.removeChoice('never-existed');
+        store.removeChoice('');
+        store.removeChoice('c-1');
+        store.removeChoice('c-1');
+
+        assert.deepEqual(store.listChoices(), []);
+        assert.deepEqual(store.listSessions(), [session({ id: 'c-1' })], 'a session with the same id stays');
+      });
+
+      it('keeps the record and the card that asks together, or neither', () => {
+        const { store } = open();
+        const failure = new Error('the card could not be handed over');
+
+        assert.throws(
+          () =>
+            store.batch(() => {
+              store.putChoice(bareChoice());
+              store.putPendingPost(cardPost('p-1'));
+              assert.deepEqual(store.getChoice('c-2'), bareChoice(), 'seen inside the batch');
+              throw failure;
+            }),
+          (error) => error === failure,
+        );
+        assert.deepEqual(store.listChoices(), []);
+        assert.deepEqual(store.listPendingPosts(), []);
+
+        store.batch(() => {
+          store.putChoice(bareChoice());
+          store.putPendingPost(cardPost('p-1'));
+        });
+        assert.deepEqual(store.listChoices(), [bareChoice()]);
+        assert.deepEqual(store.listPendingPosts(), [cardPost('p-1')]);
+
+        // The end of a choice is one batch as well: the record goes and the line is kept.
+        assert.throws(() =>
+          store.batch(() => {
+            store.removeChoice('c-2');
+            store.putPendingPost(replacementPost('p-2'));
+            throw failure;
+          }),
+        );
+        assert.deepEqual(store.listChoices(), [bareChoice()], 'the record is back');
+        assert.deepEqual(store.listPendingPosts(), [cardPost('p-1')]);
+      });
+
+      it('does not keep the object it was given, and hands out copies', () => {
+        const { store } = open();
+        const given = choice();
+        store.putChoice(given);
+        given.message.text = 'changed';
+        given.offered.push('changed');
+        given.thread.channel = 'C0000000009';
+        if (given.card) given.card.ts = 'changed';
+        assert.deepEqual(store.getChoice('c-1'), choice());
+
+        const readers: readonly (() => ChoiceRecord | undefined)[] = [
+          () => store.getChoice('c-1'),
+          () => store.findChoiceByThread(choice().thread),
+          () => store.listChoices()[0],
+        ];
+        for (const read of readers) {
+          const handed = read();
+          assert.ok(handed?.card);
+          handed.message.text = 'changed';
+          handed.offered.length = 0;
+          handed.card.channel = 'changed';
+          handed.createdAt = 0;
+          assert.deepEqual(read(), choice());
+          assert.notEqual(read(), read(), 'every call returns a new object');
+        }
+        const list = store.listChoices();
+        list.length = 0;
+        assert.deepEqual(store.listChoices(), [choice()]);
       });
     });
 
@@ -1463,6 +1775,11 @@ for (const variant of variants) {
           name: `a session whose process groups were read at ${name}`,
           put: (store: Store) => store.putSession(session({ processGroupsAt: value as number })),
         })),
+        ...[Number.NaN, Number.POSITIVE_INFINITY].map((at) => ({
+          name: `a waiting task made at the time ${at}`,
+          put: (store: Store) => store.putChoice(choice({ createdAt: at })),
+          complaint: /\bcreatedAt$/m,
+        })),
         {
           name: 'a session whose activity message is not named by a string',
           put: (store) => store.putSession(session({ activityTs: 1_700_000_000.0004 as never })),
@@ -1502,6 +1819,7 @@ for (const variant of variants) {
           );
           assert.deepEqual(store.listApprovals(), []);
           assert.deepEqual(store.listPendingPosts(), []);
+          assert.deepEqual(store.listChoices(), []);
           assert.equal(store.getValue('k'), undefined);
           assert.equal(store.claim('k', clock.now()), true, 'the refused claim was not recorded');
         });
@@ -1602,6 +1920,76 @@ describe('store file', () => {
     assert.deepEqual(store.listPendingPosts(), VERSION_1_FIXTURE.pendingPosts);
     assert.equal(store.getValue('tokens:day'), '12345');
     assert.equal(store.claim('action:a-1', T0), false);
+  });
+
+  it('loads a state file of a build that knows no waiting tasks, with everything it holds and no waiting task', () => {
+    // The fixture is such a file: this version, and no list of waiting tasks.
+    assert.equal(VERSION_1_FIXTURE.schemaVersion, SCHEMA_VERSION);
+    assert.equal('choices' in VERSION_1_FIXTURE, false);
+    writeFileSync(stateFile(), JSON.stringify(VERSION_1_FIXTURE));
+    const store = open();
+
+    assert.deepEqual(shown(store), FILLED);
+    for (const claim of VERSION_1_FIXTURE.claims) assert.equal(store.claim(claim.key, T0), false, claim.key);
+    assert.deepEqual(store.listChoices(), []);
+    assert.equal(store.getChoice('c-1'), undefined);
+    assert.equal(store.findChoiceByThread(choice().thread), undefined);
+    assert.deepEqual(inspectStateFile(stateFile()).sessions, { idle: 1, dormant: 1 });
+
+    // The first task that waits is added to what the file held, and nothing of that is lost.
+    store.putChoice(choice());
+    assert.deepEqual(onDisk(), { ...VERSION_1_FIXTURE, choices: [choice()] });
+    assert.deepEqual(shown(open()), FILLED);
+    assert.deepEqual(open().listChoices(), [choice()]);
+  });
+
+  it('writes the list of waiting tasks only while a task waits: without one the file is one a build that knows no such list reads', () => {
+    const store = open();
+    fill(store);
+    assert.equal('choices' in onDisk(), false);
+
+    store.putChoice(bareChoice());
+    store.putChoice(choice());
+    assert.deepEqual(onDisk().choices, [bareChoice(), choice()]);
+    assert.deepEqual(Object.keys(onDisk()).sort(), [...Object.keys(VERSION_1_FIXTURE), 'choices'].sort());
+
+    store.removeChoice('c-2');
+    assert.deepEqual(onDisk().choices, [choice()]);
+    store.removeChoice('c-1');
+    assert.deepEqual(onDisk(), VERSION_1_FIXTURE, 'the file a build without waiting tasks reads');
+  });
+
+  it('keeps the tasks that wait for their project across a restart, in the order they were put', () => {
+    const store = open();
+    const placed: ChoiceRecord = {
+      ...bareChoice('c-3'),
+      card: { channel: 'D0000000001', ts: '1700000006.000300' },
+    };
+    for (const record of [choice(), bareChoice(), placed]) store.putChoice(record);
+    store.removeChoice('c-2');
+    store.putChoice(bareChoice());
+
+    const restarted = open();
+    assert.deepEqual(restarted.listChoices(), [choice(), placed, bareChoice()]);
+    assert.deepEqual(restarted.getChoice('c-1'), choice());
+    assert.deepEqual(restarted.findChoiceByThread(bareChoice().thread), bareChoice());
+    for (const key of ['agent', 'mode', 'card']) {
+      assert.equal(key in (restarted.getChoice('c-2') ?? {}), false, `no ${key} appeared over the restart`);
+    }
+    assert.equal(restarted.getChoice('c-1')?.message.text, 'fix the tests\nand say which of them failed');
+  });
+
+  it('writes the record of a waiting task and the card that asks as one snapshot', () => {
+    const store = open();
+    fill(store);
+    const before = readFileSync(stateFile(), 'utf8');
+    store.batch(() => {
+      store.putChoice(bareChoice());
+      assert.equal(readFileSync(stateFile(), 'utf8'), before, 'nothing is written while the batch runs');
+      store.putPendingPost(cardPost('p-9'));
+    });
+    assert.deepEqual(onDisk().choices, [bareChoice()]);
+    assert.deepEqual(onDisk().pendingPosts.at(-1), cardPost('p-9'));
   });
 
   it('loads a snapshot whose sessions hold neither the activity message nor the reading time', () => {
@@ -2461,6 +2849,17 @@ describe('store file', () => {
         content: withFixture({ pendingPosts: [markdownPost('p-1'), cardPost('p-2'), filePost('p-1')] }),
         message: /two pendingPosts entries/,
       },
+      {
+        name: 'two waiting tasks with the same id',
+        content: withFixture({ choices: [choice(), bareChoice('c-1')] }),
+        message: /two choices entries/,
+      },
+      {
+        name: 'waiting tasks that are no list',
+        content: withFixture({ choices: { 'c-1': choice() } }),
+        message: /choices/,
+      },
+      { name: 'waiting tasks that are null', content: withFixture({ choices: null }), message: /choices/ },
     ];
 
     for (const { name, content, message, at } of cases) {
@@ -2690,6 +3089,8 @@ describe('inspectStateFile', () => {
       withFixture({ sessions: [session(), session()] }),
       withFixture({ approvals: [approval(), approval({ state: 'approved' })] }),
       withFixture({ pendingPosts: [markdownPost('p-1'), filePost('p-1')] }),
+      withFixture({ choices: [choice(), choice()] }),
+      withFixture({ choices: null }),
       withFixture({
         claims: [
           { key: 'k', at: T0 },

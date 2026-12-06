@@ -41,7 +41,10 @@ import {
   controlCard,
   helpText,
   notices,
+  noUsableProjectText,
   openFailedCard,
+  projectChoiceCard,
+  projectChoiceEnded,
   projectsText,
   restartCard,
   statusText,
@@ -520,7 +523,7 @@ describe('createRuntime', QUICK, () => {
     const world = build({ limits: { idleCloseSec: 30 } });
     world.driver.script(plainAnswer('The notes are in order.'));
     const bridge = world.runtime.open(IDENTITY);
-    const task = world.dm('please look at the notes of this project');
+    const task = world.dm('scratch: please look at the notes of this project');
     await bridge.handle(task);
     await delivered(world);
     const agent = world.driver.session(sessionOf(world, task).id);
@@ -535,13 +538,49 @@ describe('createRuntime', QUICK, () => {
     assert.equal(sessionOf(world, task).phase, 'dormant');
   });
 
-  it('starts a task of the owner in the default project, with what the configuration says of the agent', async () => {
+  it('asks the owner in which project a task that names none is to run, the default project first, and starts it there at the click, with what the configuration says of the agent', async () => {
     const world = build();
     world.driver.script(runsUntilInterrupted());
     const bridge = world.runtime.open(IDENTITY);
     const task = world.dm('please look at the notes of this project');
     await bridge.handle(task);
     await delivered(world);
+
+    // The machine has two projects: nothing starts in the default one by itself. The message has
+    // its receipt, and its thread the card that asks, with the projects of the configuration.
+    assert.equal(world.runtime.sessions.find(threadOf(task)), undefined);
+    assert.equal(world.driver.opened.length, 0, 'no agent is opened');
+    assert.deepEqual(world.chat.reactions(task.ref), [RECEIPT_EMOJI]);
+    const [waiting] = world.store.listChoices();
+    assert.ok(waiting !== undefined, 'the task is kept until its project is chosen');
+    const asked = projectChoiceCard({
+      choiceId: waiting.id,
+      home: world.home,
+      defaultAlias: 'scratch',
+      projects: [
+        { alias: 'scratch', cwd: join(world.home, 'work', 'scratch') },
+        { alias: 'site', cwd: join(world.home, 'work', 'site') },
+      ],
+    });
+    assert.deepEqual(said(world, task), [card(asked.card)]);
+    assert.deepEqual(waiting.offered, ['scratch', 'site']);
+    assert.ok(waiting.card !== undefined, 'the record knows where its card is');
+
+    // The owner clicks the first button, which is that of the default project.
+    await bridge.handle({
+      kind: 'action',
+      teamId: TEAM,
+      userId: OWNER,
+      appId: APP,
+      on: waiting.card,
+      threadTs: task.ref.ts,
+      actionId: `${ACTIONS.chooseProject}.0`,
+      value: waiting.id,
+      actionTs: '1700000100.000001',
+    });
+    await delivered(world);
+    assert.deepEqual(world.store.listChoices(), []);
+    assert.deepEqual(said(world, task)[0], card(projectChoiceEnded('chosen', 'scratch')));
 
     const cwd = join(world.home, 'work', 'scratch');
     const record = sessionOf(world, task);
@@ -555,7 +594,7 @@ describe('createRuntime', QUICK, () => {
 
     // The header of the session names the machine, and the directory as the owner knows it.
     assert.deepEqual(
-      said(world, task)[0],
+      said(world, task)[1],
       card(
         controlCard({
           sessionId: record.id,
@@ -597,6 +636,67 @@ describe('createRuntime', QUICK, () => {
     );
   });
 
+  it('hands the bridge the lifetime of an approval: a task that waits for its project is over once that has passed', async () => {
+    const world = build({ limits: { approvalTtlSec: 90 } });
+    assert.equal(world.runtime.limits.approvalTtlMs, 90_000);
+    const bridge = world.runtime.open(IDENTITY);
+    const task = world.dm('please look at the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+    const [waiting] = world.store.listChoices();
+    assert.ok(waiting !== undefined, 'the task waits for its project');
+
+    // A millisecond before its time the choice is open, and at its time it is over.
+    await advance(world, waiting.createdAt + 90_000 - world.clock.now() - 1);
+    assert.equal(world.store.listChoices().length, 1);
+    await advance(world, 1);
+    await delivered(world);
+    assert.deepEqual(world.store.listChoices(), []);
+    assert.deepEqual(said(world, task), [card(withMention(projectChoiceEnded('expired'), OWNER))]);
+    assert.equal(world.driver.opened.length, 0, 'nothing was started');
+  });
+
+  it('takes up, after a restart, the task the run before left waiting for its project, and leaves no timer behind when it stops', async () => {
+    const first = build({ limits: { approvalTtlSec: 90 } });
+    const task = first.dm('please look at the notes of this project');
+    await first.runtime.open(IDENTITY).handle(task);
+    await delivered(first);
+    first.runtime.close();
+    await first.runtime.stop();
+    assert.equal(first.clock.pending(), 0, 'no timer of the runtime is left');
+    const [waiting] = first.store.listChoices();
+    assert.ok(waiting?.card !== undefined, 'the record and the place of its card are kept');
+
+    const second = build({ after: first, limits: { approvalTtlSec: 90 } });
+    second.driver.script(plainAnswer('Done.'));
+    await second.runtime.recover();
+    const bridge = second.runtime.open(IDENTITY);
+    assert.equal(second.clock.pending() > 0, true, 'the task is waited for again');
+    await bridge.handle({
+      kind: 'action',
+      teamId: TEAM,
+      userId: OWNER,
+      appId: APP,
+      on: waiting.card,
+      threadTs: task.ref.ts,
+      actionId: `${ACTIONS.chooseProject}.1`,
+      value: waiting.id,
+      actionTs: '1700000100.000001',
+    });
+    await delivered(second);
+    const record = sessionOf(second, task);
+    assert.equal(record.project, 'site');
+    assert.equal(record.cwd, join(second.home, 'work', 'site'));
+    assert.deepEqual(second.store.listChoices(), []);
+    assert.deepEqual(said(second, task)[0], card(projectChoiceEnded('chosen', 'site')));
+    assert.deepEqual(said(second, task).at(-1), { kind: 'markdown', text: 'Done.' });
+    assert.deepEqual(
+      second.chat.reactions(task.ref),
+      [RECEIPT_EMOJI],
+      'one receipt, from the run that kept the task',
+    );
+  });
+
   it('starts a task in automatic mode where the sandbox works, and without a port that keeps the machine awake', async () => {
     const world = build({ awake: false });
     world.driver.script(plainAnswer('Done.'));
@@ -632,14 +732,14 @@ describe('createRuntime', QUICK, () => {
     const bridge = world.runtime.open(IDENTITY);
 
     // A protected path is refused without a question.
-    const first = world.dm('please add a line to the private key of this account');
+    const first = world.dm('scratch: please add a line to the private key of this account');
     await bridge.handle(first);
     await delivered(world);
     assert.equal(world.driver.session(sessionOf(world, first).id).decisions[0]?.outcome, 'denied');
     assert.deepEqual(world.store.listApprovals(), []);
 
     // An edit inside the project waits for the owner, under the digest of what was asked.
-    const second = world.dm('please add a line to the notes of this project');
+    const second = world.dm('scratch: please add a line to the notes of this project');
     await bridge.handle(second);
     await delivered(world);
     const record = sessionOf(world, second);
@@ -792,7 +892,7 @@ describe('createRuntime', QUICK, () => {
     assert.deepEqual(posts, ['card'], 'the news of the start is posted through the wrapper');
     await bridge.handle(world.dm('!version'));
     assert.deepEqual(posts, ['card', 'markdown'], 'the bridge posts through the wrapper');
-    await bridge.handle(world.dm('please look at the notes of this project'));
+    await bridge.handle(world.dm('scratch: please look at the notes of this project'));
     await delivered(world);
     assert.ok(posts.length > 3, 'the runner posts through the wrapper');
   });
@@ -808,7 +908,7 @@ describe('createRuntime', QUICK, () => {
       },
     });
     world.driver.script(plainAnswer('Done.'));
-    await world.runtime.open(IDENTITY).handle(world.dm('please look at the notes of this project'));
+    await world.runtime.open(IDENTITY).handle(world.dm('scratch: please look at the notes of this project'));
     await delivered(world);
     assert.deepEqual(asked, [[world.base, 'claude', REGION, world.agentSecrets]]);
     assert.deepEqual(world.driver.opened[0]?.env, {
@@ -854,12 +954,37 @@ describe('createRuntime, where an agent cannot be opened', QUICK, () => {
 
     world.driver.script(plainAnswer('Done.'));
     const bridge = world.runtime.open(IDENTITY);
-    const task = world.dm('auto: please look at the notes of this project');
+    const task = world.dm('auto: scratch: please look at the notes of this project');
     await bridge.handle(task);
     await delivered(world);
     assert.deepEqual(said(world, task), [card(notices.projectUnavailable('scratch', NO_SANDBOX))]);
     assert.deepEqual(world.runtime.sessions.list(), []);
     assert.deepEqual(world.driver.opened, []);
+  });
+
+  it('asks nobody for a project without a sandbox: a task that names none is told that no project can be used, each with the reason', async () => {
+    const world = build({ sandbox: BROKEN });
+    const bridge = world.runtime.open(IDENTITY);
+    const task = world.dm('auto: please look at the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+    assert.deepEqual(said(world, task), [
+      {
+        kind: 'markdown',
+        text: noUsableProjectText({
+          machine: MACHINE,
+          home: world.home,
+          defaultAlias: 'scratch',
+          projects: [
+            { alias: 'scratch', cwd: '', problem: NO_SANDBOX },
+            { alias: 'site', cwd: '', problem: NO_SANDBOX },
+          ],
+        }),
+      },
+    ]);
+    assert.deepEqual(world.chat.reactions(task.ref), [], 'a task that cannot start gets no receipt');
+    assert.deepEqual(world.store.listChoices(), []);
+    assert.deepEqual(world.runtime.sessions.list(), []);
   });
 
   it('opens no agent for a session that exists when the sandbox does not work, and takes it out of automatic mode', async () => {
@@ -905,7 +1030,7 @@ describe('createRuntime, where an agent cannot be opened', QUICK, () => {
       [thrown, 'TypeError'],
     ] as const) {
       world.driver.script(plainAnswer('Done.'));
-      const task = world.dm('please look at the notes of this project');
+      const task = world.dm('scratch: please look at the notes of this project');
       await world.runtime.open(IDENTITY).handle(task);
       await delivered(world);
       const record = sessionOf(world, task);
@@ -1207,7 +1332,7 @@ describe('createRuntime, from recover to close', QUICK, () => {
     assert.deepEqual(world.log, [
       { level: 'warn', message: 'the owner could not be told that the bridge is up', fields: undefined },
     ]);
-    const task = world.dm('please look at the notes of this project');
+    const task = world.dm('scratch: please look at the notes of this project');
     await bridge.handle(task);
     await delivered(world);
     assert.deepEqual(said(world, task).at(-1), { kind: 'markdown', text: 'Done.' });
@@ -1244,7 +1369,7 @@ describe('createRuntime, from recover to close', QUICK, () => {
     assert.doesNotThrow(() => world.runtime.close());
     assert.equal(world.runtime.bridge(), undefined);
     // Only a bridge that exists is closed: the one that is made afterwards takes events.
-    const task = world.dm('please look at the notes of this project');
+    const task = world.dm('scratch: please look at the notes of this project');
     await world.runtime.open(IDENTITY).handle(task);
     await delivered(world);
     assert.deepEqual(said(world, task).at(-1), { kind: 'markdown', text: 'Done.' });
@@ -1264,7 +1389,7 @@ describe('createRuntime, stop', QUICK, () => {
   /** A task whose agent runs a command of a process group that the test can watch being killed. */
   const runningTask = async (world: World, groups: number[]): Promise<SessionRecord> => {
     world.driver.processGroups = { groups, readAt: world.clock.now() };
-    const task = world.dm('please look at the notes of this project');
+    const task = world.dm('scratch: please look at the notes of this project');
     await world.runtime.open(IDENTITY).handle(task);
     await delivered(world);
     const record = sessionOf(world, task);

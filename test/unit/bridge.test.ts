@@ -9,16 +9,20 @@ import { createBridge, LATE_MS, OWNER_DM_KEY, RECEIPT_EMOJI, TITLE_KEPT } from '
 import { outgoingProblem } from '../../src/core/cards.ts';
 import { AVAILABLE_COMMANDS, parseCommand } from '../../src/core/directives.ts';
 import { neutralizeMarkdown } from '../../src/core/markdown-safety.ts';
-import type { Delivery, Outbox, PostOptions } from '../../src/core/outbox.ts';
+import type { Delivery, Outbox, PostOptions, UpdateOptions } from '../../src/core/outbox.ts';
 import {
   ACTIONS,
   approvalResolved,
   cardMessage,
   helpText,
   notices,
+  noUsableProjectText,
+  projectChoiceCard,
+  projectChoiceEnded,
   projectsText,
   statusText,
   versionText,
+  withMention,
 } from '../../src/core/render.ts';
 import type { OwnerInput, Sessions } from '../../src/core/sessions.ts';
 import type {
@@ -27,6 +31,7 @@ import type {
   ApprovalRecord,
   ApprovalState,
   Card,
+  ChoiceRecord,
   Inbound,
   InboundAction,
   InboundMessage,
@@ -38,7 +43,7 @@ import type {
   SessionRecord,
   ThreadRef,
 } from '../../src/core/types.ts';
-import type { Logger, PendingPost, PostTarget, Store } from '../../src/ports.ts';
+import type { Clock, Logger, PendingPost, PostTarget, Store } from '../../src/ports.ts';
 import { CLOCK_EPOCH_MS, ManualClock, settle } from '../fakes/clock.ts';
 import { CounterIds } from '../fakes/ids.ts';
 import { MemoryStore } from '../fakes/memory-store.ts';
@@ -107,6 +112,12 @@ const THEM = `<@${OTHER_BOT}>`;
 const DIRECTORIES: Readonly<Record<string, string>> = { scratch: '/w/scratch', bookmarks: '/w/bookmarks' };
 const ALIASES = Object.keys(DIRECTORIES);
 
+/** The projects of a machine that has one: a task that names no project runs there, and nobody is asked. */
+const ALONE: readonly string[] = ['scratch'];
+
+/** How long a task waits for its project on the test machine: the lifetime of an approval. */
+const TTL = 7_200_000;
+
 /**
  * What the first message of a task chose besides its prompt, in the form the bridge hands it over
  * in: the agent, the project and the mode of the record.
@@ -129,24 +140,57 @@ type Entry =
   | { op: 'other'; what: string }
   | { op: 'claim'; key: string; at: number; first: boolean }
   | { op: 'setValue'; key: string; value: string }
+  /** The record of a task that waits for its project was written, or written again. */
+  | { op: 'putChoice'; record: ChoiceRecord }
+  | { op: 'removeChoice'; id: string }
   | { op: 'begin'; record: SessionRecord; message: OwnerMessage }
   | { op: 'deliver'; sessionId: string; input: OwnerInput; taken: boolean }
   | { op: 'post'; to: PostTarget; message: Outgoing; options: PostOptions | undefined }
-  | { op: 'update'; ref: MessageRef; message: Outgoing; thread: PostTarget | undefined }
+  | {
+      op: 'update';
+      ref: MessageRef;
+      message: Outgoing;
+      thread: PostTarget | undefined;
+      options: UpdateOptions | undefined;
+    }
   | { op: 'react'; ref: MessageRef; emoji: string };
 
 /**
- * The store of a test with every call written into the journal. A read of a value is a `read`,
- * and whatever the bridge is not meant to touch is an `other`.
+ * The store of a test with every call written into the journal. A read is a `read`, and so is
+ * the opening of a batch, which changes nothing by itself: what was written together is in the
+ * `writes` of the store. Whatever the bridge is not meant to touch is an `other`.
  */
 function journaled(store: MemoryStore, journal: Entry[]): Store {
   const other = (what: string): void => {
     journal.push({ op: 'other', what: `store.${what}` });
   };
+  const read = (what: string): void => {
+    journal.push({ op: 'read', what: `store.${what}` });
+  };
   return {
     batch<T>(fn: () => T): T {
-      other('batch');
+      read('batch');
       return store.batch(fn);
+    },
+    getChoice(id: string): ChoiceRecord | undefined {
+      read('getChoice');
+      return store.getChoice(id);
+    },
+    findChoiceByThread(thread: ThreadRef): ChoiceRecord | undefined {
+      read('findChoiceByThread');
+      return store.findChoiceByThread(thread);
+    },
+    listChoices(): ChoiceRecord[] {
+      read('listChoices');
+      return store.listChoices();
+    },
+    putChoice(record: ChoiceRecord): void {
+      store.putChoice(record);
+      journal.push({ op: 'putChoice', record: structuredClone(record) });
+    },
+    removeChoice(id: string): void {
+      store.removeChoice(id);
+      journal.push({ op: 'removeChoice', id });
     },
     claim(key: string, at: number): boolean {
       const first = store.claim(key, at);
@@ -321,37 +365,84 @@ function isText(value: unknown): value is string {
   return typeof value === 'string' && value !== '';
 }
 
+/** Where the recording outbox says the message of its `nth` post is, counted from one. */
+function postedAt(channel: string, nth: number): MessageRef {
+  return { channel, ts: sentAgo(-1_000 - nth) };
+}
+
 /**
- * An outbox that records what it is handed and sends nothing. `assertClean()` holds every message
- * to the rules the fake chat holds a message to, as far as they apply to what the bridge says:
- * it fits into one chat message, Markdown is left unchanged by the neutraliser, a card holds no
- * bracket that is not an entity, a card is replaced by a card, and a post names its thread.
+ * An outbox that records what it is handed and sends nothing. What it is handed as durable it
+ * puts into the store, as the real one does, so that the writes of the store show what was kept
+ * together. `assertClean()` holds every message to the rules the fake chat holds a message to, as
+ * far as they apply to what the bridge says: it fits into one chat message, Markdown is left
+ * unchanged by the neutraliser, a card holds no bracket that is not an entity (but the mention of
+ * the owner on a line of its own), a card is replaced by a card, and a post names its thread.
  */
 class RecordingOutbox implements Outbox {
   /** What `post` and `update` reject with, to play an outbox that breaks its promise. */
   broken: Error | undefined;
+  /**
+   * What a post resolves with in place of the place of a new message: a post that was given up,
+   * or stopped.
+   */
+  delivery: Delivery | undefined;
+  /** While true a post does not resolve: the message is on its way. `arrive()` lets them all resolve. */
+  held = false;
+  /** The places the posts were made at, in the order of the posts that resolved with one. */
+  readonly places: MessageRef[] = [];
 
   readonly #journal: Entry[];
+  readonly #store: MemoryStore;
+  readonly #waiting: (() => void)[] = [];
+  #posts = 0;
+  #kept = 0;
 
-  constructor(journal: Entry[]) {
+  constructor(journal: Entry[], store: MemoryStore) {
     this.#journal = journal;
+    this.#store = store;
   }
 
   post(to: PostTarget, message: Outgoing, options?: PostOptions): Promise<Delivery> {
     this.#journal.push({ op: 'post', to: structuredClone(to), message: structuredClone(message), options });
+    if (options?.durable === true) this.#keep({ to, item: message });
     if (this.broken !== undefined) return Promise.reject(this.broken);
-    return Promise.resolve({ ok: true, ref: { channel: to.channel, ts: sentAgo(-1_000) } });
+    this.#posts += 1;
+    const ref = postedAt(to.channel, this.#posts);
+    const delivery = this.delivery ?? { ok: true, ref };
+    const arrived = (): Delivery => {
+      if (delivery.ok && delivery.ref !== undefined) this.places.push(delivery.ref);
+      return delivery;
+    };
+    if (!this.held) return Promise.resolve(arrived());
+    return new Promise((resolve) => {
+      this.#waiting.push(() => resolve(arrived()));
+    });
   }
 
-  update(ref: MessageRef, message: Outgoing, thread?: PostTarget): Promise<boolean> {
+  update(ref: MessageRef, message: Outgoing, thread?: PostTarget, options?: UpdateOptions): Promise<boolean> {
     this.#journal.push({
       op: 'update',
       ref: structuredClone(ref),
       message: structuredClone(message),
       thread,
+      options,
     });
+    if (options?.durable === true)
+      this.#keep({ to: thread ?? { channel: ref.channel }, item: message, replaces: ref });
     if (this.broken !== undefined) return Promise.reject(this.broken);
     return Promise.resolve(true);
+  }
+
+  /** Let every post that was held resolve, in the order they were made. */
+  arrive(): void {
+    this.held = false;
+    for (const resolve of this.#waiting.splice(0)) resolve();
+  }
+
+  /** Keep a durable item in the store, inside the batch of the caller when there is one. */
+  #keep(item: Omit<PendingPost, 'id' | 'createdAt'>): void {
+    this.#kept += 1;
+    this.#store.putPendingPost({ ...structuredClone(item), id: `post-${this.#kept}`, createdAt: NOW });
   }
 
   react(ref: MessageRef, emoji: string): void {
@@ -392,6 +483,7 @@ class RecordingOutbox implements Outbox {
   }
 
   assertClean(): void {
+    const mention = `<@${OWNER}>`;
     for (const entry of this.#journal) {
       if (entry.op !== 'post' && entry.op !== 'update') continue;
       const { message } = entry;
@@ -400,18 +492,21 @@ class RecordingOutbox implements Outbox {
       if (message.kind === 'markdown') {
         assert.equal(neutralizeMarkdown(message.text), message.text, `inert Markdown: ${shown}`);
       } else {
-        for (const line of [message.card.fallback, ...message.card.lines]) {
+        const [first, ...rest] = message.card.lines;
+        // The one bracket a card may hold is the mention of the owner, alone on its first line.
+        const lines = first === mention ? rest : message.card.lines;
+        for (const line of [message.card.fallback, ...lines]) {
           assert.doesNotMatch(line, /</, `no bracket in a card: ${shown}`);
         }
       }
       if (entry.op === 'update') assert.equal(message.kind, 'card', 'a card is replaced by a card');
       if (entry.op === 'post') {
         assert.ok(isText(entry.to.channel) && isText(entry.to.threadTs), `a post names its thread: ${shown}`);
-        assert.equal(
-          entry.options?.durable ?? false,
-          false,
-          'what the bridge says is not kept across a restart',
-        );
+      }
+      // What the bridge keeps across a restart is a card of a task that waits for its project:
+      // the card that asks, or the line that says how the choice ended.
+      if (entry.options?.durable === true) {
+        assert.equal(message.kind, 'card', `only a card is kept across a restart: ${shown}`);
       }
     }
   }
@@ -455,9 +550,12 @@ class RecordingLogger implements Logger {
  * The projects of the test machine. `unusable` names the ones whose directory cannot be used, with
  * the reason.
  */
-function projectsOf(unusable: Readonly<Record<string, string>> = {}): Projects {
+function projectsOf(
+  unusable: Readonly<Record<string, string>> = {},
+  aliases: readonly string[] = ALIASES,
+): Projects {
   return {
-    aliases: ALIASES,
+    aliases,
     defaultAlias: 'scratch',
     open(alias: string): { cwd: string } {
       const problem = Object.hasOwn(unusable, alias) ? unusable[alias] : undefined;
@@ -474,6 +572,14 @@ type Seed = {
   approvals?: readonly ApprovalRecord[];
   /** Projects whose directory cannot be used, with the reason `Projects.open` gives. */
   unusable?: Readonly<Record<string, string>>;
+  /** The projects of the machine: `scratch` and `bookmarks` unless a test says otherwise. */
+  aliases?: readonly string[];
+  /** Tasks the previous run left waiting for their project, as the store holds them. */
+  choices?: readonly ChoiceRecord[];
+  /** The store to go on with, in place of an empty one: that of a run before this one. */
+  memory?: MemoryStore;
+  /** The clock to go on with, in place of a new one. */
+  clock?: ManualClock;
   deps?: Partial<BridgeDeps>;
 };
 
@@ -486,18 +592,29 @@ type World = {
   sessions: RecordingSessions;
   outbox: RecordingOutbox;
   logger: RecordingLogger;
-  /** Everything the bridge did, questions included. */
+  /** Everything the bridge did since it was created, questions included. */
   journal: Entry[];
+  /** What the bridge did when it was created, questions included. */
+  created: Entry[];
   /** Everything the bridge did that is more than a question. */
   acts(): Entry[];
 };
 
 function world(seed: Seed = {}): World {
   const journal: Entry[] = [];
-  const clock = new ManualClock();
-  const memory = new MemoryStore(clock);
+  const clock = seed.clock ?? new ManualClock();
+  let memory = seed.memory ?? new MemoryStore(clock);
+  if (seed.choices !== undefined) {
+    // What a run before this one left of a task that waits: its record, and the claim of its message.
+    for (const record of seed.choices) {
+      memory.claim(messageKey({ channel: record.thread.channel, ts: record.message.id }), clock.now());
+      memory.putChoice(record);
+    }
+    // The writes of this run begin empty.
+    memory = memory.reopened();
+  }
   const sessions = new RecordingSessions(journal, seed.sessions ?? [], seed.approvals ?? []);
-  const outbox = new RecordingOutbox(journal);
+  const outbox = new RecordingOutbox(journal, memory);
   const logger = new RecordingLogger();
   const deps: BridgeDeps = {
     owner: { teamId: TEAM, ownerUserId: OWNER, appId: APP },
@@ -511,15 +628,19 @@ function world(seed: Seed = {}): World {
     clock,
     ids: new CounterIds(),
     logger,
-    projects: projectsOf(seed.unusable),
+    projects: projectsOf(seed.unusable, seed.aliases),
     agents: ['claude', 'codex'],
     defaultAgent: 'claude',
     autoAvailable: true,
+    approvalTtlMs: TTL,
     maxRunningTurns: 2,
     ...seed.deps,
   };
+  const bridge = createBridge(deps);
+  // What the bridge does when it is created is kept apart: the journal is what it does afterwards.
+  const created = journal.splice(0);
   return {
-    bridge: createBridge(deps),
+    bridge,
     deps,
     clock,
     memory,
@@ -527,6 +648,7 @@ function world(seed: Seed = {}): World {
     outbox,
     logger,
     journal,
+    created,
     acts: () => journal.filter((entry) => entry.op !== 'read'),
   };
 }
@@ -547,6 +669,17 @@ async function handled(on: World, ...events: Inbound[]): Promise<Entry[]> {
     'no event ends in an error',
   );
   return on.acts();
+}
+
+/** What the bridge does for `events` on a machine that has done other things before. */
+async function next(on: World, ...events: Inbound[]): Promise<Entry[]> {
+  const before = on.acts().length;
+  return (await handled(on, ...events)).slice(before);
+}
+
+/** What the store wrote since its bridge was created, write by write, by the kind of each change. */
+function writesOf(on: World): string[][] {
+  return on.memory.writes.map((write) => write.changes.map((change) => change.op));
 }
 
 // ----------------------------------------------------------------------------- records
@@ -608,6 +741,37 @@ function started(thread: ThreadRef, title: string, over: Partial<SessionRecord> 
   };
 }
 
+/**
+ * The record of the first task a bridge keeps until its project is chosen: the direct message
+ * under test, typed as "fix the tests", on the test machine, before its card is posted.
+ */
+function waitingTask(over: Partial<ChoiceRecord> = {}): ChoiceRecord {
+  return {
+    id: 'choice-1',
+    thread: DM_TOP,
+    message: { id: TS, text: 'fix the tests' },
+    offered: ['scratch', 'bookmarks'],
+    createdAt: NOW,
+    ...over,
+  };
+}
+
+/**
+ * The card that asks for the project of a waiting task on the test machine. `unusable` names the
+ * projects that cannot be used, with the reason, as `Seed.unusable` does.
+ */
+function askingCard(id = 'choice-1', unusable: Readonly<Record<string, string>> = {}): Card {
+  return projectChoiceCard({
+    choiceId: id,
+    home: HOME,
+    defaultAlias: 'scratch',
+    projects: ALIASES.map((alias) => {
+      const problem = Object.hasOwn(unusable, alias) ? unusable[alias] : undefined;
+      return problem === undefined ? { alias, cwd: DIRECTORIES[alias] ?? '' } : { alias, cwd: '', problem };
+    }),
+  }).card;
+}
+
 // ----------------------------------------------------------------------------- events
 
 /** Mentions are derived from the text so the two can never disagree in a fixture. */
@@ -649,6 +813,24 @@ function click(over: Partial<InboundAction> = {}): InboundAction {
     actionTs: CLICK_TS,
     ...over,
   };
+}
+
+/** The action id of the button for the project at `place` among the ones a card offers. */
+const projectButton = (place: number): string => `${ACTIONS.chooseProject}.${place}`;
+
+/**
+ * A click of the owner on a button of the card of the first waiting task of a bridge, which
+ * stands in the thread the direct message under test started: the button of the project at
+ * `place`, or the cancel button.
+ */
+function choose(place: number | 'cancel', over: Partial<InboundAction> = {}): InboundAction {
+  return click({
+    actionId: place === 'cancel' ? ACTIONS.cancelChoice : projectButton(place),
+    value: 'choice-1',
+    on: postedAt(DM, 1),
+    threadTs: TS,
+    ...over,
+  });
 }
 
 /** Build values the types forbid, the way a careless adapter could. */
@@ -695,8 +877,51 @@ const replaced = (ref: MessageRef, card: Card, thread: PostTarget | undefined): 
   ref,
   message: cardMessage(card),
   thread,
+  options: undefined,
 });
 const receipt = (ref: MessageRef): Entry => ({ op: 'react', ref, emoji: RECEIPT_EMOJI });
+/** The record of a waiting task was written. */
+const kept = (record: ChoiceRecord): Entry => ({ op: 'putChoice', record });
+const dropped = (id: string): Entry => ({ op: 'removeChoice', id });
+/** A card or a line of a waiting task was posted into its thread, to be kept across a restart. */
+const postedForGood = (thread: ThreadRef, card: Card): Entry => ({
+  op: 'post',
+  to: { channel: thread.channel, threadTs: thread.threadTs },
+  message: cardMessage(card),
+  options: { durable: true },
+});
+/** The line that ends a choice took the place of its card, to be kept across a restart. */
+const replacedForGood = (ref: MessageRef, card: Card, thread: ThreadRef): Entry => ({
+  op: 'update',
+  ref,
+  message: cardMessage(card),
+  thread: { channel: thread.channel, threadTs: thread.threadTs },
+  options: { durable: true },
+});
+/** The line that says how a choice ended. The line of a time that ran out mentions the owner. */
+const LINE = {
+  chosen: (alias: string): Card => projectChoiceEnded('chosen', alias),
+  cancelled: projectChoiceEnded('cancelled'),
+  retracted: projectChoiceEnded('retracted'),
+  expired: withMention(projectChoiceEnded('expired'), OWNER),
+  unavailable: projectChoiceEnded('unavailable'),
+  unshowable: projectChoiceEnded('unshowable'),
+  over: projectChoiceEnded('over'),
+} as const;
+
+/**
+ * What the bridge does for a direct message at top level that it keeps until its project is
+ * chosen, after the claim: the record and the card, the receipt, and the record once more when
+ * the outbox has said where the card is.
+ */
+function keptWaiting(record: ChoiceRecord, card: Card, place: MessageRef = postedAt(DM, 1)): Entry[] {
+  return [
+    kept(record),
+    postedForGood(record.thread, card),
+    receipt({ channel: record.thread.channel, ts: record.message.id }),
+    kept({ ...record, card: place }),
+  ];
+}
 
 /** What the bridge does first with a direct message it acts on, on a machine that has seen none before. */
 const takenDm = (ref: MessageRef = DM_MESSAGE): Entry[] => [claimed(messageKey(ref)), keptConversation(DM)];
@@ -849,6 +1074,11 @@ const TEXTS: readonly { text: string; kind: TextKind }[] = [
 type Outcome =
   /** A session is begun with it, and it gets the receipt. */
   | 'task'
+  /**
+   * It is kept until the owner has chosen its project: a record and the card that asks, and the
+   * receipt. No session is begun and no agent gets it.
+   */
+  | 'choice'
   /** It goes to the session of its thread, and it gets the receipt. */
   | 'follow_up'
   /** It is answered: a command is carried out or a notice is posted. No agent gets it. */
@@ -866,11 +1096,18 @@ type Place = {
 const forAnAgent = (kind: TextKind): boolean =>
   kind === 'prompt' || kind === 'directives' || kind === 'project';
 
+/**
+ * What a direct message at top level leads to on the test machine, which has two projects: a
+ * task that names its project starts, and one that names none waits for the owner to choose.
+ */
+const directly = (kind: TextKind): Outcome =>
+  kind === 'project' ? 'task' : forAnAgent(kind) ? 'choice' : 'answer';
+
 const PLACES: readonly Place[] = [
   {
     name: 'a direct message at top level',
     event: (text) => dm(text),
-    outcome: (kind) => (forAnAgent(kind) ? 'task' : 'answer'),
+    outcome: directly,
   },
   {
     name: 'a reply in a direct-message thread that holds a session',
@@ -927,7 +1164,7 @@ const PLACES: readonly Place[] = [
   {
     name: 'a file share',
     event: (text) => dm(text, { subtype: 'file_share', hasFiles: true }),
-    outcome: (kind) => (forAnAgent(kind) ? 'task' : 'answer'),
+    outcome: directly,
   },
 ];
 
@@ -946,6 +1183,18 @@ const OTHER_SENDERS: readonly { name: string; over: Partial<InboundMessage> }[] 
  * that may stand in front of one.
  */
 const NOT_FOR_AN_AGENT = /^[\s\p{Cf}]*(?:(?:<@[^<>]*>\s*)*[!！]|$)/u;
+
+/**
+ * The records of the tasks the bridge kept until their project is chosen, each as it was written
+ * first: a record is written once more when it learns where its card is.
+ */
+function recordsKept(acts: readonly Entry[]): ChoiceRecord[] {
+  const kept = new Map<string, ChoiceRecord>();
+  for (const entry of acts) {
+    if (entry.op === 'putChoice' && !kept.has(entry.record.id)) kept.set(entry.record.id, entry.record);
+  }
+  return [...kept.values()];
+}
 
 /** The texts the bridge handed to a session, as a first message or as a reply. */
 function textsHandedOver(acts: readonly Entry[]): string[] {
@@ -982,18 +1231,28 @@ describe('bridge: every message, by who sent it, where and what it says', () => 
         const answers = acts.filter(
           (entry) => entry.op === 'post' || (entry.op === 'deliver' && entry.input.type !== 'message'),
         );
+        const kept = recordsKept(acts);
 
         if (outcome === 'nothing') {
           assert.deepEqual(acts, [], label);
           assert.deepEqual(on.memory.writes, [], label);
           continue;
         }
+        const reachesASession = outcome === 'task' || outcome === 'follow_up';
         assert.deepEqual(acts[0], claimed(messageKey(event.ref)), `${label}: claimed before anything else`);
         assert.equal(acts.filter((entry) => entry.op === 'claim').length, 1, label);
         assert.equal(begins.length, outcome === 'task' ? 1 : 0, `${label}: sessions begun`);
-        assert.equal(handedOver.length, outcome === 'answer' ? 0 : 1, `${label}: texts handed to a session`);
+        assert.equal(handedOver.length, reachesASession ? 1 : 0, `${label}: texts handed to a session`);
         assert.deepEqual(receipts, outcome === 'answer' ? [] : [receipt(event.ref)], `${label}: receipt`);
         if (outcome === 'answer') assert.ok(answers.length >= 1, `${label}: answered`);
+        // A task waits for its project exactly where the table says so, and what is kept of it
+        // is what an agent may be handed later.
+        assert.equal(kept.length, outcome === 'choice' ? 1 : 0, `${label}: tasks kept for later`);
+        for (const record of kept) {
+          assert.deepEqual(record.thread, { channel: event.ref.channel, threadTs: event.ref.ts }, label);
+          assert.equal(record.message.id, event.ref.ts, label);
+          assert.doesNotMatch(record.message.text, NOT_FOR_AN_AGENT, label);
+        }
         for (const handed of handedOver) assert.doesNotMatch(handed, NOT_FOR_AN_AGENT, label);
         assert.equal(
           acts.some((entry) => entry.op === 'other' || entry.op === 'update'),
@@ -1011,7 +1270,7 @@ describe('bridge: every message, by who sent it, where and what it says', () => 
       ['blank', 'command', 'directives', 'project', 'prompt', 'unknown_command', 'unknown_project'].sort(),
     );
     const outcomes = new Set(PLACES.flatMap((place) => [...kinds].map((kind) => place.outcome(kind))));
-    assert.deepEqual([...outcomes].sort(), ['answer', 'follow_up', 'nothing', 'task']);
+    assert.deepEqual([...outcomes].sort(), ['answer', 'choice', 'follow_up', 'nothing', 'task']);
   });
 });
 
@@ -1029,10 +1288,19 @@ describe('bridge: a new task', () => {
   /** The first message of a task that names no agent, no project and no mode. */
   const prompt: OwnerMessage = { id: TS, text: 'fix the tests', directives: DEFAULTS };
 
+  /** A machine with one project: a task that names none runs there. */
+  const alone: Seed = { aliases: ALONE };
+
   const rows: Row[] = [
     {
-      name: 'a direct message starts a session with the default agent, in the default project, in mode ask',
+      name: 'a direct message starts a session with the default agent, in the one project of the machine, in mode ask',
+      seed: alone,
       event: dm('fix the tests'),
+      expect: [begun(started(DM_TOP, 'fix the tests'), prompt), receipt(DM_MESSAGE)],
+    },
+    {
+      name: 'a direct message that names its project starts a session there at once, whatever else is registered',
+      event: dm('[scratch] fix the tests'),
       expect: [begun(started(DM_TOP, 'fix the tests'), prompt), receipt(DM_MESSAGE)],
     },
     {
@@ -1053,12 +1321,13 @@ describe('bridge: a new task', () => {
     },
     {
       name: 'a directive for the mode ask is no different from none',
+      seed: alone,
       event: dm('ask: fix the tests'),
       expect: [begun(started(DM_TOP, 'fix the tests'), prompt), receipt(DM_MESSAGE)],
     },
     {
       name: 'the default agent is the one of the configuration',
-      seed: { deps: { defaultAgent: 'codex' } },
+      seed: { ...alone, deps: { defaultAgent: 'codex' } },
       event: dm('fix the tests'),
       expect: [
         begun(started(DM_TOP, 'fix the tests', { agent: 'codex' }), {
@@ -1070,6 +1339,7 @@ describe('bridge: a new task', () => {
     },
     {
       name: 'a keyword glued to the text selects nothing and stays in the prompt',
+      seed: alone,
       event: dm('auto:complete the tests'),
       expect: [
         begun(started(DM_TOP, 'auto:complete the tests'), { ...prompt, text: 'auto:complete the tests' }),
@@ -1101,8 +1371,8 @@ describe('bridge: a new task', () => {
       expect: [saidCard(DM_TOP, notices.projectUnavailable('bookmarks', 'the directory does not exist'))],
     },
     {
-      name: 'the default project is opened like any other',
-      seed: { unusable: { scratch: 'the directory is the home directory' } },
+      name: 'the one project of a machine is opened like any other',
+      seed: { ...alone, unusable: { scratch: 'the directory is the home directory' } },
       event: dm('fix the tests'),
       expect: [
         saidCard(DM_TOP, notices.projectUnavailable('scratch', 'the directory is the home directory')),
@@ -1116,7 +1386,7 @@ describe('bridge: a new task', () => {
     },
     {
       name: 'auto on a machine without automatic mode starts in ask and says so, once the session has the message',
-      seed: { deps: { autoAvailable: false } },
+      seed: { ...alone, deps: { autoAvailable: false } },
       event: dm('auto: fix the tests'),
       expect: [
         begun(started(DM_TOP, 'fix the tests'), prompt),
@@ -1126,7 +1396,7 @@ describe('bridge: a new task', () => {
     },
     {
       name: 'a machine without automatic mode says nothing about it to a task that does not ask for it',
-      seed: { deps: { autoAvailable: false } },
+      seed: { ...alone, deps: { autoAvailable: false } },
       event: dm('codex: fix the tests'),
       expect: [
         begun(started(DM_TOP, 'fix the tests', { agent: 'codex' }), {
@@ -1138,7 +1408,7 @@ describe('bridge: a new task', () => {
     },
     {
       name: 'only true says that automatic mode is available',
-      seed: { deps: { autoAvailable: untyped('yes') } },
+      seed: { ...alone, deps: { autoAvailable: untyped('yes') } },
       event: dm('auto: fix the tests'),
       expect: [
         begun(started(DM_TOP, 'fix the tests'), prompt),
@@ -1148,6 +1418,7 @@ describe('bridge: a new task', () => {
     },
     {
       name: 'files that came with the text are dropped, and the thread is told after the receipt',
+      seed: alone,
       event: dm('fix the tests', { subtype: 'file_share', hasFiles: true }),
       expect: [
         begun(started(DM_TOP, 'fix the tests'), prompt),
@@ -1157,7 +1428,7 @@ describe('bridge: a new task', () => {
     },
     {
       name: 'a task that asked for auto and came with files is told both, in that order',
-      seed: { deps: { autoAvailable: false } },
+      seed: { ...alone, deps: { autoAvailable: false } },
       event: dm('auto: fix the tests', { hasFiles: true }),
       expect: [
         begun(started(DM_TOP, 'fix the tests'), prompt),
@@ -1198,7 +1469,7 @@ describe('bridge: a new task', () => {
     'hands the runner a record it can keep: dormant, nothing waiting, and new every time',
     QUICK,
     async () => {
-      const on = world();
+      const on = world({ aliases: ALONE });
       const second = sentAgo(900);
       await handled(on, dm('fix the tests'), dm('and the docs', { ref: { channel: DM, ts: second } }));
       const records = on.acts().flatMap((entry) => (entry.op === 'begin' ? [entry.record] : []));
@@ -1219,22 +1490,27 @@ describe('bridge: a new task', () => {
     'hands over, with the prompt, what the message chose: the agent, the project and the mode of the record',
     QUICK,
     async () => {
-      const typed: { text: string; deps?: Partial<BridgeDeps>; directives: string }[] = [
-        { text: 'fix the tests', directives: '["claude","scratch","ask"]' },
+      // A message that names no project is typed on a machine with one, where it starts at once.
+      const typed: { text: string; seed?: Seed; directives: string }[] = [
+        { text: 'fix the tests', seed: alone, directives: '["claude","scratch","ask"]' },
         // Spelled out or left to the defaults, and in any order: the same choices are the same text.
         { text: 'claude: ask: [scratch] fix the tests', directives: '["claude","scratch","ask"]' },
         { text: '[scratch] ask: claude: fix the tests', directives: '["claude","scratch","ask"]' },
         { text: 'bookmarks: auto: codex: fix the tests', directives: '["codex","bookmarks","auto"]' },
-        { text: 'fix the tests', deps: { defaultAgent: 'codex' }, directives: '["codex","scratch","ask"]' },
+        {
+          text: 'fix the tests',
+          seed: { ...alone, deps: { defaultAgent: 'codex' } },
+          directives: '["codex","scratch","ask"]',
+        },
         // The mode is the one the session begins in, whatever the message asked for.
         {
           text: 'auto: fix the tests',
-          deps: { autoAvailable: false },
+          seed: { ...alone, deps: { autoAvailable: false } },
           directives: '["claude","scratch","ask"]',
         },
       ];
-      for (const { text, deps, directives } of typed) {
-        const on = world(deps === undefined ? {} : { deps });
+      for (const { text, seed, directives } of typed) {
+        const on = world(seed);
         const begin = (await handled(on, dm(text))).find((entry) => entry.op === 'begin');
         assert.ok(begin?.op === 'begin', text);
         assert.deepEqual(begin.message, { id: TS, text: 'fix the tests', directives }, text);
@@ -1249,7 +1525,7 @@ describe('bridge: a new task', () => {
   );
 
   it('starts nothing, and gives no receipt, when the runner refuses the session', QUICK, async () => {
-    const on = world({ deps: { autoAvailable: false } });
+    const on = world({ aliases: ALONE, deps: { autoAvailable: false } });
     on.sessions.refusal = new Error('the runner is shutting down');
     const acts = await handled(on, dm('auto: fix the tests', { hasFiles: true }));
     assert.deepEqual(acts, [
@@ -1339,7 +1615,7 @@ describe('bridge: a new task', () => {
 
     for (const { name, text, title } of cases) {
       it(name, QUICK, async () => {
-        const on = world();
+        const on = world({ aliases: ALONE });
         const acts = await handled(on, dm(text));
         const begin = acts.find((entry) => entry.op === 'begin');
         assert.equal(begin?.op === 'begin' ? begin.record.title : undefined, title);
@@ -1367,7 +1643,7 @@ describe('bridge: a new task', () => {
       for (let seed = 1; seed <= 200; seed += 1) {
         const roll = dice(seed);
         const text = `go${Array.from({ length: roll.int(0, 8) }, () => roll.pick(pieces)).join('')}`;
-        const on = world();
+        const on = world({ aliases: ALONE });
         const acts = await handled(on, dm(text));
         const begin = acts.find((entry) => entry.op === 'begin');
         assert.ok(begin?.op === 'begin', `seed ${seed}: a session is begun`);
@@ -2065,7 +2341,7 @@ describe('bridge: a message that is older than LATE_MS when it arrives', () => {
         [LATE_MS * 10, false],
       ];
       for (const [age, carriedOut] of ages) {
-        const on = world();
+        const on = world({ aliases: ALONE });
         const acts = await handled(on, dm('fix the tests', { ref: { channel: DM, ts: sentAgo(age) } }));
         assert.equal(
           acts.some((entry) => entry.op === 'begin'),
@@ -2077,7 +2353,7 @@ describe('bridge: a message that is older than LATE_MS when it arrives', () => {
   );
 
   it('goes by the clock at the moment the message arrives', QUICK, async () => {
-    const on = world();
+    const on = world({ aliases: ALONE });
     on.clock.advance(LATE_MS - 1_000);
     await on.bridge.handle(dm('fix the tests'));
     on.clock.advance(1);
@@ -2090,7 +2366,7 @@ describe('bridge: a message that is older than LATE_MS when it arrives', () => {
   });
 
   it('carries out a message whose timestamp lies ahead of this machine’s clock', QUICK, async () => {
-    const on = world();
+    const on = world({ aliases: ALONE });
     const acts = await handled(on, dm('fix the tests', { ref: { channel: DM, ts: sentAgo(-5_000) } }));
     assert.equal(acts.filter((entry) => entry.op === 'begin').length, 1);
   });
@@ -2517,102 +2793,157 @@ describe('bridge: an edit or a deletion', () => {
     },
   );
 
-  describe('of a message that began a task and waits for a slot', () => {
-    /** A machine whose slots are all taken, after the owner typed `text` as a direct message. */
-    async function waitingFor(text: string, deps: Partial<BridgeDeps> = {}): Promise<World> {
-      const on = world({ deps });
+  /**
+   * How the task of the tests below began. A message that names no project begins its task at
+   * once on a machine with one project. On a machine with two it waits for its project, and its
+   * task begins when the owner clicks the button of the default project: what the message chose
+   * then names the project that was chosen for it.
+   */
+  const beginnings: { name: string; seed: Seed; chosen: boolean }[] = [
+    { name: 'at once, on a machine with one project', seed: { aliases: ALONE }, chosen: false },
+    { name: 'with a click on the card that asked for its project', seed: {}, chosen: true },
+  ];
+
+  for (const beginning of beginnings) {
+    describe(`of a message that began a task ${beginning.name}, and waits for a slot`, () => {
+      /** A machine whose slots are all taken, after the owner typed `text` as a direct message. */
+      async function waitingFor(text: string, deps: Partial<BridgeDeps> = {}): Promise<World> {
+        const on = world({ ...beginning.seed, deps });
+        on.sessions.queues = true;
+        await handled(on, dm(text));
+        if (beginning.chosen) await handled(on, choose(0));
+        const begins = on.acts().filter((entry) => entry.op === 'begin');
+        assert.equal(begins.length, 1, 'a session is begun');
+        return on;
+      }
+
+      /** What the bridge does for `events` on a machine that has done other things before. */
+      async function afterwards(on: World, ...events: Inbound[]): Promise<Entry[]> {
+        const before = on.acts().length;
+        return (await handled(on, ...events)).slice(before);
+      }
+
+      const edited = (text: string): InboundMessage => dm(text, { subtype: 'message_changed' });
+
+      it(
+        'takes the message back when the owner corrects nothing but its mode: the task does not start in the mode that was typed first',
+        QUICK,
+        async () => {
+          const on = await waitingFor('auto: fix it');
+          assert.deepEqual(on.sessions.get('s-1')?.waiting, [
+            { id: TS, text: 'fix it', directives: chose('claude', 'scratch', 'auto') },
+          ]);
+          assert.deepEqual(await afterwards(on, edited('ask: fix it')), retractOf('s-1', TS));
+          assert.deepEqual(on.sessions.get('s-1')?.waiting, []);
+        },
+      );
+
+      it('leaves the message waiting when an edit says the same in other words', QUICK, async () => {
+        const on = await waitingFor('auto: fix it');
+        const same = [
+          'auto: fix it',
+          'AUTO: fix it',
+          'auto:   fix it',
+          'claude: auto: fix it',
+          '[scratch] auto: fix it',
+          'ask: auto: fix it',
+        ];
+        for (const text of same) assert.deepEqual(await afterwards(on, edited(text)), [], text);
+        assert.equal(on.sessions.get('s-1')?.waiting.length, 1);
+      });
+
+      it('never takes the message back for a mode the owner switched with a button', QUICK, async () => {
+        const on = await waitingFor('fix the tests');
+        const card: MessageRef = { channel: DM, ts: sentAgo(800) };
+        const switched = await afterwards(
+          on,
+          click({ actionId: ACTIONS.setAuto, value: 's-1', on: card, threadTs: TS }),
+          // The chat service reports the message again as it was typed.
+          edited('fix the tests'),
+          edited('ask: fix the tests'),
+        );
+        assert.deepEqual(
+          switched.map((entry) => (entry.op === 'deliver' ? entry.input.type : entry.op)),
+          ['claim', 'set_mode'],
+        );
+        // The session is in the mode of the button, and the message still says what it chose itself.
+        assert.equal(on.sessions.get('s-1')?.mode, 'auto');
+        assert.deepEqual(on.sessions.get('s-1')?.waiting, [
+          { id: TS, text: 'fix the tests', directives: DEFAULTS },
+        ]);
+      });
+
+      it('never takes the message back for a mode the owner switched with a command', QUICK, async () => {
+        const on = await waitingFor('auto: fix the tests');
+        const command = dm('!mode ask', { ref: { channel: DM, ts: sentAgo(800) }, threadTs: TS });
+        const switched = await afterwards(on, command, edited('auto: fix the tests'));
+        assert.deepEqual(
+          switched.map((entry) => (entry.op === 'deliver' ? entry.input.type : entry.op)),
+          ['claim', 'set_mode'],
+        );
+        assert.equal(on.sessions.get('s-1')?.mode, 'ask');
+        assert.equal(on.sessions.get('s-1')?.waiting.length, 1);
+      });
+
+      it(
+        'judges an edit by what the message chose, not by the mode the session was switched to since',
+        QUICK,
+        async () => {
+          const on = await waitingFor('fix the tests');
+          const card: MessageRef = { channel: DM, ts: sentAgo(800) };
+          await afterwards(on, click({ actionId: ACTIONS.setAuto, value: 's-1', on: card, threadTs: TS }));
+          // The message chose ask and would choose auto: that is a change, whatever the session is in.
+          assert.deepEqual(await afterwards(on, edited('auto: fix the tests')), retractOf('s-1', TS));
+        },
+      );
+
+      it('posts nothing for an edit, whatever the message would be told if it were new', QUICK, async () => {
+        for (const text of ['[bookmark] fix it', 'bookmarks: fix it', 'codex: fix it', 'auto: fix it', '']) {
+          const on = await waitingFor('fix it', { agents: ['claude'], autoAvailable: false });
+          const acts = await afterwards(on, edited(text));
+          // Automatic mode is not available on this machine: the task began in ask and would again.
+          assert.deepEqual(acts, text === 'auto: fix it' ? [] : retractOf('s-1', TS), JSON.stringify(text));
+        }
+      });
+    });
+  }
+
+  describe('of a message that named no project and began its task in the one the owner chose, which is not the default', () => {
+    const edited = (text: string): InboundMessage => dm(text, { subtype: 'message_changed' });
+
+    /** A machine whose slots are all taken, after the owner typed `fix it` and chose the second project. */
+    async function chosenBesideTheDefault(): Promise<World> {
+      const on = world();
       on.sessions.queues = true;
-      const acts = await handled(on, dm(text));
-      assert.equal(acts.filter((entry) => entry.op === 'begin').length, 1, 'a session is begun');
+      await handled(on, dm('fix it'), choose(1));
+      assert.deepEqual(on.sessions.get('s-1')?.waiting, [
+        { id: TS, text: 'fix it', directives: chose('claude', 'bookmarks', 'ask') },
+      ]);
       return on;
     }
 
-    /** What the bridge does for `events` on a machine that has done other things before. */
-    async function afterwards(on: World, ...events: Inbound[]): Promise<Entry[]> {
-      const before = on.acts().length;
-      return (await handled(on, ...events)).slice(before);
-    }
-
-    const edited = (text: string): InboundMessage => dm(text, { subtype: 'message_changed' });
-
     it(
-      'takes the message back when the owner corrects nothing but its mode: the task does not start in the mode that was typed first',
+      'asks for the project that was chosen for it: an edit that names none, or that one, changes nothing',
       QUICK,
       async () => {
-        const on = await waitingFor('auto: fix it');
-        assert.deepEqual(on.sessions.get('s-1')?.waiting, [
-          { id: TS, text: 'fix it', directives: chose('claude', 'scratch', 'auto') },
-        ]);
-        assert.deepEqual(await afterwards(on, edited('ask: fix it')), retractOf('s-1', TS));
-        assert.deepEqual(on.sessions.get('s-1')?.waiting, []);
+        const on = await chosenBesideTheDefault();
+        // The message as it was (a link preview was added), a default spelled out, and the project by its name.
+        const same = [
+          'fix it',
+          'ask: fix it',
+          'claude: fix it',
+          '[bookmarks] fix it',
+          'bookmarks: ask: fix it',
+        ];
+        for (const text of same) assert.deepEqual(await next(on, edited(text)), [], text);
+        assert.equal(on.sessions.get('s-1')?.waiting.length, 1);
       },
     );
 
-    it('leaves the message waiting when an edit says the same in other words', QUICK, async () => {
-      const on = await waitingFor('auto: fix it');
-      const same = [
-        'auto: fix it',
-        'AUTO: fix it',
-        'auto:   fix it',
-        'claude: auto: fix it',
-        '[scratch] auto: fix it',
-        'ask: auto: fix it',
-      ];
-      for (const text of same) assert.deepEqual(await afterwards(on, edited(text)), [], text);
-      assert.equal(on.sessions.get('s-1')?.waiting.length, 1);
-    });
-
-    it('never takes the message back for a mode the owner switched with a button', QUICK, async () => {
-      const on = await waitingFor('fix the tests');
-      const card: MessageRef = { channel: DM, ts: sentAgo(800) };
-      const switched = await afterwards(
-        on,
-        click({ actionId: ACTIONS.setAuto, value: 's-1', on: card, threadTs: TS }),
-        // The chat service reports the message again as it was typed.
-        edited('fix the tests'),
-        edited('ask: fix the tests'),
-      );
-      assert.deepEqual(
-        switched.map((entry) => (entry.op === 'deliver' ? entry.input.type : entry.op)),
-        ['claim', 'set_mode'],
-      );
-      // The session is in the mode of the button, and the message still says what it chose itself.
-      assert.equal(on.sessions.get('s-1')?.mode, 'auto');
-      assert.deepEqual(on.sessions.get('s-1')?.waiting, [
-        { id: TS, text: 'fix the tests', directives: DEFAULTS },
-      ]);
-    });
-
-    it('never takes the message back for a mode the owner switched with a command', QUICK, async () => {
-      const on = await waitingFor('auto: fix the tests');
-      const command = dm('!mode ask', { ref: { channel: DM, ts: sentAgo(800) }, threadTs: TS });
-      const switched = await afterwards(on, command, edited('auto: fix the tests'));
-      assert.deepEqual(
-        switched.map((entry) => (entry.op === 'deliver' ? entry.input.type : entry.op)),
-        ['claim', 'set_mode'],
-      );
-      assert.equal(on.sessions.get('s-1')?.mode, 'ask');
-      assert.equal(on.sessions.get('s-1')?.waiting.length, 1);
-    });
-
-    it(
-      'judges an edit by what the message chose, not by the mode the session was switched to since',
-      QUICK,
-      async () => {
-        const on = await waitingFor('fix the tests');
-        const card: MessageRef = { channel: DM, ts: sentAgo(800) };
-        await afterwards(on, click({ actionId: ACTIONS.setAuto, value: 's-1', on: card, threadTs: TS }));
-        // The message chose ask and would choose auto: that is a change, whatever the session is in.
-        assert.deepEqual(await afterwards(on, edited('auto: fix the tests')), retractOf('s-1', TS));
-      },
-    );
-
-    it('posts nothing for an edit, whatever the message would be told if it were new', QUICK, async () => {
-      for (const text of ['[bookmark] fix it', 'bookmarks: fix it', 'codex: fix it', 'auto: fix it', '']) {
-        const on = await waitingFor('fix it', { agents: ['claude'], autoAvailable: false });
-        const acts = await afterwards(on, edited(text));
-        // Automatic mode is not available on this machine: the task began in ask and would again.
-        assert.deepEqual(acts, text === 'auto: fix it' ? [] : retractOf('s-1', TS), JSON.stringify(text));
+    it('is taken back by an edit that names another project, the default one too', QUICK, async () => {
+      for (const text of ['scratch: fix it', '[scratch] fix it', 'ask: scratch: fix it']) {
+        const on = await chosenBesideTheDefault();
+        assert.deepEqual(await next(on, edited(text)), retractOf('s-1', TS), text);
       }
     });
   });
@@ -2675,7 +3006,7 @@ describe('bridge: the conversation of the owner’s direct messages', () => {
 
   for (const method of ['getValue', 'setValue'] as const) {
     it(`does not keep a message from being carried out when ${method} fails`, QUICK, async () => {
-      const on = world();
+      const on = world({ aliases: ALONE });
       on.memory.failNext(method);
       const acts = await handled(on, dm('fix the tests'));
       assert.deepEqual(
@@ -2714,9 +3045,19 @@ describe('bridge: every click, by who clicked, through which app, on which butto
     approval('ap-orphan', 's-gone'),
   ];
 
+  /** A task that waits for its project in a thread of its own, which holds no session. */
+  const WAITING_THREAD: ThreadRef = { channel: DM, threadTs: EMPTY_ROOT_TS };
+  const WAITING = waitingTask({
+    id: 'c-open',
+    thread: WAITING_THREAD,
+    message: { id: EMPTY_ROOT_TS, text: 'fix the tests' },
+    createdAt: NOW - 15_000,
+  });
+
   const seed = (): Seed => ({
     sessions: [session(SESSION, DM_THREAD, { phase: 'waiting_approval' })],
     approvals: APPROVALS,
+    choices: [WAITING],
   });
 
   const CLICKERS: readonly { name: string; over: Partial<InboundAction>; owner: boolean }[] = [
@@ -2732,8 +3073,20 @@ describe('bridge: every click, by who clicked, through which app, on which butto
     { name: 'no app', appId: '', ours: false },
   ];
 
-  /** Every button, with the choice it stands for on an approval or what it hands to a session. */
-  const BUTTONS: readonly { actionId: string; choice?: ApprovalChoice; input?: OwnerInput }[] = [
+  /**
+   * Every button, with the choice it stands for on an approval, what it hands to a session, or
+   * what it does on the card that asks for a project: `offer` is the place of the project it
+   * names among the ones the card offers.
+   */
+  type Tabled = {
+    actionId: string;
+    choice?: ApprovalChoice;
+    input?: OwnerInput;
+    offer?: number;
+    cancels?: true;
+  };
+
+  const BUTTONS: readonly Tabled[] = [
     { actionId: ACTIONS.approve, choice: 'approve' },
     { actionId: ACTIONS.deny, choice: 'deny' },
     { actionId: ACTIONS.approveAndAuto, choice: 'approve_auto' },
@@ -2742,12 +3095,34 @@ describe('bridge: every click, by who clicked, through which app, on which butto
     { actionId: ACTIONS.setAsk, input: { type: 'set_mode', mode: 'ask', announce: false } },
     { actionId: ACTIONS.resume, input: { type: 'resume' } },
     { actionId: ACTIONS.startFresh, input: { type: 'fresh' } },
+    { actionId: projectButton(0), offer: 0 },
+    { actionId: projectButton(1), offer: 1 },
+    // The card of the waiting task offers two projects: no button of it names a third.
+    { actionId: projectButton(2), offer: 2 },
+    { actionId: ACTIONS.cancelChoice, cancels: true },
+    // What a project button starts with is no button without the number of a project behind it.
+    { actionId: ACTIONS.chooseProject },
+    { actionId: `${ACTIONS.chooseProject}.` },
+    { actionId: `${ACTIONS.chooseProject}.00` },
+    { actionId: `${ACTIONS.chooseProject}.-1` },
+    { actionId: `${ACTIONS.chooseProject}.scratch` },
     { actionId: 'session.unknown' },
     { actionId: 'constructor' },
   ];
 
-  /** What the value of a button names: approvals that are open, decided or unknown, a session, nothing. */
-  const TARGETS = [...APPROVALS.map((record) => record.id), 'ap-unknown', SESSION, 's-unknown', ''] as const;
+  /**
+   * What the value of a button names: approvals that are open, decided or unknown, a session, a
+   * task that waits for its project, nothing.
+   */
+  const TARGETS = [
+    ...APPROVALS.map((record) => record.id),
+    'ap-unknown',
+    SESSION,
+    's-unknown',
+    WAITING.id,
+    'c-unknown',
+    '',
+  ] as const;
 
   type Where = {
     name: string;
@@ -2839,6 +3214,29 @@ describe('bridge: every click, by who clicked, through which app, on which butto
         return where.inThread ? [claim, delivered(SESSION, button.input)] : [claim];
       return where.thread === undefined ? [claim] : [claim, saidCard(where.thread, notices.noSession())];
     }
+    if (button.offer !== undefined || button.cancels === true) {
+      // A card whose task nobody knows is told that its choice is over, wherever it stands.
+      if (action.value !== WAITING.id) return [claim, replaced(where.on, LINE.over, place)];
+      const inItsThread = where.thread !== undefined && sameThread(where.thread, WAITING_THREAD);
+      if (!inItsThread) return [claim];
+      if (button.cancels === true) {
+        return [claim, dropped(WAITING.id), replacedForGood(where.on, LINE.cancelled, WAITING_THREAD)];
+      }
+      const alias = WAITING.offered[button.offer ?? -1];
+      if (alias === undefined) return [claim];
+      const record = started(WAITING_THREAD, 'fix the tests', { project: alias, cwd: DIRECTORIES[alias] });
+      const first: OwnerMessage = {
+        id: EMPTY_ROOT_TS,
+        text: 'fix the tests',
+        directives: chose('claude', alias, 'ask'),
+      };
+      return [
+        claim,
+        begun(record, first),
+        dropped(WAITING.id),
+        replacedForGood(where.on, LINE.chosen(alias), WAITING_THREAD),
+      ];
+    }
     return [claim];
   }
 
@@ -2871,10 +3269,16 @@ describe('bridge: every click, by who clicked, through which app, on which butto
                 }
                 assert.deepEqual(acts, expected(action, button, where), label);
                 outcomes.add(acts.map((entry) => entry.op).join(' '));
-                // No click starts a task or reaches an agent as text, and the value of a button
-                // goes nowhere but into the name of the approval it decides.
+                // No click reaches an agent as text, and the value of a button goes nowhere but
+                // into the name of the approval it decides. A click starts a task only as a
+                // project button of the task that waits, with the message that task has kept.
                 for (const entry of acts) {
-                  assert.notEqual(entry.op, 'begin', label);
+                  if (entry.op === 'begin') {
+                    assert.ok(button.offer !== undefined && value === WAITING.id, label);
+                    assert.deepEqual(entry.record.thread, WAITING_THREAD, label);
+                    assert.equal(entry.message.text, WAITING.message.text, label);
+                    assert.equal(JSON.stringify([entry.record, entry.message]).includes(value), false, label);
+                  }
                   if (entry.op !== 'deliver') continue;
                   assert.notEqual(entry.input.type, 'message', label);
                   assert.equal(entry.sessionId, SESSION, label);
@@ -2886,7 +3290,14 @@ describe('bridge: every click, by who clicked, through which app, on which butto
             }
           }
           if (counts) {
-            assert.deepEqual([...outcomes].sort(), ['claim', 'claim deliver', 'claim post', 'claim update']);
+            assert.deepEqual([...outcomes].sort(), [
+              'claim',
+              'claim begin removeChoice update',
+              'claim deliver',
+              'claim post',
+              'claim removeChoice update',
+              'claim update',
+            ]);
           }
         },
       );
@@ -2896,6 +3307,9 @@ describe('bridge: every click, by who clicked, through which app, on which butto
   it('has a button in the table for every action the bridge posts', () => {
     const tabled = new Set(BUTTONS.map((button) => button.actionId));
     for (const actionId of Object.values(ACTIONS)) assert.ok(tabled.has(actionId), actionId);
+    // A project button is posted with the number of its project behind what it starts with.
+    assert.ok(BUTTONS.some((button) => button.offer !== undefined && button.actionId === projectButton(0)));
+    assert.ok(BUTTONS.some((button) => button.cancels === true && button.actionId === ACTIONS.cancelChoice));
     const approvalButtons = BUTTONS.filter((button) => button.choice !== undefined);
     assert.deepEqual(
       approvalButtons.map((button) => [button.actionId, button.choice]),
@@ -3196,11 +3610,2383 @@ describe('bridge: a click', () => {
   );
 });
 
+// ----------------------------------------------------------------------------- a task that waits for its project
+
+describe('bridge: a task that waits for its project', () => {
+  /** The card of the first waiting task of a bridge, where the recording outbox says it is. */
+  const CARD = postedAt(DM, 1);
+  /** The record of that task once it knows where its card is. */
+  const placed = (over: Partial<ChoiceRecord> = {}): ChoiceRecord => waitingTask({ card: CARD, ...over });
+  /** The first message of the task as a session is handed it, with what it chose. */
+  const first = (directives = DEFAULTS): OwnerMessage => ({ id: TS, text: 'fix the tests', directives });
+
+  /** A machine on which the owner has just typed `text` as a direct message that names no project. */
+  async function waiting(seed: Seed = {}, text = 'fix the tests'): Promise<World> {
+    const on = world(seed);
+    await handled(on, dm(text));
+    assert.equal(on.memory.listChoices().length, 1, 'the task waits for its project');
+    return on;
+  }
+
+  // --------------------------------------------------------------------------- when the owner is asked
+
+  describe('is asked for only where a direct message names no project on a machine with several', () => {
+    type Row = { name: string; seed?: Seed; event: InboundMessage; asks: boolean };
+    const rows: Row[] = [
+      { name: 'two projects and no directive', event: dm('fix the tests'), asks: true },
+      {
+        name: 'three projects and no directive',
+        seed: { aliases: ['scratch', 'bookmarks', 'docs'] },
+        event: dm('fix the tests'),
+        asks: true,
+      },
+      {
+        name: 'directives for the agent and the mode and none for the project',
+        event: dm('codex: auto: fix the tests'),
+        asks: true,
+      },
+      {
+        name: 'one project and no directive',
+        seed: { aliases: ALONE },
+        event: dm('fix the tests'),
+        asks: false,
+      },
+      { name: 'a directive for another project', event: dm('[bookmarks] fix the tests'), asks: false },
+      { name: 'a directive for the default project', event: dm('scratch: fix the tests'), asks: false },
+      {
+        name: 'a channel message, which always names its project',
+        event: inChannel(`${ME} [bookmarks] fix the tests`),
+        asks: false,
+      },
+    ];
+
+    for (const { name, seed, event, asks } of rows) {
+      it(`${asks ? 'asks' : 'starts at once'} with ${name}`, QUICK, async () => {
+        const on = world(seed);
+        const acts = await handled(on, event);
+        const ops = acts.map((entry) => entry.op).filter((op) => op !== 'claim' && op !== 'setValue');
+        assert.deepEqual(ops, asks ? ['putChoice', 'post', 'react', 'putChoice'] : ['begin', 'react']);
+        assert.equal(on.memory.listChoices().length, asks ? 1 : 0);
+      });
+    }
+
+    it(
+      'starts nothing in the default project by itself: the default is the first choice on the card',
+      QUICK,
+      async () => {
+        const on = world();
+        const acts = await handled(on, dm('fix the tests'));
+        assert.equal(
+          acts.some((entry) => entry.op === 'begin'),
+          false,
+        );
+        const [asked] = acts.flatMap((entry) => (entry.op === 'post' ? [entry.message] : []));
+        assert.ok(asked?.kind === 'card');
+        assert.deepEqual(asked.card.buttons?.[0], {
+          actionId: projectButton(0),
+          value: 'choice-1',
+          label: 'scratch',
+          style: 'primary',
+        });
+      },
+    );
+  });
+
+  // --------------------------------------------------------------------------- what is kept, and what is asked
+
+  describe('is kept, and asked for, in one write', () => {
+    it(
+      'keeps the record and hands the card to the outbox, then gives the receipt, and learns where the card is',
+      QUICK,
+      async () => {
+        const on = world();
+        assert.deepEqual(await handled(on, dm('fix the tests')), [
+          ...takenDm(),
+          ...keptWaiting(waitingTask(), askingCard()),
+        ]);
+        // The record and the card are one write: a restart finds both or neither.
+        assert.deepEqual(writesOf(on), [
+          ['claim'],
+          ['setValue'],
+          ['putChoice', 'putPendingPost'],
+          ['putChoice'],
+        ]);
+        assert.deepEqual(on.memory.listChoices(), [placed()]);
+        assert.deepEqual(
+          on.memory.listPendingPosts().map((post) => [post.to, post.item]),
+          [[{ channel: DM, threadTs: TS }, cardMessage(askingCard())]],
+        );
+      },
+    );
+
+    it(
+      'asks in the thread the message starts, with a card whose buttons carry the id of the record and nothing else',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        const [asked] = on.acts().flatMap((entry) => (entry.op === 'post' ? [entry] : []));
+        assert.ok(asked?.message.kind === 'card');
+        assert.deepEqual(asked.to, { channel: DM, threadTs: TS });
+        assert.deepEqual(asked.options, { durable: true });
+        const { buttons = [] } = asked.message.card;
+        assert.deepEqual(
+          buttons.map((button) => [button.actionId, button.value, button.label]),
+          [
+            [projectButton(0), 'choice-1', 'scratch'],
+            [projectButton(1), 'choice-1', 'bookmarks'],
+            [ACTIONS.cancelChoice, 'choice-1', '취소'],
+          ],
+        );
+        assert.deepEqual(
+          on.memory.getChoice('choice-1')?.offered,
+          ['scratch', 'bookmarks'],
+          'in the order of the buttons',
+        );
+      },
+    );
+
+    const typed: { text: string; fields: Partial<ChoiceRecord> }[] = [
+      { text: 'fix the tests', fields: {} },
+      { text: 'codex: fix the tests', fields: { agent: 'codex' } },
+      { text: 'claude: fix the tests', fields: { agent: 'claude' } },
+      { text: 'auto: fix the tests', fields: { mode: 'auto' } },
+      { text: 'ask: fix the tests', fields: { mode: 'ask' } },
+      { text: 'auto: codex: fix the tests', fields: { agent: 'codex', mode: 'auto' } },
+      // A keyword glued to the text selects nothing and stays in the prompt.
+      { text: 'auto:complete the tests', fields: { message: { id: TS, text: 'auto:complete the tests' } } },
+      {
+        text: 'fix the tests\nthen the docs',
+        fields: { message: { id: TS, text: 'fix the tests\nthen the docs' } },
+      },
+    ];
+    for (const { text, fields } of typed) {
+      it(
+        `keeps the agent and the mode only where the message named them: ${JSON.stringify(text)}`,
+        QUICK,
+        async () => {
+          // The defaults of the machine are no part of the record: they apply when the task starts.
+          const on = world({ deps: { defaultAgent: 'codex', autoAvailable: false } });
+          await handled(on, dm(text));
+          const expected = placed(fields);
+          assert.deepEqual(on.memory.listChoices(), [expected]);
+          assert.deepEqual(
+            Object.keys(on.memory.getChoice('choice-1') ?? {}).sort(),
+            Object.keys(expected).sort(),
+          );
+          // The store refuses a record a restart could not read back.
+          assert.deepEqual(on.memory.reopened().getChoice('choice-1'), expected);
+        },
+      );
+    }
+
+    it(
+      'tells of files that were dropped when the task is kept, after the receipt, and not again when it starts',
+      QUICK,
+      async () => {
+        const on = world();
+        const acts = await handled(on, dm('fix the tests', { subtype: 'file_share', hasFiles: true }));
+        assert.deepEqual(acts, [
+          ...takenDm(),
+          kept(waitingTask()),
+          postedForGood(DM_TOP, askingCard()),
+          receipt(DM_MESSAGE),
+          saidCard(DM_TOP, notices.attachmentsIgnored()),
+          kept(placed()),
+        ]);
+        const started = await next(on, choose(1));
+        assert.equal(
+          started.some((entry) => entry.op === 'post'),
+          false,
+          'nothing more is said about the files',
+        );
+      },
+    );
+
+    it(
+      'says nothing about automatic mode when the task is kept, also where that mode is not available',
+      QUICK,
+      async () => {
+        const on = world({ deps: { autoAvailable: false } });
+        assert.deepEqual(await handled(on, dm('auto: fix the tests')), [
+          ...takenDm(),
+          ...keptWaiting(waitingTask({ mode: 'auto' }), askingCard()),
+        ]);
+      },
+    );
+
+    it('gives every message a record and a card of its own', QUICK, async () => {
+      const on = world();
+      const second: MessageRef = { channel: DM, ts: sentAgo(900) };
+      const secondTop: ThreadRef = { channel: DM, threadTs: second.ts };
+      const other = waitingTask({
+        id: 'choice-2',
+        thread: secondTop,
+        message: { id: second.ts, text: 'and the docs' },
+      });
+      const acts = await handled(on, dm('fix the tests'), dm('and the docs', { ref: second }));
+      assert.deepEqual(acts, [
+        ...takenDm(),
+        ...keptWaiting(waitingTask(), askingCard('choice-1')),
+        claimed(messageKey(second)),
+        ...keptWaiting(other, askingCard('choice-2'), postedAt(DM, 2)),
+      ]);
+      // Clicked in the other order, each starts its own task in its own thread.
+      const started = await next(
+        on,
+        choose(1, { value: 'choice-2', on: postedAt(DM, 2), threadTs: second.ts }),
+        choose(0, { actionTs: sentAgo(400) }),
+      );
+      assert.deepEqual(
+        started.flatMap((entry) =>
+          entry.op === 'begin'
+            ? [[entry.record.thread.threadTs, entry.record.project, entry.message.text]]
+            : [],
+        ),
+        [
+          [second.ts, 'bookmarks', 'and the docs'],
+          [TS, 'scratch', 'fix the tests'],
+        ],
+      );
+      assert.deepEqual(on.memory.listChoices(), []);
+    });
+
+    it('shows nothing of the message on the card, and logs ids and counts only', QUICK, async () => {
+      const MARK = 'zebra';
+      const on = world();
+      await handled(on, dm(`codex: feed the ${MARK}`));
+      const shown = on
+        .acts()
+        .flatMap((entry) => (entry.op === 'post' ? [JSON.stringify(entry.message)] : []));
+      assert.equal(shown.length, 1);
+      assert.equal(shown.join('').includes(MARK), false, 'the card does not repeat the prompt');
+      assert.equal(on.logger.text().includes(MARK), false);
+      assert.deepEqual(on.logger.lines.at(-1), {
+        level: 'info',
+        message: 'bridge: a task waits for its project',
+        fields: { channel: DM, ts: TS, choice: 'choice-1', offered: 2 },
+      });
+    });
+
+    it(
+      'keeps no second task in a thread that holds one already, should its message ever come as new again',
+      QUICK,
+      async () => {
+        // A record without the claim of its message: what a claim that was forgotten would leave.
+        const on = world();
+        on.memory.putChoice(waitingTask({ id: 'c-old' }));
+        const acts = await handled(on, dm('fix the tests'));
+        assert.deepEqual(acts, takenDm());
+        assert.deepEqual(on.memory.listChoices(), [waitingTask({ id: 'c-old' })]);
+        assert.deepEqual(on.logger.lines.at(-1)?.fields, { channel: DM, ts: TS, reason: 'thread_taken' });
+        // The same holds for a thread that holds a session.
+        const busy = world({ sessions: [session('s-dm', DM_TOP)] });
+        assert.deepEqual(await handled(busy, dm('fix the tests')), takenDm());
+      },
+    );
+  });
+
+  // --------------------------------------------------------------------------- what starts nothing
+
+  describe('is not kept where the task could not start whatever the owner chose', () => {
+    it(
+      'refuses an agent this machine does not run with the notice of a task that names its project, and without a card',
+      QUICK,
+      async () => {
+        const cases: { text: string; deps: Partial<BridgeDeps>; agent: AgentKind; agents: AgentKind[] }[] = [
+          { text: 'codex: fix the tests', deps: { agents: ['claude'] }, agent: 'codex', agents: ['claude'] },
+          {
+            text: 'fix the tests',
+            deps: { agents: ['claude'], defaultAgent: 'codex' },
+            agent: 'codex',
+            agents: ['claude'],
+          },
+          { text: 'fix the tests', deps: { agents: [] }, agent: 'claude', agents: [] },
+        ];
+        for (const { text, deps, agent, agents } of cases) {
+          const on = world({ deps });
+          const told = saidCard(DM_TOP, notices.agentUnavailable(agent, agents));
+          assert.deepEqual(await handled(on, dm(text)), [...takenDm(), told], text);
+          assert.deepEqual(on.memory.listChoices(), [], text);
+          // The same message with a directive for a project is told the same.
+          const named = world({ deps });
+          assert.deepEqual(await handled(named, dm(`[scratch] ${text}`)), [...takenDm(), told], text);
+        }
+      },
+    );
+
+    it(
+      'says so once when none of the projects can be opened, with every project and its reason, and keeps nothing',
+      QUICK,
+      async () => {
+        const unusable = {
+          scratch: 'the directory is the home directory',
+          bookmarks: 'the directory does not exist',
+        };
+        const on = world({ unusable });
+        const told = noUsableProjectText({
+          machine: MACHINE,
+          home: HOME,
+          defaultAlias: 'scratch',
+          projects: [
+            { alias: 'scratch', cwd: '', problem: unusable.scratch },
+            { alias: 'bookmarks', cwd: '', problem: unusable.bookmarks },
+          ],
+        });
+        assert.deepEqual(await handled(on, dm('fix the tests', { hasFiles: true })), [
+          ...takenDm(),
+          saidText(DM_TOP, told),
+        ]);
+        assert.ok(told.includes(unusable.scratch) && told.includes(unusable.bookmarks));
+        assert.deepEqual(on.memory.listChoices(), []);
+        assert.deepEqual(writesOf(on), [['claim'], ['setValue']]);
+        assert.equal(on.deps.ids.next('choice'), 'choice-1', 'no id was made for a record that is not kept');
+        assert.deepEqual(on.logger.lines.at(-1)?.fields, {
+          channel: DM,
+          ts: TS,
+          reason: 'no_project_usable',
+        });
+        // The list is the one `!projects` shows.
+        const listed = await next(on, dm('!projects', { ref: { channel: DM, ts: sentAgo(900) } }));
+        const [, answer] = listed;
+        assert.ok(answer?.op === 'post' && answer.message.kind === 'markdown');
+        for (const line of told.split('\n').filter((entry) => entry.startsWith('- '))) {
+          assert.ok(answer.message.text.includes(line), line);
+        }
+      },
+    );
+
+    it(
+      'asks all the same when one of several projects can be opened, and lists the others with their reason',
+      QUICK,
+      async () => {
+        const unusable = { scratch: 'the directory is the home directory' };
+        const on = world({ unusable });
+        const record = waitingTask({ offered: ['bookmarks'] });
+        assert.deepEqual(await handled(on, dm('fix the tests')), [
+          ...takenDm(),
+          ...keptWaiting(record, askingCard('choice-1', unusable)),
+        ]);
+        const card = askingCard('choice-1', unusable);
+        assert.ok(
+          card.lines.some((line) => line.includes(unusable.scratch)),
+          'the default is listed with its reason',
+        );
+        assert.deepEqual(
+          card.buttons?.map((button) => [button.actionId, button.label, button.style]),
+          [
+            [projectButton(0), 'bookmarks', undefined],
+            [ACTIONS.cancelChoice, '취소', undefined],
+          ],
+        );
+        // The one button starts the task in the one project that can be opened.
+        const started = await next(on, choose(0));
+        assert.deepEqual(
+          started.flatMap((entry) => (entry.op === 'begin' ? [entry.record.project] : [])),
+          ['bookmarks'],
+        );
+      },
+    );
+
+    it(
+      'opens every project when the message arrives, by the reason `Projects.open` gives at that moment',
+      QUICK,
+      async () => {
+        let gone = false;
+        const projects: Projects = {
+          aliases: ALIASES,
+          defaultAlias: 'scratch',
+          open(alias: string): { cwd: string } {
+            if (gone && alias === 'bookmarks') throw new Error('the directory does not exist');
+            return { cwd: DIRECTORIES[alias] ?? '' };
+          },
+        };
+        const on = world({ deps: { projects } });
+        await handled(on, dm('fix the tests'));
+        gone = true;
+        await handled(on, dm('and the docs', { ref: { channel: DM, ts: sentAgo(900) } }));
+        assert.deepEqual(
+          on.memory.listChoices().map((record) => record.offered),
+          [['scratch', 'bookmarks'], ['scratch']],
+        );
+      },
+    );
+  });
+
+  // --------------------------------------------------------------------------- when it cannot be written
+
+  describe('that cannot be written', () => {
+    it(
+      'keeps nothing, hands nothing to the outbox and gives no receipt when the store does not take the record',
+      QUICK,
+      async () => {
+        const on = world();
+        on.memory.failNext('putChoice', new RangeError('the state file cannot be written'));
+        await on.bridge.handle(dm('fix the tests', { hasFiles: true }));
+        await settle();
+        assert.deepEqual(on.acts(), takenDm());
+        assert.deepEqual(on.memory.listChoices(), []);
+        assert.deepEqual(on.memory.listPendingPosts(), []);
+        assert.deepEqual(writesOf(on), [['claim'], ['setValue']]);
+        assert.deepEqual(
+          on.logger.lines.filter((line) => line.level !== 'info'),
+          [
+            {
+              level: 'error',
+              message: 'bridge: a task that waits for its project could not be kept',
+              fields: { channel: DM, ts: TS, error: 'RangeError' },
+            },
+          ],
+        );
+        // The owner sends it again; a message that is delivered again is one that was seen.
+        assert.deepEqual(await next(on, dm('fix the tests')), [seenBefore(messageKey(DM_MESSAGE))]);
+      },
+    );
+
+    it(
+      'keeps nothing and gives no receipt when the write of the batch fails; the card the outbox was handed by then is replaced when it arrives',
+      QUICK,
+      async () => {
+        const on = world();
+        on.memory.failNext('batch', new RangeError('the state file cannot be written'));
+        await on.bridge.handle(dm('fix the tests', { hasFiles: true }));
+        await settle();
+        assert.deepEqual(on.acts(), [
+          ...takenDm(),
+          // The record and the card were made, and nothing of the two was written.
+          kept(waitingTask()),
+          postedForGood(DM_TOP, askingCard()),
+          // The outbox sends what it was handed whatever the store does: a card without a record.
+          replaced(CARD, LINE.over, { channel: DM, threadTs: TS }),
+        ]);
+        assert.deepEqual(on.memory.listChoices(), []);
+        assert.deepEqual(on.memory.listPendingPosts(), []);
+        assert.deepEqual(writesOf(on), [['claim'], ['setValue']]);
+        assert.equal(
+          on.acts().some((entry) => entry.op === 'react'),
+          false,
+          'no receipt: the owner sends the message again',
+        );
+        assert.deepEqual(
+          on.logger.lines.filter((line) => line.level === 'error').map((line) => [line.message, line.fields]),
+          [
+            [
+              'bridge: a task that waits for its project could not be kept',
+              { channel: DM, ts: TS, error: 'RangeError' },
+            ],
+          ],
+        );
+        // A click on that card before it was replaced finds no record and starts nothing.
+        assert.deepEqual(await next(on, choose(0)), [
+          claimed(clickKey(choose(0))),
+          replaced(CARD, LINE.over, { channel: DM, threadTs: TS }),
+        ]);
+        // No timer was set for a task that is not kept.
+        assert.equal(on.clock.pending(), 0);
+      },
+    );
+  });
+
+  // --------------------------------------------------------------------------- a click on the card
+
+  describe('and a click on its card', () => {
+    const card = (line: Card): Entry => replacedForGood(CARD, line, DM_TOP);
+    const begins = (over: Partial<SessionRecord> = {}, directives = DEFAULTS): Entry =>
+      begun(started(DM_TOP, 'fix the tests', over), first(directives));
+
+    type Row = {
+      name: string;
+      /** The machine when the message arrives. */
+      seed?: Seed;
+      /** What the owner typed. `fix the tests` by default. */
+      text?: string;
+      /** What changes between the card and the click. */
+      meanwhile?: (on: World) => void;
+      click: InboundAction;
+      /** What follows the claim of the click. */
+      expect: Entry[];
+      /** Whether the record is still there afterwards. */
+      stays: boolean;
+    };
+
+    const rows: Row[] = [
+      {
+        name: 'the button of the default project starts the task there, as a message with that directive would',
+        click: choose(0),
+        expect: [begins(), dropped('choice-1'), card(LINE.chosen('scratch'))],
+        stays: false,
+      },
+      {
+        name: 'the button of another project starts the task there',
+        click: choose(1),
+        expect: [
+          begins({ project: 'bookmarks', cwd: '/w/bookmarks' }, chose('claude', 'bookmarks', 'ask')),
+          dropped('choice-1'),
+          card(LINE.chosen('bookmarks')),
+        ],
+        stays: false,
+      },
+      {
+        name: 'the task starts with the agent and in the mode its message named',
+        text: 'codex: auto: fix the tests',
+        click: choose(1),
+        expect: [
+          begins(
+            { agent: 'codex', mode: 'auto', project: 'bookmarks', cwd: '/w/bookmarks' },
+            chose('codex', 'bookmarks', 'auto'),
+          ),
+          dropped('choice-1'),
+          card(LINE.chosen('bookmarks')),
+        ],
+        stays: false,
+      },
+      {
+        name: 'a task whose message named no agent starts with the default agent of the moment of the click',
+        meanwhile: (on) => {
+          on.deps.defaultAgent = 'codex';
+        },
+        click: choose(0),
+        expect: [
+          begins({ agent: 'codex' }, chose('codex', 'scratch', 'ask')),
+          dropped('choice-1'),
+          card(LINE.chosen('scratch')),
+        ],
+        stays: false,
+      },
+      {
+        name: 'a task that asked for automatic mode starts in ask where that mode is not available at the click, and is told so then',
+        text: 'auto: fix the tests',
+        meanwhile: (on) => {
+          on.deps.autoAvailable = false;
+        },
+        click: choose(0),
+        expect: [
+          begins(),
+          dropped('choice-1'),
+          card(LINE.chosen('scratch')),
+          saidCard(DM_TOP, notices.autoUnavailable()),
+        ],
+        stays: false,
+      },
+      {
+        name: 'the cancel button ends the choice and starts nothing',
+        click: choose('cancel'),
+        expect: [dropped('choice-1'), card(LINE.cancelled)],
+        stays: false,
+      },
+      {
+        name: 'a project button whose number names none of the projects the card offered is dropped',
+        click: choose(2),
+        expect: [],
+        stays: true,
+      },
+      {
+        name: 'a project button with a number far beyond what a card offers is dropped',
+        click: choose(9999),
+        expect: [],
+        stays: true,
+      },
+      {
+        name: 'a click for a record nobody knows is told that the choice is over',
+        click: choose(0, { value: 'choice-9' }),
+        expect: [replaced(CARD, LINE.over, { channel: DM, threadTs: TS })],
+        stays: true,
+      },
+      {
+        name: 'a click without a value is told that the choice is over',
+        click: choose(0, { value: '' }),
+        expect: [replaced(CARD, LINE.over, { channel: DM, threadTs: TS })],
+        stays: true,
+      },
+      {
+        name: 'a project that cannot be opened at the click is told with the notice of a task in it, and the choice stays open',
+        meanwhile: (on) => {
+          on.deps.projects = projectsOf({ bookmarks: 'the directory does not exist' });
+        },
+        click: choose(1),
+        expect: [saidCard(DM_TOP, notices.projectUnavailable('bookmarks', 'the directory does not exist'))],
+        stays: true,
+      },
+      {
+        name: 'an agent that cannot be run at the click is told with the notice for it, and the choice ends',
+        text: 'codex: fix the tests',
+        meanwhile: (on) => {
+          on.deps.agents = ['claude'];
+        },
+        click: choose(0),
+        expect: [
+          saidCard(DM_TOP, notices.agentUnavailable('codex', ['claude'])),
+          dropped('choice-1'),
+          card(LINE.unavailable),
+        ],
+        stays: false,
+      },
+      {
+        name: 'a default agent that cannot be run at the click ends the choice of a task that named none',
+        meanwhile: (on) => {
+          on.deps.agents = ['codex'];
+        },
+        click: choose(0),
+        expect: [
+          saidCard(DM_TOP, notices.agentUnavailable('claude', ['codex'])),
+          dropped('choice-1'),
+          card(LINE.unavailable),
+        ],
+        stays: false,
+      },
+      {
+        name: 'the agent decides before the project: a task that can use neither is told of the agent, and ends',
+        text: 'codex: fix the tests',
+        meanwhile: (on) => {
+          on.deps.agents = ['claude'];
+          on.deps.projects = projectsOf({ bookmarks: 'the directory does not exist' });
+        },
+        click: choose(1),
+        expect: [
+          saidCard(DM_TOP, notices.agentUnavailable('codex', ['claude'])),
+          dropped('choice-1'),
+          card(LINE.unavailable),
+        ],
+        stays: false,
+      },
+      {
+        name: 'a runner that refuses the session changes nothing: the owner clicks again',
+        meanwhile: (on) => {
+          on.sessions.refusal = new Error('the runner is shutting down');
+        },
+        click: choose(0),
+        expect: [begins()],
+        stays: true,
+      },
+      {
+        name: 'a click whose time is over ends the choice with the line of a time that ran out, where the click was',
+        meanwhile: (on) => {
+          on.clock.sleep(TTL, 'hold');
+        },
+        click: choose(0),
+        expect: [dropped('choice-1'), card(LINE.expired)],
+        stays: false,
+      },
+      {
+        name: 'the cancel button of a choice whose time is over gets the line of a time that ran out, not that of a cancel',
+        meanwhile: (on) => {
+          on.clock.sleep(TTL + 5_000, 'hold');
+        },
+        click: choose('cancel'),
+        expect: [dropped('choice-1'), card(LINE.expired)],
+        stays: false,
+      },
+    ];
+
+    for (const row of rows) {
+      it(row.name, QUICK, async () => {
+        const on = await waiting(row.seed, row.text);
+        const before = on.memory.getChoice('choice-1');
+        row.meanwhile?.(on);
+        const [claim, ...rest] = await next(on, row.click);
+        // The click is claimed first, at whatever time it comes, and then leads to what the row says.
+        assert.ok(claim?.op === 'claim' && claim.first && claim.key === clickKey(row.click));
+        assert.deepEqual(rest, row.expect);
+        assert.deepEqual(on.memory.getChoice('choice-1'), row.stays ? before : undefined);
+      });
+    }
+
+    it('ends a choice in one write: the record goes and the line is kept', QUICK, async () => {
+      for (const place of [0, 'cancel'] as const) {
+        const on = await waiting();
+        const written = on.memory.writes.length;
+        await next(on, choose(place));
+        assert.deepEqual(
+          writesOf(on).slice(written),
+          [['claim'], ['removeChoice', 'putPendingPost']],
+          String(place),
+        );
+        const line = on.memory.listPendingPosts().at(-1);
+        assert.deepEqual(line?.replaces, CARD, String(place));
+      }
+    });
+
+    it(
+      'lets the owner choose another project, or cancel, after one that could not be opened',
+      QUICK,
+      async () => {
+        for (const then of [choose(0, { actionTs: sentAgo(400) }), choose('cancel')]) {
+          const on = await waiting({ unusable: {} });
+          on.deps.projects = projectsOf({ bookmarks: 'the directory does not exist' });
+          await next(on, choose(1));
+          const acts = await next(on, then);
+          assert.deepEqual(
+            acts.map((entry) => entry.op),
+            then.actionId === ACTIONS.cancelChoice
+              ? ['claim', 'removeChoice', 'update']
+              : ['claim', 'begin', 'removeChoice', 'update'],
+          );
+          assert.deepEqual(on.memory.listChoices(), []);
+        }
+      },
+    );
+
+    it('starts the task after a runner that refused it, with the next click', QUICK, async () => {
+      const on = await waiting();
+      on.sessions.refusal = new Error('the runner is shutting down');
+      await next(on, choose(0));
+      assert.deepEqual(on.logger.lines.at(-1), {
+        level: 'warn',
+        message: 'bridge: a task was not started',
+        fields: {
+          channel: DM,
+          ts: CARD.ts,
+          action: ACTIONS.chooseProject,
+          choice: 'choice-1',
+          reason: 'not_begun',
+          error: 'Error',
+        },
+      });
+      on.sessions.refusal = undefined;
+      const again = choose(0, { actionTs: sentAgo(400) });
+      assert.deepEqual(await next(on, again), [
+        claimed(clickKey(again)),
+        begun(started(DM_TOP, 'fix the tests', { id: 's-2' }), first()),
+        dropped('choice-1'),
+        card(LINE.chosen('scratch')),
+      ]);
+    });
+
+    it('starts the task once, however often its button is clicked', QUICK, async () => {
+      const on = await waiting();
+      const clicks = [
+        choose(0),
+        choose(0),
+        choose(0, { actionTs: sentAgo(400) }),
+        choose(1),
+        choose('cancel'),
+      ];
+      const acts = await next(on, ...clicks);
+      assert.equal(acts.filter((entry) => entry.op === 'begin').length, 1);
+      assert.deepEqual(
+        acts.map((entry) => entry.op),
+        [
+          ...['claim', 'begin', 'removeChoice', 'update'],
+          // The same click, delivered again.
+          'claim',
+          // Later clicks find no record: the choice is over.
+          ...['claim', 'update', 'claim', 'update', 'claim', 'update'],
+        ],
+      );
+      const lines = acts.flatMap((entry) => (entry.op === 'update' ? [entry.message] : []));
+      assert.deepEqual(lines, [
+        cardMessage(LINE.chosen('scratch')),
+        cardMessage(LINE.over),
+        cardMessage(LINE.over),
+        cardMessage(LINE.over),
+      ]);
+    });
+
+    const elsewhere: { name: string; over: Partial<InboundAction> }[] = [
+      { name: 'in another thread of the conversation', over: { threadTs: ROOT_TS } },
+      {
+        name: 'in a thread with the same timestamp in another conversation',
+        over: { on: { channel: CHANNEL, ts: CARD.ts } },
+      },
+      { name: 'on a top-level message elsewhere', over: { threadTs: undefined } },
+      { name: 'on a message whose thread timestamp is empty', over: { threadTs: '' } },
+    ];
+    for (const { name, over } of elsewhere) {
+      it(`does not count for a click ${name}: it is logged and dropped`, QUICK, async () => {
+        for (const place of [0, 'cancel'] as const) {
+          const on = await waiting();
+          const action = choose(place, over);
+          assert.deepEqual(await next(on, action), [claimed(clickKey(action))]);
+          assert.deepEqual(on.memory.listChoices(), [placed()]);
+          const line = on.logger.lines.at(-1);
+          assert.equal(line?.level, 'warn');
+          assert.equal(line?.message, 'bridge: a click from outside the thread of its task did not count');
+          assert.equal(line?.fields?.choice, 'choice-1');
+        }
+      });
+    }
+
+    it(
+      'counts a project button exactly where a session button counts, whatever the click says of its thread',
+      QUICK,
+      async () => {
+        const stamps: unknown[] = [undefined, null, '', TS, ROOT_TS, CARD.ts, 17, [TS], { ts: TS }];
+        const messages: MessageRef[] = [
+          CARD,
+          { channel: DM, ts: TS },
+          { channel: CHANNEL, ts: CARD.ts },
+          { channel: CHANNEL, ts: TS },
+        ];
+        let counted = 0;
+        for (const threadTs of stamps) {
+          for (const message of messages) {
+            const where = untyped<Partial<InboundAction>>({ on: message, threadTs });
+            const label = `${JSON.stringify(threadTs)} on ${message.channel} ${message.ts}`;
+            // The same click on a session button of a session that lives in the same thread.
+            const asSession = world({ sessions: [session('s-top', DM_TOP)] });
+            const reaches = (await handled(asSession, click({ ...where, value: 's-top' }))).some(
+              (entry) => entry.op === 'deliver',
+            );
+            const on = await waiting();
+            const starts = (await next(on, choose(0, where))).some((entry) => entry.op === 'begin');
+            assert.equal(starts, reaches, label);
+            if (starts) counted += 1;
+          }
+        }
+        // In the thread: a reply that names it, and its first message, whether the click names
+        // that message as its thread or names no thread (the field absent, or null).
+        assert.equal(counted, 4);
+      },
+    );
+
+    it(
+      'names a project button without its number in the log, and the task, the session and the project by name',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        await next(on, choose(1));
+        assert.deepEqual(
+          on.logger.lines.slice(-2).map((line) => [line.message, line.fields]),
+          [
+            ['bridge: a choice ended', { choice: 'choice-1', how: 'chosen' }],
+            [
+              'bridge: a task was started',
+              {
+                channel: DM,
+                ts: CARD.ts,
+                action: ACTIONS.chooseProject,
+                choice: 'choice-1',
+                session: 's-1',
+                agent: 'claude',
+                project: 'bookmarks',
+                mode: 'ask',
+              },
+            ],
+          ],
+        );
+        assert.equal(on.logger.text().includes(projectButton(1)), false);
+      },
+    );
+  });
+
+  // --------------------------------------------------------------------------- a record that outlived its task
+
+  describe('whose record is still there while its thread holds a session', () => {
+    /** A machine whose task has begun, and whose record could not be removed then. */
+    async function leftBehind(): Promise<World> {
+      const on = await waiting();
+      on.memory.failNext('removeChoice', new RangeError('the state file cannot be written'));
+      const acts = await on.bridge.handle(choose(0)).then(() => on.acts());
+      assert.equal(acts.filter((entry) => entry.op === 'begin').length, 1, 'the task has begun');
+      assert.deepEqual(on.memory.listChoices(), [placed()], 'and its record is still there');
+      return on;
+    }
+
+    it(
+      'says nothing when the record cannot be removed: the task has begun, and the card keeps its buttons',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        on.memory.failNext('removeChoice', new RangeError('the state file cannot be written'));
+        const before = on.acts().length;
+        await on.bridge.handle(choose(0));
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [
+          claimed(clickKey(choose(0))),
+          begun(started(DM_TOP, 'fix the tests'), first()),
+        ]);
+        assert.deepEqual(
+          on.logger.lines.filter((line) => line.level === 'error').map((line) => [line.message, line.fields]),
+          [
+            [
+              'bridge: the end of a choice could not be written',
+              { choice: 'choice-1', how: 'chosen', error: 'RangeError' },
+            ],
+          ],
+        );
+      },
+    );
+
+    it(
+      'starts nothing from it again: a click on its card removes it, with its timer, and is told that the choice is over',
+      QUICK,
+      async () => {
+        for (const place of [0, 1, 'cancel'] as const) {
+          const on = await leftBehind();
+          assert.equal(on.clock.pending(), 1, 'the record still has its timer');
+          const again = choose(place, { actionTs: sentAgo(400) });
+          assert.deepEqual(await next(on, again), [
+            claimed(clickKey(again)),
+            dropped('choice-1'),
+            replaced(CARD, LINE.over, { channel: DM, threadTs: TS }),
+          ]);
+          assert.deepEqual(on.memory.listChoices(), []);
+          assert.equal(on.clock.pending(), 0, 'no timer is left');
+        }
+      },
+    );
+
+    it(
+      'is removed without a word when its timer fires, however long that is after its time',
+      QUICK,
+      async () => {
+        const on = await leftBehind();
+        const before = on.acts().length;
+        on.clock.advance(TTL);
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [dropped('choice-1')]);
+        assert.deepEqual(on.memory.listChoices(), []);
+      },
+    );
+
+    it(
+      'is removed without a word by the bridge that starts next, also when its time is over by then',
+      QUICK,
+      async () => {
+        for (const later of [0, TTL * 2]) {
+          const on = await leftBehind();
+          on.clock.sleep(later, 'hold');
+          const restarted = world({
+            memory: on.memory.reopened(),
+            clock: on.clock,
+            sessions: [session('s-1', DM_TOP, { phase: 'idle' })],
+          });
+          assert.deepEqual(
+            restarted.created.filter((entry) => entry.op !== 'read'),
+            [dropped('choice-1')],
+            String(later),
+          );
+          assert.deepEqual(restarted.memory.listChoices(), []);
+        }
+      },
+    );
+
+    it(
+      'leaves a reply and a command in that thread to the session, as in any thread of a session',
+      QUICK,
+      async () => {
+        const on = await leftBehind();
+        const reply = dm('one more thing', { ref: { channel: DM, ts: sentAgo(900) }, threadTs: TS });
+        assert.deepEqual(await next(on, reply), [
+          claimed(messageKey(reply.ref)),
+          delivered('s-1', { type: 'message', message: { id: reply.ref.ts, text: 'one more thing' } }),
+          receipt(reply.ref),
+        ]);
+        const stop = dm('!stop', { ref: { channel: DM, ts: sentAgo(800) }, threadTs: TS });
+        assert.deepEqual(await next(on, stop), [claimed(messageKey(stop.ref)), delivered('s-1', STOP)]);
+      },
+    );
+  });
+
+  // --------------------------------------------------------------------------- in its thread
+
+  describe('and what is typed in its thread', () => {
+    const reply = (text: string, over: Partial<InboundMessage> = {}): InboundMessage =>
+      dm(text, { ref: { channel: DM, ts: sentAgo(900) }, threadTs: TS, ...over });
+    const NOT_STARTED = saidCard(DM_TOP, notices.projectNotChosen());
+    const CANCELLED = [dropped('choice-1'), replacedForGood(CARD, LINE.cancelled, DM_TOP)];
+    /** A busy session elsewhere, which only `!stop all` concerns. */
+    const busy = (): Seed => ({ sessions: [session('s-ch', CHANNEL_THREAD, { phase: 'running' })] });
+
+    type Row = { texts: readonly string[]; expect: Entry[]; stays: boolean };
+    const rows: Row[] = [
+      // A reply that would be a follow-up: not started yet, choose on the card.
+      {
+        texts: [
+          'one more thing',
+          'codex: [bookmarks] one more thing',
+          `${ME} one more thing`,
+          '[bookmark] todo',
+        ],
+        expect: [NOT_STARTED],
+        stays: true,
+      },
+      // A stop cancels the choice as the cancel button does; nothing else is stopped.
+      { texts: ['!stop', '!중지', '!STOP', '!stop now'], expect: CANCELLED, stays: false },
+      {
+        texts: ['!stop all', '!중지 all'],
+        expect: [...CANCELLED, delivered('s-ch', STOP), saidCard(DM_TOP, notices.stoppedAll(1))],
+        stays: false,
+      },
+      // A command for one session finds none: wrong arguments show the usage, as anywhere.
+      {
+        texts: ['!mode auto', '!auto', '!mode ask', '!승인', '!mode', '!new'],
+        expect: [NOT_STARTED],
+        stays: true,
+      },
+      {
+        texts: ['!mode bogus', '!mode ask now'],
+        expect: [saidCard(DM_TOP, notices.usage('!mode ask|auto'))],
+        stays: true,
+      },
+      { texts: ['!new now'], expect: [saidCard(DM_TOP, notices.usage('!new'))], stays: true },
+      // Every other command is answered as anywhere.
+      {
+        texts: ['!help', '!도움말', '', '  '],
+        expect: [
+          saidText(
+            DM_TOP,
+            helpText({ machine: MACHINE, agents: ['claude', 'codex'], commands: AVAILABLE_COMMANDS }),
+          ),
+        ],
+        stays: true,
+      },
+      {
+        texts: ['!status'],
+        expect: [
+          saidText(
+            DM_TOP,
+            statusText({
+              machine: MACHINE,
+              home: HOME,
+              version: VERSION,
+              maxRunningTurns: 2,
+              sessions: [session('s-ch', CHANNEL_THREAD, { phase: 'running' })],
+            }),
+          ),
+        ],
+        stays: true,
+      },
+      {
+        texts: ['!version'],
+        expect: [saidText(DM_TOP, versionText({ machine: MACHINE, version: VERSION }))],
+        stays: true,
+      },
+      { texts: ['!diff'], expect: [saidCard(DM_TOP, notices.commandUnavailable('diff'))], stays: true },
+      {
+        texts: ['!frobnicate'],
+        expect: [saidCard(DM_TOP, notices.unknownCommand('frobnicate', AVAILABLE_COMMANDS))],
+        stays: true,
+      },
+    ];
+
+    for (const row of rows) {
+      for (const text of row.texts) {
+        it(`${JSON.stringify(text)} leads to what the table says`, QUICK, async () => {
+          const on = await waiting(busy());
+          const event = reply(text);
+          assert.deepEqual(await next(on, event), [claimed(messageKey(event.ref)), ...row.expect]);
+          assert.deepEqual(on.memory.listChoices(), row.stays ? [placed()] : []);
+        });
+      }
+    }
+
+    it('answers !projects as anywhere', QUICK, async () => {
+      const on = await waiting();
+      const acts = await next(on, reply('!projects'));
+      assert.deepEqual(
+        acts.map((entry) => (entry.op === 'post' ? entry.message.kind : entry.op)),
+        ['claim', 'markdown'],
+      );
+      assert.deepEqual(on.memory.listChoices(), [placed()]);
+    });
+
+    it('gives a reply no receipt, keeps nothing of it and says nothing about its files', QUICK, async () => {
+      const on = await waiting();
+      const event = reply('see the screenshot', { subtype: 'file_share', hasFiles: true });
+      assert.deepEqual(await next(on, event), [claimed(messageKey(event.ref)), NOT_STARTED]);
+      assert.deepEqual(on.memory.listChoices(), [placed()], 'the record is as it was');
+      // The task starts later with the message it was kept with, and nothing of the reply.
+      const started = await next(on, choose(0));
+      assert.deepEqual(textsHandedOver(started), ['fix the tests']);
+    });
+
+    it('answers files without text as in any thread of its own', QUICK, async () => {
+      const on = await waiting();
+      const event = reply('', { subtype: 'file_share', hasFiles: true });
+      assert.deepEqual(await next(on, event), [
+        claimed(messageKey(event.ref)),
+        saidCard(DM_TOP, notices.attachmentsUnsupported()),
+      ]);
+    });
+
+    it('does not act on a reply that addresses someone else', QUICK, async () => {
+      const on = await waiting();
+      assert.deepEqual(await next(on, reply(`${THEM} what do you think`)), []);
+      assert.deepEqual(on.memory.listChoices(), [placed()]);
+    });
+
+    it(
+      'takes a reply in a thread without a session and without a waiting task for what it was: there is no task',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        await next(on, choose('cancel'));
+        const event = reply('one more thing');
+        assert.deepEqual(await next(on, event), [
+          claimed(messageKey(event.ref)),
+          saidCard(DM_TOP, notices.noSession()),
+        ]);
+      },
+    );
+
+    it(
+      'puts the line of a stop where the card is, and into the thread while the card is on its way',
+      QUICK,
+      async () => {
+        const on = world();
+        on.outbox.held = true;
+        await handled(on, dm('fix the tests'));
+        assert.deepEqual(on.memory.listChoices(), [waitingTask()], 'the record does not know its card yet');
+        const event = reply('!stop');
+        assert.deepEqual(await next(on, event), [
+          claimed(messageKey(event.ref)),
+          dropped('choice-1'),
+          postedForGood(DM_TOP, LINE.cancelled),
+        ]);
+      },
+    );
+
+    describe('leaves the tasks that wait alone when a stop is typed anywhere else', () => {
+      const elsewhere: { name: string; event: InboundMessage; seed?: Seed }[] = [
+        { name: '!stop at top level', event: dm('!stop', { ref: { channel: DM, ts: sentAgo(900) } }) },
+        {
+          name: '!stop all at top level',
+          event: dm('!stop all', { ref: { channel: DM, ts: sentAgo(900) } }),
+        },
+        {
+          name: '!stop all in the thread of a session',
+          event: inChannel('!stop all', { ref: { channel: CHANNEL, ts: sentAgo(900) }, threadTs: ROOT_TS }),
+        },
+        {
+          name: '!stop in the thread of a session',
+          event: inChannel('!stop', { ref: { channel: CHANNEL, ts: sentAgo(900) }, threadTs: ROOT_TS }),
+        },
+      ];
+      for (const { name, event } of elsewhere) {
+        it(name, QUICK, async () => {
+          const on = await waiting(busy());
+          const acts = await next(on, event);
+          assert.deepEqual(
+            acts.filter((entry) => entry.op === 'deliver'),
+            [delivered('s-ch', STOP)],
+            'the busy session is stopped',
+          );
+          assert.equal(
+            acts.some((entry) => entry.op === 'removeChoice' || entry.op === 'update'),
+            false,
+          );
+          assert.deepEqual(on.memory.listChoices(), [placed()]);
+        });
+      }
+    });
+  });
+
+  // --------------------------------------------------------------------------- edits and deletions
+
+  describe('and an edit or a deletion of its message', () => {
+    const edited = (text: string, over: Partial<InboundMessage> = {}): InboundMessage =>
+      dm(text, { subtype: 'message_changed', ...over });
+    const deleted = (over: Partial<InboundMessage> = {}): InboundMessage =>
+      dm('', { subtype: 'message_deleted', ...over });
+    const RETRACTED = [dropped('choice-1'), replacedForGood(CARD, LINE.retracted, DM_TOP)];
+
+    type Row = {
+      name: string;
+      /** What the owner typed. `fix the tests` by default. */
+      typed?: string;
+      event: InboundMessage;
+      /** Whether the choice ends. */
+      ends: boolean;
+    };
+
+    const rows: Row[] = [
+      // ---- the message still asks for the same
+      {
+        name: 'an edit that leaves the text as it is (a link preview was added)',
+        event: edited('fix the tests'),
+        ends: false,
+      },
+      {
+        name: 'an edit that leaves the text as it is and names the message as its own thread, as one with replies does',
+        event: edited('fix the tests', { threadTs: TS }),
+        ends: false,
+      },
+      {
+        name: 'an edit that leaves the text and adds a file',
+        event: edited('fix the tests', { hasFiles: true }),
+        ends: false,
+      },
+      {
+        name: 'an edit that changes nothing but white space around the text',
+        event: edited('  fix the tests '),
+        ends: false,
+      },
+      {
+        name: 'an edit that leaves the agent and the mode the message named, in another order',
+        typed: 'codex: auto: fix the tests',
+        event: edited('auto: codex: fix the tests'),
+        ends: false,
+      },
+      {
+        name: 'an edit that leaves the agent and the mode the message named, in other letters',
+        typed: 'codex: auto: fix the tests',
+        event: edited('CODEX: AUTO: fix the tests'),
+        ends: false,
+      },
+      // ---- the text changed
+      { name: 'an edit that changes the prompt', event: edited('fix the docs'), ends: true },
+      {
+        name: 'an edit that replaces the text, as a deletion of a message with replies is reported',
+        event: edited('This message was deleted.'),
+        ends: true,
+      },
+      {
+        name: 'an edit that makes it a command, which is not carried out',
+        event: edited('!status'),
+        ends: true,
+      },
+      { name: 'an edit that leaves nothing of it', event: edited(''), ends: true },
+      { name: 'an edit that glues a keyword to the text', event: edited('auto:fix the tests'), ends: true },
+      // ---- the agent or the mode changed
+      {
+        name: 'an edit that names an agent where the message named none',
+        event: edited('codex: fix the tests'),
+        ends: true,
+      },
+      {
+        name: 'an edit that spells out the default agent: the task would not follow the default any more',
+        event: edited('claude: fix the tests'),
+        ends: true,
+      },
+      { name: 'an edit that asks for automatic mode', event: edited('auto: fix the tests'), ends: true },
+      { name: 'an edit that spells out the mode ask', event: edited('ask: fix the tests'), ends: true },
+      {
+        name: 'an edit that names another agent than the message named',
+        typed: 'codex: fix the tests',
+        event: edited('claude: fix the tests'),
+        ends: true,
+      },
+      {
+        name: 'an edit that drops the mode the message named',
+        typed: 'codex: auto: fix the tests',
+        event: edited('codex: fix the tests'),
+        ends: true,
+      },
+      {
+        name: 'an edit that drops the agent the message named',
+        typed: 'codex: auto: fix the tests',
+        event: edited('auto: fix the tests'),
+        ends: true,
+      },
+      // ---- a project is named
+      { name: 'an edit that names a project', event: edited('[bookmarks] fix the tests'), ends: true },
+      { name: 'an edit that names the default project', event: edited('scratch: fix the tests'), ends: true },
+      {
+        name: 'an edit after which the message would only get a notice, which is not posted',
+        event: edited('[bookmark] fix the tests'),
+        ends: true,
+      },
+      // ---- deleted
+      { name: 'a deletion', event: deleted(), ends: true },
+      {
+        name: 'a deletion that still carries the text of the message',
+        event: dm('fix the tests', { subtype: 'message_deleted' }),
+        ends: true,
+      },
+      // ---- another message
+      {
+        name: 'an edit of a reply in the thread',
+        event: edited('fix the docs', { ref: { channel: DM, ts: sentAgo(900) }, threadTs: TS }),
+        ends: false,
+      },
+      {
+        name: 'a deletion of a reply in the thread',
+        event: deleted({ ref: { channel: DM, ts: sentAgo(900) }, threadTs: TS }),
+        ends: false,
+      },
+      {
+        name: 'an edit of a message with the same timestamp in another conversation',
+        event: inChannel('fix the docs', { subtype: 'message_changed' }),
+        ends: false,
+      },
+      {
+        name: 'an edit of another top-level message',
+        event: edited('fix the docs', { ref: { channel: DM, ts: sentAgo(900) } }),
+        ends: false,
+      },
+    ];
+
+    for (const { name, typed, event, ends } of rows) {
+      it(`${ends ? 'ends the choice on' : 'changes nothing on'} ${name}`, QUICK, async () => {
+        const on = await waiting({}, typed);
+        const before = on.memory.listChoices();
+        assert.deepEqual(await next(on, event), ends ? RETRACTED : []);
+        assert.deepEqual(on.memory.listChoices(), ends ? [] : before);
+        // Delivered again, it finds the same and does nothing more.
+        assert.deepEqual(await next(on, event, event), []);
+      });
+    }
+
+    it('has a row for every way an edit can leave the message: the same, a preview, another text, agent or mode, a project, and a deletion', () => {
+      assert.ok(rows.filter((row) => !row.ends).length >= 6);
+      assert.ok(rows.filter((row) => row.ends).length >= 12);
+      assert.ok(rows.some((row) => row.event.subtype === 'message_deleted' && row.ends));
+    });
+
+    it(
+      'claims nothing and gives no notice for it: the line on the card says what happened',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        const written = on.memory.writes.length;
+        assert.deepEqual(await next(on, edited('fix the docs')), RETRACTED);
+        assert.deepEqual(writesOf(on).slice(written), [['removeChoice', 'putPendingPost']]);
+      },
+    );
+
+    it('puts the line into the thread while the card is still on its way', QUICK, async () => {
+      const on = world();
+      on.outbox.held = true;
+      await handled(on, dm('fix the tests'));
+      assert.deepEqual(await next(on, deleted()), [
+        dropped('choice-1'),
+        postedForGood(DM_TOP, LINE.retracted),
+      ]);
+    });
+
+    const strangers: { name: string; over: Partial<InboundMessage> }[] = [
+      { name: 'another user', over: { userId: STRANGER } },
+      { name: 'the owner id in another workspace', over: { teamId: OTHER_TEAM } },
+      { name: 'a bot that names the owner as its user', over: { botId: OTHER_BOT_ID } },
+      { name: 'nobody the event names', over: { userId: undefined } },
+    ];
+    for (const { name, over } of strangers) {
+      it(`does not even look for the task when ${name} wrote the message that changed`, QUICK, async () => {
+        for (const event of [edited('fix the docs', over), deleted(over)]) {
+          const on = await waiting();
+          const before = on.journal.length;
+          await on.bridge.handle(event);
+          assert.equal(on.journal.length, before, event.subtype);
+          assert.deepEqual(on.memory.listChoices(), [placed()], event.subtype);
+        }
+      });
+    }
+
+    it(
+      'ends a choice whose time is over with the line of a time that ran out, whatever the edit says',
+      QUICK,
+      async () => {
+        for (const event of [edited('fix the tests'), edited('fix the docs'), deleted()]) {
+          const on = await waiting();
+          on.clock.sleep(TTL, 'hold');
+          assert.deepEqual(await next(on, event), [
+            dropped('choice-1'),
+            replacedForGood(CARD, LINE.expired, DM_TOP),
+          ]);
+        }
+      },
+    );
+  });
+
+  // --------------------------------------------------------------------------- time
+
+  describe('and time', () => {
+    const EXPIRED = [dropped('choice-1'), replacedForGood(CARD, LINE.expired, DM_TOP)];
+
+    /** What the bridge did since `before` entries of its journal, questions left out. */
+    const since = (on: World, before: number): Entry[] => on.acts().slice(before);
+
+    it(
+      'is open until the lifetime of an approval has passed since the record was made, and ends then with a mention of the owner',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        const before = on.acts().length;
+        on.clock.advance(TTL - 1);
+        await settle();
+        assert.deepEqual(since(on, before), [], 'a millisecond before its time is over');
+        assert.deepEqual(on.memory.listChoices(), [placed()]);
+        on.clock.advance(1);
+        await settle();
+        assert.deepEqual(since(on, before), EXPIRED);
+        assert.deepEqual(on.memory.listChoices(), []);
+        assert.deepEqual(LINE.expired.lines, [
+          `<@${OWNER}>`,
+          '프로젝트를 고르지 않아 작업을 시작하지 않았습니다. 메시지를 다시 보내 주세요.',
+        ]);
+        on.outbox.assertClean();
+        assert.equal(on.clock.pending(), 0, 'no timer is left');
+      },
+    );
+
+    it('goes by the lifetime the bridge is handed', QUICK, async () => {
+      const on = await waiting({ deps: { approvalTtlMs: 5_000 } });
+      const before = on.acts().length;
+      on.clock.advance(4_999);
+      assert.deepEqual(since(on, before), []);
+      on.clock.advance(1);
+      assert.deepEqual(since(on, before), EXPIRED);
+    });
+
+    it(
+      'counts from the moment the record was made, not from the last time somebody looked at it',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        on.clock.advance(TTL - 1_000);
+        const reply = dm('one more thing', {
+          ref: { channel: DM, ts: sentAgo(-(TTL - 2_000)) },
+          threadTs: TS,
+        });
+        await next(on, reply);
+        const before = on.acts().length;
+        on.clock.advance(999);
+        assert.deepEqual(since(on, before), []);
+        on.clock.advance(1);
+        assert.deepEqual(since(on, before), EXPIRED);
+      },
+    );
+
+    it('has one timer for every record, each for what is left of its own time', QUICK, async () => {
+      const on = await waiting();
+      on.clock.advance(60_000);
+      const second: MessageRef = { channel: DM, ts: sentAgo(-59_000) };
+      await next(on, dm('and the docs', { ref: second }));
+      assert.equal(on.clock.pending(), 2);
+      const before = on.acts().length;
+      on.clock.advance(TTL - 60_000);
+      await settle();
+      assert.deepEqual(since(on, before), EXPIRED);
+      assert.deepEqual(
+        on.memory.listChoices().map((record) => record.id),
+        ['choice-2'],
+      );
+      on.clock.advance(60_000);
+      await settle();
+      assert.deepEqual(on.memory.listChoices(), []);
+      assert.equal(on.clock.pending(), 0);
+    });
+
+    it(
+      'stops the timer of a choice that ended: nothing is said when its time would have been over',
+      QUICK,
+      async () => {
+        for (const end of [choose(0), choose('cancel'), dm('', { subtype: 'message_deleted' })]) {
+          const on = await waiting();
+          await next(on, end);
+          assert.equal(on.clock.pending(), 0);
+          const before = on.acts().length;
+          on.clock.advance(TTL * 2);
+          await settle();
+          assert.deepEqual(since(on, before), []);
+        }
+      },
+    );
+
+    describe('is ended by whoever looks at it after its time, when its timer has not', () => {
+      const reply = (text: string): InboundMessage =>
+        dm(text, { ref: { channel: DM, ts: sentAgo(-(TTL + 1_000)) }, threadTs: TS });
+      const lookers: { name: string; event: Inbound; more?: Entry[] }[] = [
+        { name: 'a click on a project button', event: choose(1) },
+        { name: 'a click on the cancel button', event: choose('cancel') },
+        { name: 'a reply', event: reply('one more thing') },
+        { name: '!stop', event: reply('!stop') },
+        { name: '!stop all', event: reply('!stop all'), more: [saidCard(DM_TOP, notices.stoppedAll(0))] },
+        { name: '!mode auto', event: reply('!mode auto') },
+        { name: '!new', event: reply('!new') },
+        {
+          name: '!version, which is answered as anywhere',
+          event: reply('!version'),
+          more: [saidText(DM_TOP, versionText({ machine: MACHINE, version: VERSION }))],
+        },
+        {
+          name: 'a word that is no command, which is answered as anywhere',
+          event: reply('!frobnicate'),
+          more: [saidCard(DM_TOP, notices.unknownCommand('frobnicate', AVAILABLE_COMMANDS))],
+        },
+      ];
+      for (const { name, event, more = [] } of lookers) {
+        it(name, QUICK, async () => {
+          const on = await waiting();
+          // The machine was away: the clock is past the time of the record, and no timer has fired.
+          on.clock.sleep(TTL + 2_000, 'hold');
+          const acts = await next(on, event);
+          const [claim, ...rest] = acts;
+          assert.equal(claim?.op, 'claim');
+          assert.deepEqual(rest, [...EXPIRED, ...more]);
+          assert.deepEqual(on.memory.listChoices(), []);
+          assert.equal(
+            acts.some((entry) => entry.op === 'begin'),
+            false,
+            'nothing starts from a choice whose time is over',
+          );
+          // The thread never held a session: nothing is said of one that would be gone.
+          assert.deepEqual(
+            on.logger.lines.filter((line) => line.level !== 'info').map((line) => line.message),
+            [],
+          );
+        });
+      }
+    });
+
+    it(
+      'waits for the rest when its timer finds the time not over, because the clock was set back',
+      QUICK,
+      async () => {
+        const manual = new ManualClock();
+        let setBack = 0;
+        const clock: Clock = {
+          now: () => manual.now() - setBack,
+          after: (ms, fn) => manual.after(ms, fn),
+          soon: (fn) => manual.soon(fn),
+        };
+        const on = world({ clock: manual, deps: { clock } });
+        await handled(on, dm('fix the tests'));
+        const before = on.acts().length;
+        setBack = 60_000;
+        manual.advance(TTL);
+        await settle();
+        assert.deepEqual(since(on, before), [], 'by the clock of the bridge a minute is left');
+        assert.deepEqual(on.memory.listChoices(), [placed()]);
+        manual.advance(59_999);
+        assert.deepEqual(since(on, before), []);
+        manual.advance(1);
+        await settle();
+        assert.deepEqual(since(on, before), EXPIRED);
+      },
+    );
+
+    it('is over at once where the lifetime it is handed is no time at all', QUICK, async () => {
+      for (const approvalTtlMs of [
+        0,
+        -1,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        untyped<number>(undefined),
+        untyped<number>('7200000'),
+      ]) {
+        const on = await waiting({ deps: { approvalTtlMs } });
+        const acts = await next(on, choose(0));
+        assert.deepEqual(acts.slice(1), EXPIRED, String(approvalTtlMs));
+      }
+    });
+
+    it('says the line without a mention when the owner is nobody a mention could name', QUICK, async () => {
+      const on = await waiting();
+      on.deps.owner = { teamId: TEAM, ownerUserId: 'not a user id', appId: APP };
+      const before = on.acts().length;
+      on.clock.advance(TTL);
+      await settle();
+      assert.deepEqual(since(on, before), [
+        dropped('choice-1'),
+        replacedForGood(CARD, projectChoiceEnded('expired'), DM_TOP),
+      ]);
+    });
+  });
+
+  // --------------------------------------------------------------------------- restarts
+
+  describe('and a restart', () => {
+    /** The bridge that starts next over what a run left in the store, `later` milliseconds on. */
+    function restarted(on: World, later = 0, seed: Seed = {}): World {
+      on.bridge.close();
+      on.clock.sleep(later, 'hold');
+      return world({ memory: on.memory.reopened(), clock: on.clock, ...seed });
+    }
+    const did = (on: World): Entry[] => on.created.filter((entry) => entry.op !== 'read');
+
+    it(
+      'reads the records the previous run left when it is created, before it takes an event',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        const after = restarted(on, 60_000);
+        assert.deepEqual(
+          after.created.map((entry) => (entry.op === 'read' ? entry.what : entry.op)),
+          ['store.listChoices', 'sessions.find'],
+        );
+        assert.deepEqual(did(after), [], 'a record whose time is not over is waited for again');
+        assert.deepEqual(after.memory.listChoices(), [placed()]);
+        assert.deepEqual(after.memory.writes, []);
+      },
+    );
+
+    it('waits for what is left of the time of a record, and ends it then', QUICK, async () => {
+      const on = await waiting();
+      const after = restarted(on, 60_000);
+      assert.equal(after.clock.pending(), 1, 'the timer of the run before is gone, and one is set');
+      after.clock.advance(TTL - 60_001);
+      await settle();
+      assert.deepEqual(after.acts(), []);
+      after.clock.advance(1);
+      await settle();
+      assert.deepEqual(after.acts(), [dropped('choice-1'), replacedForGood(CARD, LINE.expired, DM_TOP)]);
+      after.outbox.assertClean();
+    });
+
+    it('takes a click on the card of the run before as that run would have', QUICK, async () => {
+      for (const place of [0, 1, 'cancel'] as const) {
+        const before = await waiting();
+        const after = restarted(before, 60_000);
+        const action = choose(place);
+        const acts = await handled(after, action);
+        const expected =
+          place === 'cancel'
+            ? [dropped('choice-1'), replacedForGood(CARD, LINE.cancelled, DM_TOP)]
+            : [
+                begun(
+                  started(DM_TOP, 'fix the tests', {
+                    project: ALIASES[place],
+                    cwd: DIRECTORIES[ALIASES[place] ?? ''],
+                    createdAt: NOW + 60_000,
+                    activeAt: NOW + 60_000,
+                  }),
+                  { id: TS, text: 'fix the tests', directives: chose('claude', ALIASES[place] ?? '', 'ask') },
+                ),
+                dropped('choice-1'),
+                replacedForGood(CARD, LINE.chosen(ALIASES[place] ?? ''), DM_TOP),
+              ];
+        assert.deepEqual(
+          acts,
+          [{ op: 'claim', key: clickKey(action), at: NOW + 60_000, first: true }, ...expected],
+          String(place),
+        );
+      }
+    });
+
+    it(
+      'goes by the configuration of the run that is clicked in: a project that was removed since is told why, and the one that is left starts the task',
+      QUICK,
+      async () => {
+        const before = await waiting();
+        // The configuration lost its second project while the bridge was down: this machine has
+        // one project now, and would ask nobody today.
+        const gone = 'the configuration has no such project';
+        const after = restarted(before, 60_000, { aliases: ALONE, unusable: { bookmarks: gone } });
+        assert.equal(after.clock.pending(), 1, 'the task that waited is waited for all the same');
+
+        // Its thread is still its own: a reply is told that nothing has started, and a link
+        // preview changes nothing.
+        const reply = dm('one more thing', { ref: { channel: DM, ts: sentAgo(-59_000) }, threadTs: TS });
+        assert.deepEqual((await handled(after, reply)).slice(1), [
+          saidCard(DM_TOP, notices.projectNotChosen()),
+        ]);
+        assert.deepEqual(await next(after, dm('fix the tests', { subtype: 'message_changed' })), []);
+
+        // The button of the project that is gone says why, and leaves the choice open.
+        assert.deepEqual((await next(after, choose(1))).slice(1), [
+          saidCard(DM_TOP, notices.projectUnavailable('bookmarks', gone)),
+        ]);
+        assert.deepEqual(after.memory.listChoices(), [placed()]);
+
+        // The button of the project that is left starts the task there.
+        const started = await next(after, choose(0));
+        assert.deepEqual(
+          started.flatMap((entry) => (entry.op === 'begin' ? [[entry.record.project, entry.message]] : [])),
+          [['scratch', { id: TS, text: 'fix the tests', directives: DEFAULTS }]],
+        );
+        assert.deepEqual(started.at(-1), replacedForGood(CARD, LINE.chosen('scratch'), DM_TOP));
+        assert.deepEqual(after.memory.listChoices(), []);
+      },
+    );
+
+    it(
+      'ends a record whose time ran out while the bridge was down, once, where its card is',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        const after = restarted(on, TTL);
+        assert.deepEqual(did(after), [dropped('choice-1'), replacedForGood(CARD, LINE.expired, DM_TOP)]);
+        assert.deepEqual(writesOf(after), [['removeChoice', 'putPendingPost']]);
+        assert.equal(after.clock.pending(), 0);
+        // The bridge that starts after that one finds nothing, and says nothing a second time.
+        const again = restarted(after, TTL);
+        assert.deepEqual(did(again), []);
+        assert.deepEqual(writesOf(again), []);
+      },
+    );
+
+    it(
+      'posts the line into the thread for a record that never learned where its card is',
+      QUICK,
+      async () => {
+        // The run died between the write of the record and the report of the post.
+        const on = world();
+        on.outbox.held = true;
+        await handled(on, dm('fix the tests'));
+        const after = restarted(on, TTL);
+        assert.deepEqual(did(after), [dropped('choice-1'), postedForGood(DM_TOP, LINE.expired)]);
+      },
+    );
+
+    it('deals with every record it finds, each by its own standing', QUICK, async () => {
+      const at = (ago: number): ThreadRef => ({ channel: DM, threadTs: sentAgo(ago) });
+      const record = (id: string, ago: number, createdAt: number): ChoiceRecord =>
+        waitingTask({ id, thread: at(ago), message: { id: sentAgo(ago), text: 'fix the tests' }, createdAt });
+      const on = world({
+        sessions: [session('s-begun', at(3_000)), session('s-old', at(4_000))],
+        choices: [
+          record('c-open', 1_000, NOW - 1_000),
+          record('c-over', 2_000, NOW - TTL),
+          record('c-begun', 3_000, NOW - 1_000),
+          // Its task began, and its time is over as well: it is over without a word.
+          record('c-old', 4_000, NOW - TTL * 3),
+          record('c-late', 5_000, NOW - TTL + 1),
+        ],
+      });
+      assert.deepEqual(did(on), [
+        dropped('c-over'),
+        postedForGood(at(2_000), LINE.expired),
+        dropped('c-begun'),
+        dropped('c-old'),
+      ]);
+      assert.deepEqual(
+        on.memory.listChoices().map((kept) => kept.id),
+        ['c-open', 'c-late'],
+      );
+      assert.equal(on.clock.pending(), 2);
+      on.clock.advance(1);
+      await settle();
+      assert.deepEqual(on.acts(), [dropped('c-late'), postedForGood(at(5_000), LINE.expired)]);
+    });
+
+    it(
+      'goes on with the other records when one of them cannot be dealt with, and says so in the log',
+      QUICK,
+      async () => {
+        const at = (ago: number): ThreadRef => ({ channel: DM, threadTs: sentAgo(ago) });
+        const memory = new MemoryStore(new ManualClock());
+        for (const [id, ago] of [
+          ['c-1', 1_000],
+          ['c-2', 2_000],
+        ] as const) {
+          memory.putChoice(
+            waitingTask({
+              id,
+              thread: at(ago),
+              message: { id: sentAgo(ago), text: 'x' },
+              createdAt: NOW - TTL,
+            }),
+          );
+        }
+        memory.failNext('removeChoice', new RangeError('the state file cannot be written'));
+        const on = world({ memory });
+        assert.deepEqual(did(on), [dropped('c-2'), postedForGood(at(2_000), LINE.expired)]);
+        assert.deepEqual(
+          on.logger.lines.filter((line) => line.level === 'error').map((line) => [line.message, line.fields]),
+          [
+            [
+              'bridge: the end of a choice could not be written',
+              { choice: 'c-1', how: 'expired', error: 'RangeError' },
+            ],
+          ],
+        );
+        // The record that could not be removed is ended by whoever looks at it next.
+        assert.deepEqual(
+          on.memory.listChoices().map((kept) => kept.id),
+          ['c-1'],
+        );
+      },
+    );
+
+    it(
+      'is created also when the timer of one record cannot be set: the others get theirs, and the log says so',
+      QUICK,
+      async () => {
+        const at = (ago: number): ThreadRef => ({ channel: DM, threadTs: sentAgo(ago) });
+        const record = (id: string, ago: number): ChoiceRecord =>
+          waitingTask({ id, thread: at(ago), message: { id: sentAgo(ago), text: 'x' }, createdAt: NOW });
+        const manual = new ManualClock();
+        let refusals = 1;
+        const clock: Clock = {
+          now: () => manual.now(),
+          after: (ms, fn) => {
+            if (refusals > 0) {
+              refusals -= 1;
+              throw new RangeError('no timer can be set');
+            }
+            return manual.after(ms, fn);
+          },
+          soon: (fn) => manual.soon(fn),
+        };
+        const on = world({
+          clock: manual,
+          deps: { clock },
+          choices: [record('c-1', 1_000), record('c-2', 2_000)],
+        });
+        assert.deepEqual(did(on), []);
+        assert.deepEqual(
+          on.logger.lines.filter((line) => line.level === 'error').map((line) => [line.message, line.fields]),
+          [
+            [
+              'bridge: a task that waits for its project could not be taken up',
+              { choice: 'c-1', error: 'RangeError' },
+            ],
+          ],
+        );
+        assert.equal(manual.pending(), 1, 'the other record has its timer');
+        // The record without a timer is ended by whoever looks at it after its time.
+        manual.advance(TTL);
+        await settle();
+        assert.deepEqual(on.acts(), [dropped('c-2'), postedForGood(at(2_000), LINE.expired)]);
+        assert.deepEqual(
+          on.memory.listChoices().map((kept) => kept.id),
+          ['c-1'],
+        );
+      },
+    );
+
+    it('is created also when the records cannot be read, and says so in the log', QUICK, async () => {
+      const memory = new MemoryStore(new ManualClock());
+      memory.failNext('listChoices', new RangeError('the state file cannot be read'));
+      const on = world({ memory });
+      assert.deepEqual(did(on), []);
+      assert.deepEqual(
+        on.logger.lines.map((line) => [line.level, line.fields]),
+        [['error', { error: 'RangeError' }]],
+      );
+      assert.deepEqual(
+        (await handled(on, dm('!version'))).map((entry) => entry.op),
+        ['claim', 'setValue', 'post'],
+      );
+    });
+
+    it(
+      'stops its timers when it is closed, and leaves the records in the store for the next start',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        assert.equal(on.clock.pending(), 1);
+        on.bridge.close();
+        assert.equal(on.clock.pending(), 0);
+        const before = on.acts().length;
+        on.clock.advance(TTL * 2);
+        await settle();
+        assert.deepEqual(on.acts().slice(before), []);
+        assert.deepEqual(on.memory.listChoices(), [placed()]);
+        assert.deepEqual(on.memory.reopened().listChoices(), [placed()]);
+      },
+    );
+
+    it(
+      'does nothing when a timer fires after it was closed, should the clock not have taken the timer back',
+      QUICK,
+      async () => {
+        const manual = new ManualClock();
+        // A clock whose timers cannot be cancelled.
+        const clock: Clock = {
+          now: () => manual.now(),
+          after: (ms, fn) => {
+            manual.after(ms, fn);
+            return () => {};
+          },
+          soon: (fn) => manual.soon(fn),
+        };
+        const on = world({ clock: manual, deps: { clock } });
+        await handled(on, dm('fix the tests'));
+        on.bridge.close();
+        const before = on.journal.length;
+        manual.advance(TTL * 2);
+        await settle();
+        assert.deepEqual(on.journal.slice(before), [], 'not even a look at the store');
+        assert.deepEqual(on.memory.listChoices(), [placed()]);
+      },
+    );
+
+    it(
+      'takes what the outbox reports of a card after it was closed: the record learns the place of its card, and a card that was given up ends its choice',
+      QUICK,
+      async () => {
+        // The card leaves while the runtime lets the outbox send what is left.
+        const posted = world();
+        posted.outbox.held = true;
+        await handled(posted, dm('fix the tests'));
+        posted.bridge.close();
+        posted.outbox.arrive();
+        await settle();
+        assert.deepEqual(posted.memory.listChoices(), [placed()], 'the next start knows where the card is');
+
+        // The chat service refuses the card in that time: the next start finds no task without a card.
+        const refused = world();
+        refused.outbox.held = true;
+        refused.outbox.delivery = { ok: false, reason: 'rejected' };
+        await handled(refused, dm('fix the tests'));
+        refused.bridge.close();
+        const before = refused.acts().length;
+        refused.outbox.arrive();
+        await settle();
+        assert.deepEqual(refused.acts().slice(before), [
+          dropped('choice-1'),
+          postedForGood(DM_TOP, LINE.unshowable),
+        ]);
+        assert.deepEqual(refused.memory.reopened().listChoices(), []);
+      },
+    );
+
+    it(
+      'keeps no task once it is closed: the message is turned away, and no timer is set',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        on.bridge.close();
+        await assert.rejects(
+          on.bridge.handle(dm('and the docs', { ref: { channel: DM, ts: sentAgo(900) } })),
+        );
+        assert.equal(on.clock.pending(), 0);
+      },
+    );
+  });
+
+  // --------------------------------------------------------------------------- where the line goes
+
+  describe('and the place of its card', () => {
+    it(
+      'is learned when the outbox reports the post, and written into the record that is still there',
+      QUICK,
+      async () => {
+        const on = world();
+        on.outbox.held = true;
+        await handled(on, dm('fix the tests'));
+        assert.deepEqual(on.memory.listChoices(), [waitingTask()]);
+        const before = on.acts().length;
+        on.outbox.arrive();
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [kept(placed())]);
+        assert.deepEqual(on.memory.listChoices(), [placed()]);
+      },
+    );
+
+    it(
+      'takes the line of an end: the clicked message for a click, the place in the record otherwise, the thread when neither is known',
+      QUICK,
+      async () => {
+        // A click names the message it was on, also while the record does not know its card.
+        const clicked = world();
+        clicked.outbox.held = true;
+        await handled(clicked, dm('fix the tests'));
+        const elsewhere: MessageRef = { channel: DM, ts: sentAgo(700) };
+        assert.deepEqual((await next(clicked, choose('cancel', { on: elsewhere }))).slice(1), [
+          dropped('choice-1'),
+          replacedForGood(elsewhere, LINE.cancelled, DM_TOP),
+        ]);
+
+        // A stop in the thread names no message: the line goes where the record says the card is.
+        const known = await waiting();
+        const stop = dm('!stop', { ref: { channel: DM, ts: sentAgo(900) }, threadTs: TS });
+        assert.deepEqual((await next(known, stop)).slice(1), [
+          dropped('choice-1'),
+          replacedForGood(CARD, LINE.cancelled, DM_TOP),
+        ]);
+
+        // Without either, the line is a message of its own in the thread.
+        const unknown = world();
+        unknown.outbox.held = true;
+        await handled(unknown, dm('fix the tests'));
+        assert.deepEqual((await next(unknown, stop)).slice(1), [
+          dropped('choice-1'),
+          postedForGood(DM_TOP, LINE.cancelled),
+        ]);
+      },
+    );
+
+    it(
+      'takes the line of every end a click leads to where the click was, whatever the record knows of its card',
+      QUICK,
+      async () => {
+        const elsewhere: MessageRef = { channel: DM, ts: sentAgo(700) };
+        type Ending = { name: string; meanwhile?: (on: World) => void; place: number; line: Card };
+        const endings: Ending[] = [
+          { name: 'a project was chosen', place: 1, line: LINE.chosen('bookmarks') },
+          {
+            name: 'the time was over',
+            meanwhile: (on) => on.clock.sleep(TTL, 'hold'),
+            place: 1,
+            line: LINE.expired,
+          },
+          {
+            name: 'the agent cannot be run',
+            meanwhile: (on) => {
+              on.deps.agents = ['codex'];
+            },
+            place: 0,
+            line: LINE.unavailable,
+          },
+        ];
+        for (const { name, meanwhile, place, line } of endings) {
+          // The record does not know where its card is: the click is all that says so.
+          const on = world();
+          on.outbox.held = true;
+          await handled(on, dm('fix the tests'));
+          meanwhile?.(on);
+          const acts = await next(on, choose(place, { on: elsewhere }));
+          assert.deepEqual(acts.at(-1), replacedForGood(elsewhere, line, DM_TOP), name);
+          assert.deepEqual(on.memory.listChoices(), [], name);
+        }
+      },
+    );
+
+    it(
+      'keeps the choice open when the place of its card cannot be written, and says so in the log: the line of its end goes into the thread',
+      QUICK,
+      async () => {
+        const on = world();
+        on.outbox.held = true;
+        await handled(on, dm('fix the tests'));
+        on.memory.failNext('putChoice', new RangeError('the state file cannot be written'));
+        on.outbox.arrive();
+        await settle();
+        assert.deepEqual(on.memory.listChoices(), [waitingTask()], 'the record is as it was');
+        assert.deepEqual(on.logger.lines.at(-1), {
+          level: 'error',
+          message: 'bridge: the card of a waiting task could not be followed',
+          fields: { choice: 'choice-1', error: 'RangeError' },
+        });
+        const stop = dm('!stop', { ref: { channel: DM, ts: sentAgo(900) }, threadTs: TS });
+        assert.deepEqual((await next(on, stop)).slice(1), [
+          dropped('choice-1'),
+          postedForGood(DM_TOP, LINE.cancelled),
+        ]);
+      },
+    );
+
+    it(
+      'replaces a card that arrives after its record is gone by the line that says the choice is over',
+      QUICK,
+      async () => {
+        const on = world();
+        on.outbox.held = true;
+        await handled(on, dm('fix the tests'));
+        await next(on, dm('', { subtype: 'message_deleted' }));
+        const before = on.acts().length;
+        on.outbox.arrive();
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [replaced(CARD, LINE.over, { channel: DM, threadTs: TS })]);
+        assert.deepEqual(on.memory.listChoices(), [], 'no record comes back');
+        on.outbox.assertClean();
+      },
+    );
+
+    it(
+      'leaves a card as the line of its end left it, when a click was faster than the report of its post',
+      QUICK,
+      async () => {
+        for (const place of [0, 'cancel'] as const) {
+          const on = world();
+          on.outbox.held = true;
+          await handled(on, dm('fix the tests'));
+          await next(on, choose(place));
+          const before = on.acts().length;
+          on.outbox.arrive();
+          await settle();
+          assert.deepEqual(on.acts().slice(before), [], String(place));
+          assert.deepEqual(on.memory.listChoices(), []);
+        }
+      },
+    );
+
+    /** Why the outbox gave a post up for good: every reason but a stop, which leaves the post in the store. */
+    const GIVEN_UP = ['rejected', 'gone', 'attachment'] as const;
+    const warnings = (on: World): unknown[] =>
+      on.logger.lines.filter((line) => line.level === 'warn').map((line) => [line.message, line.fields]);
+
+    for (const reason of GIVEN_UP) {
+      it(
+        `ends the choice when the outbox gives the card up (${reason}): the thread is told that the card could not be posted, in one write with the removal of the record`,
+        QUICK,
+        async () => {
+          const on = world();
+          on.outbox.delivery = { ok: false, reason };
+          const acts = await handled(on, dm('fix the tests'));
+          assert.deepEqual(acts, [
+            ...takenDm(),
+            kept(waitingTask()),
+            postedForGood(DM_TOP, askingCard()),
+            receipt(DM_MESSAGE),
+            // The owner has nothing to choose on: the choice is over, and the thread says why.
+            dropped('choice-1'),
+            postedForGood(DM_TOP, LINE.unshowable),
+          ]);
+          assert.deepEqual(on.memory.listChoices(), []);
+          assert.deepEqual(writesOf(on).at(-1), ['removeChoice', 'putPendingPost']);
+          assert.deepEqual(warnings(on), [
+            ['bridge: the card of a waiting task could not be posted', { choice: 'choice-1', reason }],
+          ]);
+          assert.equal(on.clock.pending(), 0, 'no timer is left');
+          // A reply finds no task that waits, and nothing more is said when the time would have been over.
+          on.outbox.delivery = undefined;
+          const reply = dm('is anybody there', { ref: { channel: DM, ts: sentAgo(900) }, threadTs: TS });
+          assert.deepEqual(await next(on, reply), [
+            claimed(messageKey(reply.ref)),
+            saidCard(DM_TOP, notices.noSession()),
+          ]);
+          const before = on.acts().length;
+          on.clock.advance(TTL);
+          await settle();
+          assert.deepEqual(on.acts().slice(before), []);
+        },
+      );
+    }
+
+    it(
+      'keeps the record of a card the outbox was stopped with: the card is in the store for the next run, and the choice ends when its time is over',
+      QUICK,
+      async () => {
+        const on = world();
+        on.outbox.delivery = { ok: false, reason: 'stopped' };
+        const acts = await handled(on, dm('fix the tests'));
+        assert.deepEqual(acts, [
+          ...takenDm(),
+          kept(waitingTask()),
+          postedForGood(DM_TOP, askingCard()),
+          receipt(DM_MESSAGE),
+        ]);
+        assert.deepEqual(on.memory.listChoices(), [waitingTask()]);
+        assert.deepEqual(warnings(on), []);
+        on.outbox.delivery = undefined;
+        const before = on.acts().length;
+        on.clock.advance(TTL);
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [dropped('choice-1'), postedForGood(DM_TOP, LINE.expired)]);
+      },
+    );
+
+    it(
+      'says that the card could not be posted, not that nobody chose, when the card is given up after the time of its choice',
+      QUICK,
+      async () => {
+        const on = world();
+        on.outbox.held = true;
+        on.outbox.delivery = { ok: false, reason: 'rejected' };
+        await handled(on, dm('fix the tests'));
+        // The machine was away for longer than the choice is open, and no timer has fired.
+        on.clock.sleep(TTL * 2, 'hold');
+        const before = on.acts().length;
+        on.outbox.arrive();
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [
+          dropped('choice-1'),
+          postedForGood(DM_TOP, LINE.unshowable),
+        ]);
+      },
+    );
+
+    it('says nothing more for a card that is given up after its choice ended', QUICK, async () => {
+      const on = world();
+      on.outbox.held = true;
+      on.outbox.delivery = { ok: false, reason: 'rejected' };
+      await handled(on, dm('fix the tests'));
+      const stop = dm('!stop', { ref: { channel: DM, ts: sentAgo(900) }, threadTs: TS });
+      assert.deepEqual((await next(on, stop)).slice(1), [
+        dropped('choice-1'),
+        postedForGood(DM_TOP, LINE.cancelled),
+      ]);
+      const before = on.acts().length;
+      on.outbox.arrive();
+      await settle();
+      assert.deepEqual(on.acts().slice(before), []);
+      assert.deepEqual(warnings(on), [
+        [
+          'bridge: the card of a waiting task could not be posted',
+          { choice: 'choice-1', reason: 'rejected' },
+        ],
+      ]);
+    });
+
+    it(
+      'removes without a word the record of a card that is given up while its thread holds a session',
+      QUICK,
+      async () => {
+        const on = world();
+        on.outbox.held = true;
+        on.outbox.delivery = { ok: false, reason: 'rejected' };
+        await handled(on, dm('fix the tests'));
+        // A card of an earlier attempt was clicked: the task began, and its record could not be removed.
+        on.memory.failNext('removeChoice', new RangeError('the state file cannot be written'));
+        await on.bridge.handle(choose(0));
+        assert.deepEqual(on.memory.listChoices(), [waitingTask()], 'the record is still there');
+        const before = on.acts().length;
+        on.outbox.arrive();
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [dropped('choice-1')]);
+        assert.deepEqual(on.memory.listChoices(), []);
+      },
+    );
+
+    it(
+      'is not learned from a post that is reported without one: the record keeps none, and nothing is wrong',
+      QUICK,
+      async () => {
+        const on = world();
+        on.outbox.delivery = { ok: true };
+        const acts = await handled(on, dm('fix the tests'));
+        assert.deepEqual(acts, [
+          ...takenDm(),
+          kept(waitingTask()),
+          postedForGood(DM_TOP, askingCard()),
+          receipt(DM_MESSAGE),
+        ]);
+        assert.deepEqual(on.memory.listChoices(), [waitingTask()]);
+        assert.deepEqual(
+          on.logger.lines.filter((line) => line.level !== 'info'),
+          [],
+        );
+        // The line of its end goes into the thread, and a click still says where it is.
+        const cancelled = await next(on, choose('cancel'));
+        assert.deepEqual(cancelled.slice(1), [
+          dropped('choice-1'),
+          replacedForGood(postedAt(DM, 1), LINE.cancelled, DM_TOP),
+        ]);
+      },
+    );
+  });
+
+  // --------------------------------------------------------------------------- the end that cannot be written
+
+  describe('whose end cannot be written', () => {
+    const endings: { name: string; end: (on: World) => Promise<void> }[] = [
+      { name: 'a cancel', end: (on) => on.bridge.handle(choose('cancel')) },
+      {
+        name: 'a stop in the thread',
+        end: (on) => on.bridge.handle(dm('!stop', { ref: { channel: DM, ts: sentAgo(900) }, threadTs: TS })),
+      },
+      { name: 'a deletion', end: (on) => on.bridge.handle(dm('', { subtype: 'message_deleted' })) },
+      {
+        name: 'the time running out',
+        end: async (on) => {
+          on.clock.advance(TTL);
+        },
+      },
+    ];
+
+    for (const { name, end } of endings) {
+      it(
+        `says nothing and changes nothing when the record cannot be removed for ${name}`,
+        QUICK,
+        async () => {
+          const on = await waiting();
+          on.memory.failNext('removeChoice', new RangeError('the state file cannot be written'));
+          const before = on.acts().length;
+          await end(on);
+          await settle();
+          assert.deepEqual(
+            on
+              .acts()
+              .slice(before)
+              .filter((entry) => entry.op !== 'claim'),
+            [],
+          );
+          assert.deepEqual(on.memory.listChoices(), [placed()], 'the choice is as open as it was');
+          assert.deepEqual(on.memory.listPendingPosts().length, 1, 'no line is kept');
+          assert.deepEqual(
+            on.logger.lines.filter((line) => line.level === 'error').map((line) => line.message),
+            ['bridge: the end of a choice could not be written'],
+          );
+        },
+      );
+
+      it(`removes the record once more when the write fails behind the line of ${name}`, QUICK, async () => {
+        const on = await waiting();
+        const written = on.memory.writes.length;
+        on.memory.failNext('batch', new RangeError('the state file cannot be written'));
+        const before = on.acts().length;
+        await end(on);
+        await settle();
+        const acts = on
+          .acts()
+          .slice(before)
+          .filter((entry) => entry.op !== 'claim');
+        // The outbox has the line and sends it; the record goes in a write of its own.
+        assert.deepEqual(
+          acts.map((entry) => entry.op),
+          ['removeChoice', 'update', 'removeChoice'],
+        );
+        assert.deepEqual(on.memory.listChoices(), []);
+        assert.deepEqual(writesOf(on).slice(written).at(-1), ['removeChoice']);
+        assert.equal(on.clock.pending(), 0);
+      });
+    }
+  });
+
+  // --------------------------------------------------------------------------- ports that break their word
+
+  describe('on a machine whose ports break their word', () => {
+    it('is kept and asked for although the log cannot be written', QUICK, async () => {
+      const on = world();
+      on.logger.broken = true;
+      const acts = await handled(on, dm('fix the tests'));
+      assert.deepEqual(acts, [...takenDm(), ...keptWaiting(waitingTask(), askingCard())]);
+      assert.deepEqual(
+        (await next(on, choose(1))).map((entry) => entry.op),
+        ['claim', 'begin', 'removeChoice', 'update'],
+      );
+    });
+
+    it(
+      'outlives an outbox whose promise rejects: the task is kept, and its card has no place',
+      QUICK,
+      async () => {
+        const on = world();
+        on.outbox.broken = new Error('no connection');
+        await on.bridge.handle(dm('fix the tests'));
+        await settle();
+        assert.deepEqual(on.memory.listChoices(), [waitingTask()]);
+        assert.deepEqual(
+          on.logger.lines.filter((line) => line.level === 'error').map((line) => [line.message, line.fields]),
+          [
+            [
+              'bridge: the card of a waiting task could not be followed',
+              { choice: 'choice-1', error: 'Error' },
+            ],
+          ],
+        );
+        await on.bridge.handle(choose('cancel'));
+        await settle();
+        assert.deepEqual(on.memory.listChoices(), [], 'the choice ends all the same');
+      },
+    );
+
+    it(
+      'takes no event that concerns a waiting task when the store cannot be read, and says so in the log',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        on.memory.failNext('getChoice', new RangeError('the state file cannot be read'));
+        const before = on.acts().length;
+        await on.bridge.handle(choose(0));
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [claimed(clickKey(choose(0)))]);
+        assert.deepEqual(on.memory.listChoices(), [placed()]);
+        assert.deepEqual(on.logger.lines.at(-1), {
+          level: 'error',
+          message: 'bridge: an event could not be handled',
+          fields: { error: 'RangeError' },
+        });
+      },
+    );
+
+    it(
+      'outlives a store that cannot be read when the timer of a task fires: the log says so, and whoever looks next ends the choice',
+      QUICK,
+      async () => {
+        const on = await waiting();
+        on.memory.failNext('getChoice', new RangeError('the state file cannot be read'));
+        const before = on.acts().length;
+        on.clock.advance(TTL);
+        await settle();
+        assert.deepEqual(on.acts().slice(before), []);
+        assert.deepEqual(on.memory.listChoices(), [placed()]);
+        assert.deepEqual(on.logger.lines.at(-1), {
+          level: 'error',
+          message: 'bridge: the timer of a waiting task failed',
+          fields: { choice: 'choice-1', error: 'RangeError' },
+        });
+        assert.equal(on.clock.pending(), 0);
+        const acts = await next(on, choose(1));
+        assert.deepEqual(acts.slice(1), [dropped('choice-1'), replacedForGood(CARD, LINE.expired, DM_TOP)]);
+      },
+    );
+  });
+});
+
 // ----------------------------------------------------------------------------- guarantees
 
 describe('bridge: guarantees', () => {
   const NEW_TS = sentAgo(900);
   const fresh: MessageRef = { channel: DM, ts: NEW_TS };
+
+  /** The thread in which a task of the lively machine waits for its project, and the message that started it. */
+  const WAITING_THREAD: ThreadRef = { channel: DM, threadTs: EMPTY_ROOT_TS };
+  const WAITING_MESSAGE: MessageRef = { channel: DM, ts: EMPTY_ROOT_TS };
 
   /** A machine on which every event of `sound()` leads to something. */
   const lively = (): Seed => ({
@@ -3212,12 +5998,26 @@ describe('bridge: guarantees', () => {
       session('s-ch', CHANNEL_THREAD, { phase: 'running' }),
     ],
     approvals: [approval('ap-open', 's-dm')],
+    choices: [
+      waitingTask({
+        id: 'c-open',
+        thread: WAITING_THREAD,
+        message: { id: EMPTY_ROOT_TS, text: 'fix the tests' },
+        card: { channel: DM, ts: CARD_TS },
+        createdAt: NOW - 15_000,
+      }),
+    ],
   });
+
+  /** A click on a button of the card of the task that waits on the lively machine. */
+  const onCard = (place: number | 'cancel', over: Partial<InboundAction> = {}): InboundAction =>
+    choose(place, { value: 'c-open', on: { channel: DM, ts: CARD_TS }, threadTs: EMPTY_ROOT_TS, ...over });
 
   /** Events of the owner that the bridge acts on, one for every way through it. */
   function sound(): { name: string; event: Inbound }[] {
     return [
-      { name: 'a new task', event: dm('fix the tests', { ref: fresh }) },
+      { name: 'a new task that names its project', event: dm('[scratch] fix the tests', { ref: fresh }) },
+      { name: 'a new task that names no project', event: dm('fix the tests', { ref: fresh }) },
       { name: 'a new task in a channel', event: inChannel(`${ME} [bookmarks] run the build`) },
       {
         name: 'a new task with files',
@@ -3249,6 +6049,17 @@ describe('bridge: guarantees', () => {
         event: click({ actionId: ACTIONS.deny, value: 'ap-unknown' }),
       },
       { name: 'a click on a button nobody knows', event: click({ actionId: 'session.unknown' }) },
+      { name: 'a click on a project button of a task that waits', event: onCard(1) },
+      { name: 'a click on the cancel button of a task that waits', event: onCard('cancel') },
+      { name: 'a click for a waiting task nobody knows', event: onCard(0, { value: 'c-unknown' }) },
+      {
+        name: 'a reply to a task that waits for its project',
+        event: dm('and the docs', { ref: fresh, threadTs: EMPTY_ROOT_TS }),
+      },
+      {
+        name: 'a stop in the thread of a task that waits for its project',
+        event: dm('!stop', { ref: fresh, threadTs: EMPTY_ROOT_TS }),
+      },
       {
         name: 'an edit of a waiting message',
         event: dm('something else', { threadTs: ROOT_TS, subtype: 'message_changed' }),
@@ -3256,6 +6067,14 @@ describe('bridge: guarantees', () => {
       {
         name: 'a deletion of a waiting message',
         event: dm('', { threadTs: ROOT_TS, subtype: 'message_deleted' }),
+      },
+      {
+        name: 'an edit of the message of a task that waits for its project',
+        event: dm('fix the docs', { ref: WAITING_MESSAGE, subtype: 'message_changed' }),
+      },
+      {
+        name: 'a deletion of the message of a task that waits for its project',
+        event: dm('', { ref: WAITING_MESSAGE, subtype: 'message_deleted' }),
       },
     ];
   }
@@ -3387,7 +6206,7 @@ describe('bridge: guarantees', () => {
     QUICK,
     async () => {
       const on = world(lively());
-      const first = on.bridge.handle(dm('fix the tests', { ref: fresh }));
+      const first = on.bridge.handle(dm('[scratch] fix the tests', { ref: fresh }));
       const afterFirst = on.acts().map((entry) => entry.op);
       const second = on.bridge.handle(
         dm('!stop', { ref: { channel: DM, ts: sentAgo(800) }, threadTs: ROOT_TS }),
@@ -3406,11 +6225,32 @@ describe('bridge: guarantees', () => {
   );
 
   it(
+    'has kept a task that waits for its project, asked and given the receipt when handle returns; only the place of the card comes later',
+    QUICK,
+    async () => {
+      const on = world(lively());
+      const first = on.bridge.handle(dm('fix the tests', { ref: fresh }));
+      const afterFirst = on.acts().map((entry) => entry.op);
+      const second = on.bridge.handle(onCard('cancel'));
+      const afterSecond = on.acts().map((entry) => entry.op);
+      assert.deepEqual(afterFirst, ['claim', 'setValue', 'putChoice', 'post', 'react']);
+      assert.deepEqual(afterSecond, [...afterFirst, 'claim', 'removeChoice', 'update']);
+      await Promise.all([first, second]);
+      await settle();
+      assert.deepEqual(
+        on.acts().map((entry) => entry.op),
+        [...afterSecond, 'putChoice'],
+        'the outbox has said where the card is',
+      );
+    },
+  );
+
+  it(
     'reads who the owner is and who it is itself when an event arrives, not when it is created',
     QUICK,
     async () => {
       const owner = { teamId: TEAM, ownerUserId: OWNER, appId: '' };
-      const on = world({ deps: { owner, selfUserId: '' } });
+      const on = world({ aliases: ALONE, deps: { owner, selfUserId: '' } });
       const event = dm('fix the tests');
       // Before the chat adapter is connected, the bridge knows neither its app nor its bot.
       await handled(on, event);
@@ -3624,8 +6464,43 @@ describe('bridge: guarantees', () => {
       }
       if (entry.op === 'update' || entry.op === 'react') assert.ok(namesMessage(entry.ref), label);
       if (entry.op === 'claim') assert.ok(isText(entry.key), label);
+      if (entry.op === 'putChoice') {
+        assert.doesNotThrow(() => scratch.putChoice(entry.record), label);
+        assert.ok(isText(entry.record.id) && isText(entry.record.message.id), label);
+        assert.doesNotMatch(entry.record.message.text, NOT_FOR_AN_AGENT, label);
+      }
+      if (entry.op === 'removeChoice') assert.ok(isText(entry.id), label);
     }
     on.outbox.assertClean();
+  }
+
+  /** What the store wrote, write by write, by the kind of each change. */
+  const writtenOps = (writes: readonly { changes: readonly { op: string }[] }[]): string[][] =>
+    writes.map((write) => write.changes.map((change) => change.op));
+
+  /**
+   * What an edit or a deletion may lead to and nothing else: the retraction of messages that wait
+   * in a session, which stores nothing, or the end of the task that waits for its project in that
+   * thread: its record removed and its line kept, in one write.
+   */
+  function assertOnlyTakesBack(
+    acts: readonly Entry[],
+    writes: readonly { changes: readonly { op: string }[] }[],
+    label: string,
+  ): void {
+    const [first, second] = acts;
+    if (first?.op === 'removeChoice') {
+      assert.equal(acts.length, 2, label);
+      assert.ok(second?.op === 'update' || second?.op === 'post', label);
+      assert.deepEqual(second.message, cardMessage(LINE.retracted), label);
+      assert.deepEqual(second.options, { durable: true }, label);
+      assert.deepEqual(writtenOps(writes), [['removeChoice', 'putPendingPost']], label);
+      return;
+    }
+    assert.deepEqual(writes, [], label);
+    for (const entry of acts) {
+      assert.ok(entry.op === 'deliver' && entry.input.type === 'retract', `${label}: ${entry.op}`);
+    }
   }
 
   it(
@@ -3647,12 +6522,7 @@ describe('bridge: guarantees', () => {
         const stands = standing(event, on.deps.owner);
         met[stands] += 1;
         if (stands === 'refused') assert.deepEqual(on.journal, [], label);
-        if (stands !== 'authorized') {
-          assert.deepEqual(on.memory.writes, [], label);
-          for (const entry of on.acts()) {
-            assert.ok(entry.op === 'deliver' && entry.input.type === 'retract', `${label}: ${entry.op}`);
-          }
-        }
+        if (stands !== 'authorized') assertOnlyTakesBack(on.acts(), on.memory.writes, label);
         assertWellFormed(on, label);
         if (on.acts().length > 0) acted += 1;
       }
@@ -3674,7 +6544,7 @@ describe('bridge: guarantees', () => {
   // --------------------------------------------------------------------------- sequences of events
 
   it(
-    'keeps every guarantee over sequences of events, while sessions come and messages wait (seeded)',
+    'keeps every guarantee over sequences of events, while sessions come, messages wait and tasks wait for their project (seeded)',
     QUICK,
     async () => {
       /** A word no log line may repeat: it stands in every text and every button value that is made up here. */
@@ -3698,6 +6568,7 @@ describe('bridge: guarantees', () => {
         'auto: !stop',
         '',
       ];
+      const cardButtons = [projectButton(0), projectButton(1), projectButton(7), ACTIONS.cancelChoice];
       const buttons = [...Object.values(ACTIONS), `${WORD}.button`];
       const met = {
         begun: 0,
@@ -3708,6 +6579,9 @@ describe('bridge: guarantees', () => {
         refused: 0,
         repeated: 0,
         late: 0,
+        kept: 0,
+        chosen: 0,
+        ended: 0,
       };
 
       /** Whether a click is on a message in `thread`, in the words of the header. */
@@ -3728,8 +6602,14 @@ describe('bridge: guarantees', () => {
         const approvals = new Map(
           ['ap-open', 'ap-done', 'ap-other'].map((id) => [id, on.sessions.approval(id)]),
         );
-        /** What the owner typed so far, for replies, edits and deletions; the message that waits from the start is one. */
-        const typed: InboundMessage[] = [dm('one more thing', { threadTs: ROOT_TS })];
+        /**
+         * What the owner typed so far, for replies, edits and deletions: the message that waits in
+         * a session from the start, and the one whose task waits for its project.
+         */
+        const typed: InboundMessage[] = [
+          dm('one more thing', { threadTs: ROOT_TS }),
+          dm('fix the tests', { ref: WAITING_MESSAGE }),
+        ];
         /** The text of each of those messages as it was typed first, by the key of the message. */
         const asTyped = new Map(typed.map((written) => [messageKey(written.ref), written.text]));
         /** Every sound event handed in so far, for the chat service to deliver again. */
@@ -3746,9 +6626,15 @@ describe('bridge: guarantees', () => {
           return sentAgo(LATE_MS + 60_000 - stamps);
         };
 
+        /** The threads of this bot: those of its sessions, and those in which a task waits for its project. */
+        const ownThreads = (): ThreadRef[] => [
+          ...on.sessions.list().map((record) => record.thread),
+          ...on.memory.listChoices().map((record) => record.thread),
+        ];
+
         const message = (): InboundMessage => {
           const ts = roll.chance(0.1) ? lateStamp() : stamp();
-          const threads = on.sessions.list().map((record) => record.thread);
+          const threads = ownThreads();
           const text = roll.pick(texts);
           const place = roll.int(0, 9);
           if (place < 4) return dm(text, { ref: { channel: DM, ts } });
@@ -3767,7 +6653,20 @@ describe('bridge: guarantees', () => {
           const text = roll.chance(0.4) ? original.text : roll.pick(texts);
           return { ...original, subtype: 'message_changed', text, mentions: mentionsIn(text) };
         };
+        /** A click on the card of a task that waits for its project, mostly where and as it counts. */
+        const pressCard = (record: ChoiceRecord): InboundAction => {
+          const thread = roll.chance(0.85) ? record.thread : roll.pick(ownThreads());
+          return click({
+            actionId: roll.pick(cardButtons),
+            value: roll.pick([record.id, record.id, record.id, `choice-${WORD}`]),
+            on: record.card ?? { channel: thread.channel, ts: CARD_TS },
+            threadTs: roll.pick([thread.threadTs, thread.threadTs, thread.threadTs, ROOT_TS, '']),
+            actionTs: stamp(),
+          });
+        };
         const press = (): InboundAction => {
+          const waitingNow = on.memory.listChoices();
+          if (waitingNow.length > 0 && roll.chance(0.35)) return pressCard(roll.pick(waitingNow));
           const records = on.sessions.list();
           const target = roll.pick(records);
           const thread = roll.chance(0.75) ? target.thread : roll.pick(records).thread;
@@ -3788,6 +6687,7 @@ describe('bridge: guarantees', () => {
             'ap-other',
             `s-${WORD}`,
             `ap-${WORD}`,
+            'c-open',
             '',
           ]);
           return click({
@@ -3824,6 +6724,8 @@ describe('bridge: guarantees', () => {
           }
           const stands = standing(event, on.deps.owner);
           const before = new Map(on.sessions.list().map((record) => [record.id, record]));
+          /** The tasks that wait for their project when the event arrives. */
+          const waitingBefore = new Map(on.memory.listChoices().map((record) => [record.id, record]));
           const journalBefore = on.journal.length;
           const writesBefore = on.memory.writes.length;
           const loggedBefore = on.logger.lines.length;
@@ -3834,30 +6736,46 @@ describe('bridge: guarantees', () => {
           }, label);
           await assert.doesNotReject(taken ?? Promise.reject(new Error('handle returned no promise')), label);
 
-          // `handle` has done everything the event leads to when it returns.
+          // `handle` has done everything the event leads to when it returns; the one thing that
+          // comes a moment later is the place of the card of a task that was kept.
           const acts = on.journal.slice(journalBefore).filter((entry) => entry.op !== 'read');
           const handedOver = acts.filter(
             (entry) => entry.op === 'begin' || (entry.op === 'deliver' && entry.input.type === 'message'),
           );
+          /** The tasks the event had kept, and the ones it ended. */
+          const keptNow = recordsKept(acts).filter((record) => !waitingBefore.has(record.id));
+          const endedNow = acts.flatMap((entry) => (entry.op === 'removeChoice' ? [entry.id] : []));
           if (sound) {
             const errors = on.logger.lines.slice(loggedBefore).filter((line) => line.level === 'error');
             assert.deepEqual(errors, [], label);
           }
+          // Only a task that waited is ended, and each of them once.
+          for (const id of endedNow) assert.ok(waitingBefore.has(id), label);
+          assert.equal(new Set(endedNow).size, endedNow.length, label);
+          met.ended += endedNow.length;
 
-          // Nothing is stored, posted or handed on for an event that is refused, except a retraction.
+          // Nothing is stored, posted or handed on for an event that is refused, except what an
+          // edit or a deletion of the owner takes back.
           if (stands === 'refused') {
             assert.equal(on.journal.length, journalBefore, label);
             met.refused += 1;
           }
           if (stands !== 'authorized') {
-            assert.equal(on.memory.writes.length, writesBefore, label);
+            assertOnlyTakesBack(acts, on.memory.writes.slice(writesBefore), label);
+            const changed = event as InboundMessage;
             for (const entry of acts) {
-              assert.ok(entry.op === 'deliver' && entry.input.type === 'retract', `${label}: ${entry.op}`);
+              if (entry.op !== 'deliver' || entry.input.type !== 'retract') continue;
               // Only a message that was waiting in the session of its thread is taken back.
               const held = before.get(entry.sessionId)?.waiting.map((waiting) => waiting.id) ?? [];
               assert.ok(held.includes(entry.input.messageId), label);
-              assert.equal(entry.input.messageId, (event as InboundMessage).ref.ts, label);
+              assert.equal(entry.input.messageId, changed.ref.ts, label);
               met.retracted += 1;
+            }
+            for (const id of endedNow) {
+              // Only the task whose message changed is ended, and only by its own message.
+              const record = waitingBefore.get(id);
+              assert.equal(record?.message.id, changed.ref.ts, label);
+              assert.equal(record?.thread.channel, changed.ref.channel, label);
             }
             if (sound && stands === 'change') {
               const edit = event as InboundMessage;
@@ -3893,10 +6811,12 @@ describe('bridge: guarantees', () => {
           if (authorized.kind === 'message') {
             typed.push(authorized);
             if (!asTyped.has(key)) asTyped.set(key, authorized.text);
-            // At most one session gets the message, with the receipt and without a command in it.
-            assert.ok(handedOver.length <= 1, label);
+            // At most one session gets the message, or it is kept until its project is chosen,
+            // never both; either way it gets the receipt, and no other message does.
+            assert.ok(handedOver.length + keptNow.length <= 1, label);
             const receipts = acts.filter((entry) => entry.op === 'react');
-            assert.deepEqual(receipts, handedOver.length === 1 ? [receipt(authorized.ref)] : [], label);
+            const received = handedOver.length + keptNow.length === 1;
+            assert.deepEqual(receipts, received ? [receipt(authorized.ref)] : [], label);
             // A message that came late is told so in its thread, and nothing is carried out.
             if (acts.length > 0 && NOW - Number(authorized.ref.ts) * 1000 > LATE_MS) {
               const thread: ThreadRef = {
@@ -3920,13 +6840,53 @@ describe('bridge: guarantees', () => {
               if (entry.op === 'begin') met.begun += 1;
               else met.followedUp += 1;
             }
+            for (const record of keptNow) {
+              // What is kept is the message itself, in the thread it starts, and no command.
+              assert.equal(authorized.surface, 'dm', label);
+              assert.deepEqual(record.thread, {
+                channel: authorized.ref.channel,
+                threadTs: authorized.ref.ts,
+              });
+              assert.equal(record.message.id, authorized.ref.ts, label);
+              assert.equal(parseCommand(record.message.text), undefined, label);
+              met.kept += 1;
+            }
+            // A message ends the wait of a task only in the thread of that task.
+            for (const id of endedNow) {
+              const record = waitingBefore.get(id);
+              assert.equal(record?.thread.channel, authorized.ref.channel, label);
+              assert.equal(record?.thread.threadTs, authorized.threadTs, label);
+            }
             continue;
           }
 
           // A click reaches a session only for an open approval of that session, or from a
-          // message in that session's thread, and never as text.
-          assert.equal(handedOver.length, 0, label);
+          // message in that session's thread, and never as text. It starts a task only as a
+          // project button of a task that waits, clicked in the thread of that task.
+          assert.equal(keptNow.length, 0, label);
+          assert.equal(handedOver.filter((entry) => entry.op !== 'begin').length, 0, label);
           for (const entry of acts) {
+            if (entry.op === 'begin') {
+              const record = waitingBefore.get(authorized.value);
+              assert.ok(record !== undefined, label);
+              assert.ok(clickedIn(authorized, record.thread), label);
+              const place: number = Number(authorized.actionId.slice(`${ACTIONS.chooseProject}.`.length));
+              assert.equal(authorized.actionId, projectButton(place), label);
+              assert.equal(entry.record.project, record.offered[place], label);
+              assert.deepEqual(entry.record.thread, record.thread, label);
+              assert.equal(entry.message.id, record.message.id, label);
+              assert.equal(entry.message.text, record.message.text, label);
+              // The task has begun: its record is gone, so that nothing begins from it again.
+              assert.deepEqual(endedNow, [record.id], label);
+              assert.equal(on.memory.getChoice(record.id), undefined, label);
+              met.chosen += 1;
+            }
+            if (entry.op === 'removeChoice') {
+              // Only a click in the thread of a task ends its wait, and only with the id of that task.
+              assert.equal(entry.id, authorized.value, label);
+              const record = waitingBefore.get(entry.id);
+              assert.ok(record !== undefined && clickedIn(authorized, record.thread), label);
+            }
             if (entry.op !== 'deliver') continue;
             const session = before.get(entry.sessionId);
             assert.ok(session !== undefined, label);
@@ -3960,7 +6920,15 @@ describe('bridge: guarantees', () => {
         assert.equal(new Set(ids).size, ids.length, label);
         const receipts = on.acts().flatMap((entry) => (entry.op === 'react' ? [messageKey(entry.ref)] : []));
         assert.equal(new Set(receipts).size, receipts.length, label);
-        assert.deepEqual([...receipts].sort(), ids.map((id) => `message:${id}`).sort(), label);
+        // A message has the receipt exactly when a session got it or it was kept until its
+        // project is chosen: a task that began from a card got its receipt when it was kept. The
+        // task that waited from the start got its receipt in the run before.
+        const keptKeys = recordsKept(on.acts()).map((record) =>
+          messageKey({ channel: record.thread.channel, ts: record.message.id }),
+        );
+        const received = new Set([...ids.map((id) => `message:${id}`), ...keptKeys]);
+        received.delete(messageKey(WAITING_MESSAGE));
+        assert.deepEqual([...receipts].sort(), [...received].sort(), label);
       }
 
       // The sequences reach every way through the bridge.
@@ -4102,7 +7070,7 @@ describe('bridge: guarantees', () => {
   // --------------------------------------------------------------------------- what reaches an agent
 
   it(
-    'hands no command and no blank text to a session, in whatever it is wrapped (seeded)',
+    'hands no command and no blank text to a session, and keeps none for later, in whatever it is wrapped (seeded)',
     QUICK,
     async () => {
       const invisible = ['', '', ' ', '\n', '\u200B', '\uFEFF'];
@@ -4141,6 +7109,7 @@ describe('bridge: guarantees', () => {
         (text) => dm(text, { ref: fresh, subtype: 'file_share', hasFiles: true }),
       ];
       let handedOver = 0;
+      let keptForLater = 0;
       for (let seed = 1; seed <= 3000; seed += 1) {
         const roll = dice(seed);
         const command = `${roll.pick(bangs)}${roll.pick(words)}`;
@@ -4154,19 +7123,24 @@ describe('bridge: guarantees', () => {
         );
         const on = world(lively());
         const acts = await handled(on, roll.pick(places)(text));
-        for (const handed of textsHandedOver(acts)) {
+        // What is kept until its project is chosen is handed to a session later, as it is.
+        const keptTexts = recordsKept(acts).map((record) => record.message.text);
+        keptForLater += keptTexts.length;
+        for (const handed of [...textsHandedOver(acts), ...keptTexts]) {
           handedOver += 1;
           assert.doesNotMatch(handed, NOT_FOR_AN_AGENT, `seed ${seed}: ${JSON.stringify(text)}`);
           assert.equal(parseCommand(handed), undefined, `seed ${seed}: ${JSON.stringify(text)}`);
         }
-        // A message that is handed to a session gets the receipt, and no other message does.
+        // A message that is handed to a session, or kept for one, gets the receipt, and no other
+        // message does.
         assert.equal(
           acts.filter((entry) => entry.op === 'react').length,
-          textsHandedOver(acts).length,
+          textsHandedOver(acts).length + keptTexts.length,
           `seed ${seed}`,
         );
       }
-      assert.ok(handedOver > 100, `${handedOver} texts were handed to a session`);
+      assert.ok(handedOver > 100, `${handedOver} texts were handed to a session or kept for one`);
+      assert.ok(keptForLater > 10, `${keptForLater} texts were kept until their project is chosen`);
     },
   );
 
@@ -4188,6 +7162,18 @@ describe('bridge: guarantees', () => {
         dm(`!stop ${MARK}`, { ref: at(940), threadTs: ROOT_TS }),
         dm(`[${MARK}] fix the tests`, { ref: at(930) }),
         dm(`[bookmarks] fix the ${MARK}`, { ref: at(920) }),
+        // A task that waits for its project, and everything that can be done to it.
+        dm(`codex: feed the ${MARK}`, { ref: at(925) }),
+        dm(`and the ${MARK} too`, { ref: at(924), threadTs: at(925).ts }),
+        dm(`!mode ${MARK}`, { ref: at(923), threadTs: at(925).ts }),
+        dm(`codex: wash the ${MARK}`, { ref: at(925), subtype: 'message_changed' }),
+        dm(`ride the ${MARK}`, { ref: at(922) }),
+        choose(1, { value: `choice-${MARK}`, threadTs: at(922).ts }),
+        choose(7, { value: 'choice-2', threadTs: at(922).ts, actionTs: sentAgo(470) }),
+        choose(0, { value: 'choice-2', threadTs: `${MARK} is no thread`, actionTs: sentAgo(460) }),
+        click({ actionId: `${ACTIONS.chooseProject}.${MARK}`, value: 'choice-2', actionTs: sentAgo(450) }),
+        choose(1, { value: 'choice-2', threadTs: at(922).ts, actionTs: sentAgo(440) }),
+        choose('cancel', { value: 'c-open', on: { channel: DM, ts: CARD_TS }, threadTs: EMPTY_ROOT_TS }),
         dm('!projects', { ref: at(915) }),
         dm(`late ${MARK}`, { ref: at(LATE_MS * 2) }),
         dm(`${THEM} ${MARK}`, { ref: at(910), threadTs: ROOT_TS }),
@@ -4269,7 +7255,7 @@ describe('bridge: guarantees', () => {
     const on = world(lively());
     on.logger.broken = true;
     const acts = [
-      ...(await handled(on, dm('fix the tests', { ref: fresh }))),
+      ...(await handled(on, dm('[scratch] fix the tests', { ref: fresh }))),
       ...(await handled(on, dm('fix the tests', { userId: STRANGER }))).slice(4),
       ...(await handled(on, click())).slice(4),
     ];
@@ -4305,7 +7291,7 @@ describe('bridge: what its contract names', () => {
     QUICK,
     async () => {
       for (const threadTs of ['', TS]) {
-        const on = world({ sessions: twoSessions() });
+        const on = world({ sessions: twoSessions(), aliases: ALONE });
         assert.deepEqual(
           await handled(on, dm('fix the tests', { threadTs })),
           [
@@ -4330,7 +7316,7 @@ describe('bridge: what its contract names', () => {
       const acts = await handled(
         on,
         dm('one more thing', { ref, threadTs: ROOT_TS }),
-        dm('fix the tests', { ref: first }),
+        dm('[bookmarks] fix the tests', { ref: first }),
         click({ actionId: ACTIONS.approve, value: 'ap-open', on: clicked }),
         click({ actionId: ACTIONS.deny, value: 'ap-unknown', on: clicked, actionTs: sentAgo(400) }),
       );

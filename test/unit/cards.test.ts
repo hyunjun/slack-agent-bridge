@@ -268,7 +268,8 @@ describe('limits', () => {
       code: long(CARD_LIMITS.codeLength),
       buttons: Array.from({ length: CARD_LIMITS.buttons }, (_, index) =>
         button({
-          actionId: long(CARD_LIMITS.actionIdLength - 1) + index,
+          // An id of its own for every button, each as long as an id may be.
+          actionId: long(CARD_LIMITS.actionIdLength - String(index).length) + index,
           value: long(CARD_LIMITS.buttonValueLength),
           confirm: {
             title: long(CARD_LIMITS.confirmTitleLength),
@@ -288,6 +289,28 @@ describe('limits', () => {
     assert.equal(
       cardProblem({ ...full, lines: [...lines, ''] }),
       `card has ${CARD_LIMITS.lines + 1} lines (limit ${CARD_LIMITS.lines})`,
+    );
+  });
+
+  it('holds 25 buttons, which is what one actions block of the chat service holds, each with an action id of its own', () => {
+    assert.equal(CARD_LIMITS.buttons, 25);
+    // The card that asks for a project on a machine with many: a button for each, and one that cancels.
+    const choose = Array.from({ length: 24 }, (_, place) =>
+      button({ actionId: `project.choose.${place}`, value: 'choice_0000000001', label: `p-${place + 1}` }),
+    );
+    const cancel = button({ actionId: 'project.cancel', value: 'choice_0000000001', label: '취소' });
+    assert.equal(cardProblem(card({ buttons: [...choose, cancel] })), undefined);
+    assert.equal(outgoingProblem(asMessage(card({ buttons: [...choose, cancel] }))), undefined);
+    assert.equal(
+      cardProblem(card({ buttons: [...choose, button({ actionId: 'project.choose.24' }), cancel] })),
+      'card has 26 buttons (limit 25)',
+    );
+    // Two buttons of one card that name the same project cannot be told apart by a click.
+    assert.equal(
+      cardProblem(
+        card({ buttons: [...choose.slice(0, 23), button({ actionId: 'project.choose.0' }), cancel] }),
+      ),
+      'button 24 repeats actionId project.choose.0',
     );
   });
 

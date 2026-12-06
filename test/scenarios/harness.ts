@@ -56,12 +56,12 @@
  *
  * `world.owner`, `world.stranger` (another user of the workspace), `world.outsider` (the owner's
  * user id in another workspace) and `world.bot` (an app that posts with the owner's user id) each
- * have `dm`, `post`, `reply`, `edit`, `delete`, `click` and `clickStale`. `world.person` makes
- * another one. Every action builds the Slack payload of that event (shaped as docs/probes.md and
- * the documentation of the service describe it), turns it into the normalised event with the
- * adapter's own `toInboundMessage` or `toInboundAction`, hands it to the bridge the way `startApp`
- * does, and then lets everything come to rest (`settle`). A written message is planted in the
- * fake chat first, so its timestamp is the chat's own.
+ * have `dm`, `post`, `reply`, `edit`, `preview`, `delete`, `click` and `clickStale`.
+ * `world.person` makes another one. Every action builds the Slack payload of that event (shaped
+ * as docs/probes.md and the documentation of the service describe it), turns it into the
+ * normalised event with the adapter's own `toInboundMessage` or `toInboundAction`, hands it to
+ * the bridge the way `startApp` does, and then lets everything come to rest (`settle`). A written
+ * message is planted in the fake chat first, so its timestamp is the chat's own.
  *
  * - `<@U0000000002>` in a text is a mention, as the chat client makes one of a picked name
  *   (`world.botMention` is that token for the bot).
@@ -442,6 +442,11 @@ export interface Person {
   reply(to: Place, text: string, extras?: Extras): Promise<Sent>;
   /** Change the text of a message they wrote. */
   edit(message: Sent, text: string): Promise<Sent>;
+  /**
+   * The chat service adds the preview of a link to a message they wrote, as it does a moment
+   * after the message was sent: it reports an edit, and no word of the message has changed.
+   */
+  preview(message: Sent): Promise<Sent>;
   /** Delete a message they wrote. */
   delete(message: Sent): Promise<Sent>;
   /** Click a button the message shows now, named by its action id or its label. Throws when there is none. */
@@ -1780,6 +1785,26 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
         note.edits += 1;
         typed.push(text);
         const event = eventOf(changedEvent(before, after, note.ref.channel, eventTs));
+        return act(what, event, sentOf(note, event));
+      },
+
+      async preview(message) {
+        const what = `the chat service adds a preview to a message of ${name}`;
+        up(what);
+        const note = own(message, what);
+        const before = note.payload;
+        // The message as it was, with what the service found behind a link: nobody edited it.
+        const found = {
+          id: 1,
+          from_url: 'https://example.invalid/page',
+          original_url: 'https://example.invalid/page',
+          fallback: 'A page',
+          title: 'A page',
+          service_name: 'example.invalid',
+        };
+        const after: Payload = { ...before, attachments: [found] };
+        note.payload = after;
+        const event = eventOf(changedEvent(before, after, note.ref.channel, stamp()));
         return act(what, event, sentOf(note, event));
       },
 

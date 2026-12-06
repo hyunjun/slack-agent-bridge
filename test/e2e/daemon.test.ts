@@ -10,6 +10,8 @@ import {
   controlCard,
   endedActivity,
   finishedActivity,
+  projectChoiceCard,
+  projectChoiceEnded,
   restartCard,
   stoppedCard,
   withMention,
@@ -41,6 +43,7 @@ import {
   PROCESSES_EVERY_MS,
   PROJECT_ALIAS,
   REPOSITORY,
+  SECOND_ALIAS,
   type Shown,
   shownAs,
   type Typed,
@@ -394,6 +397,107 @@ describe('The daemon with a task of its owner', () => {
       const answer = await answerIn(machine, task);
       assert.equal(answer.text, ran);
       machine.model.assertReceivedModelRequest();
+      assert.equal(daemon.stderr, '');
+    },
+  );
+
+  it(
+    'On a machine with two projects a direct message that names none is asked which one, and the task runs in the project the owner clicks: what its command writes is in that directory and not in the other.',
+    AGENT,
+    async (t) => {
+      const prompt = 'Please run the command, lark-4714.';
+      const proof = 'chosen-project-4714';
+      const ran = 'The command ran, crane-4714.';
+      const machine = await bench.machine(t);
+      machine.registerSecondProject();
+      // The path is relative: the command writes where the agent runs.
+      const command = `echo ${proof} > written.txt; cat written.txt`;
+      const run = call('Bash', { command, description: 'write a file and read it back' });
+      machine.script((view) => (view.resultOf(run) ? say(ran) : run));
+      const daemon = await machine.start();
+
+      const task = await machine.owner.dm(prompt);
+
+      // The message has its receipt, and the thread asks: a button for each project, the default
+      // first, and one that cancels. Nothing has started.
+      const card = await messageOffering(machine, task, ACTIONS.cancelChoice, 'the card that asks');
+      const waiting = await machine.until(() => machine.state()?.choices?.[0], 'the waiting task');
+      assert.ok(
+        showsCard(
+          card,
+          projectChoiceCard({
+            choiceId: waiting.id,
+            home: machine.home,
+            defaultAlias: PROJECT_ALIAS,
+            projects: [
+              { alias: PROJECT_ALIAS, cwd: machine.project },
+              { alias: SECOND_ALIAS, cwd: machine.second },
+            ],
+          }).card,
+        ),
+        machine.report(),
+      );
+      assert.deepEqual(
+        card.buttons.map((button) => button.actionId),
+        [`${ACTIONS.chooseProject}.0`, `${ACTIONS.chooseProject}.1`, ACTIONS.cancelChoice],
+      );
+      assert.deepEqual(machine.chat.reactions(task), [RECEIPT]);
+      assert.equal(machine.chat.thread(task).length, 1, machine.report());
+      assert.equal(machine.session(), undefined, 'no session before the owner has chosen');
+      assert.equal(machine.model.modelRequests().length, 0, 'no agent before the owner has chosen');
+
+      // The owner chooses the second project.
+      await machine.owner.click(card, `${ACTIONS.chooseProject}.1`);
+
+      // One line stands where the card was, and the task is one of that project.
+      const line = await withoutButtons(machine, card, 'the card to be replaced');
+      assert.ok(showsCard(line, projectChoiceEnded('chosen', SECOND_ALIAS)), machine.report());
+      const begun = await machine.until(() => machine.session(), 'the session');
+      assert.deepEqual([begun.project, begun.cwd], [SECOND_ALIAS, machine.second]);
+      await machine.until(
+        () =>
+          machine.chat.thread(task).find((message) =>
+            showsCard(
+              message,
+              controlCard({
+                sessionId: begun.id,
+                agent: 'claude',
+                machine: MACHINE_NAME,
+                cwd: machine.second,
+                project: SECOND_ALIAS,
+                home: machine.home,
+                mode: 'ask',
+                autoAvailable: true,
+              }),
+            ),
+          ),
+        'the header of the task to name the second project',
+      );
+
+      const approval = await messageOffering(machine, task, ACTIONS.approve, 'the approval card');
+      assert.ok(approval.code.includes(command), 'the card shows the whole command');
+      await machine.owner.click(approval, ACTIONS.approve);
+
+      // The command ran in the project that was chosen, and in no other.
+      const result = await resultSeenByModel(machine, run);
+      assert.ok(result.text.includes(proof), result.text);
+      assert.equal(readFileSync(join(machine.second, 'written.txt'), 'utf8'), `${proof}\n`);
+      assert.equal(existsSync(join(machine.project, 'written.txt')), false, 'the other project was written');
+      const answer = await answerIn(machine, task);
+      assert.equal(answer.text, ran);
+      assert.ok(
+        machine.model.modelRequests().some((request) => request.view?.has(prompt)),
+        'the model was asked what the owner typed',
+      );
+      machine.model.assertReceivedModelRequest();
+
+      // Nothing waits any more, the message has the one receipt, and the log holds nothing of it.
+      await machine.until(() => machine.state()?.choices === undefined, 'the waiting task to be gone');
+      assert.deepEqual(machine.chat.reactions(task), [RECEIPT]);
+      const log = machine.logText();
+      assert.ok(log.includes('"bridge: a task waits for its project"'), 'the log tells of the question');
+      assert.ok(log.includes('"bridge: a task was started"'), 'the log tells of the task');
+      for (const text of [prompt, 'lark-4714']) assert.equal(log.includes(text), false, text);
       assert.equal(daemon.stderr, '');
     },
   );

@@ -3,8 +3,9 @@
  * fakes it talks to, the daemon as a process of its own, and the proof that nothing of it stays.
  *
  * A machine is a temporary root that holds everything a run writes: a home directory with the
- * configuration and the secrets files of a bridge (all values fake), a project directory, and the
- * temporary directory of the daemon and its agents. Beside it stand a fake Slack and a fake model,
+ * configuration and the secrets files of a bridge (all values fake), a project directory (and a
+ * second one where a scenario registers two), and the temporary directory of the daemon and its
+ * agents. Beside it stand a fake Slack and a fake model,
  * both on 127.0.0.1. The daemon is `test/e2e/entry.ts`, started the way a service manager starts a
  * daemon: a process of its own that leads its own process group, with an environment of four
  * variables (the search path, the home directory, the temporary directory and the language) and
@@ -41,7 +42,7 @@ import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 
 import { bridgePaths } from '../../src/config.ts';
-import type { ApprovalRecord, Card, SessionRecord } from '../../src/core/types.ts';
+import type { ApprovalRecord, Card, ChoiceRecord, SessionRecord } from '../../src/core/types.ts';
 import { LOCK_FILE } from '../../src/daemon.ts';
 import { type Health, healthFile, readHealth } from '../../src/health.ts';
 import { bridgeVersion } from '../../src/release.ts';
@@ -83,6 +84,9 @@ export const MACHINE_NAME = 'testbox';
 
 /** The alias of the one project of the machine. */
 export const PROJECT_ALIAS = 'scratch';
+
+/** The alias of the project a scenario registers beside it (`Machine.registerSecondProject`). */
+export const SECOND_ALIAS = 'second';
 
 /** A user of the owner's workspace who is not the owner. */
 export const STRANGER = 'U0000000099';
@@ -426,6 +430,8 @@ export type Snapshot = {
   approvals: ApprovalRecord[];
   pendingPosts: unknown[];
   values: { key: string; value: string }[];
+  /** The tasks that wait for their project; absent while there is none. */
+  choices?: ChoiceRecord[];
 };
 
 /** A `ps` that somebody runs to look at the system. It is gone a moment later, whoever started it. */
@@ -535,6 +541,8 @@ export class Machine {
   readonly home: string;
   /** The working directory of the one project. */
   readonly project: string;
+  /** The working directory of the second project. It is there once `registerSecondProject` made it. */
+  readonly second: string;
   /** A directory that is neither the project nor the home: no agent may write here. */
   readonly outside: string;
   /**
@@ -558,6 +566,8 @@ export class Machine {
   /** The process groups of everything that was seen running below a daemon of this machine. */
   readonly #groups = new Set<number>();
   readonly #script: Script;
+  /** Whether the configuration registers the second project as well. */
+  #twoProjects = false;
   #over = false;
 
   private constructor(
@@ -571,6 +581,7 @@ export class Machine {
     this.elsewhere = elsewhere;
     this.home = join(root, 'home');
     this.project = join(root, 'project');
+    this.second = join(root, 'second');
     this.outside = join(root, 'outside');
     this.tmp = join(root, 'tmp');
     const paths = bridgePaths(this.home);
@@ -633,7 +644,8 @@ export class Machine {
   }
 
   /**
-   * Write `config.json`: one project, Claude as the agent, and the owner of the fake Slack.
+   * Write `config.json`: one project (two once `registerSecondProject` was called), Claude as the
+   * agent, and the owner of the fake Slack.
    * @param teamId The workspace the configuration names; that of the fake Slack unless given.
    */
   writeConfig(teamId: string = IDS.team): void {
@@ -641,10 +653,24 @@ export class Machine {
       machine: { name: MACHINE_NAME },
       slack: { teamId, ownerUserId: IDS.owner },
       defaults: { agent: 'claude', project: PROJECT_ALIAS },
-      projects: { [PROJECT_ALIAS]: { path: this.project } },
+      projects: {
+        [PROJECT_ALIAS]: { path: this.project },
+        ...(this.#twoProjects ? { [SECOND_ALIAS]: { path: this.second } } : {}),
+      },
       agents: { claude: { model: TEST_MODEL, region: 'us-east-1' } },
     };
     writeFileSync(this.files.config, `${JSON.stringify(config, null, 2)}\n`);
+  }
+
+  /**
+   * Register a second project beside the one every machine has, for a machine that was not
+   * started yet: its directory is made, and `config.json` is written again with both. The project
+   * of every machine stays the first one and the default.
+   */
+  registerSecondProject(): void {
+    mkdirSync(this.second, { recursive: true, mode: 0o700 });
+    this.#twoProjects = true;
+    this.writeConfig();
   }
 
   /** Say what the fake model answers from now on. Until then every request gets the fake's harmless default. */
@@ -919,11 +945,14 @@ export class Machine {
     await step('closing the fake Slack', () => this.chat.fake.stop());
     await step('closing the fake model', () => this.model.close());
     await step('looking for what the agent left outside the root', () => {
-      // Where the agent keeps its scratch files when it is not told another place. The daemon
-      // told it one inside the root, so a directory here means that something was written outside.
+      // Where the agent keeps its scratch files when it is not told another place, one directory
+      // for each working directory. The daemon told it a place inside the root, so a directory
+      // here means that something was written outside.
       const shared = claudeScratchRoot();
-      const scratch = shared === undefined ? undefined : join(shared, claudeScratchName(this.project));
-      if (scratch !== undefined && existsSync(scratch)) {
+      if (shared === undefined) return;
+      for (const project of [this.project, this.second]) {
+        const scratch = join(shared, claudeScratchName(project));
+        if (!existsSync(scratch)) continue;
         findings.push(`the agent left ${scratch} outside the root of the machine`);
         removeQuietly(scratch);
       }

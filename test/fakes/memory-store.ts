@@ -25,7 +25,8 @@
  * - `claim` is true once for a key and false afterwards, for `dedupeTtlMs` (a day unless the test
  *   says otherwise): a later claim forgets the keys that are older than that, and the write that
  *   comes of it lists them. `findSessionByThread` gives the session of the thread that was
- *   created last.
+ *   created last, and `findChoiceByThread` the task that waits for its project there and was
+ *   made last.
  * - `reopened()` plays a restart: a new store that holds exactly what was last written, or what
  *   was written when any number of the writes had been made, for a crash at that point.
  *
@@ -33,15 +34,15 @@
  *
  * - A record a restart could not read back is refused with a `TypeError` and changes nothing: an
  *   unknown or a missing field, a value of the wrong kind, a number that is not finite, a process
- *   group below 2, a state or a choice this version does not know. The types rule these out; a
- *   cast, a spread or a record that came from somewhere else does not.
+ *   group below 2, a state, a choice, an agent or a mode this version does not know. The types
+ *   rule these out; a cast, a spread or a record that came from somewhere else does not.
  * - Nothing fails by itself. `failNext` makes the next call of one method throw, a read as well
  *   as a change, and for `batch` the write at its end.
  */
 
 import { z } from 'zod';
 
-import type { ApprovalRecord, SessionRecord, ThreadRef } from '../../src/core/types.ts';
+import type { ApprovalRecord, ChoiceRecord, SessionRecord, ThreadRef } from '../../src/core/types.ts';
 import type { Clock, PendingPost, Store } from '../../src/ports.ts';
 
 /** How long a claimed key is remembered unless the test says otherwise: a day, as in the real store. */
@@ -65,6 +66,8 @@ export type StoreChange =
   | { op: 'removeApproval'; key: string }
   | { op: 'putPendingPost'; key: string; post: PendingPost }
   | { op: 'removePendingPost'; key: string }
+  | { op: 'putChoice'; key: string; record: ChoiceRecord }
+  | { op: 'removeChoice'; key: string }
   | { op: 'setValue'; key: string; value: string };
 
 /** One write: everything that reached the place a restart reads from in one go. */
@@ -170,6 +173,18 @@ const pendingPostSchema = z.strictObject({
   createdAt: z.number(),
 });
 
+/** A task that waits for the owner to choose its project. */
+const choiceSchema = z.strictObject({
+  id: z.string(),
+  thread: threadRefSchema,
+  message: z.strictObject({ id: z.string(), text: z.string() }),
+  agent: z.enum(['claude', 'codex']).optional(),
+  mode: z.enum(['ask', 'auto']).optional(),
+  offered: z.array(z.string()),
+  card: messageRefSchema.optional(),
+  createdAt: z.number(),
+});
+
 const claimSchema = z.strictObject({ key: z.string(), at: z.number() });
 const valueSchema = z.strictObject({ key: z.string(), value: z.string() });
 
@@ -198,6 +213,7 @@ type _RecordsMirrorSharedTypes = [
   Assert<Mirrors<typeof sessionSchema, SessionRecord>>,
   Assert<Mirrors<typeof approvalSchema, ApprovalRecord>>,
   Assert<Mirrors<typeof pendingPostSchema, PendingPost>>,
+  Assert<Mirrors<typeof choiceSchema, ChoiceRecord>>,
 ];
 
 /**
@@ -231,6 +247,7 @@ type State = {
   approvals: Map<string, ApprovalRecord>;
   pendingPosts: Map<string, PendingPost>;
   values: Map<string, string>;
+  choices: Map<string, ChoiceRecord>;
 };
 
 function emptyState(): State {
@@ -240,6 +257,7 @@ function emptyState(): State {
     approvals: new Map(),
     pendingPosts: new Map(),
     values: new Map(),
+    choices: new Map(),
   };
 }
 
@@ -250,6 +268,7 @@ function copyState(state: State): State {
     approvals: new Map(state.approvals),
     pendingPosts: new Map(state.pendingPosts),
     values: new Map(state.values),
+    choices: new Map(state.choices),
   };
 }
 
@@ -465,6 +484,42 @@ export class MemoryStore implements Store {
     if (!this.#shown.pendingPosts.has(id)) return;
     this.#change([{ op: 'removePendingPost', key: id }], (state) => {
       state.pendingPosts.delete(id);
+    });
+  }
+
+  getChoice(id: string): ChoiceRecord | undefined {
+    this.#failIfTold('getChoice');
+    return structuredClone(this.#shown.choices.get(id));
+  }
+
+  findChoiceByThread(thread: ThreadRef): ChoiceRecord | undefined {
+    this.#failIfTold('findChoiceByThread');
+    let latest: ChoiceRecord | undefined;
+    for (const choice of this.#shown.choices.values()) {
+      if (!sameThread(choice.thread, thread)) continue;
+      if (latest === undefined || choice.createdAt >= latest.createdAt) latest = choice;
+    }
+    return structuredClone(latest);
+  }
+
+  listChoices(): ChoiceRecord[] {
+    this.#failIfTold('listChoices');
+    return structuredClone([...this.#shown.choices.values()]);
+  }
+
+  putChoice(record: ChoiceRecord): void {
+    this.#failIfTold('putChoice');
+    const stored = storable(choiceSchema, record, 'choice record');
+    this.#change([{ op: 'putChoice', key: stored.id, record: stored }], (state) => {
+      state.choices.set(stored.id, stored);
+    });
+  }
+
+  removeChoice(id: string): void {
+    this.#failIfTold('removeChoice');
+    if (!this.#shown.choices.has(id)) return;
+    this.#change([{ op: 'removeChoice', key: id }], (state) => {
+      state.choices.delete(id);
     });
   }
 

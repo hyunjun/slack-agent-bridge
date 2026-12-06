@@ -5,10 +5,13 @@ import { buildChildEnv } from '../../src/adapters/env.ts';
 import { FILE_NAME_LIMIT, fileProblem, outgoingProblem } from '../../src/core/cards.ts';
 import { neutralizeMarkdown } from '../../src/core/markdown-safety.ts';
 import {
+  ACTIONS,
   cardMessage,
   helpText,
   mentionPrefix,
   notices,
+  PROJECTS_OFFERED,
+  projectChoiceCard,
   projectsText,
   statusText,
   versionText,
@@ -20,6 +23,7 @@ import {
   type Button,
   CARD_LIMITS,
   type Card,
+  type ChoiceRecord,
   MARKDOWN_LIMIT,
   type Outgoing,
   type PermissionDecision,
@@ -784,7 +788,8 @@ describe('FakeChat message limits', SUITE, () => {
     code: long(CARD_LIMITS.codeLength),
     buttons: Array.from({ length: CARD_LIMITS.buttons }, (_, i) =>
       button({
-        actionId: long(CARD_LIMITS.actionIdLength - 1) + i,
+        // An id of its own for every button, each as long as an id may be.
+        actionId: long(CARD_LIMITS.actionIdLength - String(i).length) + i,
         value: long(CARD_LIMITS.buttonValueLength),
         confirm: {
           title: long(CARD_LIMITS.confirmTitleLength),
@@ -885,6 +890,44 @@ describe('FakeChat message limits', SUITE, () => {
       assert.deepEqual(chat.topLevel(CHANNEL), [], 'a rejected message is not stored');
     });
   }
+
+  it('takes a card with 25 buttons, which is what one actions block of the chat service holds, and no more', async () => {
+    const { chat } = newChat();
+    assert.equal(CARD_LIMITS.buttons, 25);
+    const many = (count: number): Outgoing =>
+      card({ buttons: Array.from({ length: count }, (_, i) => button({ actionId: `project.choose.${i}` })) });
+    const ref = await chat.post({ channel: CHANNEL }, many(25));
+    assert.equal(chat.buttons(ref).length, 25);
+    assert.equal(chat.buttons(ref).at(-1)?.actionId, 'project.choose.24');
+    const caught = await assertChatError(chat.post({ channel: CHANNEL }, many(26)), 'rejected');
+    assert.equal(caught.message, 'card has 26 buttons (limit 25)');
+    // An update is held to the same: the card stays as it was.
+    await assertChatError(chat.update(ref, many(26)), 'rejected');
+    assert.equal(chat.buttons(ref).length, 25);
+  });
+
+  it('takes the card that asks for a project on a machine with more projects than a card has buttons', async () => {
+    const { chat } = newChat();
+    const { card: asked, offered } = projectChoiceCard({
+      choiceId: 'choice-1',
+      home: '/home/you',
+      defaultAlias: 'p-30',
+      projects: Array.from({ length: 40 }, (_, i) => ({
+        alias: `p-${i + 1}`,
+        cwd: `/home/you/code/p-${i + 1}`,
+      })),
+    });
+    const ref = await chat.post({ channel: CHANNEL }, cardMessage(asked));
+    const buttons = chat.buttons(ref);
+    assert.equal(offered.length, PROJECTS_OFFERED);
+    assert.equal(buttons.length, CARD_LIMITS.buttons);
+    assert.deepEqual(
+      buttons.map((candidate) => candidate.actionId),
+      [...offered.map((_, place) => `${ACTIONS.chooseProject}.${place}`), ACTIONS.cancelChoice],
+    );
+    assert.equal(buttons[0]?.label, 'p-30');
+    chat.assertClean();
+  });
 
   it('holds a header to the limit of a header, which is shorter than that of a line', async () => {
     const { chat } = newChat();
@@ -5884,6 +5927,21 @@ function pendingPost(overrides: Partial<PendingPost> = {}): PendingPost {
   };
 }
 
+/** The thread in which a task waits for its project. */
+const WAITING_THREAD = { channel: 'D0000000004', threadTs: '1700000002.000100' };
+
+/** A task that waits for the owner to choose its project, as the bridge first writes it. */
+function choiceRecord(overrides: Partial<ChoiceRecord> = {}): ChoiceRecord {
+  return {
+    id: 'choice-1',
+    thread: { ...WAITING_THREAD },
+    message: { id: WAITING_THREAD.threadTs, text: 'fix the bug' },
+    offered: ['scratch', 'website'],
+    createdAt: CLOCK_EPOCH_MS,
+    ...overrides,
+  };
+}
+
 function newStore(options?: { dedupeTtlMs?: number }): { clock: ManualClock; store: MemoryStore } {
   const clock = new ManualClock();
   return { clock, store: new MemoryStore(clock, options) };
@@ -6183,6 +6241,163 @@ describe('MemoryStore records', SUITE, () => {
   }
 });
 
+describe('MemoryStore tasks that wait for their project', SUITE, () => {
+  const placed = (): ChoiceRecord =>
+    choiceRecord({ agent: 'codex', mode: 'auto', card: { channel: 'D0000000004', ts: '1700000002.000200' } });
+
+  it('stores, replaces and lists the records in the order they were first put', () => {
+    const { store } = newStore();
+    assert.deepEqual(store.listChoices(), []);
+    assert.equal(store.getChoice('choice-1'), undefined);
+    for (const id of ['c', 'a', 'b']) store.putChoice(choiceRecord({ id }));
+    store.putChoice({ ...placed(), id: 'a' });
+    assert.deepEqual(
+      store.listChoices().map((record) => record.id),
+      ['c', 'a', 'b'],
+    );
+    assert.deepEqual(store.getChoice('a'), { ...placed(), id: 'a' });
+
+    store.removeChoice('c');
+    assert.equal(store.getChoice('c'), undefined);
+    store.putChoice(choiceRecord({ id: 'c' }));
+    assert.deepEqual(
+      store.listChoices().map((record) => record.id),
+      ['a', 'b', 'c'],
+      'a record put again after its removal goes last',
+    );
+  });
+
+  it('takes a copy of what it is given, hands out a copy each time, and drops what is undefined', () => {
+    const { store } = newStore();
+    const given = placed();
+    store.putChoice(given);
+    given.offered.push('added later');
+    given.message.text = 'changed';
+    if (given.card) given.card.ts = 'changed';
+    assert.deepEqual(store.getChoice('choice-1'), placed(), 'what was given can change afterwards');
+
+    const handedOut = [
+      store.getChoice('choice-1'),
+      store.findChoiceByThread(WAITING_THREAD),
+      store.listChoices()[0],
+    ];
+    for (const copy of handedOut) {
+      assert.ok(copy);
+      copy.offered.length = 0;
+      copy.thread.channel = OTHER_CHANNEL;
+      copy.message.text = 'changed';
+    }
+    assert.deepEqual(store.listChoices(), [placed()], 'and so can what was handed out');
+    assert.notEqual(store.getChoice('choice-1'), store.getChoice('choice-1'), 'every read is a new object');
+
+    store.putChoice(choiceRecord({ id: 'bare', agent: undefined, mode: undefined, card: undefined }));
+    const bare = store.getChoice('bare');
+    assert.ok(bare);
+    for (const key of ['agent', 'mode', 'card']) assert.equal(key in bare, false, key);
+  });
+
+  it('finds the task that waits in a thread, of several the one that was made last, and none once it is removed', () => {
+    const { store } = newStore();
+    store.putChoice(choiceRecord({ id: 'newer', createdAt: CLOCK_EPOCH_MS + 2 }));
+    store.putChoice(choiceRecord({ id: 'older', createdAt: CLOCK_EPOCH_MS + 1 }));
+    store.putChoice(choiceRecord({ id: 'elsewhere', thread: { ...WAITING_THREAD, channel: OTHER_CHANNEL } }));
+    store.putSession(sessionRecord({ thread: { ...WAITING_THREAD } }));
+    assert.equal(store.findChoiceByThread(WAITING_THREAD)?.id, 'newer');
+    store.putChoice(choiceRecord({ id: 'same-time', createdAt: CLOCK_EPOCH_MS + 2 }));
+    assert.equal(store.findChoiceByThread(WAITING_THREAD)?.id, 'same-time', 'ties go to the later insertion');
+    assert.equal(store.findSessionByThread(WAITING_THREAD)?.id, 's-1', 'a session is no waiting task');
+
+    for (const id of ['same-time', 'newer', 'older']) store.removeChoice(id);
+    assert.equal(store.findChoiceByThread(WAITING_THREAD), undefined);
+    assert.equal(store.findChoiceByThread(THREAD), undefined);
+  });
+
+  const refused: [name: string, record: Record<string, unknown>][] = [
+    ['without the message it began with', { ...choiceRecord(), message: undefined }],
+    ['whose message has no text', { ...choiceRecord(), message: { id: '1.1' } }],
+    [
+      'whose message carries what a first message chose',
+      {
+        ...choiceRecord(),
+        message: { id: '1.1', text: 'fix the bug', directives: '["claude","scratch","ask"]' },
+      },
+    ],
+    ['for an agent this version does not know', { ...choiceRecord(), agent: 'gemini' }],
+    ['in a mode this version does not know', { ...choiceRecord(), mode: 'yolo' }],
+    ['without the aliases it offers', { ...choiceRecord(), offered: undefined }],
+    ['that offers what is no alias', { ...choiceRecord(), offered: ['scratch', 7] }],
+    ['whose card is named by its timestamp alone', { ...choiceRecord(), card: '1700000002.000200' }],
+    ['made at a time that is not a number', { ...choiceRecord(), createdAt: Number.NaN }],
+    ['with a field it does not know', { ...choiceRecord(), project: 'scratch' }],
+  ];
+  for (const [name, record] of refused) {
+    it(`refuses a waiting task ${name}, changes nothing and writes nothing`, () => {
+      const { store } = newStore();
+      store.putChoice(choiceRecord({ id: 'kept' }));
+      assert.throws(
+        () => store.putChoice(record as ChoiceRecord),
+        (error: Error) =>
+          error instanceof TypeError && /refusing to store an invalid choice record/.test(error.message),
+      );
+      assert.deepEqual(store.listChoices(), [choiceRecord({ id: 'kept' })]);
+      assert.deepEqual(written(store), [['putChoice kept']]);
+    });
+  }
+
+  it('writes a put and a removal on their own, and all of a batch as one', () => {
+    const { store } = newStore();
+    store.putChoice(choiceRecord());
+    store.batch(() => {
+      store.removeChoice('choice-1');
+      store.putPendingPost(pendingPost());
+      assert.equal(store.writes.length, 1, 'nothing is written while the batch runs');
+    });
+    store.removeChoice('never-existed');
+    store.removeChoice('choice-1');
+    assert.deepEqual(written(store), [
+      ['putChoice choice-1'],
+      ['removeChoice choice-1', 'putPendingPost post-1'],
+    ]);
+    const [first] = store.writes;
+    assert.deepEqual(first?.changes, [{ op: 'putChoice', key: 'choice-1', record: choiceRecord() }]);
+  });
+
+  it('keeps nothing of a batch that failed, whichever way it failed', () => {
+    const { store } = newStore();
+    store.putChoice(choiceRecord({ id: 'kept' }));
+    const attempt = (): void => {
+      store.batch(() => {
+        store.putChoice(choiceRecord());
+        store.putPendingPost(pendingPost());
+        store.removeChoice('kept');
+      });
+    };
+    for (const method of ['batch', 'putChoice', 'putPendingPost', 'removeChoice'] as const) {
+      store.failNext(method);
+      assert.throws(attempt, new RegExp(`${method} failed`));
+      assert.deepEqual(store.listChoices(), [choiceRecord({ id: 'kept' })], method);
+      assert.deepEqual(store.listPendingPosts(), [], method);
+      assert.deepEqual(store.reopened().listChoices(), [choiceRecord({ id: 'kept' })], method);
+    }
+    assert.equal(store.writes.length, 1);
+  });
+
+  it('holds what was last written after a restart, and of a crash at an earlier write what was written by then', () => {
+    const { store } = newStore();
+    store.putChoice(choiceRecord());
+    store.putChoice(placed());
+    store.removeChoice('choice-1');
+    assert.deepEqual(store.reopened(0).listChoices(), []);
+    assert.deepEqual(store.reopened(1).listChoices(), [choiceRecord()]);
+    assert.deepEqual(store.reopened(2).listChoices(), [placed()]);
+    assert.deepEqual(store.reopened().listChoices(), []);
+    const restarted = store.reopened(2);
+    assert.deepEqual(restarted.findChoiceByThread(WAITING_THREAD), placed());
+    restarted.removeChoice('choice-1');
+    assert.deepEqual(store.reopened(2).listChoices(), [placed()], 'the two stores share nothing');
+  });
+});
+
 describe('MemoryStore writes', SUITE, () => {
   it('writes every change made outside a batch on its own, in the order of the calls', () => {
     const { clock, store } = newStore();
@@ -6412,6 +6627,11 @@ describe('MemoryStore failures', SUITE, () => {
     listPendingPosts: (store) => store.listPendingPosts(),
     putPendingPost: (store) => store.putPendingPost(pendingPost({ createdAt: 1 })),
     removePendingPost: (store) => store.removePendingPost('post-1'),
+    getChoice: (store) => store.getChoice('choice-1'),
+    findChoiceByThread: (store) => store.findChoiceByThread(WAITING_THREAD),
+    listChoices: (store) => store.listChoices(),
+    putChoice: (store) => store.putChoice(choiceRecord({ offered: ['scratch'] })),
+    removeChoice: (store) => store.removeChoice('choice-1'),
     getValue: (store) => store.getValue('usage'),
     setValue: (store) => store.setValue('usage', 'changed'),
   };
@@ -6420,7 +6640,8 @@ describe('MemoryStore failures', SUITE, () => {
     it(`failNext makes the next call of ${method} throw, once, and the call changes nothing`, () => {
       const { clock, store } = newStore();
       oneInput(store, clock.now());
-      const before = contents(store);
+      store.putChoice(choiceRecord());
+      const before = { ...contents(store), choices: store.listChoices() };
       const writes = store.writes.length;
       const failure = new Error('the disk is full');
 
@@ -6429,10 +6650,14 @@ describe('MemoryStore failures', SUITE, () => {
         () => calls[method](store, clock.now()),
         (error) => error === failure,
       );
-      assert.deepEqual(contents(store), before);
+      const after = (shown: Store): Record<string, unknown> => ({
+        ...contents(shown),
+        choices: shown.listChoices(),
+      });
+      assert.deepEqual(after(store), before);
       assert.equal(store.getValue('k'), undefined);
       assert.equal(store.writes.length, writes, 'nothing was written');
-      assert.deepEqual(contents(store.reopened()), before);
+      assert.deepEqual(after(store.reopened()), before);
 
       calls[method](store, clock.now());
       const claimedByTheCall = method === 'claim';
