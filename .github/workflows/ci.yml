@@ -58,5 +58,19 @@ jobs:
           echo "bubblewrap: $(bwrap --version)"
           bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-drop ALL \
             unshare --user --map-root-user --pid --mount --fork true
+      # The systemd adapter is tested against a real user manager
+      # (test/contract/service-systemd.test.ts). The runner's account has no login session, so
+      # lingering gives it a user manager and the runtime directory /run/user/<uid>. The variable
+      # is set for this job only: nowhere else does that test touch an account.
+      - name: Start a systemd user manager for the runner's account (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          timeout 30 sh -c 'until systemctl --user show-environment > /dev/null 2>&1; do sleep 0.5; done'
+          echo "systemd: $(systemctl --version | head -n 1)"
+          echo "lingering: $(loginctl show-user "$(id -u)" --property=Linger)"
+          echo "BRIDGE_REQUIRE_SYSTEMD=1" >> "$GITHUB_ENV"
       - name: Lint, typecheck, scan and test
         run: npm run verify

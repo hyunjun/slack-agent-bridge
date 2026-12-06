@@ -39,46 +39,35 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 
-/** The label the bridge registers under, by default. One bridge per account. */
-export const DEFAULT_SERVICE_LABEL = 'slack-agent-bridge';
+import {
+  type CommandRunner,
+  EXIT_TIMEOUT_SEC,
+  type InstalledProgram,
+  SERVICE_POLL_MS,
+  type ServiceSpec,
+  type ServiceStatus,
+  STOP_WAIT_MS,
+  THROTTLE_SEC,
+} from './service.ts';
 
-/** Seconds launchd waits after asking the daemon to stop before it kills it. */
-export const EXIT_TIMEOUT_SEC = 90;
-
-/** Seconds launchd waits before it starts the daemon again after an exit. */
-export const THROTTLE_SEC = 10;
-
-/**
- * How long `stop` waits for launchd to let go of the service: the daemon's time to stop, and a
- * little more. `start` waits as long, at most, for a service that is loaded and not running to
- * be running or gone.
- */
-export const STOP_WAIT_MS = (EXIT_TIMEOUT_SEC + 10) * 1000;
-
-/** How often `stop` and `start` look again. `install` and `uninstall` wait and ask the same way. */
-export const SERVICE_POLL_MS = 500;
+// What both service adapters share lives in `service.ts`, and is exported from here as well.
+export type {
+  CommandResult,
+  CommandRunner,
+  InstalledProgram,
+  ServiceSpec,
+  ServiceStatus,
+} from './service.ts';
+export {
+  DEFAULT_SERVICE_LABEL,
+  EXIT_TIMEOUT_SEC,
+  SERVICE_POLL_MS,
+  STOP_WAIT_MS,
+  THROTTLE_SEC,
+} from './service.ts';
 
 /** How often `start` asks launchd to load the service before it gives up. */
 export const START_ATTEMPTS = 3;
-
-export type ServiceSpec = {
-  label: string;
-  /** Absolute path of the Node binary that runs the daemon. */
-  node: string;
-  /** Absolute path of the daemon's entry file. */
-  entry: string;
-  /** Arguments after the entry file. */
-  args: readonly string[];
-  /** The directory the daemon starts in. */
-  workingDirectory: string;
-  /** Home directory of the account. */
-  home: string;
-  /** PATH of the daemon and of every agent and command it starts. */
-  path: string;
-  lang?: string;
-  /** Where launchd writes what the daemon prints outside its own log (a crash before the log opens). */
-  outputDir: string;
-};
 
 /** What a failure is about: a verb of `launchctl`, or the definition of the service. */
 export type LaunchdVerb = 'print' | 'bootstrap' | 'bootout' | 'kickstart' | 'plist';
@@ -260,16 +249,6 @@ export function plistPath(home: string, label: string): string {
   return join(home, 'Library', 'LaunchAgents', `${label}.plist`);
 }
 
-/** What the installed definition of a service runs. */
-export type InstalledProgram = {
-  /** The Node binary that runs the daemon. */
-  node: string;
-  /** The daemon's entry file. */
-  entry: string;
-  /** Arguments after the entry file. */
-  args: string[];
-};
-
 /** The most that is read of a property list. An install writes a few thousand characters. */
 const PLIST_BYTES = 1024 * 1024;
 
@@ -396,17 +375,6 @@ function removeQuietly(path: string): void {
     // Best effort: the caller is already reporting the failure that matters.
   }
 }
-
-/** What a command answered. */
-export type CommandResult = { code: number; stdout: string; stderr: string };
-
-/** Runs a program and resolves with what it answered, also when it failed. */
-export type CommandRunner = (command: string, args: readonly string[]) => Promise<CommandResult>;
-
-/** What launchd says about the service. */
-export type ServiceStatus =
-  | { loaded: false }
-  | { loaded: true; running: boolean; pid?: number; lastExitCode?: number };
 
 export type LaunchdDeps = {
   run: CommandRunner;
