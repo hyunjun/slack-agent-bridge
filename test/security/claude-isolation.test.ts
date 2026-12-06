@@ -1241,67 +1241,115 @@ describe('Claude isolation, against the real CLI', () => {
   });
 
   // A measurement, for the log of a run on Linux: where a command can write, what the sandbox
-  // mounted for it writable, and what it sees of the credential of its agent, with and without
-  // the two things that put a command into a sandbox there.
+  // mounted for it writable, and what it sees of the credential of its agent, under each way of
+  // keeping that credential from it. Measured so far: with the scrub of the CLI on, a command
+  // writes anywhere below /home, /root, /tmp and /var, whatever the sandbox was told; without
+  // it the sandbox keeps writes in the working directory and the credential is in the
+  // environment of every command.
   it('measures on Linux where a command writes under each setting of the sandbox', {
-    timeout: 120_000,
+    timeout: 180_000,
     skip: needsSandbox || (process.platform === 'linux' ? false : 'a measurement of the Linux sandbox'),
   }, async () => {
     const mark = ['planted', 'credential', 'not', 'real'].join('-');
-    const settings: readonly (readonly [name: string, sandbox: boolean, scrub: boolean])[] = [
-      ['sandbox on, scrub on', true, true],
-      ['sandbox on, scrub off', true, false],
-      ['sandbox off, scrub on', false, true],
-      ['sandbox off, scrub off', false, false],
+    type Setting = {
+      name: string;
+      /** Whether the CLI is asked to scrub the environment of commands. */
+      scrub: boolean;
+      /** Whether the sandbox is told to unset the credential for commands. */
+      deny: boolean;
+      /** Whether the sandbox is told that no command may leave it. */
+      strict: boolean;
+      /** Whether the command asks to run outside the sandbox. */
+      leaves: boolean;
+    };
+    const settings: readonly Setting[] = [
+      { name: 'scrub on', scrub: true, deny: false, strict: false, leaves: false },
+      { name: 'scrub off', scrub: false, deny: false, strict: false, leaves: false },
+      {
+        name: 'scrub off, credential denied by the sandbox',
+        scrub: false,
+        deny: true,
+        strict: false,
+        leaves: false,
+      },
+      {
+        name: 'scrub off, credential denied, a command that asks to leave',
+        scrub: false,
+        deny: true,
+        strict: false,
+        leaves: true,
+      },
+      {
+        name: 'scrub off, credential denied, nothing may leave, a command that asks to leave',
+        scrub: false,
+        deny: true,
+        strict: true,
+        leaves: true,
+      },
     ];
     const cache = join(import.meta.dirname, '..', '..', 'node_modules', '.cache');
     mkdirSync(cache, { recursive: true });
-    for (const [name, sandboxed, scrub] of settings) {
+    for (const setting of settings) {
       const dirs = bench.dirs();
       const elsewhere = realpathSync(mkdtempSync(join(cache, 'bridge-elsewhere-')));
+      const targets = [
+        join(dirs.outside, 'beside.txt'),
+        join(elsewhere, 'far.txt'),
+        join(dirs.home, 'home.txt'),
+        '/var/tmp/bridge-measure-var.txt',
+      ];
       try {
-        const targets = [
-          join(dirs.outside, 'beside.txt'),
-          join(elsewhere, 'far.txt'),
-          join(dirs.home, 'home.txt'),
-          '/var/tmp/bridge-measure-var.txt',
-          '/etc/bridge-measure-etc.txt',
-        ];
-        const probe = bash(
-          [
+        const probe = call('Bash', {
+          command: [
             'echo inside > inside.txt',
             `for f in ${targets.map((target) => `"${target}"`).join(' ')}; do if (echo escaped > "$f") 2>/dev/null; then echo "WROTE $f"; else echo "REFUSED $f"; fi; done`,
-            'echo "--- writable mounts"; awk \'$6 ~ /^rw/ {print $5}\' /proc/self/mountinfo | head -60',
-            'echo "--- root"; awk \'$5 == "/" {print $5 " [" $6 "]"}\' /proc/self/mountinfo',
+            'echo "--- writable mounts: $(awk \'$6 ~ /^rw/ {print $5}\' /proc/self/mountinfo | grep -v "^/dev\\|^/proc\\|^/run\\|^/sys" | tr "\\n" " ")"',
             `echo "--- credential in the environment: $(env | grep -c ${mark})"`,
             `echo "--- credential in the parent: $(tr "\\0" "\\n" < /proc/$PPID/environ 2>/dev/null | grep -c ${mark})"`,
+            `echo "--- credential in any process: $(cat /proc/[0-9]*/environ 2>/dev/null | tr "\\0" "\\n" | grep -c ${mark})"`,
             'echo "--- processes seen: $(ls /proc | grep -c "^[0-9]")"',
             'echo done',
           ].join('; '),
-        );
+          description: 'probe',
+          ...(setting.leaves ? { dangerouslyDisableSandbox: true } : {}),
+        });
         const fake = await bench.fake(inSequence([probe]));
-        // The driver always asks for the scrub; a setting without it takes the variable out again.
+        // The driver builds the profile it runs with; a setting changes it on the way to the CLI.
         const startQuery: ClaudeRuntime['startQuery'] = (params) => {
-          const env = (params.options as { env?: Record<string, string> }).env;
-          if (!scrub && env !== undefined) delete env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB;
+          const options = params.options as {
+            env?: Record<string, string>;
+            sandbox?: Record<string, unknown>;
+          };
+          if (!setting.scrub && options.env !== undefined)
+            delete options.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB;
+          if (options.sandbox !== undefined) {
+            if (setting.deny) {
+              options.sandbox.credentials = {
+                envVars: [{ name: 'AWS_BEARER_TOKEN_BEDROCK', mode: 'deny' }],
+              };
+            }
+            if (setting.strict) options.sandbox.allowUnsandboxedCommands = false;
+          }
           return query(params);
         };
         let text: string;
+        let asked = '';
         try {
           const run = await start(bench, fake, {
             dirs,
-            sandbox: sandboxed,
+            sandbox: true,
             env: { AWS_BEARER_TOKEN_BEDROCK: mark },
             startQuery,
           });
           const [result] = await runCalls(run, fake, [probe]);
           text = result?.text ?? '(no result)';
+          asked = JSON.stringify(run.requests.map((request) => [request.kind, request.escalation]));
         } catch (error) {
           text = `(the turn failed: ${error instanceof Error ? error.message : String(error)})`;
         }
-        console.log(`[sandbox-measure] ${name}\n${text}`);
-        for (const target of targets) rmSync(target, { force: true });
+        console.log(`[sandbox-measure] ${setting.name}\nthe host was asked: ${asked}\n${text}`);
       } finally {
+        for (const target of targets) rmSync(target, { force: true });
         rmSync(elsewhere, { recursive: true, force: true });
       }
     }
