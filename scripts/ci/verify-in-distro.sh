@@ -27,13 +27,16 @@ home=$(getent passwd bridge | cut -d: -f6)
 cp -a /source "$home/bridge"
 chown -R bridge:bridge "$home/bridge"
 
-# Everything below runs as that user, with an environment that holds nothing of the runner's.
+# Everything below runs as that user, with an environment that holds nothing of the runner's and
+# in a session of its own, as after a login or under a service manager. Without that the tests
+# would run in process group 1, the group of the container's first process, which no process of a
+# user is in on a real machine.
 as_user() {
   runuser -u bridge -- env -i \
     HOME="$home" USER=bridge LOGNAME=bridge \
     PATH=/opt/node/bin:/usr/local/bin:/usr/bin:/bin \
     TMPDIR=/tmp LANG=C.UTF-8 CI=true BRIDGE_REQUIRE_SANDBOX=1 \
-    "$@"
+    setsid --wait "$@"
 }
 
 # A Node.js that does not start here starts nothing below: say so in a line of its own.
@@ -58,4 +61,12 @@ as_user bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev 
 echo "a namespace inside bubblewrap: made"
 echo "::endgroup::"
 
-as_user sh -c 'cd "$HOME/bridge" && npm ci --ignore-scripts && npm run verify'
+as_user sh -c 'cd "$HOME/bridge" && npm ci --ignore-scripts'
+if ! as_user sh -c 'cd "$HOME/bridge" && npm run verify'; then
+  # `verify` stops at its first step that fails. While a distribution is being brought up, the
+  # tests that start the real binaries are worth seeing in the same run.
+  echo "::group::The tests with the real binaries, after a run that failed"
+  as_user sh -c 'cd "$HOME/bridge" && npm run test:contract' || true
+  echo "::endgroup::"
+  exit 1
+fi
