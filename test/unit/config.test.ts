@@ -21,6 +21,8 @@ import { buildClaudeOptions } from '../../src/adapters/claude.ts';
 import type { Config } from '../../src/config.ts';
 import {
   AMBIGUOUS_ALIASES,
+  aliasFromPath,
+  aliasProblem,
   bridgePaths,
   CLAUDE_EFFORTS,
   ConfigError,
@@ -1304,6 +1306,155 @@ describe('parseConfig: rejected input', () => {
 
   it('refuses a home directory that is not absolute', () => {
     assert.throws(() => parseConfig(minimal(), { home: 'Users/you' }), /home must be an absolute path/);
+  });
+});
+
+// ----------------------------------------------------------------------------- aliases
+
+/** What `parseConfig` says about the alias of a project; undefined when it takes the alias. */
+function aliasIssue(alias: string): string | undefined {
+  return issuesOf(withProject({ path: '~/work' }, alias)).find((issue) => issue.key === `projects.${alias}`)
+    ?.message;
+}
+
+describe('aliasProblem', () => {
+  it('is the check parseConfig applies to the alias of a project: the same verdict in the same words', () => {
+    const aliases = [
+      ...['a', '9lives', 'web-site', 'web_site', 'x-', 'claude2', 'git2', '0x10', 'constructor'],
+      ...['Scratch', 'my project', '-web', '_web', 'web.site', 'wéb', 'web/site', '', '__proto__'],
+      ...['0', '12', '2024', ...RESERVED_ALIASES, ...AMBIGUOUS_ALIASES],
+    ];
+    for (const alias of aliases) {
+      assert.equal(aliasProblem(alias), aliasIssue(alias), JSON.stringify(alias));
+    }
+    assert.equal(aliasProblem('web-site'), undefined);
+    assert.match(aliasProblem('Web') ?? '', /alias must start with/);
+    assert.match(aliasProblem('auto') ?? '', /reserved word/);
+    assert.match(aliasProblem('12') ?? '', /only of digits/);
+    assert.match(aliasProblem('git') ?? '', /ordinary text/);
+  });
+});
+
+describe('aliasFromPath', () => {
+  /** A directory as it is written, and the alias it gets when nobody names one. */
+  const named: readonly (readonly [path: string, alias: string, why: string])[] = [
+    ['bookmarks', 'bookmarks', 'a name that is an alias already'],
+    ['~/bookmarks', 'bookmarks', 'the last name of a path below the home directory'],
+    ['/srv/work/bookmarks', 'bookmarks', 'the last name of an absolute path'],
+    ['work/bookmarks', 'bookmarks', 'the last name of a relative path'],
+    ['~/agent-scratch', 'agent-scratch', 'the directory init offers'],
+    ['~/bookmarks/', 'bookmarks', 'a separator at the end is ignored'],
+    ['~/bookmarks///', 'bookmarks', 'and so are several'],
+    ['~/bookmarks/.', 'bookmarks', 'a "." segment names nothing'],
+    ['~//work//bookmarks', 'bookmarks', 'an empty segment names nothing'],
+    ['My Repo', 'my-repo', 'lower case, and a space becomes "-"'],
+    ['~/Projects/WebSite', 'website', 'lower case'],
+    ['repo.git', 'repo-git', 'a dot becomes "-"'],
+    ['v1.2.3', 'v1-2-3', 'every dot becomes one'],
+    ['foo_bar', 'foo_bar', 'an underscore stays'],
+    ['foo-bar', 'foo-bar', 'a "-" stays'],
+    ['foo--bar', 'foo--bar', 'also two of them: they are characters an alias can hold'],
+    ['a  &  b', 'a-b', 'a run of characters an alias cannot hold becomes one "-"'],
+    ['a - b', 'a---b', 'a "-" between two such runs stays between the two that are put'],
+    ['.dotfiles', 'dotfiles', 'what an alias cannot begin with is cut from the start'],
+    ['_private', 'private', 'an underscore at the start'],
+    ['-dashed', 'dashed', 'a "-" at the start'],
+    ['.._-x', 'x', 'all of it'],
+    ['draft (copy)', 'draft-copy', 'no "-" stays at the end'],
+    ['trailing-', 'trailing', 'also one that was written'],
+    ['__init__', 'init__', 'an underscore at the end stays'],
+    ['9lives', '9lives', 'a digit may begin an alias'],
+    ['2024-site', '2024-site', 'digits with something else'],
+    ['12.30', '12-30', 'digits with a sign between them are not digits only'],
+    ['git2', 'git2', 'a name that only begins with a word ordinary text uses'],
+    ['my-auto', 'my-auto', 'a name that only holds a reserved word'],
+    ['constructor', 'constructor', 'a name every object has'],
+    [`Caf${chr(0xe9)}`, 'cafe', 'a letter with an accent, written as one character'],
+    [`Cafe${chr(0x301)}`, 'cafe', 'the same name written as a letter and an accent'],
+    [`r${chr(0xe9)}sum${chr(0xe9)}`, 're-sume', 'an accent inside becomes a "-", its letter stays'],
+    ['북마크-bookmarks', 'bookmarks', 'letters of another script in front'],
+    ['notes 메모', 'notes', 'letters of another script behind'],
+  ];
+
+  /** A directory that has no alias unless somebody names one. */
+  const unnamed: readonly (readonly [path: string, why: string])[] = [
+    ['2024', 'a name of digits only'],
+    ['~/007', 'a name of digits only, in a path'],
+    ['auto', 'a reserved word'],
+    ['~/Claude', 'a reserved word in another case'],
+    ['CODEX', 'a reserved word in capitals'],
+    ['.ask', 'a reserved word behind a dot'],
+    ['git', 'a word ordinary text puts before a colon'],
+    ['~/work/.git', 'such a word behind a dot'],
+    ['HTTP', 'such a word in capitals'],
+    ['localhost/', 'such a word before a separator'],
+    ['북마크', 'a name in another script'],
+    ['~/日本語', 'a name in another script, in a path'],
+    ['---', 'a name of dashes'],
+    ['...', 'a name of dots'],
+    ['_-_', 'a name without a letter or a digit'],
+    ['', 'no path at all'],
+    ['/', 'the root, which has no last name'],
+    ['~', 'the home directory by its sign'],
+    ['~/', 'the home directory by its sign, with a separator'],
+    ['.', 'the directory one stands in'],
+    ['..', 'the directory above'],
+    ['~/work/..', 'a path that ends in ".."'],
+  ];
+
+  for (const [path, alias, why] of named) {
+    it(`gives ${JSON.stringify(path)} the alias ${JSON.stringify(alias)}: ${why}`, () => {
+      assert.equal(aliasFromPath(path), alias);
+    });
+  }
+
+  for (const [path, why] of unnamed) {
+    it(`gives ${JSON.stringify(path)} no alias: ${why}`, () => {
+      assert.equal(aliasFromPath(path), undefined);
+    });
+  }
+
+  it('gives no alias for a word the configuration refuses, in whatever case and place it is written', () => {
+    for (const word of [...RESERVED_ALIASES, ...AMBIGUOUS_ALIASES]) {
+      const upper = word.toUpperCase();
+      for (const path of [word, upper, `~/${word}`, `/srv/${upper}/`, `.${word}`, `${word}-`, `_${word}.`]) {
+        assert.equal(aliasFromPath(path), undefined, path);
+      }
+      // A longer name that only holds the word is a name of its own.
+      assert.equal(aliasFromPath(`~/${word}-notes`), `${word}-notes`);
+    }
+  });
+
+  it('returns only an alias that aliasProblem passes and parseConfig takes, in the table and for any name', () => {
+    const taken = (alias: string | undefined, path: string): void => {
+      if (alias === undefined) return;
+      assert.equal(aliasProblem(alias), undefined, JSON.stringify(path));
+      assert.deepEqual(issuesOf(withProject({ path: '~/work' }, alias)), [], JSON.stringify(path));
+    };
+    for (const [path] of named) taken(aliasFromPath(path), path);
+    for (const [path] of unnamed) taken(aliasFromPath(path), path);
+
+    // Names made of what a directory can be called: letters of both cases and of other scripts,
+    // digits, the signs an alias holds and those it does not, separators and dots.
+    const pieces = [
+      ...'abcxyzABCXYZ0123456789',
+      ...['-', '_', '.', ' ', '/', '~', '+', '(', ')', '&', "'", ','],
+      ...[chr(0xe9), chr(0x301), '한', '日', chr(0x200b), chr(0x1f600)],
+      ...['auto', 'git', 'claude', 'http', '..'],
+    ];
+    const random = seeded(20261206);
+    let withAlias = 0;
+    for (let round = 0; round < 5000; round += 1) {
+      const length = 1 + Math.floor(random() * 12);
+      const path = Array.from({ length }, () => pieces[Math.floor(random() * pieces.length)]).join('');
+      const alias = aliasFromPath(path);
+      taken(alias, path);
+      if (alias === undefined) continue;
+      withAlias += 1;
+      // It begins as an alias begins, and no "-" is left at its end.
+      assert.match(alias, /^[a-z0-9](?:[a-z0-9_-]*[a-z0-9_])?$/, JSON.stringify(path));
+    }
+    assert.ok(withAlias > 1000, 'the generated names are not all without an alias');
   });
 });
 

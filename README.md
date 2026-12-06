@@ -33,11 +33,13 @@ npm ci
 
    - Slack 토큰을 확인하고, 화면에 나온 **페어링 코드**를 Slack에서 봇에게 DM으로 보내면 그 계정이
      이 머신의 소유자가 됩니다. 이후 이 머신은 소유자의 메시지에만 반응합니다.
-   - 머신 이름, Bedrock 키·리전·모델, 첫 프로젝트 디렉터리를 묻습니다.
+   - 머신 이름, Bedrock 키·리전·모델, 첫 프로젝트의 디렉터리와 별칭을 묻습니다. 별칭은 그 디렉터리의 마지막
+     이름이 기본값이라 엔터만 치면 됩니다(`~/programming/bookmarks`면 `bookmarks`).
    - 결과는 `~/.config/slack-agent-bridge/`에 `config.json`, `slack.env`, `agent.env`로 저장됩니다
      (본인만 읽을 수 있는 권한).
    - 이미 설정된 머신을 다시 설정하려면 `init --force`를 씁니다(데몬이 돌고 있으면 먼저 `service stop`). 이전
-     `config.json`은 `config.json.bak`으로 남습니다.
+     `config.json`은 `config.json.bak`으로 남습니다. 새 설정에는 이번에 답한 프로젝트 하나만 들어가므로, 더
+     등록해 두었던 프로젝트는 `project add`로 다시 등록합니다.
 
 3. **점검.** 이 머신에서 브리지가 동작할 수 있는지 항목별로 확인합니다.
 
@@ -129,24 +131,31 @@ npm ci
 
 ## 프로젝트(작업 디렉터리) 추가
 
-에이전트는 등록된 디렉터리에서만 일합니다. `init`이 등록하는 것은 연습용 `~/agent-scratch` 하나이고, 실제
-저장소는 설정 파일에 별칭과 함께 추가합니다. 디렉터리마다 `init`을 다시 할 필요는 없습니다.
+에이전트는 등록된 디렉터리에서만 일합니다. `init`이 첫 프로젝트 하나를 등록하고, 나머지는 명령으로 추가합니다.
+디렉터리마다 `init`을 다시 할 필요는 없습니다.
 
-1. `~/.config/slack-agent-bridge/config.json`의 `projects`에 별칭과 경로를 추가합니다. 경로는 이미 있는
-   디렉터리여야 하고, 심볼릭 링크를 거치지 않는 실제 경로여야 합니다.
+```sh
+node src/cli.ts project add ~/programming/myrepo        # 별칭은 디렉터리 이름: myrepo
+node src/cli.ts project add ~/programming/북마크 notes   # 별칭을 직접 정할 때
+node src/cli.ts project list
+node src/cli.ts project remove notes                    # 등록만 지웁니다. 디렉터리는 그대로 둡니다
+node src/cli.ts service restart                         # 실행 중인 데몬이 설정을 다시 읽게 합니다
+```
 
-   ```json
-   "projects": {
-     "scratch": { "path": "~/agent-scratch" },
-     "myrepo": { "path": "~/programming/myrepo" }
-   }
-   ```
+- 별칭을 적지 않으면 디렉터리의 마지막 이름을 소문자로 바꾸고, 별칭에 쓸 수 없는 문자는 `-`로 바꿔 씁니다
+  (`My Repo`는 `my-repo`). 숫자만으로 된 이름, `auto` 같은 예약어, 영문·숫자가 없는 이름은 기본 별칭이 없으니
+  직접 적습니다. `project add .`은 지금 있는 디렉터리를 등록합니다.
+- 디렉터리는 이미 있어야 하고, 심볼릭 링크를 거치지 않는 실제 경로여야 합니다. 홈 디렉터리나 보호 경로처럼
+  브리지가 작업 디렉터리로 받지 않는 곳은 이유와 함께 거절합니다. 거절하면 아무것도 바꾸지 않습니다.
+- 명령은 `~/.config/slack-agent-bridge/config.json`만 고칩니다. 고치기 전의 파일은 `config.json.bak`으로 남습니다.
+  기본 프로젝트(`defaults.project`)는 `project remove`로 지울 수 없습니다.
+- 별칭을 바꾸는 명령은 없습니다. `config.json`에서 `projects`의 키를 바꾸고(`defaults.project`가 그 프로젝트면 그것도)
+  `service restart`를 합니다. 이전 별칭으로 시작한 스레드는 이어갈 수 없습니다.
+- 등록은 터미널에서만 합니다. Slack에서는 프로젝트를 등록하거나 지울 수 없습니다.
 
-2. `node src/cli.ts doctor`로 그 프로젝트를 열 수 있는지 확인합니다(프로젝트 항목에 이유와 함께 나옵니다).
-3. `node src/cli.ts service restart`로 데몬이 설정을 다시 읽게 합니다.
-4. Slack에서 별칭 없이 DM을 보내면 프로젝트를 고르는 카드가 올라옵니다(`defaults.project`가 첫 번째 버튼).
-   `[myrepo] 테스트 돌려줘`나 `myrepo: 테스트 돌려줘`처럼 별칭을 붙이면 묻지 않고 그 프로젝트에서 시작합니다.
-   등록된 목록은 `!projects`로 봅니다.
+Slack에서 별칭 없이 DM을 보내면 프로젝트를 고르는 카드가 올라옵니다(프로젝트가 둘 이상일 때, `defaults.project`가
+첫 번째 버튼). `[myrepo] 테스트 돌려줘`나 `myrepo: 테스트 돌려줘`처럼 별칭을 붙이면 묻지 않고 그 프로젝트에서
+시작합니다. 등록된 목록은 `!projects`로 봅니다.
 
 ## 설정
 
@@ -154,7 +163,8 @@ npm ci
 않습니다. 모르는 키가 있으면 오류입니다.
 
 - `projects`: 별칭마다 작업 디렉터리 하나. 경로는 **심볼릭 링크를 거치지 않는 실제 경로**여야 합니다
-  (`allowWrite`의 경로도 같습니다).
+  (`allowWrite`의 경로도 같습니다). 별칭은 영문 소문자나 숫자로 시작하고 영문 소문자, 숫자, `-`, `_`만 씁니다.
+  숫자만으로 된 이름과 `claude`, `auto`, `http` 같은 낱말은 쓸 수 없습니다.
   - `network.allowedDomains`: 명령이 묻지 않고 접속할 수 있는 호스트
   - `allowWrite`: 패키지 캐시처럼 명령과 편집 도구가 추가로 쓸 수 있는 디렉터리
   - `secretNames`: 어디에 있든 읽지 못하게 할 파일 이름. 적지 않으면 `.env`와 `.env.*`입니다. 적으면 그 목록이
@@ -177,6 +187,7 @@ npm ci
 
 ```sh
 node src/cli.ts service status    # stop, start, restart, uninstall
+node src/cli.ts project list      # add <디렉터리> [별칭], remove <별칭>
 node src/cli.ts doctor
 node src/cli.ts version
 node src/cli.ts help

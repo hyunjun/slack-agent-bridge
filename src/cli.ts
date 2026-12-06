@@ -6,6 +6,7 @@
  * | `run`                                          | runs the daemon until it is told to stop (`runDaemon`)           |
  * | `doctor [--offline] [--live] [--fit]`          | checks this machine (`runDoctor`) and prints the report          |
  * | `init [--force]`                               | sets this machine up: tokens, owner, configuration (`runInit`)   |
+ * | `project add <directory> [alias] | list | remove <alias>` | registers the working directories of this machine in the configuration (`project.ts`) |
  * | `service install [--dev] | uninstall | restart | stop | start | status` | manages the service of the bridge on this machine |
  * | `deploy [--force] [--no-ci-check]`             | makes the commit of this working copy the running release (`deploy`) |
  * | `version`                                      | prints the version (`bridgeVersion`)                             |
@@ -24,7 +25,9 @@
  * - Exit codes are those of `EXIT` in `daemon.ts`: 0 when the command did what it was asked, 1
  *   when it could not, 2 when the command line was not understood (no command, an unknown
  *   command or option, a missing or surplus argument). For 2 the usage is printed to the error
- *   output and nothing else happens.
+ *   output and nothing else happens. A word that begins with `-` is an option, and an empty
+ *   word is no argument: only a form of `project` takes arguments that are no options, and it
+ *   takes no options, so a directory whose name begins with `-` is written `./-name`.
  * - `doctor` exits with 0 only when no check failed. `service status` exits with 0 when the
  *   service is loaded and running and with 1 otherwise.
  * - Of the environment of the process only `PATH`, `HOME`, `LANG`, `TMPDIR` and `USER` are ever
@@ -37,9 +40,9 @@
  *   The manifest is never waited for: what stands in its place and is no regular file (a named
  *   pipe, a device, a socket) cannot be read.
  * - Everything the command line says itself is for the person at the terminal, in Korean, one
- *   fact per line (the line of `version` is a name and a number). It never holds a token, a key
- *   or a value of a secrets file. An error that is not one of the bridge's own is printed by its
- *   name, not by its message.
+ *   fact per line (the line of `version` is a name and a number, and a line of `project list`
+ *   an alias and a directory). It never holds a token, a key or a value of a secrets file. An
+ *   error that is not one of the bridge's own is printed by its name, not by its message.
  * - What the bridge logs and what its daemon prints is not the command line's own. It is passed
  *   on, and it is English like the log: under `run` the lines the daemon prints, unchanged, and
  *   on a terminal the mirror of the log; under `doctor --live` what the real turn logs.
@@ -76,6 +79,17 @@
  * own rule), `init --force` says so, names `service stop`, asks nothing and exits with 1. When
  * what lies under the name of the lock does not let it tell, it says that and where the lock
  * lies, asks nothing and exits with 1 as well.
+ *
+ * `project`: the three forms of `project.ts` for the home directory of the account. `add
+ * <directory> [alias]` is `addProject`, which is handed the directory and the alias as they
+ * were typed, and the directory the command was started in for a directory that is written
+ * relative (`Wiring.cwd`); `list` is `listProjects`; `remove <alias>` is `removeProject`. The
+ * command prints the lines the form says, to the standard output when the form did what it was
+ * asked and to the error output when it refused, and exits with 0 or with 1. `project` alone,
+ * with a word that is no form of it, or with another number of arguments than the form takes
+ * is a command line that was not understood: the usage, and 2. It asks nothing of the service
+ * and nothing of a daemon: a daemon that runs reads the configuration when it starts, and a
+ * line of `add` and of `remove` says so.
  *
  * `service`: on macOS the launchd agent of `service-launchd.ts`, under `DEFAULT_SERVICE_LABEL`.
  * On another platform the command says that the service is not supported there yet and exits
@@ -199,6 +213,7 @@ import { type DaemonHost, EXIT, errorName, LOCK_FILE, runDaemon, runningDaemon }
 import type { DeployDeps } from './deploy.ts';
 import type { DoctorDeps } from './doctor.ts';
 import type { Logger } from './ports.ts';
+import type { ProjectResult } from './project.ts';
 import { bridgeVersion, readRelease } from './release.ts';
 
 /** What `main` needs from the process. Tests replace all of it. */
@@ -229,6 +244,7 @@ export type Commands = {
   run: Command;
   doctor: Command;
   init: Command;
+  project: Command;
   service: Command;
   deploy: Command;
   version: Command;
@@ -255,6 +271,9 @@ const USAGE = [
   '  run                                  데몬을 실행합니다. 중지 신호를 받을 때까지 돕니다.',
   '  doctor [--offline] [--live] [--fit]  이 머신을 점검하고 결과를 출력합니다.',
   '  init [--force]                       이 머신을 설정합니다: 토큰, 소유자, 설정 파일.',
+  '  project add <디렉터리> [별칭]        디렉터리를 프로젝트로 등록합니다. 별칭을 적지 않으면 디렉터리 이름을 씁니다.',
+  '  project list                         등록된 프로젝트를 보여 줍니다.',
+  '  project remove <별칭>                프로젝트 등록을 지웁니다. 디렉터리는 그대로 둡니다.',
   '  service install [--dev]              브리지를 서비스로 설치합니다.',
   '  service uninstall                    서비스를 제거합니다.',
   '  service restart                      서비스를 다시 시작합니다.',
@@ -295,20 +314,35 @@ const ACCEPTS: {
   run: [],
   doctor: ['--offline', '--live', '--fit'],
   init: ['--force'],
+  project: { add: [], list: [], remove: [] },
   service: { install: ['--dev'], uninstall: [], restart: [], stop: [], start: [], status: [] },
   deploy: ['--force', '--no-ci-check'],
   version: [],
+};
+
+/**
+ * The forms that take arguments that are no options, each with how many of them it takes: the
+ * fewest and the most. Every other command and subcommand takes none.
+ */
+const ARGUMENTS: Readonly<Record<string, readonly [fewest: number, most: number]>> = {
+  'project add': [1, 2],
+  'project remove': [1, 1],
 };
 
 function isCommand(word: string): word is keyof Commands {
   return Object.hasOwn(ACCEPTS, word);
 }
 
-/** Whether the arguments of a command are the ones it takes: known options, each at most once. */
+/**
+ * Whether the arguments of a command are the ones it takes: known options, each at most once,
+ * and as many arguments that are no options as its form takes. A word that begins with `-` is
+ * an option, and an empty word is no argument.
+ */
 function understood(name: keyof Commands, args: readonly string[]): boolean {
   const accepted = ACCEPTS[name];
   let options: readonly string[];
   let rest = args;
+  let form: string = name;
   if (Array.isArray(accepted)) {
     options = accepted;
   } else {
@@ -317,8 +351,13 @@ function understood(name: keyof Commands, args: readonly string[]): boolean {
     if (sub === undefined || !Object.hasOwn(bySub, sub)) return false;
     options = bySub[sub] ?? [];
     rest = after;
+    form = `${name} ${sub}`;
   }
-  return rest.every((arg, index) => options.includes(arg) && rest.indexOf(arg) === index);
+  const [fewest, most] = (Object.hasOwn(ARGUMENTS, form) ? ARGUMENTS[form] : undefined) ?? [0, 0];
+  const words = rest.filter((arg) => !arg.startsWith('-'));
+  if (words.length < fewest || words.length > most || words.includes('')) return false;
+  const given = rest.filter((arg) => arg.startsWith('-'));
+  return given.every((arg, index) => options.includes(arg) && given.indexOf(arg) === index);
 }
 
 /** Print a text that ends with a line break, line by line. */
@@ -799,6 +838,7 @@ export type Modules = {
     >
   >;
   terminal(): Promise<Pick<typeof import('./adapters/terminal.ts'), 'createTerminalPrompter'>>;
+  project(): Promise<Pick<typeof import('./project.ts'), 'addProject' | 'listProjects' | 'removeProject'>>;
   deploy(): Promise<Pick<typeof import('./deploy.ts'), 'deploy'>>;
 };
 
@@ -822,6 +862,8 @@ export type Wiring = {
   signals: SignalSource;
   /** The streams `init` talks to the person on. */
   terminal(): { input: TerminalInput; output: NodeJS.WritableStream };
+  /** The directory the command was started in, as an absolute path. Throws when the system cannot tell. */
+  cwd(): string;
   modules: Modules;
 };
 
@@ -860,12 +902,14 @@ export function processWiring(
     },
     signals: process,
     terminal: () => ({ input: process.stdin, output: process.stdout }),
+    cwd: () => process.cwd(),
     modules: {
       doctor: () => import('./doctor.ts'),
       slackCheck: () => import('./adapters/slack-check.ts'),
       liveCheck: () => import('./live-check.ts'),
       init: () => import('./init.ts'),
       terminal: () => import('./adapters/terminal.ts'),
+      project: () => import('./project.ts'),
       deploy: () => import('./deploy.ts'),
     },
   };
@@ -1108,6 +1152,26 @@ async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promis
       // The conversation is over and its outcome stands, also when the terminal cannot be let go of.
     }
   }
+}
+
+/**
+ * `project` (see the header): one form of `project.ts`, which says what it did or why it did
+ * not. The command line has checked the number of arguments before the command is called.
+ */
+async function projectCommand({ io, args }: CommandContext, wiring: Wiring): Promise<number> {
+  const home = homeOf(io.env);
+  const [form, first = '', second] = args;
+  const project = await wiring.modules.project();
+  let result: ProjectResult;
+  if (form === 'add') result = project.addProject({ home, cwd: () => wiring.cwd() }, first, second);
+  else if (form === 'remove') result = project.removeProject({ home }, first);
+  else result = project.listProjects({ home });
+  const did = result.outcome === 'done';
+  for (const line of result.lines) {
+    if (did) io.print(line);
+    else io.printError(line);
+  }
+  return did ? EXIT.ok : EXIT.failed;
 }
 
 /** The verbs of `launchctl` a failure of the service names. */
@@ -1454,6 +1518,7 @@ export function createCommands(wiring: Wiring = processWiring()): Commands {
     run: bind(runCommand),
     doctor: bind(doctorCommand),
     init: bind(initCommand),
+    project: bind(projectCommand),
     service: bind(serviceCommand),
     deploy: bind(deployCommand),
     version: bind(versionCommand),

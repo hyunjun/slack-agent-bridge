@@ -68,6 +68,7 @@ import type { DeployDeps, DeployResult } from '../../src/deploy.ts';
 import type { DoctorDeps, DoctorReport } from '../../src/doctor.ts';
 import type { InitDeps, InitResult, PairingOptions } from '../../src/init.ts';
 import type { LiveCheckDeps } from '../../src/live-check.ts';
+import type { ProjectDeps, ProjectResult } from '../../src/project.ts';
 import { bridgeVersion, writeRelease } from '../../src/release.ts';
 
 /** The root of this working copy, and the program in it. */
@@ -251,6 +252,7 @@ function stubCommands(code: unknown = 0): { commands: Commands; calls: Call[] } 
       run: stub('run'),
       doctor: stub('doctor'),
       init: stub('init'),
+      project: stub('project'),
       service: stub('service'),
       deploy: stub('deploy'),
       version: stub('version'),
@@ -272,6 +274,9 @@ describe('usage', { timeout: 30_000 }, () => {
       'run',
       'doctor [--offline] [--live] [--fit]',
       'init [--force]',
+      'project add <디렉터리> [별칭]',
+      'project list',
+      'project remove <별칭>',
       'service install [--dev]',
       'service uninstall',
       'service restart',
@@ -304,14 +309,24 @@ describe('usage', { timeout: 30_000 }, () => {
       .slice(1, 3)
       .map((block) => linesOf(block).slice(1));
     assert.ok(commands !== undefined && options !== undefined);
-    assert.equal(commands.length, 12);
+    assert.equal(commands.length, 15);
     assert.equal(options.length, 7);
+    /** How many columns a text takes on a terminal, where a Korean syllable takes two. */
+    const width = (text: string): number => text.length + (text.match(/[가-힣]/g)?.length ?? 0);
     for (const block of [commands, options]) {
       // The explanation begins after two spaces or more, at the first Korean word or `Slack`.
-      const columns = block.map((line) => line.search(/ {2}(?=[가-힣A-Z])/));
+      const starts = block.map((line) => line.search(/ {2}(?=[가-힣A-Z])/));
+      assert.equal(starts.includes(-1), false, block.join('\n'));
+      const columns = block.map((line, index) => width(line.slice(0, starts[index])));
       assert.equal(new Set(columns).size, 1, block.join('\n'));
-      assert.notEqual(columns[0], -1);
     }
+    // A form of `project` names what it takes in Korean, and still stands in the column of the others.
+    const project = commands.filter((line) => line.startsWith('  project '));
+    assert.equal(project.length, 3);
+    assert.equal(
+      project.some((line) => HANGUL.test(line.slice(0, line.search(/ {2}(?=[가-힣A-Z])/)))),
+      true,
+    );
   });
 });
 
@@ -329,6 +344,14 @@ describe('main', { timeout: 30_000 }, () => {
       ['doctor', '--live', '--fit', '--offline'],
       ['init'],
       ['init', '--force'],
+      ['project', 'add', 'work/site'],
+      ['project', 'add', '/srv/work/site', 'site'],
+      ['project', 'add', '~/work/My Site', 'Not An Alias'],
+      ['project', 'add', '.'],
+      ['project', 'add', './-site'],
+      ['project', 'list'],
+      ['project', 'remove', 'site'],
+      ['project', 'remove', 'Not An Alias'],
       ['service', 'install'],
       ['service', 'install', '--dev'],
       ['service', 'uninstall'],
@@ -402,6 +425,26 @@ describe('main', { timeout: 30_000 }, () => {
       ['init with an option of doctor', ['init', '--fit']],
       ['init with an option twice', ['init', '--force', '--force']],
       ['init with an argument', ['init', 'again']],
+      ['project without a form', ['project']],
+      ['project with a word that is no form', ['project', 'show']],
+      ['project with a form in capitals', ['project', 'List']],
+      ['project with a name every object has', ['project', 'constructor']],
+      ['project with only an option', ['project', '--help']],
+      ['project add without a directory', ['project', 'add']],
+      ['project add with a third argument', ['project', 'add', 'work/site', 'site', 'more']],
+      ['project add with an empty directory', ['project', 'add', '']],
+      ['project add with an empty alias', ['project', 'add', 'work/site', '']],
+      ['project add with an option for a directory', ['project', 'add', '--force']],
+      ['project add with an option behind the directory', ['project', 'add', 'work/site', '--force']],
+      ['project add with a directory that begins like an option', ['project', 'add', '-site']],
+      ['project add with two dashes', ['project', 'add', '--', 'work/site']],
+      ['project list with an argument', ['project', 'list', 'site']],
+      ['project list with an option', ['project', 'list', '--all']],
+      ['project remove without an alias', ['project', 'remove']],
+      ['project remove with two aliases', ['project', 'remove', 'site', 'other']],
+      ['project remove with an empty alias', ['project', 'remove', '']],
+      ['project remove with an option', ['project', 'remove', '--all']],
+      ['project with two forms', ['project', 'list', 'remove']],
       ['service without a subcommand', ['service']],
       ['service with an unknown subcommand', ['service', 'reload']],
       ['service with the option before the subcommand', ['service', '--dev', 'install']],
@@ -776,6 +819,7 @@ function testWiring(parts: Partial<Omit<Wiring, 'modules'>> & { modules?: Partia
       off: () => assert.fail('no signal is to be held here'),
     },
     terminal: () => assert.fail('the terminal is not to be touched here'),
+    cwd: () => assert.fail('the directory the command was started in is not to be asked here'),
     ...rest,
     modules: {
       doctor: refuse('doctor'),
@@ -783,6 +827,7 @@ function testWiring(parts: Partial<Omit<Wiring, 'modules'>> & { modules?: Partia
       liveCheck: refuse('live-check'),
       init: refuse('init'),
       terminal: refuse('terminal'),
+      project: refuse('project'),
       deploy: refuse('deploy'),
       ...modules,
     },
@@ -2590,6 +2635,306 @@ describe('init', { timeout: 30_000 }, () => {
   });
 });
 
+describe('project', { timeout: 30_000 }, () => {
+  type Seen = {
+    added: { deps: ProjectDeps; directory: string; alias: string | undefined }[];
+    listed: Pick<ProjectDeps, 'home'>[];
+    removed: { deps: Pick<ProjectDeps, 'home'>; alias: string }[];
+    /** How often the command loaded the module of the forms. */
+    loaded: number;
+  };
+
+  /**
+   * Run `project` with forms that record what they were given and end as the test says. Nothing
+   * else of the machine is there: a command that asked the service, a daemon or the terminal
+   * would fail.
+   * @param cwd The directory the command was started in; it is not to be asked unless the test says so.
+   */
+  const projectWith = async (
+    args: readonly string[],
+    result: ProjectResult | Error = { outcome: 'done', lines: [] },
+    fields: Partial<CliIo> = {},
+    cwd?: () => string,
+  ) => {
+    const seen: Seen = { added: [], listed: [], removed: [], loaded: 0 };
+    const end = (): ProjectResult => {
+      if (result instanceof Error) throw result;
+      return result;
+    };
+    const recorded = await runReal(
+      ['project', ...args],
+      testWiring({
+        ...(cwd === undefined ? {} : { cwd }),
+        modules: {
+          project: async () => {
+            seen.loaded += 1;
+            return {
+              addProject(deps, directory, alias) {
+                seen.added.push({ deps, directory, alias });
+                return end();
+              },
+              listProjects(deps) {
+                seen.listed.push(deps);
+                return end();
+              },
+              removeProject(deps, alias) {
+                seen.removed.push({ deps, alias });
+                return end();
+              },
+            };
+          },
+        },
+      }),
+      { env: { HOME: '/home/user' }, ...fields },
+    );
+    return { ...recorded, seen };
+  };
+
+  it('add: hands the form the home of the account, and the directory and the alias as they were typed', async () => {
+    const named = await projectWith(['add', 'work/My Site', 'Not An Alias']);
+    assert.equal(named.code, EXIT.ok);
+    assert.deepEqual(
+      named.seen.added.map(({ deps, directory, alias }) => [deps.home, directory, alias]),
+      [['/home/user', 'work/My Site', 'Not An Alias']],
+    );
+    assert.deepEqual([named.seen.listed, named.seen.removed], [[], []]);
+
+    const unnamed = await projectWith(['add', '~/work/site']);
+    assert.deepEqual(
+      unnamed.seen.added.map(({ deps, directory, alias }) => [deps.home, directory, alias]),
+      [['/home/user', '~/work/site', undefined]],
+    );
+  });
+
+  it('add: asks for the directory the command was started in only when the form does, and hands on what the process says', async () => {
+    // The wiring of the test fails when the directory is asked for: the command itself never asks.
+    const { seen } = await projectWith(['add', 'work/site'], undefined, {}, () => '/started/here');
+    assert.equal(seen.added[0]?.deps.cwd(), '/started/here');
+
+    const failure = Object.assign(new Error(MARKER), { code: 'ENOENT' });
+    const gone = await projectWith(['add', 'work/site'], undefined, {}, () => {
+      throw failure;
+    });
+    assert.equal(gone.code, EXIT.ok, 'the form was not kept from running');
+    assert.throws(
+      () => gone.seen.added[0]?.deps.cwd(),
+      (error: unknown) => error === failure,
+    );
+  });
+
+  it('list: hands the form the home of the account', async () => {
+    const { code, seen } = await projectWith(['list']);
+    assert.equal(code, EXIT.ok);
+    assert.deepEqual(seen.listed, [{ home: '/home/user' }]);
+    assert.deepEqual([seen.added, seen.removed], [[], []]);
+  });
+
+  it('remove: hands the form the home of the account and the alias as it was typed', async () => {
+    const { code, seen } = await projectWith(['remove', 'Not An Alias']);
+    assert.equal(code, EXIT.ok);
+    assert.deepEqual(seen.removed, [{ deps: { home: '/home/user' }, alias: 'Not An Alias' }]);
+    assert.deepEqual([seen.added, seen.listed], [[], []]);
+  });
+
+  describe('prints the lines the form says and exits by how the form ended', () => {
+    const lines = ['첫째 줄입니다.', '둘째 줄입니다.'];
+    const forms: readonly (readonly string[])[] = [['add', 'work/site'], ['list'], ['remove', 'site']];
+    for (const form of forms) {
+      it(`${form[0]}: to the standard output and with 0 when the form did what it was asked`, async () => {
+        const { code, out, err } = await projectWith(form, { outcome: 'done', lines });
+        assert.deepEqual([code, out, err], [EXIT.ok, lines, []]);
+      });
+
+      it(`${form[0]}: to the error output and with 1 when the form refused`, async () => {
+        const { code, out, err } = await projectWith(form, { outcome: 'refused', lines });
+        assert.deepEqual([code, out, err], [EXIT.failed, [], lines]);
+      });
+
+      it(`${form[0]}: names an error the form did not foresee, keeps its message to itself and exits with 1`, async () => {
+        const { code, out, err } = await projectWith(form, new RangeError(MARKER));
+        assert.deepEqual([code, out, err], [EXIT.failed, [], ['명령을 끝내지 못했습니다 (RangeError).']]);
+      });
+    }
+  });
+
+  it('needs HOME and nothing else of the environment, and loads the forms only once it has it', async () => {
+    const withHome = await projectWith(['list'], undefined, { env: { HOME: '/home/user' } });
+    assert.deepEqual([withHome.code, withHome.seen.loaded], [EXIT.ok, 1]);
+
+    const without = await projectWith(['list'], undefined, { env: { PATH: '/usr/bin:/bin' } });
+    assert.equal(without.code, EXIT.failed);
+    assert.deepEqual(without.err, ['HOME 환경 변수가 없거나 절대 경로가 아닙니다.']);
+    assert.deepEqual(without.out, []);
+    assert.equal(without.seen.loaded, 0);
+  });
+
+  describe('with the forms of project.ts, in a home directory of the test', () => {
+    const TEAM = 'T0000000001';
+    const OWNER = 'U0000000001';
+    const LOG_CHANNEL = 'C0000000001';
+    const RESTART =
+      '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.';
+    const BACKED_UP = '이전 설정은 config.json.bak으로 남겼습니다.';
+
+    /** A home directory that is set up: a configuration with one project, and the directory of it. */
+    const homeWithProject = (): { home: string; file: string } => {
+      const home = scratch();
+      const { configDir } = bridgePaths(home);
+      mkdirSync(configDir, { recursive: true, mode: 0o700 });
+      mkdirSync(join(home, 'agent-scratch'));
+      const file = join(configDir, 'config.json');
+      writeFileSync(
+        file,
+        `${JSON.stringify(
+          {
+            machine: { name: 'test' },
+            slack: { teamId: TEAM, ownerUserId: OWNER, logChannelId: LOG_CHANNEL },
+            defaults: { agent: 'claude', project: 'agent-scratch' },
+            projects: { 'agent-scratch': { path: '~/agent-scratch' } },
+            agents: { claude: { model: 'a-model', region: 'us-east-1' } },
+          },
+          null,
+          2,
+        )}\n`,
+        { mode: 0o600 },
+      );
+      return { home, file };
+    };
+
+    /** Run one form of the real module, started in `cwd`, for the account of `home`. */
+    const realProject = (args: readonly string[], home: string, cwd: string) =>
+      runReal(
+        ['project', ...args],
+        testWiring({ cwd: () => cwd, modules: { project: () => import('../../src/project.ts') } }),
+        { env: { HOME: home } },
+      );
+
+    const projectsIn = (file: string): unknown => JSON.parse(readFileSync(file, 'utf8')).projects;
+
+    it('adds a directory that is written relative to where the command was started, under the last name of it', async () => {
+      const { home, file } = homeWithProject();
+      mkdirSync(join(home, 'work', 'Book Marks'), { recursive: true });
+
+      const { code, out, err } = await realProject(['add', 'Book Marks'], home, join(home, 'work'));
+
+      assert.deepEqual(
+        [code, out, err],
+        [
+          EXIT.ok,
+          ['프로젝트를 등록했습니다. 별칭: book-marks, 디렉터리: ~/work/Book Marks', BACKED_UP, RESTART],
+          [],
+        ],
+      );
+      assert.deepEqual(projectsIn(file), {
+        'agent-scratch': { path: '~/agent-scratch' },
+        'book-marks': { path: '~/work/Book Marks' },
+      });
+    });
+
+    it('lists, adds under an alias that is typed and removes, and says each time what it did', async () => {
+      const { home, file } = homeWithProject();
+      mkdirSync(join(home, 'bookmarks'));
+
+      const added = await realProject(['add', '~/bookmarks', 'bm'], home, home);
+      const listed = await realProject(['list'], home, home);
+      const removed = await realProject(['remove', 'bm'], home, home);
+
+      assert.deepEqual(
+        [added.code, added.out, added.err],
+        [EXIT.ok, ['프로젝트를 등록했습니다. 별칭: bm, 디렉터리: ~/bookmarks', BACKED_UP, RESTART], []],
+      );
+      assert.deepEqual(
+        [listed.code, listed.out, listed.err],
+        [EXIT.ok, ['agent-scratch: ~/agent-scratch (기본)', 'bm: ~/bookmarks'], []],
+      );
+      assert.deepEqual(
+        [removed.code, removed.out, removed.err],
+        [
+          EXIT.ok,
+          [
+            '프로젝트 등록을 지웠습니다. 별칭: bm, 디렉터리: ~/bookmarks',
+            '디렉터리와 그 안의 파일은 그대로 두었습니다.',
+            BACKED_UP,
+            RESTART,
+          ],
+          [],
+        ],
+      );
+      assert.deepEqual(projectsIn(file), { 'agent-scratch': { path: '~/agent-scratch' } });
+      assert.deepEqual(readdirOf(join(home, 'bookmarks')), []);
+    });
+
+    it('says why it refuses in one Korean line on the error output, exits with 1 and leaves the configuration as it was', async () => {
+      const { home, file } = homeWithProject();
+      mkdirSync(join(home, '북마크'));
+      const before = readFileSync(file, 'utf8');
+      const refusals: readonly (readonly [readonly string[], string])[] = [
+        [['add', 'nowhere'], '프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.'],
+        [
+          ['add', 'agent-scratch'],
+          '이미 등록된 디렉터리입니다 (별칭: agent-scratch). 그 별칭을 그대로 쓰면 됩니다.',
+        ],
+        [
+          ['add', '북마크'],
+          '디렉터리 이름으로는 별칭을 정할 수 없습니다. project add <디렉터리> <별칭>처럼 별칭을 함께 적어 주세요.',
+        ],
+        [
+          ['add', '북마크', 'agent-scratch'],
+          '이미 쓰이는 별칭입니다 (agent-scratch: ~/agent-scratch). 다른 별칭을 적어 주세요.',
+        ],
+        [['remove', 'nothing'], '등록되지 않은 별칭입니다. 등록된 별칭: agent-scratch'],
+        [
+          ['remove', 'agent-scratch'],
+          '기본 프로젝트는 지울 수 없습니다. 먼저 config.json의 defaults.project가 다른 프로젝트를 가리키게 고쳐 주세요.',
+        ],
+      ];
+      for (const [args, line] of refusals) {
+        const { code, out, err } = await realProject(args, home, home);
+        assert.deepEqual([code, out, err], [EXIT.failed, [], [line]], args.join(' '));
+        assert.match(line, HANGUL);
+        assert.equal(readFileSync(file, 'utf8'), before, args.join(' '));
+        assert.deepEqual(readdirOf(dirname(file)), ['config.json'], args.join(' '));
+      }
+    });
+
+    it('names init in a home directory that is not set up, and exits with 1', async () => {
+      const home = scratch();
+      for (const args of [['add', home], ['list'], ['remove', 'site']]) {
+        const { code, out, err } = await realProject(args, home, home);
+        assert.deepEqual(
+          [code, out, err],
+          [EXIT.failed, [], ['config.json 파일이 없습니다. 먼저 init 명령으로 이 머신을 설정해 주세요.']],
+          args.join(' '),
+        );
+      }
+      assert.deepEqual(readdirOf(home), [], 'nothing of a setup was begun');
+    });
+
+    it('never prints an identifier of the workspace, of the owner or of a channel', async () => {
+      const { home } = homeWithProject();
+      mkdirSync(join(home, 'bookmarks'));
+      const lines: string[] = [];
+      for (const args of [
+        ['list'],
+        ['add', 'bookmarks'],
+        ['add', 'bookmarks'],
+        ['add', 'nowhere', 'Not An Alias'],
+        ['list'],
+        ['remove', 'agent-scratch'],
+        ['remove', 'bookmarks'],
+        ['remove', 'bookmarks'],
+      ]) {
+        const { out, err } = await realProject(args, home, home);
+        lines.push(...out, ...err);
+      }
+      assert.equal(lines.length > 12, true, 'the forms said what they did');
+      for (const line of lines) {
+        for (const id of [TEAM, OWNER, LOG_CHANNEL]) assert.equal(line.includes(id), false, line);
+      }
+    });
+  });
+});
+
 describe('the app manifest of the directory the program lives in', { timeout: 60_000 }, () => {
   const UNREADABLE = 'manifest/slack-app.json을 읽을 수 없습니다. 설치가 온전한지 확인해 주세요.';
   /** The commands that need the manifest. */
@@ -3442,6 +3787,7 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
       daemon: async () => undefined,
       signals: new EventEmitter(),
       terminal: () => ({ input: new PassThrough(), output: new PassThrough() }),
+      cwd: () => '/started/here',
       modules: {
         doctor: async () => ({ runDoctor: async () => ({ checks: [], ok: true }), formatReport: () => '\n' }),
         slackCheck: async () => ({
@@ -3457,6 +3803,11 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
         terminal: async () => ({
           createTerminalPrompter: () => ({ say() {}, ask: async () => '', close() {} }),
         }),
+        project: async () => ({
+          addProject: () => ({ outcome: 'done', lines: ['등록했습니다.'] }),
+          listProjects: () => ({ outcome: 'done', lines: [] }),
+          removeProject: () => ({ outcome: 'refused', lines: ['등록되지 않은 별칭입니다.'] }),
+        }),
         deploy: async () => ({ deploy: async () => ({ outcome: 'refused', reason: 'dirty' }) as const }),
       },
     });
@@ -3464,6 +3815,9 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
       ['run'],
       ['doctor', '--live', '--fit'],
       ['init', '--force'],
+      ['project', 'add', 'work/site', 'site'],
+      ['project', 'list'],
+      ['project', 'remove', 'site'],
       ['service', 'install', '--dev'],
       ['service', 'uninstall'],
       ['service', 'restart'],
@@ -3762,9 +4116,15 @@ describe('the wiring of the process', { timeout: 30_000 }, () => {
       'doctor',
       'init',
       'liveCheck',
+      'project',
       'slackCheck',
       'terminal',
     ]);
+    assert.equal(
+      wiring.cwd(),
+      process.cwd(),
+      'a relative directory is taken against where this process was started',
+    );
     const service = wiring.launchd('/home/user');
     assert.deepEqual(Object.keys(service).sort(), [
       'install',
@@ -4561,16 +4921,20 @@ describe('liveLogger', { timeout: 30_000 }, () => {
 // ----------------------------------------------------------------------------- as a program
 
 describe('the file run as a program', { timeout: 120_000 }, () => {
-  /** Run `node src/cli.ts` with these arguments and nothing of this process's environment. */
+  /**
+   * Run `node src/cli.ts` with these arguments and nothing of this process's environment, started
+   * in `cwd`: a directory of its own unless the test names one.
+   */
   const program = (
     args: readonly string[],
     env: Record<string, string> = {},
+    cwd: string = scratch(),
   ): Promise<{ code: number | null; stdout: string; stderr: string }> =>
     new Promise((resolveRun) => {
       execFile(
         process.execPath,
         [CLI, ...args],
-        { env: { PATH: '/usr/bin:/bin', ...env }, cwd: scratch(), encoding: 'utf8', timeout: 100_000 },
+        { env: { PATH: '/usr/bin:/bin', ...env }, cwd, encoding: 'utf8', timeout: 100_000 },
         (error, stdout, stderr) => {
           const status: unknown = error === null ? 0 : error.code;
           resolveRun({ code: typeof status === 'number' ? status : null, stdout, stderr });
@@ -4596,6 +4960,72 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
 
   it('--help: prints the usage to the standard output and exits with 0', async () => {
     assert.deepEqual(await program(['--help']), { code: 0, stdout: usage(), stderr: '' });
+  });
+
+  it('project without a form it knows or with a wrong number of arguments: prints the usage to the error output and exits with 2', async () => {
+    const home = scratch();
+    for (const args of [
+      ['project'],
+      ['project', 'show'],
+      ['project', 'add'],
+      ['project', 'remove', 'one', 'two'],
+    ]) {
+      assert.deepEqual(
+        await program(args, { HOME: home }),
+        { code: 2, stdout: '', stderr: usage() },
+        args.join(' '),
+      );
+    }
+    assert.deepEqual(readdirOf(home), []);
+  });
+
+  it('project list in a home without a configuration: says so, names init and exits with 1', async () => {
+    const home = scratch();
+    assert.deepEqual(await program(['project', 'list'], { HOME: home }), {
+      code: 1,
+      stdout: '',
+      stderr: 'config.json 파일이 없습니다. 먼저 init 명령으로 이 머신을 설정해 주세요.\n',
+    });
+    assert.deepEqual(readdirOf(home), [], 'nothing of a setup was begun');
+  });
+
+  it('project add .: registers the directory the program was started in under the last name of it, and exits with 0', async () => {
+    const home = scratch();
+    const { configDir } = bridgePaths(home);
+    mkdirSync(configDir, { recursive: true, mode: 0o700 });
+    mkdirSync(join(home, 'agent-scratch'));
+    mkdirSync(join(home, 'work', 'bookmarks'), { recursive: true });
+    const before = JSON.stringify({
+      machine: { name: 'test' },
+      slack: { teamId: 'T0000000001', ownerUserId: 'U0000000001' },
+      defaults: { agent: 'claude', project: 'agent-scratch' },
+      projects: { 'agent-scratch': { path: '~/agent-scratch' } },
+      agents: { claude: { model: 'a-model', region: 'us-east-1' } },
+    });
+    writeFileSync(join(configDir, 'config.json'), before, { mode: 0o644 });
+
+    assert.deepEqual(
+      await program(['project', 'add', '.'], { HOME: home }, join(home, 'work', 'bookmarks')),
+      {
+        code: 0,
+        stdout: [
+          '프로젝트를 등록했습니다. 별칭: bookmarks, 디렉터리: ~/work/bookmarks',
+          '이전 설정은 config.json.bak으로 남겼습니다.',
+          '실행 중인 데몬은 시작할 때 설정을 읽습니다. 반영하려면 node src/cli.ts service restart를 실행하세요.',
+          '',
+        ].join('\n'),
+        stderr: '',
+      },
+    );
+    assert.deepEqual(await program(['project', 'list'], { HOME: home }), {
+      code: 0,
+      stdout: 'agent-scratch: ~/agent-scratch (기본)\nbookmarks: ~/work/bookmarks\n',
+      stderr: '',
+    });
+    assert.deepEqual(readdirOf(configDir).sort(), ['config.json', 'config.json.bak']);
+    assert.equal(readFileSync(join(configDir, 'config.json.bak'), 'utf8'), before);
+    // Nothing but the configuration was touched: no state, no release, no service.
+    assert.deepEqual(readdirOf(home).sort(), ['.config', 'agent-scratch', 'work']);
   });
 
   it('run without HOME: says so and exits with 1', async () => {

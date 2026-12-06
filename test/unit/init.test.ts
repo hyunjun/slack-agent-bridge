@@ -40,6 +40,7 @@ import {
   runInit,
   secretLine,
 } from '../../src/init.ts';
+import { addProject } from '../../src/project.ts';
 
 /** Hard limit of one test: a conversation that waits for ever fails instead of hanging. */
 const LIMIT = { timeout: 20_000 };
@@ -276,14 +277,21 @@ async function pairingStarted(m: Machine): Promise<void> {
   }
 }
 
-/** What a person types on a fresh machine: tokens, machine name, key, region, model, project. */
-const FRESH: readonly string[] = [BOT, APP, '', KEY, '', MODEL, ''];
+/**
+ * What a person types on a fresh machine: tokens, machine name, key, region, model, the directory
+ * of the project and its alias.
+ */
+const FRESH: readonly string[] = [BOT, APP, '', KEY, '', MODEL, '', ''];
 
-/** `config.json` exactly as `init` writes it. */
+/**
+ * `config.json` exactly as `init` writes it. The project stands under `alias`: without one, under
+ * the alias of the directory `init` offers.
+ */
 function configText(values: {
   machine?: string;
   teamId?: string;
   owner?: string;
+  alias?: string;
   path?: string;
   model?: string;
   region?: string;
@@ -298,10 +306,10 @@ function configText(values: {
   },
   "defaults": {
     "agent": "claude",
-    "project": "scratch"
+    "project": "${values.alias ?? 'agent-scratch'}"
   },
   "projects": {
-    "scratch": {
+    "${values.alias ?? 'agent-scratch'}": {
       "path": "${values.path ?? '~/agent-scratch'}"
     }
   },
@@ -370,6 +378,7 @@ function questions(asked: readonly Asked[]): string[] {
     ['key', /API 키/],
     ['region', /리전/],
     ['model', /모델 ID/],
+    ['alias', /별칭/],
     ['project', /프로젝트/],
   ];
   return asked.map(({ question }) => names.find(([, words]) => words.test(question))?.[0] ?? question);
@@ -431,8 +440,8 @@ describe('runInit: a fresh machine', () => {
     const config = readConfigFile(m.files.config, { home: m.home });
     assert.deepEqual(config.machine, { name: 'studio' });
     assert.deepEqual(config.slack, { teamId: TEAM, ownerUserId: OWNER, logChannelId: null });
-    assert.deepEqual(config.defaults, { agent: 'claude', project: 'scratch' });
-    assert.deepEqual(config.projects, { scratch: { path: m.files.project, instructions: true } });
+    assert.deepEqual(config.defaults, { agent: 'claude', project: 'agent-scratch' });
+    assert.deepEqual(config.projects, { 'agent-scratch': { path: m.files.project, instructions: true } });
     assert.deepEqual(config.agents, { claude: { model: MODEL, region: 'us-east-1' } });
     assert.deepEqual(loadSecrets(m.files.slack), { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP });
     assert.deepEqual(loadSecrets(m.files.agent), { AWS_BEARER_TOKEN_BEDROCK: KEY });
@@ -456,6 +465,7 @@ describe('runInit: a fresh machine', () => {
           ['region', false, 'us-east-1'],
           ['model', false, undefined],
           ['project', false, '~/agent-scratch'],
+          ['alias', false, 'agent-scratch'],
         ],
       );
     },
@@ -510,7 +520,9 @@ describe('runInit: a fresh machine', () => {
       assert.equal(result.outcome, 'configured');
       // The bridge takes no path that goes through a link: `~/agent-scratch` could never be
       // accepted here, so what Enter stands for is the same directory by its real path.
-      assert.equal(m.asked.at(-1)?.fallback, join(real, 'agent-scratch'));
+      assert.equal(m.asked.at(-2)?.fallback, join(real, 'agent-scratch'));
+      // The alias that is offered is the last name of that path.
+      assert.equal(m.asked.at(-1)?.fallback, 'agent-scratch');
       assert.equal(
         readFileSync(join(real, '.config', 'slack-agent-bridge', 'config.json'), 'utf8'),
         configText({ path: join(real, 'agent-scratch') }),
@@ -526,7 +538,7 @@ describe('runInit: a fresh machine', () => {
         agentSecrets: {},
         logger: { info: () => {}, warn: () => {}, error: () => {} },
       });
-      assert.deepEqual(projects.open('scratch'), { cwd: join(real, 'agent-scratch') });
+      assert.deepEqual(projects.open('agent-scratch'), { cwd: join(real, 'agent-scratch') });
     },
   );
 });
@@ -576,8 +588,9 @@ describe('runInit: at the terminal', () => {
   }
 
   it('runs the whole conversation on the terminal prompter, hiding the three secrets', LIMIT, async () => {
-    // Both tokens, Enter for the name, the key, Enter for the region, the model, Enter for the project.
-    const { prompter, screen, modes } = terminal([BOT, APP, '', KEY, '', MODEL, '']);
+    // Both tokens, Enter for the name, the key, Enter for the region, the model, Enter for the
+    // directory of the project and Enter for its alias.
+    const { prompter, screen, modes } = terminal([BOT, APP, '', KEY, '', MODEL, '', '']);
     const m = machine({ answers: [] });
     m.deps.prompter = prompter;
 
@@ -597,6 +610,8 @@ describe('runInit: at the terminal', () => {
       assert.equal(screen().includes(secret.slice(0, 6)), false, 'the screen shows a part of a secret');
     }
     assert.match(screen(), /이 머신의 이름: \[studio\] /);
+    assert.match(screen(), /첫 프로젝트의 디렉터리: \[~\/agent-scratch\] /);
+    assert.match(screen(), /첫 프로젝트의 별칭 \(Slack에서 이 프로젝트를 부르는 이름\): \[agent-scratch\] /);
     assert.match(screen(), /doctor/);
   });
 
@@ -917,8 +932,8 @@ describe('runInit: step 1, can it be written', () => {
       for (const keeps of [true, false]) {
         const m = machine({
           answers: keeps
-            ? ['y', '', KEY, '', MODEL, '']
-            : ['n', OTHER_BOT, OTHER_APP, '', KEY, '', MODEL, ''],
+            ? ['y', '', KEY, '', MODEL, '', '']
+            : ['n', OTHER_BOT, OTHER_APP, '', KEY, '', MODEL, '', ''],
         });
         const elsewhere = join(m.home, 'elsewhere.env');
         place(elsewhere, stored);
@@ -1000,7 +1015,7 @@ describe('runInit: step 2, Slack tokens', () => {
     'offers to keep tokens slack.env holds in their shapes, and leaves the file as it is on a yes',
     LIMIT,
     async () => {
-      const m = machine({ answers: ['', '', KEY, '', MODEL, ''] });
+      const m = machine({ answers: ['', '', KEY, '', MODEL, '', ''] });
       place(m.files.slack, stored, 0o400);
 
       const result = await runInit(m.deps);
@@ -1020,7 +1035,7 @@ describe('runInit: step 2, Slack tokens', () => {
   );
 
   it('asks for both tokens without echo on a no, and replaces the file', LIMIT, async () => {
-    const m = machine({ answers: ['n', OTHER_BOT, OTHER_APP, '', KEY, '', MODEL, ''] });
+    const m = machine({ answers: ['n', OTHER_BOT, OTHER_APP, '', KEY, '', MODEL, '', ''] });
     place(m.files.slack, stored);
 
     const result = await runInit(m.deps);
@@ -1110,7 +1125,7 @@ describe('runInit: step 2, Slack tokens', () => {
   );
 
   it('asks again for a token of the wrong shape, and never sends it to Slack', LIMIT, async () => {
-    const m = machine({ answers: [APP, 'no-prefix', BOT, BOT, APP, '', KEY, '', MODEL, ''] });
+    const m = machine({ answers: [APP, 'no-prefix', BOT, BOT, APP, '', KEY, '', MODEL, '', ''] });
 
     const result = await runInit(m.deps);
 
@@ -1130,7 +1145,7 @@ describe('runInit: step 2, Slack tokens', () => {
   it('refuses at the question a token the secrets file could not give back', LIMIT, async () => {
     const unstorable = `${BOT} with "both" kinds of 'quote'`;
     assert.equal(secretLine('SLACK_BOT_TOKEN', unstorable), undefined);
-    const m = machine({ answers: [unstorable, BOT, APP, '', KEY, '', MODEL, ''] });
+    const m = machine({ answers: [unstorable, BOT, APP, '', KEY, '', MODEL, '', ''] });
 
     const result = await runInit(m.deps);
 
@@ -1159,7 +1174,7 @@ describe('runInit: step 3, Slack confirms', () => {
 
   it('asks again for a bot token Slack refuses, and names the code Slack gave', LIMIT, async () => {
     const m = machine({
-      answers: [BOT, APP, OTHER_BOT, '', KEY, '', MODEL, ''],
+      answers: [BOT, APP, OTHER_BOT, '', KEY, '', MODEL, '', ''],
       bot: [refused('invalid_auth')],
     });
 
@@ -1176,7 +1191,7 @@ describe('runInit: step 3, Slack confirms', () => {
 
   it('asks again for an app token Slack refuses', LIMIT, async () => {
     const m = machine({
-      answers: [BOT, APP, OTHER_APP, '', KEY, '', MODEL, ''],
+      answers: [BOT, APP, OTHER_APP, '', KEY, '', MODEL, '', ''],
       app: [refused('not_allowed_token_type')],
     });
 
@@ -1192,7 +1207,7 @@ describe('runInit: step 3, Slack confirms', () => {
 
   it('replaces slack.env when a token that was kept is refused and typed anew', LIMIT, async () => {
     const m = machine({
-      answers: ['y', OTHER_BOT, '', KEY, '', MODEL, ''],
+      answers: ['y', OTHER_BOT, '', KEY, '', MODEL, '', ''],
       bot: [refused('token_revoked')],
     });
     place(m.files.slack, `SLACK_BOT_TOKEN=${BOT}\nSLACK_APP_TOKEN=${APP}\nEXTRA=1\n`);
@@ -1246,7 +1261,7 @@ describe('runInit: step 3, Slack confirms', () => {
 
   it('lets the person try again while Slack gives no answer, with the same token', LIMIT, async () => {
     const m = machine({
-      answers: [BOT, APP, '', 'y', '', KEY, '', MODEL, ''],
+      answers: [BOT, APP, '', 'y', '', KEY, '', MODEL, '', ''],
       bot: [unreachable],
       app: [{ ok: false, problem: 'unreachable' }],
     });
@@ -1895,7 +1910,9 @@ describe('runInit: step 5, machine name', () => {
   });
 
   it('asks again for a name the configuration would refuse', LIMIT, async () => {
-    const m = machine({ answers: [BOT, APP, 'x'.repeat(41), 'two\tparts', 'Build Box', KEY, '', MODEL, ''] });
+    const m = machine({
+      answers: [BOT, APP, 'x'.repeat(41), 'two\tparts', 'Build Box', KEY, '', MODEL, '', ''],
+    });
 
     const result = await runInit(m.deps);
 
@@ -1940,7 +1957,7 @@ describe('runInit: step 5, machine name', () => {
         },
       ];
       for (const { what, typed, says } of table) {
-        const m = machine({ answers: [BOT, APP, typed, 'Build Box', KEY, '', MODEL, ''] });
+        const m = machine({ answers: [BOT, APP, typed, 'Build Box', KEY, '', MODEL, '', ''] });
 
         const result = await runInit(m.deps);
 
@@ -1958,7 +1975,7 @@ describe('runInit: step 5, machine name', () => {
   );
 
   it('takes no empty name where it has none to offer', LIMIT, async () => {
-    const m = machine({ answers: [BOT, APP, '', 'named', KEY, '', MODEL, ''], hostname: '' });
+    const m = machine({ answers: [BOT, APP, '', 'named', KEY, '', MODEL, '', ''], hostname: '' });
 
     const result = await runInit(m.deps);
 
@@ -1989,13 +2006,19 @@ describe('runInit: step 6, Bedrock', () => {
     async () => {
       const stored = `# by hand\nAWS_BEARER_TOKEN_BEDROCK=${KEY}\nANTHROPIC_DEFAULT_HAIKU_MODEL=small\n`;
       const setup = claudeSetup();
-      const m = machine({ answers: [BOT, APP, '', '', '', MODEL, ''], importClaude: setup.importClaude });
+      const m = machine({ answers: [BOT, APP, '', '', '', MODEL, '', ''], importClaude: setup.importClaude });
       place(m.files.agent, stored, 0o400);
 
       const result = await runInit(m.deps);
 
       assert.deepEqual(result, { outcome: 'configured', files: [m.files.slack, m.files.config] });
-      assert.deepEqual(questions(m.asked).slice(3), ['keep-credential', 'region', 'model', 'project']);
+      assert.deepEqual(questions(m.asked).slice(3), [
+        'keep-credential',
+        'region',
+        'model',
+        'project',
+        'alias',
+      ]);
       assert.equal(m.asked[3]?.fallback, 'y');
       assert.equal(readFileSync(m.files.agent, 'utf8'), stored);
       assert.equal(modeOf(m.files.agent), '400');
@@ -2036,7 +2059,7 @@ describe('runInit: step 6, Bedrock', () => {
   it('asks for the key on a no and replaces the file, without offering the import', LIMIT, async () => {
     const setup = claudeSetup();
     const m = machine({
-      answers: [BOT, APP, '', 'n', KEY, '', MODEL, ''],
+      answers: [BOT, APP, '', 'n', KEY, '', MODEL, '', ''],
       importClaude: setup.importClaude,
     });
     place(m.files.agent, 'AWS_ACCESS_KEY_ID=an-id\nAWS_SECRET_ACCESS_KEY=a-secret\n');
@@ -2047,7 +2070,14 @@ describe('runInit: step 6, Bedrock', () => {
       outcome: 'configured',
       files: [m.files.slack, m.files.agent, m.files.config],
     });
-    assert.deepEqual(questions(m.asked).slice(3), ['keep-credential', 'key', 'region', 'model', 'project']);
+    assert.deepEqual(questions(m.asked).slice(3), [
+      'keep-credential',
+      'key',
+      'region',
+      'model',
+      'project',
+      'alias',
+    ]);
     assert.equal(readFileSync(m.files.agent, 'utf8'), `AWS_BEARER_TOKEN_BEDROCK=${KEY}\n`);
     assert.equal(setup.reads(), 0, 'the Claude Code setup was read without a yes');
   });
@@ -2070,7 +2100,7 @@ describe('runInit: step 6, Bedrock', () => {
       for (const { found, asks, typed } of table) {
         let reads = 0;
         const m = machine({
-          answers: [BOT, APP, '', 'y', ...typed, ''],
+          answers: [BOT, APP, '', 'y', ...typed, '', ''],
           importClaude: () => {
             reads += 1;
             return found;
@@ -2081,7 +2111,7 @@ describe('runInit: step 6, Bedrock', () => {
 
         const label = JSON.stringify(Object.keys(found));
         assert.equal(result.outcome, 'configured', label);
-        assert.deepEqual(questions(m.asked).slice(3), ['import', ...asks, 'project'], label);
+        assert.deepEqual(questions(m.asked).slice(3), ['import', ...asks, 'project', 'alias'], label);
         assert.equal(m.asked[3]?.fallback, 'n', label);
         assert.equal(reads, 1, label);
         assert.deepEqual(loadSecrets(m.files.agent), { AWS_BEARER_TOKEN_BEDROCK: KEY }, label);
@@ -2093,12 +2123,15 @@ describe('runInit: step 6, Bedrock', () => {
 
   it('asks for everything on a no to the import, and never reads the Claude Code setup', LIMIT, async () => {
     const setup = claudeSetup();
-    const m = machine({ answers: [BOT, APP, '', '', KEY, '', MODEL, ''], importClaude: setup.importClaude });
+    const m = machine({
+      answers: [BOT, APP, '', '', KEY, '', MODEL, '', ''],
+      importClaude: setup.importClaude,
+    });
 
     const result = await runInit(m.deps);
 
     assert.equal(result.outcome, 'configured');
-    assert.deepEqual(questions(m.asked).slice(3), ['import', 'key', 'region', 'model', 'project']);
+    assert.deepEqual(questions(m.asked).slice(3), ['import', 'key', 'region', 'model', 'project', 'alias']);
     assert.equal(setup.reads(), 0, 'the Claude Code setup was read without a yes');
     assert.equal(readFileSync(m.files.config, 'utf8'), configText({}));
   });
@@ -2164,7 +2197,7 @@ describe('runInit: step 6, Bedrock', () => {
       ];
       for (const found of table) {
         const m = machine({
-          answers: [BOT, APP, '', 'y', KEY, '', MODEL, ''],
+          answers: [BOT, APP, '', 'y', KEY, '', MODEL, '', ''],
           importClaude: () => found as { key?: string },
         });
 
@@ -2172,7 +2205,11 @@ describe('runInit: step 6, Bedrock', () => {
 
         const label = JSON.stringify(found);
         assert.equal(result.outcome, 'configured', label);
-        assert.deepEqual(questions(m.asked).slice(3), ['import', 'key', 'region', 'model', 'project'], label);
+        assert.deepEqual(
+          questions(m.asked).slice(3),
+          ['import', 'key', 'region', 'model', 'project', 'alias'],
+          label,
+        );
         assert.deepEqual(loadSecrets(m.files.agent), { AWS_BEARER_TOKEN_BEDROCK: KEY }, label);
         assert.equal(readFileSync(m.files.config, 'utf8'), configText({}), label);
       }
@@ -2191,14 +2228,14 @@ describe('runInit: step 6, Bedrock', () => {
     ];
     for (const importClaude of imports) {
       const m = machine({
-        answers: [BOT, APP, '', 'y', KEY, '', MODEL, ''],
+        answers: [BOT, APP, '', 'y', KEY, '', MODEL, '', ''],
         importClaude: importClaude as () => { key?: string },
       });
 
       const result = await runInit(m.deps);
 
       assert.equal(result.outcome, 'configured');
-      assert.deepEqual(questions(m.asked).slice(3), ['import', 'key', 'region', 'model', 'project']);
+      assert.deepEqual(questions(m.asked).slice(3), ['import', 'key', 'region', 'model', 'project', 'alias']);
     }
   });
 
@@ -2219,6 +2256,7 @@ describe('runInit: step 6, Bedrock', () => {
           'two words',
           "it's",
           MODEL,
+          '',
           '',
         ],
       });
@@ -2257,7 +2295,7 @@ describe('runInit: step 6, Bedrock', () => {
         `${KEY}${ESCAPE}[D`,
       ];
       for (const answer of typed) {
-        const m = machine({ answers: [BOT, APP, '', answer, KEY, '', MODEL, ''] });
+        const m = machine({ answers: [BOT, APP, '', answer, KEY, '', MODEL, '', ''] });
         const result = await runInit(m.deps);
         const label = JSON.stringify(answer);
         assert.equal(result.outcome, 'configured', label);
@@ -2404,8 +2442,8 @@ describe('runInit: step 6, Bedrock', () => {
         const label = `${question}: ${what}`;
         const answers =
           question === 'region'
-            ? [BOT, APP, '', KEY, typed, 'ap-northeast-2', MODEL, '']
-            : [BOT, APP, '', KEY, 'ap-northeast-2', typed, MODEL, ''];
+            ? [BOT, APP, '', KEY, typed, 'ap-northeast-2', MODEL, '', '']
+            : [BOT, APP, '', KEY, 'ap-northeast-2', typed, MODEL, '', ''];
         const m = machine({ answers });
 
         const result = await runInit(m.deps);
@@ -2430,7 +2468,7 @@ describe('runInit: step 6, Bedrock', () => {
     // other, so the file is all that refuses it.
     const unstorable = `"starts-with-one-and-holds-the-'other'`;
     assert.equal(secretLine('AWS_BEARER_TOKEN_BEDROCK', unstorable), undefined);
-    const m = machine({ answers: [BOT, APP, '', unstorable, KEY, '', MODEL, ''] });
+    const m = machine({ answers: [BOT, APP, '', unstorable, KEY, '', MODEL, '', ''] });
 
     const result = await runInit(m.deps);
 
@@ -2492,7 +2530,7 @@ describe('runInit: step 6, Bedrock', () => {
     ];
     for (const { what, typed, refused } of table) {
       const m = machine({
-        answers: [BOT, APP, '', typed, ...(refused === undefined ? [] : [KEY]), '', MODEL, ''],
+        answers: [BOT, APP, '', typed, ...(refused === undefined ? [] : [KEY]), '', MODEL, '', ''],
       });
 
       const result = await runInit(m.deps);
@@ -2522,7 +2560,7 @@ describe('runInit: step 6, Bedrock', () => {
       '#starts-like-a-comment',
     ];
     for (const key of keys) {
-      const m = machine({ answers: [BOT, APP, '', key, '', MODEL, ''] });
+      const m = machine({ answers: [BOT, APP, '', key, '', MODEL, '', ''] });
 
       const result = await runInit(m.deps);
 
@@ -2538,8 +2576,12 @@ describe('runInit: step 7, project', () => {
   /** The answers up to the question for the directory. */
   const UNTIL_PROJECT: readonly string[] = [BOT, APP, '', KEY, '', MODEL];
 
+  /** What the question for the directory offered, each time it was asked. */
+  const offered = (m: Machine): (string | undefined)[] =>
+    m.asked.filter((_, index) => questions(m.asked)[index] === 'project').map(({ fallback }) => fallback);
+
   it('creates the directory for the owner alone when it does not exist, and says so', LIMIT, async () => {
-    const m = machine({ answers: [...UNTIL_PROJECT, '~/work/deep/first'] });
+    const m = machine({ answers: [...UNTIL_PROJECT, '~/work/deep/first', ''] });
 
     const result = await runInit(m.deps);
 
@@ -2548,12 +2590,15 @@ describe('runInit: step 7, project', () => {
     // The directories it had to make on the way are the owner's alone as well.
     assert.deepEqual([modeOf(join(m.home, 'work')), modeOf(join(m.home, 'work', 'deep'))], ['700', '700']);
     assert.equal(existsSync(m.files.project), false);
-    assert.equal(readFileSync(m.files.config, 'utf8'), configText({ path: '~/work/deep/first' }));
+    assert.equal(
+      readFileSync(m.files.config, 'utf8'),
+      configText({ alias: 'first', path: '~/work/deep/first' }),
+    );
     assert.match(m.shown.join('\n'), /디렉터리를 만들었습니다/);
   });
 
   it('uses a directory that exists as it is', LIMIT, async () => {
-    const m = machine({ answers: [...UNTIL_PROJECT, '~/mine'] });
+    const m = machine({ answers: [...UNTIL_PROJECT, '~/mine', ''] });
     mkdirSync(join(m.home, 'mine'), { mode: 0o755 });
     chmodSync(join(m.home, 'mine'), 0o755);
     writeFileSync(join(m.home, 'mine', 'README.md'), 'mine\n');
@@ -2568,13 +2613,13 @@ describe('runInit: step 7, project', () => {
 
   it('takes an absolute path outside the home directory', LIMIT, async () => {
     const elsewhere = join(newHome(), 'elsewhere');
-    const m = machine({ answers: [...UNTIL_PROJECT, elsewhere] });
+    const m = machine({ answers: [...UNTIL_PROJECT, elsewhere, ''] });
 
     const result = await runInit(m.deps);
 
     assert.equal(result.outcome, 'configured');
     assert.equal(modeOf(elsewhere), '700');
-    assert.equal(readConfigFile(m.files.config, { home: m.home }).projects.scratch?.path, elsewhere);
+    assert.equal(readConfigFile(m.files.config, { home: m.home }).projects.elsewhere?.path, elsewhere);
   });
 
   it('asks again for a path the configuration refuses, and creates nothing for it', LIMIT, async () => {
@@ -2590,14 +2635,14 @@ describe('runInit: step 7, project', () => {
       '~/work/a*b',
     ];
     for (const path of refused) {
-      const m = machine({ answers: [...UNTIL_PROJECT, path, '~/fine'] });
+      const m = machine({ answers: [...UNTIL_PROJECT, path, '~/fine', ''] });
       const before = snapshot(m.home);
 
       const result = await runInit(m.deps);
 
       assert.equal(result.outcome, 'configured', path);
       assert.equal(count(m.asked, 'project'), 2, path);
-      assert.equal(readFileSync(m.files.config, 'utf8'), configText({ path: '~/fine' }), path);
+      assert.equal(readFileSync(m.files.config, 'utf8'), configText({ alias: 'fine', path: '~/fine' }), path);
       // Nothing but the accepted directory and the setup itself appeared.
       const appeared = Object.keys(snapshot(m.home)).filter((entry) => !(entry in before));
       assert.deepEqual(
@@ -2621,7 +2666,7 @@ describe('runInit: step 7, project', () => {
         ESCAPE,
       ];
       for (const character of unseen) {
-        const m = machine({ answers: [...UNTIL_PROJECT, `~/agent${character}-scratch`, ''] });
+        const m = machine({ answers: [...UNTIL_PROJECT, `~/agent${character}-scratch`, '', ''] });
         const result = await runInit(m.deps);
         const label = JSON.stringify(character);
         assert.equal(result.outcome, 'configured', label);
@@ -2682,7 +2727,7 @@ describe('runInit: step 7, project', () => {
         symlinkSync(real, home);
         const m = machine({
           home,
-          answers: [...UNTIL_PROJECT, answer(real, above), join(real, 'fine')],
+          answers: [...UNTIL_PROJECT, answer(real, above), join(real, 'fine'), ''],
         });
         mkdirSync(join(real, '.ssh'));
         writeFileSync(join(real, 'notes.txt'), 'notes\n');
@@ -2721,7 +2766,7 @@ describe('runInit: step 7, project', () => {
         const above = newHome();
         const home = join(above, 'home');
         mkdirSync(home);
-        const m = machine({ home, answers: [...UNTIL_PROJECT, answer, '~/fine'] });
+        const m = machine({ home, answers: [...UNTIL_PROJECT, answer, '~/fine', ''] });
         mkdirSync(join(home, 'links'));
         mkdirSync(join(home, '.ssh'));
         mkdirSync(join(home, '.config'));
@@ -2748,7 +2793,11 @@ describe('runInit: step 7, project', () => {
         assert.deepEqual(readdirSync(join(home, 'plain')), [], answer);
         assert.deepEqual(readdirSync(above), ['home'], answer);
         if (mustNotExist !== undefined) assert.equal(existsSync(join(home, mustNotExist)), false, answer);
-        assert.equal(readFileSync(m.files.config, 'utf8'), configText({ path: '~/fine' }), answer);
+        assert.equal(
+          readFileSync(m.files.config, 'utf8'),
+          configText({ alias: 'fine', path: '~/fine' }),
+          answer,
+        );
       }
     },
   );
@@ -2760,7 +2809,7 @@ describe('runInit: step 7, project', () => {
       const real = newHome();
       const home = join(newHome(), 'home');
       symlinkSync(real, home);
-      const m = machine({ home, answers: [...UNTIL_PROJECT, '~/work', ''] });
+      const m = machine({ home, answers: [...UNTIL_PROJECT, '~/work', '', ''] });
 
       const result = await runInit(m.deps);
 
@@ -2769,12 +2818,9 @@ describe('runInit: step 7, project', () => {
       assert.match(m.shown.join('\n'), /프로젝트 디렉터리의 경로가 심볼릭 링크를 거칩니다/);
       assert.equal(existsSync(join(real, 'work')), false);
       // Both times the question offered the directory by the path the bridge takes.
-      assert.deepEqual(
-        m.asked.slice(-2).map(({ fallback }) => fallback),
-        [join(real, 'agent-scratch'), join(real, 'agent-scratch')],
-      );
+      assert.deepEqual(offered(m), [join(real, 'agent-scratch'), join(real, 'agent-scratch')]);
       const config = readConfigFile(m.files.config, { home });
-      assert.equal(config.projects.scratch?.path, join(real, 'agent-scratch'));
+      assert.equal(config.projects['agent-scratch']?.path, join(real, 'agent-scratch'));
     },
   );
 
@@ -2783,20 +2829,17 @@ describe('runInit: step 7, project', () => {
     LIMIT,
     async () => {
       // The home directory is a real place, and a link stands where the default goes.
-      const m = machine({ answers: [...UNTIL_PROJECT, '', '~/fine'] });
+      const m = machine({ answers: [...UNTIL_PROJECT, '', '~/fine', ''] });
       mkdirSync(join(m.home, 'elsewhere'));
       symlinkSync(join(m.home, 'elsewhere'), m.files.project);
 
       const result = await runInit(m.deps);
 
       assert.equal(result.outcome, 'configured');
-      assert.deepEqual(
-        m.asked.slice(-2).map(({ fallback }) => fallback),
-        ['~/agent-scratch', '~/agent-scratch'],
-      );
+      assert.deepEqual(offered(m), ['~/agent-scratch', '~/agent-scratch']);
       assert.match(m.shown.join('\n'), /프로젝트 디렉터리의 경로가 심볼릭 링크를 거칩니다/);
       assert.deepEqual(readdirSync(join(m.home, 'elsewhere')), []);
-      assert.equal(readFileSync(m.files.config, 'utf8'), configText({ path: '~/fine' }));
+      assert.equal(readFileSync(m.files.config, 'utf8'), configText({ alias: 'fine', path: '~/fine' }));
     },
   );
 
@@ -2805,7 +2848,7 @@ describe('runInit: step 7, project', () => {
       t.skip('the superuser can write into any directory');
       return;
     }
-    const m = machine({ answers: [...UNTIL_PROJECT, '~/locked/project', '~/fine'] });
+    const m = machine({ answers: [...UNTIL_PROJECT, '~/locked/project', '~/fine', ''] });
     mkdirSync(join(m.home, 'locked'), { mode: 0o500 });
 
     const result = await runInit(m.deps);
@@ -2815,6 +2858,259 @@ describe('runInit: step 7, project', () => {
     assert.match(m.shown.join('\n'), /디렉터리를 만들지 못했습니다 \(EACCES\)/);
     assert.deepEqual(readdirSync(join(m.home, 'locked')), []);
   });
+});
+
+describe('runInit: step 7, the alias of the project', () => {
+  const QUESTION = '첫 프로젝트의 별칭 (Slack에서 이 프로젝트를 부르는 이름):';
+  const RULE =
+    '별칭은 영문 소문자나 숫자로 시작하고 영문 소문자, 숫자, -, _만 쓸 수 있습니다. ' +
+    '숫자만으로 된 이름과 다음 낱말은 쓸 수 없습니다: ' +
+    'claude, codex, ask, auto, http, https, ftp, file, mailto, ws, wss, ssh, git, localhost';
+  const UNSEEN = '별칭에 제어 문자나 보이지 않는 문자가 섞여 있습니다.';
+
+  /** The answers up to the question for the alias, with that answer for the directory. */
+  const withDirectory = (directory: string): string[] => [BOT, APP, '', KEY, '', MODEL, directory];
+
+  /** What was said between the first and the last time the alias was asked for. */
+  const betweenAliasQuestions = (m: Machine): string[] =>
+    m.shown.slice(
+      m.shown.findIndex((line) => line.startsWith(QUESTION)) + 1,
+      m.shown.findLastIndex((line) => line.startsWith(QUESTION)),
+    );
+
+  /** What `config.json` says of its projects: the aliases, the default one and the paths as they are written. */
+  function projectsOf(m: Machine): { aliases: string[]; defaultAlias: unknown; paths: unknown[] } {
+    const json = JSON.parse(readFileSync(m.files.config, 'utf8'));
+    return {
+      aliases: Object.keys(json.projects),
+      defaultAlias: json.defaults.project,
+      paths: Object.values(json.projects).map((project) => (project as { path?: unknown }).path),
+    };
+  }
+
+  it(
+    'asks for the alias once the directory is accepted, and offers the last name of the directory as an alias',
+    LIMIT,
+    async () => {
+      const elsewhere = join(newHome(), 'Else Where');
+      const table: readonly { directory: string; alias: string }[] = [
+        // Enter: the directory `init` offers.
+        { directory: '', alias: 'agent-scratch' },
+        { directory: '~/bookmarks', alias: 'bookmarks' },
+        { directory: '~/work/My Repo', alias: 'my-repo' },
+        { directory: '~/.dotfiles', alias: 'dotfiles' },
+        { directory: '~/work/repo.git/', alias: 'repo-git' },
+        { directory: '~/foo_bar', alias: 'foo_bar' },
+        { directory: elsewhere, alias: 'else-where' },
+      ];
+      for (const { directory, alias } of table) {
+        const m = machine({ answers: [...withDirectory(directory), ''] });
+
+        const result = await runInit(m.deps);
+
+        const label = JSON.stringify(directory);
+        assert.equal(result.outcome, 'configured', label);
+        assert.deepEqual(questions(m.asked).slice(-2), ['project', 'alias'], label);
+        assert.deepEqual(m.asked.at(-1), { question: QUESTION, secret: false, fallback: alias }, label);
+        // Enter takes it: the project stands under that alias, and it is the default project.
+        const path = directory === '' ? '~/agent-scratch' : directory;
+        assert.equal(readFileSync(m.files.config, 'utf8'), configText({ alias, path }), label);
+        const config = readConfigFile(m.files.config, { home: m.home });
+        assert.deepEqual(Object.keys(config.projects), [alias], label);
+        assert.equal(config.defaults.project, alias, label);
+      }
+    },
+  );
+
+  it('calls nothing "scratch": the directory it offers gets the alias of its own name', LIMIT, async () => {
+    const m = machine({ answers: FRESH });
+
+    await runInit(m.deps);
+
+    assert.deepEqual(projectsOf(m), {
+      aliases: ['agent-scratch'],
+      defaultAlias: 'agent-scratch',
+      paths: ['~/agent-scratch'],
+    });
+    assert.equal(/\bscratch\b/.test(m.shown.join('\n').replaceAll('agent-scratch', '')), false);
+  });
+
+  it('takes another alias that is typed in place of the one it offers', LIMIT, async () => {
+    // What the configuration takes as an alias is taken here, also a name every object has.
+    for (const typed of ['bm', 'x-', '9lives', 'my_notes', '2024-site', 'constructor', 'scratch']) {
+      const m = machine({ answers: [...withDirectory('~/bookmarks'), typed] });
+
+      const result = await runInit(m.deps);
+
+      assert.equal(result.outcome, 'configured', typed);
+      assert.equal(m.asked.at(-1)?.fallback, 'bookmarks', typed);
+      assert.equal(count(m.asked, 'alias'), 1, typed);
+      assert.equal(
+        readFileSync(m.files.config, 'utf8'),
+        configText({ alias: typed, path: '~/bookmarks' }),
+        typed,
+      );
+      const config = readConfigFile(m.files.config, { home: m.home });
+      assert.deepEqual(Object.keys(config.projects), [typed], typed);
+      assert.equal(config.defaults.project, typed, typed);
+    }
+  });
+
+  it('offers no alias where the directory has none, and asks again for an empty answer', LIMIT, async () => {
+    const table: readonly { directory: string; what: string }[] = [
+      { directory: '~/2024', what: 'a name of digits only' },
+      { directory: '~/auto', what: 'a reserved word' },
+      { directory: '~/work/Claude', what: 'a reserved word in another case' },
+      { directory: '~/git', what: 'a word ordinary text puts before a colon' },
+      { directory: '~/북마크', what: 'a name in another script' },
+      // Offered, a name that is shaped like a token would be shown: `init` shows no token.
+      { directory: `~/${OTHER_BOT}`, what: 'a name that is shaped like a token' },
+    ];
+    for (const { directory, what } of table) {
+      const m = machine({ answers: [...withDirectory(directory), '', 'named'] });
+
+      const result = await runInit(m.deps);
+
+      assert.equal(result.outcome, 'configured', what);
+      assert.deepEqual(
+        m.asked.slice(-2),
+        [
+          { question: QUESTION, secret: false, fallback: undefined },
+          { question: QUESTION, secret: false, fallback: undefined },
+        ],
+        what,
+      );
+      assert.deepEqual(betweenAliasQuestions(m), [RULE], what);
+      assert.deepEqual(
+        projectsOf(m),
+        { aliases: ['named'], defaultAlias: 'named', paths: [directory] },
+        what,
+      );
+      assert.equal(m.shown.join('\n').includes(OTHER_BOT), false, what);
+    }
+  });
+
+  it('offers no alias that is the key of the conversation: what is offered is shown', LIMIT, async () => {
+    // A key that is written as an alias is, and a directory of that very name.
+    const key = 'zxqvjkwb-hgfpdmqq';
+    const m = machine({ answers: [BOT, APP, '', key, '', MODEL, `~/work/${key}`, 'named'] });
+
+    const result = await runInit(m.deps);
+
+    assert.equal(result.outcome, 'configured');
+    assert.deepEqual(m.asked.at(-1), { question: QUESTION, secret: false, fallback: undefined });
+    assert.equal(m.shown.join('\n').includes(key), false);
+    assert.deepEqual(projectsOf(m), { aliases: ['named'], defaultAlias: 'named', paths: [`~/work/${key}`] });
+  });
+
+  it(
+    'asks again for an answer the configuration would refuse as an alias, and says the rule of an alias',
+    LIMIT,
+    async () => {
+      const refused: readonly string[] = [
+        'Bookmarks',
+        'my project',
+        '-web',
+        '_web',
+        'web.site',
+        'wéb',
+        'web/site',
+        '북마크',
+        '2024',
+        '0',
+        'auto',
+        'claude',
+        'codex',
+        'ask',
+        'git',
+        'https',
+        'localhost',
+        '__proto__',
+      ];
+      for (const typed of refused) {
+        const m = machine({ answers: [...withDirectory('~/bookmarks'), typed, ''] });
+
+        const result = await runInit(m.deps);
+
+        assert.equal(result.outcome, 'configured', typed);
+        assert.equal(count(m.asked, 'alias'), 2, typed);
+        // One line says why, and it is the only thing said between the two questions for the alias.
+        assert.deepEqual(betweenAliasQuestions(m), [RULE], typed);
+        assert.deepEqual(
+          projectsOf(m),
+          { aliases: ['bookmarks'], defaultAlias: 'bookmarks', paths: ['~/bookmarks'] },
+          typed,
+        );
+      }
+    },
+  );
+
+  it(
+    'says of a refused alias that it holds a character nobody sees when it does, and the rule of an alias otherwise',
+    LIMIT,
+    async () => {
+      const chr = (code: number): string => String.fromCodePoint(code);
+      const table: readonly { what: string; typed: string; says: string }[] = [
+        { what: 'a zero-width space left by a paste', typed: `bookmarks${ZERO_WIDTH_SPACE}`, says: UNSEEN },
+        { what: 'a zero-width space in front', typed: `${ZERO_WIDTH_SPACE}bookmarks`, says: UNSEEN },
+        { what: 'a soft hyphen', typed: `book${chr(0xad)}marks`, says: UNSEEN },
+        { what: 'a byte order mark inside', typed: `book${chr(0xfeff)}marks`, says: UNSEEN },
+        { what: 'a right-to-left override', typed: `bookmarks${chr(0x202e)}skram`, says: UNSEEN },
+        { what: 'a tab inside', typed: 'book\tmarks', says: UNSEEN },
+        { what: 'the escape sequence of an arrow key', typed: `bookmarks${ESCAPE}[D`, says: UNSEEN },
+        { what: 'a line separator inside', typed: `book${LINE_SEPARATOR}marks`, says: UNSEEN },
+        { what: 'a paragraph separator inside', typed: `book${PARAGRAPH_SEPARATOR}marks`, says: UNSEEN },
+        // The line names what the person cannot see, also in an alias that breaks the rule in plain sight.
+        {
+          what: 'such a character in a name in capitals',
+          typed: `Book Marks${ZERO_WIDTH_SPACE}`,
+          says: UNSEEN,
+        },
+        { what: 'such a character behind a reserved word', typed: `auto${ZERO_WIDTH_SPACE}`, says: UNSEEN },
+        { what: 'a name in capitals', typed: 'Book Marks', says: RULE },
+        // A character that is seen and no alias holds is a matter of the rule.
+        { what: 'a no-break space', typed: `book${chr(0xa0)}marks`, says: RULE },
+        { what: 'an emoji that is made without a joiner', typed: `bookmarks${chr(0x1f44d)}`, says: RULE },
+      ];
+      for (const { what, typed, says } of table) {
+        const m = machine({ answers: [...withDirectory('~/bookmarks'), typed, 'bm'] });
+
+        const result = await runInit(m.deps);
+
+        assert.equal(result.outcome, 'configured', what);
+        assert.equal(count(m.asked, 'alias'), 2, what);
+        assert.deepEqual(betweenAliasQuestions(m), [says], what);
+        assert.deepEqual(
+          projectsOf(m),
+          { aliases: ['bm'], defaultAlias: 'bm', paths: ['~/bookmarks'] },
+          what,
+        );
+      }
+    },
+  );
+
+  it(
+    'says the rule of an alias, and of a character nobody sees in one, in the words of the project command',
+    LIMIT,
+    async () => {
+      const m = machine({
+        answers: [...withDirectory('~/bookmarks'), 'Not An Alias', `bookmarks${ZERO_WIDTH_SPACE}`, ''],
+      });
+      assert.equal((await runInit(m.deps)).outcome, 'configured');
+      assert.deepEqual(
+        betweenAliasQuestions(m).filter((line) => !line.startsWith(QUESTION)),
+        [RULE, UNSEEN],
+      );
+      mkdirSync(join(m.home, 'notes'));
+      const deps = { home: m.home, cwd: () => m.home };
+
+      assert.deepEqual(addProject(deps, 'notes', 'Not An Alias'), { outcome: 'refused', lines: [RULE] });
+      assert.deepEqual(addProject(deps, 'notes', `notes${ZERO_WIDTH_SPACE}`), {
+        outcome: 'refused',
+        lines: [UNSEEN],
+      });
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- step 8
@@ -2985,15 +3281,19 @@ describe('runInit: step 8, write', () => {
 // ----------------------------------------------------------------------------- rules
 
 describe('runInit: no file is written before the end', () => {
-  /** A machine that was set up before: every question of the conversation is asked on it. */
+  /**
+   * A machine that was set up before: every question of the conversation is asked on it, and the
+   * directory of its project is there.
+   */
   function setUpBefore(m: Machine): void {
     place(m.files.slack, `SLACK_BOT_TOKEN=${BOT}\nSLACK_APP_TOKEN=${APP}\n`);
     place(m.files.agent, `AWS_BEARER_TOKEN_BEDROCK=${KEY}\n`);
     place(m.files.config, 'the old configuration');
+    mkdirSync(m.files.project, { mode: 0o700 });
   }
 
   it(
-    'cancels with no file written when the input ends, at whichever question: only the configuration directory was made',
+    'cancels with no file written when the input ends, at whichever question: only the configuration directory was made, and the directory of the project once it was accepted',
     LIMIT,
     async () => {
       for (let given = 0; given < FRESH.length; given += 1) {
@@ -3002,8 +3302,14 @@ describe('runInit: no file is written before the end', () => {
 
         const result = await runInit(m.deps);
 
+        // The directory is made when its answer is accepted, and its alias is asked for after that.
+        const accepted = given === FRESH.length - 1 ? { 'agent-scratch': 'directory 700' } : {};
         assert.deepEqual(result, { outcome: 'cancelled' }, `after ${given} answers`);
-        assert.deepEqual(snapshot(m.home), withConfigDir(before), `after ${given} answers`);
+        assert.deepEqual(
+          snapshot(m.home),
+          { ...withConfigDir(before), ...accepted },
+          `after ${given} answers`,
+        );
         assert.equal(m.asked.length, given + 1, `after ${given} answers`);
         assert.match(m.shown.at(-1) ?? '', /설정 파일은 쓰지 않았습니다/);
       }
@@ -3011,8 +3317,9 @@ describe('runInit: no file is written before the end', () => {
   );
 
   it('cancels with nothing changed at the questions of a machine that was set up before', LIMIT, async () => {
-    // Keep the tokens? no. Tokens. Retry? yes. Name. Keep the credential? no. Key, region, model, project.
-    const answers = ['n', OTHER_BOT, OTHER_APP, 'y', '', 'n', KEY, '', MODEL, ''];
+    // Keep the tokens? no. Tokens. Retry? yes. Name. Keep the credential? no. Key, region, model,
+    // the directory of the project, its alias.
+    const answers = ['n', OTHER_BOT, OTHER_APP, 'y', '', 'n', KEY, '', MODEL, '', ''];
     const full = machine({ answers, force: true, bot: [{ ok: false, problem: 'unreachable' }] });
     setUpBefore(full);
     assert.equal((await runInit(full.deps)).outcome, 'configured');
@@ -3095,6 +3402,12 @@ describe('runInit: no file is written before the end', () => {
       { question: 'region', answers: [BOT, APP, '', KEY, pastedRegion, pastedRegion, pastedRegion] },
       { question: 'model', answers: [BOT, APP, '', KEY, '', pastedModel, pastedModel, pastedModel] },
       { question: 'project', answers: [BOT, APP, '', KEY, '', MODEL, 'relative', '~', '~/.ssh'] },
+      // The directory was accepted before its alias is asked for: here it was there already.
+      {
+        question: 'alias',
+        answers: [BOT, APP, '', KEY, '', MODEL, '', 'Not An Alias', `bm${ZERO_WIDTH_SPACE}`, 'auto'],
+        prepare: (m) => mkdirSync(m.files.project, { mode: 0o700 }),
+      },
     ];
     for (const row of table) {
       const m = machine({
@@ -3165,29 +3478,31 @@ describe('runInit: no file is written before the end', () => {
 
 describe('runInit: a token or a key in the wrong place', () => {
   it(
-    'asks again when a token or the key is typed as the name, the region, the model or the path',
+    'asks again when a token or the key is typed as the name, the region, the model, the path or the alias',
     LIMIT,
     async () => {
+      // The bot token of these tests is written as an alias is: only its being a token refuses it.
+      assert.match(BOT, /^[a-z0-9][a-z0-9_-]*$/);
       const m = machine({
-        answers: [BOT, APP, BOT, OTHER_APP, 'studio', KEY, KEY, '', APP, MODEL, KEY, ''],
+        answers: [BOT, APP, BOT, OTHER_APP, 'studio', KEY, KEY, '', APP, MODEL, KEY, '', BOT, ''],
       });
 
       const result = await runInit(m.deps);
 
       assert.equal(result.outcome, 'configured');
       assert.deepEqual(
-        ['machine', 'region', 'model', 'project'].map((name) => count(m.asked, name)),
-        [3, 2, 2, 2],
+        ['machine', 'region', 'model', 'project', 'alias'].map((name) => count(m.asked, name)),
+        [3, 2, 2, 2, 2],
       );
-      assert.equal(m.shown.filter((line) => /토큰이나 키는 여기에 쓸 수 없습니다/.test(line)).length, 5);
+      assert.equal(m.shown.filter((line) => /토큰이나 키는 여기에 쓸 수 없습니다/.test(line)).length, 6);
       assert.equal(readFileSync(m.files.config, 'utf8'), configText({}));
     },
   );
 
   it('never takes a Slack token for the Bedrock key, typed or imported', LIMIT, async () => {
-    const typed = machine({ answers: [BOT, APP, '', BOT, OTHER_APP, KEY, '', MODEL, ''] });
+    const typed = machine({ answers: [BOT, APP, '', BOT, OTHER_APP, KEY, '', MODEL, '', ''] });
     const imported = machine({
-      answers: [BOT, APP, '', 'y', KEY, MODEL, ''],
+      answers: [BOT, APP, '', 'y', KEY, MODEL, '', ''],
       importClaude: () => ({ key: OTHER_BOT, region: 'eu-west-1', model: APP }),
     });
 
@@ -3202,7 +3517,7 @@ describe('runInit: a token or a key in the wrong place', () => {
       typed.shown.filter((line) => /Slack 토큰은 Bedrock 키로 쓸 수 없습니다/.test(line)).length,
       2,
     );
-    assert.deepEqual(questions(imported.asked).slice(3), ['import', 'key', 'model', 'project']);
+    assert.deepEqual(questions(imported.asked).slice(3), ['import', 'key', 'model', 'project', 'alias']);
     // What agent.env holds reaches every agent process: no Slack token may stand in it.
     for (const m of [typed, imported]) {
       assert.deepEqual(loadSecrets(m.files.agent), { AWS_BEARER_TOKEN_BEDROCK: KEY });
@@ -3212,19 +3527,19 @@ describe('runInit: a token or a key in the wrong place', () => {
 
   it('does not take the imported key for the model as well', LIMIT, async () => {
     const m = machine({
-      answers: [BOT, APP, '', 'y', MODEL, ''],
+      answers: [BOT, APP, '', 'y', MODEL, '', ''],
       importClaude: () => ({ key: KEY, region: 'eu-west-1', model: KEY }),
     });
 
     const result = await runInit(m.deps);
 
     assert.equal(result.outcome, 'configured');
-    assert.deepEqual(questions(m.asked).slice(3), ['import', 'model', 'project']);
+    assert.deepEqual(questions(m.asked).slice(3), ['import', 'model', 'project', 'alias']);
     assert.equal(readFileSync(m.files.config, 'utf8'), configText({ region: 'eu-west-1' }));
   });
 
   it('writes nothing when the name turns out to be the key that was typed after it', LIMIT, async () => {
-    const m = machine({ answers: [BOT, APP, KEY, KEY, '', MODEL, ''] });
+    const m = machine({ answers: [BOT, APP, KEY, KEY, '', MODEL, '', ''] });
     mkdirSync(m.files.project);
     const before = snapshot(m.home);
 
@@ -3237,7 +3552,7 @@ describe('runInit: a token or a key in the wrong place', () => {
   });
 
   it('knows the credential it keeps: its secret is no model either', LIMIT, async () => {
-    const m = machine({ answers: [BOT, APP, '', 'y', '', 'kept-access-secret', MODEL, ''] });
+    const m = machine({ answers: [BOT, APP, '', 'y', '', 'kept-access-secret', MODEL, '', ''] });
     place(m.files.agent, 'AWS_ACCESS_KEY_ID=kept-access-id\nAWS_SECRET_ACCESS_KEY=kept-access-secret\n');
 
     const result = await runInit(m.deps);
@@ -3280,7 +3595,7 @@ describe('runInit: secrets', () => {
     {
       what: 'tokens in the wrong places, refused, and Slack unreachable in between',
       options: {
-        answers: [APP, BOT, BOT, APP, OTHER_BOT, 'y', '', KEY, '', MODEL, ''],
+        answers: [APP, BOT, BOT, APP, OTHER_BOT, 'y', '', KEY, '', MODEL, '', ''],
         bot: [refused, { ok: false, problem: 'unreachable' }],
       },
       outcome: 'configured',
@@ -3288,7 +3603,7 @@ describe('runInit: secrets', () => {
     {
       what: 'a token Slack refuses with the token as its code',
       options: {
-        answers: [BOT, APP, OTHER_BOT, '', KEY, '', MODEL, ''],
+        answers: [BOT, APP, OTHER_BOT, '', KEY, '', MODEL, '', ''],
         bot: [{ ok: false, problem: 'refused', code: BOT.replaceAll('-', '_') }],
       },
       outcome: 'configured',
@@ -3315,7 +3630,7 @@ describe('runInit: secrets', () => {
     },
     {
       what: 'secrets that are kept from the files',
-      options: { answers: ['y', '', 'y', '', MODEL, ''] },
+      options: { answers: ['y', '', 'y', '', MODEL, '', ''] },
       prepare: (m) => {
         place(m.files.slack, `SLACK_BOT_TOKEN=${BOT}\nSLACK_APP_TOKEN=${APP}\n`);
         place(m.files.agent, `AWS_BEARER_TOKEN_BEDROCK=${KEY}\n`);
@@ -3324,13 +3639,13 @@ describe('runInit: secrets', () => {
     },
     {
       what: 'a key taken from the Claude Code setup',
-      options: { answers: [BOT, APP, '', 'y', '', MODEL, ''], importClaude: () => ({ key: KEY }) },
+      options: { answers: [BOT, APP, '', 'y', '', MODEL, '', ''], importClaude: () => ({ key: KEY }) },
       outcome: 'configured',
     },
     {
       what: 'an import that fails and quotes the key',
       options: {
-        answers: [BOT, APP, '', 'y', KEY, '', MODEL, ''],
+        answers: [BOT, APP, '', 'y', KEY, '', MODEL, '', ''],
         importClaude: () => {
           throw loud('the settings could not be read');
         },
@@ -3340,26 +3655,40 @@ describe('runInit: secrets', () => {
     {
       what: 'secrets the files could not hold, typed where they are asked for',
       options: {
-        answers: [`${BOT} "x" 'y'`, BOT, `${APP} "x" 'y'`, APP, '', `${KEY} "x" 'y'`, KEY, '', MODEL, ''],
+        answers: [`${BOT} "x" 'y'`, BOT, `${APP} "x" 'y'`, APP, '', `${KEY} "x" 'y'`, KEY, '', MODEL, '', ''],
       },
       outcome: 'configured',
     },
     {
-      what: 'tokens and the key typed where the name, the key, the model and the path are asked',
+      what: 'tokens and the key typed where the name, the key, the model, the path and the alias are asked',
       options: {
-        answers: [BOT, APP, BOT, APP, 'studio', BOT, KEY, '', APP, KEY, MODEL, `relative/${BOT}`, ''],
+        answers: [
+          ...[BOT, APP, BOT, APP, 'studio', BOT, KEY, '', APP, KEY, MODEL],
+          ...[`relative/${BOT}`, '', BOT, KEY, ''],
+        ],
       },
       outcome: 'configured',
     },
     {
       what: 'the key typed as the machine name before it is asked for',
-      options: { answers: [BOT, APP, KEY, KEY, '', MODEL, ''] },
+      options: { answers: [BOT, APP, KEY, KEY, '', MODEL, '', ''] },
       outcome: 'failed',
     },
     {
       what: 'the key pasted with a character nobody sees where the region and the model are asked',
       options: {
-        answers: [BOT, APP, '', KEY, `${KEY}${ZERO_WIDTH_SPACE}`, '', `${ZERO_WIDTH_SPACE}${KEY}`, MODEL, ''],
+        answers: [
+          BOT,
+          APP,
+          '',
+          KEY,
+          `${KEY}${ZERO_WIDTH_SPACE}`,
+          '',
+          `${ZERO_WIDTH_SPACE}${KEY}`,
+          MODEL,
+          '',
+          '',
+        ],
       },
       outcome: 'configured',
     },
@@ -3371,7 +3700,7 @@ describe('runInit: secrets', () => {
     { what: 'input that ends', options: { answers: [BOT, APP, '', KEY] }, outcome: 'cancelled' },
     {
       what: 'a key typed with a stray control character',
-      options: { answers: [BOT, APP, '', `${KEY}${ESCAPE}[D`, KEY, '', MODEL, ''] },
+      options: { answers: [BOT, APP, '', `${KEY}${ESCAPE}[D`, KEY, '', MODEL, '', ''] },
       outcome: 'configured',
     },
     {
@@ -3415,7 +3744,7 @@ describe('runInit: secrets', () => {
     },
     {
       what: 'a replaced setup',
-      options: { answers: ['n', OTHER_BOT, OTHER_APP, '', 'n', KEY, '', MODEL, ''], force: true },
+      options: { answers: ['n', OTHER_BOT, OTHER_APP, '', 'n', KEY, '', MODEL, '', ''], force: true },
       prepare: (m) => {
         place(m.files.slack, `SLACK_BOT_TOKEN=${BOT}\nSLACK_APP_TOKEN=${APP}\n`);
         place(m.files.agent, `AWS_BEARER_TOKEN_BEDROCK=${KEY}\n`);

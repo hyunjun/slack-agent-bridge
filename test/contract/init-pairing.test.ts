@@ -889,8 +889,9 @@ describe('runInit: against Slack', () => {
       headers: { 'x-oauth-scopes': 'chat:write,files:write,im:history,reactions:write' },
       json: { ok: true, team_id: IDS.team, user_id: IDS.botUser, bot_id: IDS.bot },
     }));
-    // Both tokens, Enter for the name, the key, Enter for the region, the model, Enter for the project.
-    const typed = [BOT_TOKEN, APP_TOKEN, '', KEY, '', 'test-model', ''];
+    // Both tokens, Enter for the name, the key, Enter for the region, the model, Enter for the
+    // directory of the project and Enter for its alias.
+    const typed = [BOT_TOKEN, APP_TOKEN, '', KEY, '', 'test-model', '', ''];
     const shown: string[] = [];
     const event = userMessage(CODE);
     let openWhenShown: number | undefined;

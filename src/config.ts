@@ -1,5 +1,6 @@
 /**
- * Per-machine configuration: the shape of `config.json`, the bridge's own directories, the paths no
+ * Per-machine configuration: the shape of `config.json`, the rule of a project's alias and the
+ * alias a directory gets when nobody names one, the bridge's own directories, the paths no
  * agent may touch, the secrets files with what in them is a secret, and `readRegularFile`, the
  * way to read a file that is known by its name without ever waiting for it.
  *
@@ -525,7 +526,12 @@ function aliasIssues(json: unknown): ConfigIssue[] {
   });
 }
 
-function aliasProblem(alias: string): string | undefined {
+/**
+ * Why a word cannot be the alias of a project, in the words of a `ConfigIssue`; undefined for an
+ * alias the configuration takes. The one rule of an alias: `parseConfig` applies it to every
+ * project of a configuration, and `aliasFromPath` to the alias it makes.
+ */
+export function aliasProblem(alias: string): string | undefined {
   if (!ALIAS_PATTERN.test(alias)) {
     return 'alias must start with a lower-case letter or digit and use only lower-case letters, digits, "-" and "_"';
   }
@@ -540,6 +546,35 @@ function aliasProblem(alias: string): string | undefined {
     return `alias is a word ordinary text puts before a colon (${AMBIGUOUS_ALIASES.join(', ')})`;
   }
   return undefined;
+}
+
+/**
+ * The alias a directory gets when nobody names one: the last name of its path, made into an
+ * alias. Undefined for a directory that has no such alias.
+ *
+ * The last name is the last segment of the path as it is written: separators at its end and
+ * `.` segments name nothing and are skipped, as everywhere in this module, and nothing is looked
+ * up or resolved. It is put into lower case; every run of characters an alias cannot hold
+ * becomes one "-"; what an alias cannot begin with is cut from its start, and "-" from its end.
+ * The name is taken in Unicode NFD, so that the alias does not depend on which of two spellings
+ * that look alike a name has: an accent is a character of its own there, and the letter under
+ * it stays.
+ *
+ * What comes of that is returned only when it is an alias the configuration takes, by the very
+ * check `parseConfig` applies (`aliasProblem`). So there is no default alias for a name of
+ * digits only, for a reserved word (`RESERVED_ALIASES`), for a word ordinary text puts before a
+ * colon (`AMBIGUOUS_ALIASES`), for a name without a letter or digit an alias can hold (a name in
+ * another script), and for a path without a last name (`/`, `~`, `..`).
+ */
+export function aliasFromPath(path: string): string | undefined {
+  const name = segmentsOf(path).at(-1) ?? '';
+  const alias = name
+    .normalize('NFD')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+$/, '');
+  return aliasProblem(alias) === undefined ? alias : undefined;
 }
 
 /** Why an entry of `secretNames` cannot be used, if it cannot. Never repeats the entry. */

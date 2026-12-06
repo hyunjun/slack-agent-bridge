@@ -66,13 +66,23 @@
  *    visible ASCII characters: one that holds anything else (a space inside, a control character,
  *    a zero-width space a paste brought along, a letter of another script) is no key: typed, it
  *    is refused at the question with a line that says so; imported, it is treated as missing.
- * 7. **Project.** The directory of the first project, alias `scratch`, default `~/agent-scratch`.
- *    It is created (owner only) when it does not exist. A path that holds a character the person
- *    does not see is asked for again before anything is made, with a line that says so. A
- *    directory the bridge would refuse as a working directory is asked for again, with the
- *    bridge's own sentence for the reason. The bridge takes no path that goes through a symbolic
- *    link, so on a machine whose home directory is reached through one the default is the same
- *    directory by its real path.
+ * 7. **Project.** The directory of the first project, default `~/agent-scratch`. It is created
+ *    (owner only) when it does not exist. A path that holds a character the person does not see
+ *    is asked for again before anything is made, with a line that says so. A directory the
+ *    bridge would refuse as a working directory is asked for again, with the bridge's own
+ *    sentence for the reason. The bridge takes no path that goes through a symbolic link, so on
+ *    a machine whose home directory is reached through one the default is the same directory by
+ *    its real path.
+ *    Once the directory is accepted, the alias of the project is asked for in a question of its
+ *    own: the name by which the owner names the project in a message. Its default is the alias
+ *    the directory gets when nobody names one (`aliasFromPath`): the last name of the path as it
+ *    was answered, so `~/agent-scratch` offers `agent-scratch`. Where the directory has no such
+ *    alias, or has one that is the key of the conversation or is shaped like a token, the
+ *    question has no default, and an empty answer is asked for again. An answer the
+ *    configuration would refuse as an alias is asked for again, and a line says the rule of an
+ *    alias, or, when the answer holds a character the person does not see as a part of it, says
+ *    that instead, as for the machine name (step 5). The project of `config.json` carries that
+ *    alias, and `defaults.project` names it.
  * 8. **Write.** The configuration is checked with `parseConfig` exactly as the daemon will read
  *    it. Only then are the files written, each as a whole (a temporary file renamed over the
  *    target): the secrets files first, `config.json` last, so that a half-finished setup is never
@@ -151,11 +161,14 @@ import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './a
 import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
 import type { Config } from './config.ts';
 import {
+  AMBIGUOUS_ALIASES,
+  aliasFromPath,
   bridgePaths,
   ConfigError,
   isCredentialText,
   loadSecrets,
   parseConfig,
+  RESERVED_ALIASES,
   readRegularFile,
 } from './config.ts';
 import type { PathIo } from './core/paths.ts';
@@ -238,8 +251,7 @@ const SLACK_BOT_TOKEN = 'SLACK_BOT_TOKEN';
 const SLACK_APP_TOKEN = 'SLACK_APP_TOKEN';
 const BEDROCK_KEY = 'AWS_BEARER_TOKEN_BEDROCK';
 
-/** The first project: its alias and where it is unless the person says otherwise. */
-const PROJECT_ALIAS = 'scratch';
+/** Where the first project is unless the person says otherwise. */
 const PROJECT_DEFAULT = '~/agent-scratch';
 const REGION_DEFAULT = 'us-east-1';
 /** How much of the host name's first label is offered as the machine name. */
@@ -265,8 +277,9 @@ function inBrackets(code: string | undefined): string {
  * Every line and question of the conversation. None is built from an answer, a token, a key or
  * an identifier of the workspace or of a person: beyond its own words a line names only scopes
  * of the manifest, error codes the bridge knows, file names, the configuration directory by its
- * place below a home directory, and the pairing code. The one line that is not written here is
- * the bridge's own sentence about a directory it refuses to work in.
+ * place below a home directory, the words the configuration takes for no alias, and the pairing
+ * code. The one line that is not written here is the bridge's own sentence about a directory it
+ * refuses to work in.
  */
 const SAY = {
   unexpected: '예상하지 못한 오류로 설정을 중단합니다.',
@@ -340,11 +353,16 @@ const SAY = {
   modelRule: '모델 ID는 공백, 따옴표, 역슬래시가 없는 한 낱말이어야 합니다.',
   modelUnseen: '모델 ID에 보이지 않는 문자나 영문·숫자·기호가 아닌 문자가 섞여 있습니다.',
 
-  project: `첫 프로젝트(${PROJECT_ALIAS})의 디렉터리:`,
+  project: '첫 프로젝트의 디렉터리:',
   pathRule: '절대 경로나 ~/로 시작하는 경로여야 하고, 홈 디렉터리와 보호된 경로는 쓸 수 없습니다.',
   pathUnseen: '경로에 제어 문자나 보이지 않는 문자가 섞여 있습니다.',
   notCreated: (code: string | undefined): string => `디렉터리를 만들지 못했습니다${inBrackets(code)}.`,
   created: '프로젝트 디렉터리를 만들었습니다.',
+  alias: '첫 프로젝트의 별칭 (Slack에서 이 프로젝트를 부르는 이름):',
+  aliasRule:
+    '별칭은 영문 소문자나 숫자로 시작하고 영문 소문자, 숫자, -, _만 쓸 수 있습니다. ' +
+    `숫자만으로 된 이름과 다음 낱말은 쓸 수 없습니다: ${[...RESERVED_ALIASES, ...AMBIGUOUS_ALIASES].join(', ')}`,
+  aliasUnseen: '별칭에 제어 문자나 보이지 않는 문자가 섞여 있습니다.',
 
   invalid: (keys: readonly string[]): string =>
     `만든 설정이 규칙에 맞지 않습니다 (${keys.map(plain).join(', ')}).`,
@@ -395,7 +413,8 @@ type QuestionId =
   | 'key'
   | 'region'
   | 'model'
-  | 'project';
+  | 'project'
+  | 'alias';
 
 /** The files of a setup. */
 type SetupFiles = { dir: string; slack: string; agent: string; config: string; backup: string };
@@ -491,19 +510,28 @@ type ConfigValues = {
   ownerUserId: string;
   model: string;
   region: string;
+  /** The alias of the first project. */
+  alias: string;
   /** The directory of the first project, as the person wrote it. */
   path: string;
 };
 
-/** The key of each value in the configuration, as `parseConfig` names it in an issue. */
-const CONFIG_KEY: Readonly<Record<keyof ConfigValues, string>> = {
-  machine: 'machine.name',
-  teamId: 'slack.teamId',
-  ownerUserId: 'slack.ownerUserId',
-  model: 'agents.claude.model',
-  region: 'agents.claude.region',
-  path: `projects.${PROJECT_ALIAS}.path`,
-};
+/**
+ * The key of a value in the configuration, as `parseConfig` names it in an issue. The project
+ * stands under its alias, so the keys of the alias and of the path are those of `values`.
+ */
+function configKey(field: keyof ConfigValues, values: ConfigValues): string {
+  const keys: Readonly<Record<keyof ConfigValues, string>> = {
+    machine: 'machine.name',
+    teamId: 'slack.teamId',
+    ownerUserId: 'slack.ownerUserId',
+    model: 'agents.claude.model',
+    region: 'agents.claude.region',
+    alias: `projects.${values.alias}`,
+    path: `projects.${values.alias}.path`,
+  };
+  return keys[field];
+}
 
 /** Values the configuration accepts, to stand beside the one value that is being judged. */
 const ACCEPTED: ConfigValues = {
@@ -512,6 +540,7 @@ const ACCEPTED: ConfigValues = {
   ownerUserId: 'U000000000',
   model: 'model',
   region: REGION_DEFAULT,
+  alias: 'project',
   path: PROJECT_DEFAULT,
 };
 
@@ -520,8 +549,8 @@ function configJson(values: ConfigValues): unknown {
   return {
     machine: { name: values.machine },
     slack: { teamId: values.teamId, ownerUserId: values.ownerUserId },
-    defaults: { agent: 'claude', project: PROJECT_ALIAS },
-    projects: { [PROJECT_ALIAS]: { path: values.path } },
+    defaults: { agent: 'claude', project: values.alias },
+    projects: { [values.alias]: { path: values.path } },
     agents: { claude: { model: values.model, region: values.region } },
   };
 }
@@ -531,12 +560,13 @@ function configJson(values: ConfigValues): unknown {
  * `parseConfig` itself, so `init` has no rule of its own that could drift from the daemon's.
  */
 function refuses(home: string, field: keyof ConfigValues, value: string): boolean {
+  const values: ConfigValues = { ...ACCEPTED, [field]: value };
   try {
-    parseConfig(configJson({ ...ACCEPTED, [field]: value }), { home });
+    parseConfig(configJson(values), { home });
     return false;
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
-    return error.issues.some((issue) => issue.key === CONFIG_KEY[field]);
+    return error.issues.some((issue) => issue.key === configKey(field, values));
   }
 }
 
@@ -912,11 +942,11 @@ function suggestedName(talk: Talk): string | undefined {
  * A character the person does not see as a part of what they typed or pasted: a control
  * character, a format character (a zero-width space, the joiner inside some emoji, a mark that
  * turns the direction of the text), a line or paragraph separator. The configuration takes none
- * of them in a name, a region or a model id: there this only chooses the sentence for an answer
- * that was refused, and whether an answer is taken is asked of the configuration alone. For the
- * path of the first project it is a rule of `init`'s own (step 7 of the header): of these the
- * configuration refuses only a control character in a path, and `init` makes the directory it
- * is told.
+ * of them in a name, a region, a model id or an alias: there this only chooses the sentence for
+ * an answer that was refused, and whether an answer is taken is asked of the configuration
+ * alone. For the path of the first project it is a rule of `init`'s own (step 7 of the header):
+ * of these the configuration refuses only a control character in a path, and `init` makes the
+ * directory it is told.
  */
 const UNSEEN_CHARACTER = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 
@@ -1091,6 +1121,7 @@ function systemCode(error: unknown): string | undefined {
  * own rule of what a working directory is, and the only one used here. `open` judges a
  * directory and starts no agent, so the environment and the secrets of agents stay empty.
  *
+ * @param config A configuration as `configJson` makes it: its one project is its default project.
  * @param isDirectory Replaces the look at the file system, to judge a place before it exists.
  * @throws LaunchError with a sentence fit for the person when the bridge refuses the directory.
  */
@@ -1108,7 +1139,7 @@ function openProject(
     agentSecrets: {},
     logger: SILENT,
     ...(isDirectory === undefined ? {} : { isDirectory }),
-  }).open(PROJECT_ALIAS);
+  }).open(config.defaults.project);
 }
 
 /**
@@ -1139,14 +1170,21 @@ function offeredProject(home: string, io: PathIo, taken: (path: string) => boole
  * place as if the directory stood there already; and, once the directory exists, that same rule
  * again on what is really there.
  *
+ * The alias is asked for afterwards, and a directory is judged the same under any alias: here
+ * the project stands under one the configuration accepts.
+ *
  * @returns The path as the person wrote it, which is how `config.json` holds it.
  */
-async function projectDirectory(talk: Talk, values: Omit<ConfigValues, 'path'>): Promise<Step<string>> {
+async function projectDirectory(
+  talk: Talk,
+  values: Omit<ConfigValues, 'alias' | 'path'>,
+): Promise<Step<string>> {
   const { home } = talk;
   const io = createPathIo({ home });
+  const at = (path: string): ConfigValues => ({ ...values, alias: ACCEPTED.alias, path });
   const taken = (path: string): boolean => {
     try {
-      openProject(parseConfig(configJson({ ...values, path }), { home }), home, io, () => true);
+      openProject(parseConfig(configJson(at(path)), { home }), home, io, () => true);
       return true;
     } catch (error) {
       if (error instanceof ConfigError || error instanceof LaunchError) return false;
@@ -1164,10 +1202,10 @@ async function projectDirectory(talk: Talk, values: Omit<ConfigValues, 'path'>):
       if (UNSEEN_CHARACTER.test(answer)) return refuse(SAY.pathUnseen);
       let config: Config;
       try {
-        config = parseConfig(configJson({ ...values, path: answer }), { home });
+        config = parseConfig(configJson(at(answer)), { home });
       } catch (error) {
-        const aboutPath =
-          error instanceof ConfigError && error.issues.every((issue) => issue.key === CONFIG_KEY.path);
+        const key = configKey('path', at(answer));
+        const aboutPath = error instanceof ConfigError && error.issues.every((issue) => issue.key === key);
         if (!aboutPath) throw error;
         return refuse(SAY.pathRule);
       }
@@ -1197,6 +1235,39 @@ async function projectDirectory(talk: Talk, values: Omit<ConfigValues, 'path'>):
   });
   if (asked.ok && created) say(talk, SAY.created);
   return asked;
+}
+
+/**
+ * The alias that is offered for the project in a directory: the one the directory gets when
+ * nobody names one (`aliasFromPath`), which the configuration takes; undefined where it has
+ * none. What is offered is shown, so a name that is a key of the conversation or is shaped like
+ * a token is not offered: the question would not take it either.
+ */
+function suggestedAlias(talk: Talk, path: string): string | undefined {
+  const alias = aliasFromPath(path);
+  return alias === undefined || isSecret(talk, alias) ? undefined : alias;
+}
+
+/**
+ * The second question of step 7: the alias of the project in the directory that was accepted.
+ * Whether an answer is taken is asked of the configuration alone; `UNSEEN_CHARACTER` only
+ * chooses the sentence for one that was refused.
+ *
+ * @param path The directory of the project, as the person wrote it.
+ */
+function projectAlias(talk: Talk, path: string): Promise<Step<string>> {
+  const suggested = suggestedAlias(talk, path);
+  return question(talk, {
+    id: 'alias',
+    text: SAY.alias,
+    ...(suggested === undefined ? {} : { default: suggested }),
+    check: (answer) => {
+      if (isSecret(talk, answer)) return refuse(SAY.secretHere);
+      if (!refuses(talk.home, 'alias', answer)) return accept(answer);
+      // The rule of an alias says nothing to a person who cannot see what breaks it.
+      return refuse(UNSEEN_CHARACTER.test(answer) ? SAY.aliasUnseen : SAY.aliasRule);
+    },
+  });
 }
 
 // ----------------------------------------------------------------------------- step 8: write
@@ -1405,8 +1476,14 @@ async function ask(talk: Talk): Promise<Step<Answers>> {
   const values = { machine: machine.value, teamId, ownerUserId: ownerUserId.value, model, region };
   const path = await projectDirectory(talk, values);
   if (!path.ok) return path;
+  const alias = await projectAlias(talk, path.value);
+  if (!alias.ok) return alias;
   const unchanged = stored !== undefined && stored.bot === tokens.bot && stored.app === tokens.app;
-  return got({ tokens: unchanged ? undefined : tokens, key, values: { ...values, path: path.value } });
+  return got({
+    tokens: unchanged ? undefined : tokens,
+    key,
+    values: { ...values, alias: alias.value, path: path.value },
+  });
 }
 
 async function converse(deps: InitDeps): Promise<InitResult> {
