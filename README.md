@@ -9,13 +9,14 @@ Slack 스레드를 같은 머신에서 도는 Claude Code / Codex CLI 세션에 
 - 봇 세션은 개인 에이전트 설정과 분리된 전용 프로파일로 실행되고, 에이전트가 실행하는 셸 명령은 OS 샌드박스
   안에서 돕니다.
 
-> 현재 단계: macOS에서 봇에게 보내는 DM으로 Claude Code를 쓰는 범위까지 구현되어 있습니다.
-> Codex, 채널에서의 사용, Linux 서비스 등록은 다음 단계입니다. Linux 준비 사항은
-> [docs/linux.md](docs/linux.md)를 보세요.
+> 현재 단계: macOS와 Linux에서 봇에게 보내는 DM으로 Claude Code를 쓰는 범위까지 구현되어 있습니다.
+> Codex와 채널에서의 사용은 다음 단계입니다. Linux 준비 사항은 [docs/linux.md](docs/linux.md)를 보세요.
 
 ## 설치
 
-필요한 것: macOS, Node 26 이상, git, 그리고 로그인까지 마친 GitHub CLI(`gh auth login`).
+필요한 것: macOS 또는 Linux(systemd 사용자 서비스), Node 26 이상, git. GitHub CLI(`gh`)는 없어도 됩니다. 공개
+저장소라면 `deploy`가 GitHub 공개 API로 CI 결과를 확인합니다. 비공개 저장소(포크)는 로그인까지 마친
+`gh`(`gh auth login`)가 필요합니다.
 
 이 저장소를 클론한 디렉터리에서:
 
@@ -52,12 +53,13 @@ npm ci
 
    ```sh
    node src/cli.ts deploy          # 현재 커밋을 릴리스로 만들고, 서비스가 돌고 있으면 교체·재시작
-   node src/cli.ts service install # 로그인할 때 자동 시작되는 서비스로 등록
+   node src/cli.ts service install # 자동 시작되는 서비스로 등록 (macOS: 로그인할 때, Linux: 부팅할 때)
    ```
 
    `deploy`는 다음이 모두 맞을 때만 진행합니다.
    - 작업 사본에 커밋하지 않은 변경이나 추적되지 않는 파일이 없다.
-   - 배포할 커밋의 CI가 성공했다. `gh`로 확인하며, 확인할 수 없으면 배포하지 않습니다(`--no-ci-check`로 건너뜀).
+   - 배포할 커밋의 CI가 성공했다. `gh`가 있으면 `gh`로, 없으면 GitHub 공개 API로 확인하며, 확인할 수 없으면
+     배포하지 않습니다(`--no-ci-check`로 건너뜀).
    - 새 릴리스의 점검이 통과한다. 설정에 적힌 프로젝트 디렉터리가 모두 있어야 합니다.
    - 진행 중인 작업이 없다(`--force`로 강행).
 

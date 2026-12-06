@@ -16,7 +16,8 @@
  *
  * # Checks
  *
- * `runDoctor` runs the checks below in this order and reports every one of them. A check never
+ * `runDoctor` runs the checks below in this order and reports every one of them; `service.boot`
+ * is a check of Linux alone, and the report of any other platform has no row for it. A check never
  * stops another: one that cannot run because an earlier one failed is reported as `skip` with the
  * reason, and one that throws is reported as `fail` with the name of the error, never its message.
  *
@@ -30,7 +31,8 @@
  * | `projects`      | every project of the configuration opens (`createProjects(...).open`: its working directory and every extra directory its commands may write to are places the bridge takes) and its directory can be listed | fail, naming each alias with the reason |
  * | `agent.claude`  | the pinned Claude binary runs `--version` and reports the pinned version (`deps.agentVersion`) | fail when it does not run, warn when the version differs |
  * | `sandbox`       | `deps.sandbox` says the sandbox works                                          | fail, with its reason |
- * | `service`       | the service is loaded and running, the Node binary its installed definition names is there as a program (`deps.isProgram`), and so is the file the definition runs | fail when that binary or that file is not there, warn when the service is not loaded, fail when it is loaded and not running; skip where `deps.service` is absent, and with `fit` |
+ * | `service`       | the service is loaded and running, the Node binary its installed definition names is there as a program (`deps.isProgram`), and so is the file the definition runs | fail when that binary or that file is not there, warn when the service is not loaded, fail when it is loaded and not running; on Linux warn when the user manager of the account cannot be reached; skip where `deps.service` is absent, on a Linux without systemd, and with `fit` |
+ * | `service.boot`  | on Linux: lingering is on for the account (`deps.service.linger`), so that the service is started when the machine boots | warn when lingering is off, and when logind did not say; skip where no service is installed, where `deps.service` is absent, and with `fit` |
  * | `health`        | the health file (`readHealth`) names a live process whose state is `connected` | warn when there is no file, and when the process lives and its state is `starting`, `disconnected` or `stopping`; when the state is `failed` or the process is gone, fail while the service is loaded and running and warn otherwise; skip with `fit` |
  * | `slack.bot`     | Slack confirms the bot token, the workspace is the configured one, the token carries every scope of the manifest, and the clocks agree | fail; for the clock see below; skip without `deps.slack` |
  * | `slack.app`     | Slack confirms the app-level token                                             | fail; skip without `deps.slack` |
@@ -46,8 +48,9 @@
  * `CLOCK_FAIL_MS` or more ahead of Slack's therefore fails the check; one that is off by
  * `CLOCK_WARN_MS` or more in either direction warns.
  *
- * The service: what its installed definition runs is read from the definition itself
- * (`installedProgram`), whether or not the service is loaded; where none is installed, or it
+ * The service: what its installed definition runs is read from the definition itself, whether
+ * or not the service is loaded: the property list of launchd, and on Linux the unit of the user
+ * manager of systemd (`installedProgram` of the adapter of each). Where none is installed, or it
  * names no program as `service install` writes one, there is nothing to look at and the service
  * counts as not installed. The Node binary a definition names has to be there as a program, a
  * file the account may run. Whether it is, `deps.isProgram` says, and the check has no judgement
@@ -59,13 +62,29 @@
  * looked at next. A definition that runs the release link (`<installDir>/current/src/cli.ts`)
  * has nothing to run where there is no current release: a first deploy that failed with nothing
  * to go back to leaves the service installed, stopped and without one. The check then fails,
- * whatever launchd says, and says that the release is missing and that `deploy` makes it. A
- * definition that runs a file elsewhere (a working copy, `service install --dev`) which is not
- * there fails the check as well, and its hint is `service install`. Only then is a service that
- * is not loaded one to bring up: it only warns, and its hint says how. That is `service start`
- * where the service is installed, which loads it from its definition, and the order of a first
- * installation where it is not: `deploy` makes a release and starts nothing on a machine
- * without a service, `service install` then registers the service and starts it.
+ * whatever the service manager says, and says that the release is missing and that `deploy`
+ * makes it. A definition that runs a file elsewhere (a working copy, `service install --dev`)
+ * which is not there fails the check as well, and its hint is `service install`. Only then is a
+ * service that is not loaded one to bring up: it only warns, and its hint says how. That is
+ * `service start` where the service is installed, which loads it from its definition, and the
+ * order of a first installation where it is not: `deploy` makes a release and starts nothing on
+ * a machine without a service, `service install` then registers the service and starts it.
+ *
+ * On Linux the service is one of the user manager of the account, and two things can stand
+ * between it and a bridge that is always up. The user manager cannot be reached where the
+ * account has no session of its own (a shell entered with `su` or `sudo` is none) and lingering
+ * is off: nothing is known of the service then, the definition is still looked at, and the
+ * check warns and says how the manager comes up. And the user manager starts the service at
+ * boot only where lingering is on for the account; otherwise the bridge starts with the first
+ * login and stops with the last logout. That is the check `service.boot`: it warns where a
+ * service is installed and lingering is off, or logind did not say whether it is on, and its
+ * hint is the command that turns it on (`deps.service.linger`).
+ *
+ * A Linux without systemd has no service manager the bridge knows, and the bridge is run there
+ * by hand. The check finds that out from the error of the systemd adapter: `systemctl` could not
+ * be started, which a runner says with the exit code 127 for a program that is not there. The
+ * check is skipped then, in the words it has where `deps.service` is absent. Any other error of
+ * the adapter, but the one of a user manager that cannot be reached, fails the check.
  *
  * The health file: a daemon that stopped in order removes its file, and one whose start failed
  * leaves it saying `failed` (`app.ts`). So there is no file on a machine whose daemon was
@@ -73,15 +92,17 @@
  * which is gone, is a failure only while the service is loaded and running: a daemon is meant to
  * be up then, and is not. Where the service is not running, not loaded, absent or could not be
  * asked, the same record is what an earlier daemon left behind and only warns; a `failed` record
- * then says that the last start failed.
+ * then says that the last start failed. A hint that says to bring a daemon up names what does
+ * that on the platform. On Linux, where no service is installed, it names `deploy` and then
+ * `service install`, and `node src/cli.ts run`, which runs the bridge by hand.
  *
  * `fit` is the form a deploy runs before it replaces the release that runs (`doctor --fit`). It
  * asks whether a release fits this machine, not how the daemon is doing that the deploy is about
- * to replace. With `deps.fit` exactly `true`, `service` and `health`, the two checks that
- * describe the daemon that runs now, are reported as `skip` with a detail that says so, and
- * nothing is asked about the service, its definition or a process; every other check runs as
- * always. So a daemon that exits at every start does not keep the release from being deployed
- * that repairs it.
+ * to replace. With `deps.fit` exactly `true`, `service`, `service.boot` and `health`, the checks
+ * that describe the daemon that runs now and how it is kept up, are reported as `skip` with a
+ * detail that says so, and nothing is asked about the service, its definition, lingering or a
+ * process; every other check runs as always. So a daemon that exits at every start does not
+ * keep the release from being deployed that repairs it.
  *
  * # What a result may say
  *
@@ -108,6 +129,7 @@ import { createPathIo } from './adapters/path-io.ts';
 import type { SandboxCheck } from './adapters/sandbox-probe.ts';
 import type { InstalledProgram, ServiceStatus } from './adapters/service-launchd.ts';
 import { DEFAULT_SERVICE_LABEL, installedProgram } from './adapters/service-launchd.ts';
+import { installedProgram as installedUnit, SystemdError } from './adapters/service-systemd.ts';
 import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './adapters/slack-check.ts';
 import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
 import { inspectStateFile, StateFileError, type StateSummary } from './adapters/store-file.ts';
@@ -149,7 +171,7 @@ export type CheckResult = {
 };
 
 export type DoctorReport = {
-  /** One result per check of the table, in its order. */
+  /** One result per check of the table that the platform has, in its order. */
   checks: CheckResult[];
   /** True when no check failed. Warnings and skipped checks do not count. */
   ok: boolean;
@@ -187,7 +209,16 @@ export type DoctorDeps = {
    */
   isProgram(path: string): boolean;
   /** The service of the bridge on this machine. Absent where the bridge knows no service manager. */
-  service?: { status(): Promise<ServiceStatus> };
+  service?: {
+    status(): Promise<ServiceStatus>;
+    /**
+     * Lingering of the account, where the service is one of a systemd user manager (Linux): `on`
+     * says whether it is on, true or false as logind says it and nothing where logind did not
+     * say, and `command` is the command that turns it on, which a hint names. Absent where the
+     * service manager starts the service at boot by itself.
+     */
+    linger?: { on(): Promise<boolean | undefined>; command: string };
+  };
   /** Asks Slack. Absent for a run that must not use the network. */
   slack?: {
     askBotToken(botToken: string): Promise<BotTokenAnswer>;
@@ -202,7 +233,7 @@ export type DoctorDeps = {
   live?(agent: AgentKind, config: Config): Promise<{ model: string; answer: string }>;
   /**
    * The form a deploy runs before it replaces the release that runs: with exactly `true`, the
-   * checks of the daemon that runs now (`service` and `health`) are left out.
+   * checks of the daemon that runs now (`service`, `service.boot` and `health`) are left out.
    */
   fit?: boolean;
 };
@@ -782,6 +813,47 @@ function isFile(path: string): boolean {
 }
 
 /**
+ * What the installed definition of the service runs, read from the definition of the platform's
+ * service manager: the unit of systemd on Linux, the property list of launchd everywhere else.
+ * Undefined where no service is installed.
+ */
+function installedOn(deps: DoctorDeps): InstalledProgram | undefined {
+  const read = deps.platform === 'linux' ? installedUnit : installedProgram;
+  return read(deps.home, DEFAULT_SERVICE_LABEL);
+}
+
+/**
+ * The command that turns lingering on, as a hint names it: the text the run was handed, on one
+ * line. Undefined where the run was handed none.
+ */
+function lingerCommandOf(machine: Machine): string | undefined {
+  const command = quoted(machine, machine.deps.service?.linger?.command, 120);
+  return command === '' ? undefined : command;
+}
+
+/**
+ * What the service check says of a user manager that cannot be reached, as the systemd adapter
+ * says it in a field of its error: nothing is known of the service, and the hint says how the
+ * manager comes up. Undefined for any other error.
+ */
+function managerUnreachable(machine: Machine, error: unknown): Outcome | undefined {
+  let unreachable = false;
+  try {
+    unreachable = error instanceof SystemdError && error.unreachable === true;
+  } catch {
+    unreachable = false;
+  }
+  if (!unreachable) return undefined;
+  const command = lingerCommandOf(machine);
+  return warn(
+    '이 계정의 systemd 사용자 관리자에 연결하지 못해 서비스 상태를 알 수 없습니다.',
+    command === undefined
+      ? '이 계정으로 직접 로그인한 뒤(su나 sudo로 들어온 셸은 세션이 아닙니다) 다시 실행해 주세요.'
+      : `이 계정으로 직접 로그인하거나(su나 sudo로 들어온 셸은 세션이 아닙니다) lingering을 켠 뒤 다시 실행해 주세요: ${command}`,
+  );
+}
+
+/**
  * What is wrong with the installed definition of the service: nothing can be started from it.
  * The Node binary it names is not there as a program, or, looked at after that, the file it
  * runs is not there. Undefined when both are there, and when the service is not installed. The
@@ -808,13 +880,42 @@ function definitionProblem(deps: DoctorDeps, program: InstalledProgram | undefin
   return fail('서비스 정의에 적힌 프로그램 파일이 없습니다.', installAgain);
 }
 
+/**
+ * What a runner answers for a program it could not start because it is not there, as a shell
+ * does. The systemd adapter names it as the exit code of `systemctl`.
+ */
+const NOT_THERE = 127;
+
+/**
+ * Whether the error says that `systemctl` could not be started: the machine is a Linux without
+ * systemd, which has no service manager the bridge knows. The systemd adapter says it in the
+ * fields of its error: the verb the service is asked about with, and that exit code.
+ */
+function managerMissing(error: unknown): boolean {
+  try {
+    return error instanceof SystemdError && error.verb === 'show' && error.code === NOT_THERE;
+  } catch {
+    return false;
+  }
+}
+
 async function checkService(machine: Machine): Promise<Outcome> {
   const { deps } = machine;
   if (deps.service == null) throw new Error('no service was given');
-  const status = await deps.service.status();
+  let status: ServiceStatus;
+  try {
+    status = await deps.service.status();
+  } catch (error) {
+    // As where the run was given no service: there is no service manager to ask about one.
+    if (managerMissing(error)) return skip(NOT_GIVEN.service);
+    const unreachable = managerUnreachable(machine, error);
+    if (unreachable === undefined) throw error;
+    // The definition is what the next start runs, also where nobody can say how the service stands.
+    return definitionProblem(deps, installedOn(deps)) ?? unreachable;
+  }
   if (status.loaded === false) {
     machine.service = status;
-    const program = installedProgram(deps.home, DEFAULT_SERVICE_LABEL);
+    const program = installedOn(deps);
     return (
       definitionProblem(deps, program) ??
       warn(
@@ -830,8 +931,9 @@ async function checkService(machine: Machine): Promise<Outcome> {
     throw new TypeError('the service status has an unknown shape');
   }
   machine.service = status;
-  // Before what launchd says: the definition is what the next start runs, also of a daemon that runs.
-  const broken = definitionProblem(deps, installedProgram(deps.home, DEFAULT_SERVICE_LABEL));
+  // Before what the service manager says: the definition is what the next start runs, also of a
+  // daemon that runs.
+  const broken = definitionProblem(deps, installedOn(deps));
   if (broken !== undefined) return broken;
   if (status.running) {
     return ok(Number.isSafeInteger(status.pid) ? `실행 중 (pid ${status.pid})` : '실행 중');
@@ -841,6 +943,46 @@ async function checkService(machine: Machine): Promise<Outcome> {
     `서비스가 등록되어 있지만 실행 중이 아닙니다${exit}.`,
     `${join(bridgePaths(deps.home).stateDir, 'logs')} 디렉터리의 로그를 확인한 뒤 service restart를 실행해 주세요.`,
   );
+}
+
+/**
+ * The check of Linux alone: whether the user manager of the account starts the service when the
+ * machine boots, which it does where lingering is on. Without lingering the bridge starts with
+ * the first login of the account and stops with its last logout. A machine without a service
+ * has nothing to start at boot.
+ */
+async function checkBoot(machine: Machine): Promise<Outcome> {
+  const { deps } = machine;
+  const linger = deps.service?.linger;
+  if (linger == null) throw new TypeError('no lingering was given');
+  if (installedOn(deps) === undefined) return skip('서비스가 설치되어 있지 않아 건너뜁니다.');
+  const on: unknown = await linger.on();
+  if (on === true) return ok('lingering이 켜져 있어 부팅할 때 시작합니다.');
+  const command = lingerCommandOf(machine);
+  const hint =
+    command === undefined
+      ? '부팅할 때 시작하게 하려면 이 계정의 lingering을 켜 주세요.'
+      : `부팅할 때 시작하게 하려면 다음 명령을 한 번 실행해 주세요: ${command}`;
+  // Only a plain no says that lingering is off: anything else is a logind that did not say.
+  return on === false
+    ? warn(
+        'lingering이 꺼져 있어 브리지가 부팅할 때가 아니라 이 계정이 로그인할 때 시작하고 로그아웃하면 멈춥니다.',
+        hint,
+      )
+    : warn(
+        'lingering이 켜져 있는지 확인하지 못했습니다. 꺼져 있다면 브리지는 부팅할 때 시작하지 않습니다.',
+        hint,
+      );
+}
+
+/**
+ * What a hint of the health check says in the place of its words about the service, where those
+ * would not be true: on Linux without an installed service, the order of a first installation
+ * and the command that runs the bridge by hand. Undefined everywhere else.
+ */
+function bringUpHint(deps: DoctorDeps): string | undefined {
+  if (deps.platform !== 'linux' || installedOn(deps) !== undefined) return undefined;
+  return 'deploy로 릴리스를 만든 다음 service install로 서비스를 등록해 시작해 주세요. 직접 실행하려면 node src/cli.ts run을 쓰면 됩니다.';
 }
 
 /** What a daemon that lives and is not connected is doing, and what to do about it. */
@@ -857,15 +999,19 @@ function checkHealth(machine: Machine): Outcome {
   const { deps, service } = machine;
   const { stateDir } = bridgePaths(deps.home);
   const health = readHealth(healthFile(stateDir));
+  const bringUp = bringUpHint(deps);
   if (health === undefined) {
-    return warn('데몬이 남긴 상태 기록이 없습니다.', '서비스를 등록하고 시작했는지 확인해 주세요.');
+    return warn(
+      '데몬이 남긴 상태 기록이 없습니다.',
+      bringUp ?? '서비스를 등록하고 시작했는지 확인해 주세요.',
+    );
   }
   // A record that says `failed`, or whose process is gone, is a failure only while the service is
   // loaded and running: a daemon is meant to be up then. Otherwise it is what an earlier daemon
   // left behind, and a machine on which nothing is meant to run has not failed.
   const serviceRuns = service?.loaded === true && service.running === true;
   const logs = `${join(stateDir, 'logs')} 디렉터리의 로그를 확인해 주세요.`;
-  const start = '데몬을 돌리려면 서비스를 등록하거나 시작해 주세요.';
+  const start = bringUp ?? '데몬을 돌리려면 서비스를 등록하거나 시작해 주세요.';
   if (health.state === 'failed') {
     return serviceRuns
       ? fail('데몬이 시작하지 못했다고 기록했습니다.', logs)
@@ -1040,8 +1186,13 @@ type Check = {
   needs: readonly Fact[];
   /** The check is skipped where the run was not given this. */
   asks?: Asked;
-  /** The check describes the daemon that runs now: the form a deploy runs (`fit`) leaves it out. */
+  /**
+   * The check describes the daemon that runs now or how it is kept up: the form a deploy runs
+   * (`fit`) leaves it out.
+   */
   ofDaemon?: true;
+  /** The check is one of this platform alone: the report of any other has no row for it. */
+  on?: NodeJS.Platform;
   /** What the check has found when it passes or only warns. */
   finds?: Fact;
   run(machine: Machine): Outcome | Promise<Outcome>;
@@ -1070,6 +1221,15 @@ const CHECKS: readonly Check[] = [
   { id: 'agent.claude', title: 'Claude 바이너리', needs: [], finds: 'binary', run: checkClaudeBinary },
   { id: 'sandbox', title: '샌드박스', needs: [], finds: 'sandbox', run: checkSandbox },
   { id: 'service', title: '서비스', needs: [], asks: 'service', ofDaemon: true, run: checkService },
+  {
+    id: 'service.boot',
+    title: '부팅 시 시작',
+    needs: [],
+    asks: 'service',
+    ofDaemon: true,
+    on: 'linux',
+    run: checkBoot,
+  },
   { id: 'health', title: '데몬 상태', needs: [], ofDaemon: true, run: checkHealth },
   { id: 'slack.bot', title: 'Slack 봇 토큰', needs: ['slack secrets'], asks: 'slack', run: checkBotToken },
   { id: 'slack.app', title: 'Slack 앱 토큰', needs: ['slack secrets'], asks: 'slack', run: checkAppToken },
@@ -1122,7 +1282,10 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   const machine: Machine = { deps, struck: [] };
   const found = new Set<Fact>();
   const outcomes: Outcome[] = [];
-  for (const check of CHECKS) {
+  // A check of one platform alone has no row in the report of another.
+  const platform: unknown = (deps as { platform?: unknown } | null)?.platform;
+  const checksRun = CHECKS.filter((check) => check.on === undefined || check.on === platform);
+  for (const check of checksRun) {
     const outcome = await outcomeOf(check, machine, found);
     if (check.finds !== undefined && (outcome.status === 'ok' || outcome.status === 'warn')) {
       found.add(check.finds);
@@ -1133,7 +1296,7 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   const strike = strikeFor(machine.struck);
   const tilde = tildeFor((deps as { home?: unknown } | null)?.home);
   const said = (text: string): string => tilde(oneLine(strike(text)));
-  const checks = CHECKS.map((check, index): CheckResult => {
+  const checks = checksRun.map((check, index): CheckResult => {
     const outcome = outcomes[index] ?? fail('검사를 실행하지 못했습니다.');
     const result: CheckResult = { id: check.id, title: check.title, status: outcome.status };
     if (typeof outcome.detail === 'string' && outcome.detail !== '') result.detail = said(outcome.detail);

@@ -38,6 +38,13 @@ import {
   type ServiceStatus,
   STOP_WAIT_MS,
 } from '../../src/adapters/service-launchd.ts';
+import {
+  createSystemdService,
+  SystemdError,
+  type SystemdService,
+  systemdUnit,
+  unitPath,
+} from '../../src/adapters/service-systemd.ts';
 import type { TerminalPrompter } from '../../src/adapters/terminal.ts';
 import {
   baseEnvOf,
@@ -58,6 +65,7 @@ import {
   processHost,
   processWiring,
   runProgram,
+  SYSTEMCTL_ENV,
   serviceNode,
   usage,
   type Wiring,
@@ -812,6 +820,83 @@ function stubLaunchd(
   return { launchd, calls };
 }
 
+/** What the user manager of systemd and logind can be asked through the adapter. */
+type SystemdMethod =
+  | 'install'
+  | 'uninstall'
+  | 'restart'
+  | 'status'
+  | 'stop'
+  | 'start'
+  | 'lingering'
+  | 'enableLinger';
+
+/**
+ * A user manager of systemd, with its logind, that records what it is asked and answers as the
+ * test says. Lingering is on unless the test says otherwise, and a logind that is asked to turn
+ * it on refuses unless the test says that it grants it.
+ */
+function stubSystemd(
+  fields: {
+    status?: ServiceStatus;
+    fail?: Partial<Record<SystemdMethod, unknown>>;
+    /** What logind says about lingering: on, off, or nothing at all. */
+    linger?: 'on' | 'off' | 'unknown';
+    /** Whether logind turns lingering on when it is asked to. */
+    grants?: boolean;
+    /** Runs when the service manager is asked, before it answers. */
+    onCall?: (method: string) => void;
+  } = {},
+): {
+  systemd: Wiring['systemd'];
+  calls: { method: string; home: string; argument: unknown }[];
+  /** The runtime directory each service was asked for with. */
+  runtimeDirs: (string | undefined)[];
+} {
+  const calls: { method: string; home: string; argument: unknown }[] = [];
+  const runtimeDirs: (string | undefined)[] = [];
+  let linger = fields.linger ?? 'on';
+  const answer = (method: SystemdMethod, home: string, argument: unknown): void => {
+    calls.push({ method, home, argument });
+    fields.onCall?.(method);
+    if (fields.fail !== undefined && method in fields.fail) throw fields.fail[method];
+  };
+  const systemd = (home: string, runtimeDir: string | undefined): SystemdService => {
+    runtimeDirs.push(runtimeDir);
+    return {
+      async install(spec) {
+        answer('install', home, spec);
+      },
+      async uninstall(label) {
+        answer('uninstall', home, label);
+      },
+      async restart(label) {
+        answer('restart', home, label);
+      },
+      async stop(label) {
+        answer('stop', home, label);
+      },
+      async start(label) {
+        answer('start', home, label);
+      },
+      async status(label) {
+        answer('status', home, label);
+        return fields.status ?? { loaded: false };
+      },
+      async lingering() {
+        answer('lingering', home, undefined);
+        return linger === 'unknown' ? undefined : linger === 'on';
+      },
+      async enableLinger() {
+        answer('enableLinger', home, undefined);
+        if (fields.grants === true) linger = 'on';
+        return fields.grants === true;
+      },
+    };
+  };
+  return { systemd, calls, runtimeDirs };
+}
+
 /**
  * The wiring of a test: nothing of the machine may be touched and no module loaded, except
  * what the test puts in.
@@ -822,7 +907,9 @@ function testWiring(parts: Partial<Omit<Wiring, 'modules'>> & { modules?: Partia
     assert.fail(`the ${name} module is not to be loaded here`);
   return {
     node: '/opt/node/bin/node',
+    uid: 4321,
     launchd: () => assert.fail('the service is not to be touched here'),
+    systemd: () => assert.fail('the service is not to be touched here'),
     sandbox: async () => assert.fail('the sandbox is not to be tried here'),
     agentVersion: () => assert.fail('no agent binary is to be asked here'),
     runDaemon: async () => assert.fail('the daemon is not to be run here'),
@@ -833,6 +920,7 @@ function testWiring(parts: Partial<Omit<Wiring, 'modules'>> & { modules?: Partia
     },
     terminal: () => assert.fail('the terminal is not to be touched here'),
     cwd: () => assert.fail('the directory the command was started in is not to be asked here'),
+    fetch: async () => assert.fail('nothing is to be asked of the network here'),
     ...rest,
     modules: {
       doctor: refuse('doctor'),
@@ -966,7 +1054,7 @@ describe('service', { timeout: 30_000 }, () => {
   const asked = (stub: ReturnType<typeof stubLaunchd>): string[] => stub.calls.map((call) => call.method);
 
   describe('on a platform without a service manager it knows: says so and exits with 1', () => {
-    for (const platform of ['linux', 'win32', 'freebsd'] as const) {
+    for (const platform of ['win32', 'freebsd', 'aix'] as const) {
       for (const action of [
         ['install'],
         ['install', '--dev'],
@@ -1851,6 +1939,7 @@ describe('doctor', { timeout: 30_000 }, () => {
       ['doctor', ...args],
       testWiring({
         launchd: stubLaunchd().launchd,
+        systemd: stubSystemd().systemd,
         ...rest,
         modules: {
           doctor: async () => ({
@@ -1950,7 +2039,7 @@ describe('doctor', { timeout: 30_000 }, () => {
     assert.equal(asked[0]?.env, built, 'the very environment it was given');
   });
 
-  describe('asks Slack unless it is offline, makes the real turn only when live, and looks at the service on macOS', () => {
+  describe('asks Slack unless it is offline, makes the real turn only when live, and looks at the service on macOS and on Linux', () => {
     const cases: readonly (readonly [
       readonly string[],
       NodeJS.Platform,
@@ -1963,11 +2052,14 @@ describe('doctor', { timeout: 30_000 }, () => {
       [['--live', '--offline'], 'darwin', { slack: false, live: true, service: true }],
       [['--fit'], 'darwin', { slack: true, live: false, service: true }],
       [['--fit', '--offline', '--live'], 'darwin', { slack: false, live: true, service: true }],
-      [[], 'linux', { slack: true, live: false, service: false }],
-      [['--offline'], 'linux', { slack: false, live: false, service: false }],
-      [['--live'], 'linux', { slack: true, live: true, service: false }],
-      [['--offline', '--live'], 'linux', { slack: false, live: true, service: false }],
-      [['--fit'], 'linux', { slack: true, live: false, service: false }],
+      [[], 'linux', { slack: true, live: false, service: true }],
+      [['--offline'], 'linux', { slack: false, live: false, service: true }],
+      [['--live'], 'linux', { slack: true, live: true, service: true }],
+      [['--offline', '--live'], 'linux', { slack: false, live: true, service: true }],
+      [['--fit'], 'linux', { slack: true, live: false, service: true }],
+      [[], 'freebsd', { slack: true, live: false, service: false }],
+      [['--offline', '--live'], 'win32', { slack: false, live: true, service: false }],
+      [['--fit'], 'aix', { slack: true, live: false, service: false }],
     ];
     for (const [args, platform, expected] of cases) {
       it(`doctor ${args.join(' ')} on ${platform}`, async () => {
@@ -3875,6 +3967,1664 @@ describe('a service whose definition names a Node binary that is not there', { t
   });
 });
 
+// ----------------------------------------------------------------------------- the service on Linux
+
+/** A home directory with a current release in it, as a deploy leaves it. */
+const releasedHome = (): string => {
+  const home = scratch();
+  withRelease(home);
+  return home;
+};
+
+/**
+ * A home directory whose service is installed in the user manager of systemd to run `entry`,
+ * with the unit an install writes. The Node binary it names is a program of the test's own
+ * unless the test names another, and the home directory a new one unless the test has one.
+ */
+const homeWithUnit = (
+  entryOf: (home: string) => string,
+  node: string = fileAt(join(scratch(), 'node'), 0o755),
+  home: string = scratch(),
+): string => {
+  const entry = entryOf(home);
+  const file = unitPath(home, DEFAULT_SERVICE_LABEL);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(
+    file,
+    systemdUnit({
+      label: DEFAULT_SERVICE_LABEL,
+      node,
+      entry,
+      args: ['run'],
+      workingDirectory: dirname(dirname(entry)),
+      home,
+      path: '/usr/bin:/bin',
+      outputDir: join(bridgePaths(home).stateDir, 'logs'),
+    }),
+  );
+  return home;
+};
+
+/** launchd, which no command asks on Linux. */
+const noLaunchd: Wiring['launchd'] = () => assert.fail('launchd is not to be asked on Linux');
+
+/** The wiring of a command on Linux: the user manager of the test, and no launchd. */
+const linuxWiring = (systemd: Wiring['systemd'], parts: Parameters<typeof testWiring>[0] = {}): Wiring =>
+  testWiring({ launchd: noLaunchd, systemd, ...parts });
+
+/** What `systemctl show` prints for a service, state by state. */
+const SHOWS = {
+  running: 'ActiveState=active\nSubState=running\nMainPID=4242\nExecMainCode=0\nExecMainStatus=0\n',
+  'between two starts':
+    'ActiveState=activating\nSubState=auto-restart\nMainPID=0\nExecMainCode=1\nExecMainStatus=78\n',
+  'on its way out': 'ActiveState=deactivating\nSubState=stop-sigterm\nMainPID=4242\n',
+  gone: 'ActiveState=inactive\nSubState=dead\nMainPID=0\nExecMainCode=0\nExecMainStatus=0\n',
+} as const;
+
+/** What a stand-in for systemctl and loginctl answers, by the verb of systemctl or the name of the other program. */
+type SystemctlAnswers = Partial<Record<string, Partial<ProgramResult>>>;
+
+/**
+ * The systemd adapter over a stand-in for systemctl and loginctl: no real one is started. A verb
+ * the test does not name succeeds, `show` says that the service is gone, and logind says that
+ * the account lingers. `asked` holds the verbs that are no look at the service.
+ */
+const systemdOver = (answers: SystemctlAnswers): { systemd: Wiring['systemd']; asked: string[] } => {
+  const asked: string[] = [];
+  const systemd: Wiring['systemd'] = (home, runtimeDir) =>
+    createSystemdService({
+      run: async (command, args) => {
+        const verb = command === 'systemctl' ? (args[1] ?? '') : command;
+        if (verb !== 'show') asked.push(verb);
+        const said = verb === 'show' ? SHOWS.gone : verb === 'loginctl' ? 'Linger=yes\n' : '';
+        return { code: 0, stdout: said, stderr: '', ...answers[verb] };
+      },
+      uid: 4321,
+      home,
+      runtimeDir,
+      sleep: async () => {},
+    });
+  return { systemd, asked };
+};
+
+describe('service on Linux', { timeout: 30_000 }, () => {
+  const LINUX = { platform: 'linux' } as const;
+  const WAITS = `데몬이 멈추기를 기다립니다 (길면 ${STOP_WAIT_MS / 1000}초쯤).`;
+  const WAITS_FOR_SERVICE = `데몬이 실행되거나 서비스가 내려가기를 기다립니다 (길면 ${STOP_WAIT_MS / 1000}초쯤).`;
+  const NOT_STARTED = [
+    '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
+    'doctor로 원인을 확인해 주세요.',
+  ];
+  const NOT_INSTALLED = [
+    '서비스가 설치되어 있지 않아 시작하지 못했습니다.',
+    '먼저 service install을 실행해 주세요.',
+  ];
+  /** The line about a user manager that cannot be reached, for the account of the test's wiring. */
+  const UNREACHABLE =
+    '이 계정의 systemd 사용자 관리자에 연결하지 못했습니다. 이 계정으로 직접 로그인한 세션이 없고(su나 sudo로 들어온 셸은 세션이 아닙니다) lingering이 꺼져 있으면 그렇습니다. 이 계정으로 직접 로그인하거나 다음 명령을 실행한 뒤 다시 실행해 주세요: sudo loginctl enable-linger 4321';
+  const RUNNING: ServiceStatus = { loaded: true, running: true, pid: 4242 };
+
+  /** What the user manager and logind were asked, in order. */
+  const asked = (stub: ReturnType<typeof stubSystemd>): string[] => stub.calls.map((call) => call.method);
+
+  /** Every form of the command, and what the service manager is asked for it when nothing is in the way. */
+  const ACTIONS: readonly (readonly [readonly string[], readonly string[]])[] = [
+    [
+      ['install', '--dev'],
+      ['status', 'install'],
+    ],
+    [['uninstall'], ['status', 'uninstall']],
+    [['stop'], ['status', 'stop']],
+    [['start'], ['status', 'start']],
+    [['restart'], ['restart']],
+    [['status'], ['status']],
+  ];
+
+  it('install: asks whether the service is loaded, then installs `run` from the current release in the user manager of systemd, with the definition launchd gets on macOS', async () => {
+    const home = releasedHome();
+    const { installDir, stateDir } = bridgePaths(home);
+    const env = {
+      HOME: home,
+      PATH: ':/opt/node/bin:relative:/usr/bin:/opt/node/bin:./x:/bin:',
+      LANG: 'C.UTF-8',
+      [MARKER]: MARKER,
+    };
+    const stub = stubSystemd();
+    const result = await runReal(['service', 'install'], linuxWiring(stub.systemd), {
+      ...LINUX,
+      root: programRoot(),
+      env,
+    });
+
+    assert.equal(result.code, EXIT.ok);
+    const spec: ServiceSpec = {
+      label: 'slack-agent-bridge',
+      node: '/opt/node/bin/node',
+      entry: join(installDir, 'current', 'src', 'cli.ts'),
+      args: ['run'],
+      workingDirectory: join(installDir, 'current'),
+      home,
+      path: '/opt/node/bin:/usr/bin:/bin',
+      lang: 'C.UTF-8',
+      outputDir: join(stateDir, 'logs'),
+    };
+    assert.deepEqual(stub.calls, [
+      { method: 'status', home, argument: 'slack-agent-bridge' },
+      { method: 'install', home, argument: spec },
+      { method: 'lingering', home, argument: undefined },
+    ]);
+    assert.deepEqual(result.out, ['서비스를 설치했습니다.', '현재 릴리스로 실행합니다.']);
+    assert.deepEqual(result.err, []);
+
+    // The same command on macOS hands launchd the very same definition.
+    const mac = stubLaunchd();
+    await runReal(['service', 'install'], testWiring({ launchd: mac.launchd }), { root: programRoot(), env });
+    assert.deepEqual(mac.calls.at(-1)?.argument, spec);
+  });
+
+  it('install: refuses when there is no current release, and asks the user manager nothing', async () => {
+    const stub = stubSystemd();
+    const result = await runReal(['service', 'install'], linuxWiring(stub.systemd), {
+      ...LINUX,
+      root: programRoot(),
+      env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+    });
+    assert.equal(result.code, EXIT.failed);
+    assert.deepEqual(stub.calls, []);
+    assert.deepEqual(stub.runtimeDirs, [], 'the service is not even asked for');
+    assert.deepEqual(result.err, [
+      '현재 릴리스가 없어 서비스를 설치하지 않았습니다.',
+      '먼저 deploy를 실행하세요. 시험해 보려면 service install --dev를 쓸 수 있습니다.',
+    ]);
+  });
+
+  describe('does and says what the command does and says on macOS, whatever the service manager answers', () => {
+    const statuses: readonly ServiceStatus[] = [
+      RUNNING,
+      { loaded: true, running: true },
+      { loaded: true, running: false },
+      { loaded: true, running: false, pid: 4242 },
+      { loaded: true, running: false, lastExitCode: 78 },
+      { loaded: false },
+    ];
+    for (const [action, methods] of ACTIONS) {
+      for (const status of statuses) {
+        it(`service ${action.join(' ')} when the service says ${JSON.stringify(status)}`, async () => {
+          const fields = { root: programRoot(), env: { HOME: scratch(), PATH: '/usr/bin:/bin' } };
+          const mac = stubLaunchd({ status });
+          const onMac = await runReal(['service', ...action], testWiring({ launchd: mac.launchd }), fields);
+          const linux = stubSystemd({ status });
+          const onLinux = await runReal(['service', ...action], linuxWiring(linux.systemd), {
+            ...fields,
+            ...LINUX,
+          });
+
+          assert.deepEqual([onLinux.code, onLinux.out, onLinux.err], [onMac.code, onMac.out, onMac.err]);
+          // An install goes on to look at lingering, which launchd does not have.
+          assert.deepEqual(
+            linux.calls.filter((call) => call.method !== 'lingering'),
+            mac.calls,
+            'the user manager is asked what launchd is asked, in that order',
+          );
+          assert.deepEqual(asked(linux).slice(0, methods.length), methods);
+          for (const line of [...onLinux.out, ...onLinux.err]) assert.match(line, HANGUL);
+        });
+      }
+    }
+  });
+
+  describe('says that it waits before it asks the user manager for what takes a wait, and at no other time', () => {
+    const dev = ['서비스를 설치했습니다.', '이 디렉터리의 코드로 실행합니다.'];
+    const cases: readonly (readonly [readonly string[], ServiceStatus, readonly string[]])[] = [
+      [['install', '--dev'], RUNNING, [WAITS, ...dev]],
+      [['install', '--dev'], { loaded: true, running: false }, [WAITS, ...dev]],
+      [['install', '--dev'], { loaded: false }, dev],
+      [['uninstall'], RUNNING, [WAITS, '서비스를 제거했습니다.']],
+      [['uninstall'], { loaded: false }, ['서비스를 제거했습니다.']],
+      [['stop'], RUNNING, [WAITS, '서비스를 멈췄습니다.']],
+      [['stop'], { loaded: false }, ['서비스가 올라와 있지 않습니다.']],
+      [['start'], RUNNING, ['서비스가 이미 올라와 있습니다.']],
+      [['start'], { loaded: false }, ['서비스를 시작했습니다.']],
+      [['start'], { loaded: true, running: false }, [WAITS_FOR_SERVICE, '서비스를 시작했습니다.']],
+      [['restart'], RUNNING, ['서비스를 다시 시작했습니다.']],
+    ];
+    for (const [action, status, lines] of cases) {
+      it(`service ${action.join(' ')} when the service says ${JSON.stringify(status)}`, async () => {
+        const [method] = action;
+        const out: string[] = [];
+        /** What had been said at the moment the user manager was asked to act. */
+        let saidBefore: string[] | undefined;
+        const stub = stubSystemd({
+          status,
+          onCall(called) {
+            if (called === method) saidBefore = [...out];
+          },
+        });
+        const result = await runReal(['service', ...action], linuxWiring(stub.systemd), {
+          ...LINUX,
+          root: programRoot(),
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          print: (line) => {
+            out.push(line);
+          },
+        });
+        assert.equal(result.code, EXIT.ok);
+        assert.deepEqual(out, lines);
+        const waits = lines.filter((line) => line === WAITS || line === WAITS_FOR_SERVICE);
+        assert.deepEqual(saidBefore, waits, 'the line stands before the wait begins, not after it');
+      });
+    }
+  });
+
+  describe('start, through the adapter: takes only a service that is loaded and running for one that is up', () => {
+    type Look = keyof typeof SHOWS;
+    /** The adapter over a systemctl whose `show` answers with `looks` in order, the last one from then on; once started, the service runs. */
+    const startOver = async (looks: readonly Look[], home: string) => {
+      let looked = 0;
+      let started = false;
+      const acts: string[] = [];
+      const systemd: Wiring['systemd'] = (ofHome, runtimeDir) =>
+        createSystemdService({
+          run: async (_command, args) => {
+            const verb = args[1] ?? '';
+            if (verb !== 'show') {
+              acts.push(verb);
+              started = started || verb === 'start';
+              return { code: 0, stdout: '', stderr: '' };
+            }
+            const look = started ? 'running' : (looks[Math.min(looked, looks.length - 1)] ?? 'gone');
+            looked += 1;
+            return { code: 0, stdout: SHOWS[look], stderr: '' };
+          },
+          uid: 4321,
+          home: ofHome,
+          runtimeDir,
+          sleep: async () => {},
+        });
+      const result = await runReal(['service', 'start'], linuxWiring(systemd), {
+        ...LINUX,
+        env: { HOME: home, PATH: '/usr/bin:/bin' },
+      });
+      return { ...result, acts };
+    };
+    /** A home directory with a unit in the place where an install writes it. */
+    const homeWithDefinition = (): string => {
+      const home = scratch();
+      const file = unitPath(home, DEFAULT_SERVICE_LABEL);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '[Service]\n');
+      return home;
+    };
+
+    it('waits for a service systemd is still stopping, starts it once it is gone and says that it started it', async () => {
+      const { code, out, err, acts } = await startOver(
+        ['on its way out', 'on its way out', 'gone'],
+        homeWithDefinition(),
+      );
+      assert.deepEqual([code, out, err], [EXIT.ok, [WAITS_FOR_SERVICE, '서비스를 시작했습니다.'], []]);
+      assert.deepEqual(acts, ['daemon-reload', 'start']);
+    });
+
+    it('starts nothing where systemd starts the daemon again by itself during the wait', async () => {
+      const { code, out, err, acts } = await startOver(
+        ['between two starts', 'between two starts', 'running'],
+        homeWithDefinition(),
+      );
+      assert.deepEqual([code, out, err], [EXIT.ok, [WAITS_FOR_SERVICE, '서비스를 시작했습니다.'], []]);
+      assert.deepEqual(acts, []);
+    });
+
+    for (const look of ['between two starts', 'on its way out'] as const) {
+      it(`says that the service is loaded without a daemon, and names doctor, when the service stays ${look} for the whole wait`, async () => {
+        const { code, out, err, acts } = await startOver([look], homeWithDefinition());
+        assert.deepEqual([code, out, err], [EXIT.failed, [WAITS_FOR_SERVICE], NOT_STARTED]);
+        assert.deepEqual(acts, [], 'systemd was asked to start nothing, and to stop nothing');
+      });
+    }
+
+    it('says that the service is not installed where there is no unit', async () => {
+      const { code, out, err, acts } = await startOver(['gone'], scratch());
+      assert.deepEqual([code, out, err], [EXIT.failed, [], NOT_INSTALLED]);
+      assert.deepEqual(acts, []);
+    });
+
+    it('says that a service that runs is up already, and one that is gone was started, without a wait', async () => {
+      const up = await startOver(['running'], homeWithDefinition());
+      assert.deepEqual(
+        [up.code, up.out, up.err, up.acts],
+        [EXIT.ok, ['서비스가 이미 올라와 있습니다.'], [], []],
+      );
+      const gone = await startOver(['gone'], homeWithDefinition());
+      assert.deepEqual(
+        [gone.code, gone.out, gone.err, gone.acts],
+        [EXIT.ok, ['서비스를 시작했습니다.'], [], ['daemon-reload', 'start']],
+      );
+    });
+  });
+
+  describe('names what the systemd adapter itself reports as failed: the verb with its exit code, or the definition', () => {
+    const LOADED = { stdout: SHOWS.running };
+    /** A unit in the place where an install writes it. */
+    const installed = (home: string): void => {
+      const file = unitPath(home, DEFAULT_SERVICE_LABEL);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '[Service]\n');
+    };
+    /** A file where the directory of the units should be: the system refuses to write one. */
+    const noPlaceForIt = (home: string): void => writeFileSync(join(home, '.config'), '');
+
+    type Case = {
+      action: readonly string[];
+      answers: SystemctlAnswers;
+      out?: readonly string[];
+      err: readonly string[];
+      arrange?: (home: string) => void;
+      path?: string;
+    };
+    const cases: readonly Case[] = [
+      {
+        action: ['status'],
+        answers: { show: { code: 1 } },
+        err: ['서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 1).'],
+      },
+      {
+        // A machine without systemd: the program is not there.
+        action: ['status'],
+        answers: { show: { code: 127 } },
+        err: ['서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 127).'],
+      },
+      {
+        action: ['status'],
+        answers: { show: { stdout: 'no state in this answer\n' } },
+        err: ['서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 ?).'],
+      },
+      {
+        action: ['restart'],
+        answers: { restart: { code: 5 } },
+        err: [
+          '서비스를 다시 시작하지 못했습니다 (systemctl restart 종료 코드 5).',
+          '서비스가 설치되어 있는지 service status로 확인해 주세요.',
+        ],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { 'daemon-reload': { code: 1 } },
+        err: ['서비스를 설치하지 못했습니다 (systemctl daemon-reload 종료 코드 1).'],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { enable: { code: 1 } },
+        err: ['서비스를 설치하지 못했습니다 (systemctl enable 종료 코드 1).'],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { start: { code: 3 } },
+        err: ['서비스를 설치하지 못했습니다 (systemctl start 종료 코드 3).'],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { show: LOADED, restart: { code: 1 } },
+        out: [WAITS],
+        err: ['서비스를 설치하지 못했습니다 (systemctl restart 종료 코드 1).'],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: { show: { code: 1 } },
+        err: ['서비스를 설치하지 못했습니다 (systemctl show 종료 코드 1).'],
+      },
+      {
+        action: ['install', '--dev'],
+        answers: {},
+        err: ['서비스를 설치하지 못했습니다 (서비스 정의 파일, ENOTDIR).'],
+        arrange: noPlaceForIt,
+      },
+      {
+        action: ['install', '--dev'],
+        answers: {},
+        err: ['서비스를 설치하지 못했습니다 (서비스 정의에 쓸 수 없는 값).'],
+        // An entry of the PATH with a tab in it: a value no definition may hold.
+        path: `/usr/bin:/opt/a${String.fromCharCode(9)}b`,
+      },
+      {
+        action: ['uninstall'],
+        answers: { show: LOADED, stop: { code: 5 } },
+        out: [WAITS],
+        err: ['서비스를 제거하지 못했습니다 (systemctl stop 종료 코드 5).'],
+      },
+      {
+        action: ['uninstall'],
+        answers: { disable: { code: 1 } },
+        err: ['서비스를 제거하지 못했습니다 (systemctl disable 종료 코드 1).'],
+        arrange: installed,
+      },
+      {
+        action: ['stop'],
+        answers: { show: LOADED, stop: { code: 1 } },
+        out: [WAITS],
+        err: ['서비스를 멈추지 못했습니다 (systemctl stop 종료 코드 1).'],
+      },
+      {
+        action: ['stop'],
+        answers: { show: { code: 1 } },
+        err: ['서비스를 멈추지 못했습니다 (systemctl show 종료 코드 1).'],
+      },
+      {
+        action: ['start'],
+        answers: { start: { code: 1 } },
+        err: ['서비스를 시작하지 못했습니다 (systemctl start 종료 코드 1).'],
+        arrange: installed,
+      },
+      {
+        action: ['start'],
+        answers: { 'daemon-reload': { code: 1 } },
+        err: ['서비스를 시작하지 못했습니다 (systemctl daemon-reload 종료 코드 1).'],
+        arrange: installed,
+      },
+      { action: ['start'], answers: {}, err: NOT_INSTALLED },
+    ];
+    for (const { action, answers, out = [], err, arrange = () => {}, path = '/usr/bin:/bin' } of cases) {
+      it(`service ${action.join(' ')}: ${err[0]}`, async () => {
+        const home = scratch();
+        arrange(home);
+        const result = await runReal(['service', ...action], linuxWiring(systemdOver(answers).systemd), {
+          ...LINUX,
+          root: programRoot(),
+          env: { HOME: home, PATH: path },
+        });
+        assert.equal(result.code, EXIT.failed);
+        assert.deepEqual(result.err, err);
+        assert.deepEqual(result.out, out);
+        for (const line of [...result.err, ...result.out]) assert.match(line, HANGUL);
+      });
+    }
+  });
+
+  describe('reads what failed from the fields of the error of the adapter, never from its message', () => {
+    /** An error of the system, as the file system throws it. */
+    const refused = (code: string): Error =>
+      Object.assign(new Error(`${code}: refused, open '/home/user/${MARKER}'`), { code });
+    const INSTALL = ['install', '--dev'] as const;
+    const cases: readonly (readonly [readonly string[], SystemdMethod, unknown, readonly string[]])[] = [
+      [
+        INSTALL,
+        'install',
+        new SystemdError(`a message that says something else ${MARKER}`, 'enable', 1),
+        ['서비스를 설치하지 못했습니다 (systemctl enable 종료 코드 1).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new SystemdError(`${MARKER} (systemctl start exited with 9)`, 'restart', 5),
+        ['서비스를 설치하지 못했습니다 (systemctl restart 종료 코드 5).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new SystemdError(MARKER, 'daemon-reload', -1),
+        ['서비스를 설치하지 못했습니다 (systemctl daemon-reload 종료 코드 -1).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new SystemdError(MARKER, 'show'),
+        ['서비스를 설치하지 못했습니다 (systemctl show 종료 코드 ?).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new SystemdError(MARKER, 'unit', undefined, { cause: refused('EACCES') }),
+        ['서비스를 설치하지 못했습니다 (서비스 정의 파일, EACCES).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new SystemdError(MARKER, 'unit', undefined, { cause: new RangeError(MARKER) }),
+        ['서비스를 설치하지 못했습니다 (서비스 정의 파일, RangeError).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new SystemdError(`PATH must not hold control characters ${MARKER}`, 'unit'),
+        ['서비스를 설치하지 못했습니다 (서비스 정의에 쓸 수 없는 값).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new SystemdError(MARKER, MARKER as 'show', 5),
+        ['서비스를 설치하지 못했습니다 (SystemdError).'],
+      ],
+      // Each adapter names its failures in its own words: a verb of the other one is none.
+      [
+        INSTALL,
+        'install',
+        new SystemdError(MARKER, 'bootstrap' as 'show', 5),
+        ['서비스를 설치하지 못했습니다 (SystemdError).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new SystemdError(MARKER, 'plist' as 'unit'),
+        ['서비스를 설치하지 못했습니다 (SystemdError).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new LaunchdError(MARKER, 'enable' as 'print', 1),
+        ['서비스를 설치하지 못했습니다 (LaunchdError).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new LaunchdError(MARKER, 'unit' as 'plist'),
+        ['서비스를 설치하지 못했습니다 (LaunchdError).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        new Error('systemd did not enable the service (systemctl enable exited with 1)'),
+        ['서비스를 설치하지 못했습니다 (Error).'],
+      ],
+      [
+        INSTALL,
+        'install',
+        Object.assign(new Error(`a message ${MARKER}`), { name: 'SystemdError', verb: 'enable', code: 1 }),
+        ['서비스를 설치하지 못했습니다 (SystemdError).'],
+      ],
+      [INSTALL, 'install', refused('EACCES'), ['서비스를 설치하지 못했습니다 (Error, EACCES).']],
+      [
+        INSTALL,
+        'status',
+        new SystemdError(MARKER, 'show', 1),
+        ['서비스를 설치하지 못했습니다 (systemctl show 종료 코드 1).'],
+      ],
+      [
+        ['uninstall'],
+        'uninstall',
+        new SystemdError(MARKER, 'stop', 5),
+        ['서비스를 제거하지 못했습니다 (systemctl stop 종료 코드 5).'],
+      ],
+      [
+        ['uninstall'],
+        'uninstall',
+        new SystemdError(MARKER, 'disable', 1),
+        ['서비스를 제거하지 못했습니다 (systemctl disable 종료 코드 1).'],
+      ],
+      [
+        ['uninstall'],
+        'uninstall',
+        new SystemdError(MARKER, 'unit', undefined, { cause: refused('EPERM') }),
+        ['서비스를 제거하지 못했습니다 (서비스 정의 파일, EPERM).'],
+      ],
+      [
+        ['restart'],
+        'restart',
+        new SystemdError(MARKER, 'restart', 5),
+        [
+          '서비스를 다시 시작하지 못했습니다 (systemctl restart 종료 코드 5).',
+          '서비스가 설치되어 있는지 service status로 확인해 주세요.',
+        ],
+      ],
+      [
+        ['stop'],
+        'stop',
+        new SystemdError(MARKER, 'stop', 1),
+        ['서비스를 멈추지 못했습니다 (systemctl stop 종료 코드 1).'],
+      ],
+      [['stop'], 'stop', new TypeError(MARKER), ['서비스를 멈추지 못했습니다 (TypeError).']],
+      [
+        ['start'],
+        'start',
+        new SystemdError(MARKER, 'start', 1),
+        ['서비스를 시작하지 못했습니다 (systemctl start 종료 코드 1).'],
+      ],
+      [['start'], 'start', new SystemdError(`not the words of the adapter ${MARKER}`, 'unit'), NOT_INSTALLED],
+      // The word launchd has for its definition is none of systemd.
+      [
+        ['start'],
+        'start',
+        new SystemdError(MARKER, 'plist' as 'unit'),
+        ['서비스를 시작하지 못했습니다 (SystemdError).'],
+      ],
+      [
+        ['start'],
+        'start',
+        new Error('the service is not installed'),
+        ['서비스를 시작하지 못했습니다 (Error).'],
+      ],
+      [
+        // What `start` alone reports: systemd answered, and the service stayed loaded without running.
+        ['start'],
+        'start',
+        new SystemdError(`not the words of the adapter ${MARKER}`, 'show', 0),
+        NOT_STARTED,
+      ],
+      [
+        ['start'],
+        'start',
+        new SystemdError(MARKER, 'print' as 'show', 0),
+        ['서비스를 시작하지 못했습니다 (SystemdError).'],
+      ],
+      [
+        ['start'],
+        'start',
+        Object.assign(new Error(`a message ${MARKER}`), { name: 'SystemdError', verb: 'show', code: 0 }),
+        ['서비스를 시작하지 못했습니다 (SystemdError).'],
+      ],
+      [
+        ['stop'],
+        'stop',
+        new SystemdError(MARKER, 'show', 0),
+        ['서비스를 멈추지 못했습니다 (systemctl show 종료 코드 0).'],
+      ],
+      [
+        ['status'],
+        'status',
+        new SystemdError(MARKER, 'show', 1),
+        ['서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 1).'],
+      ],
+      [['status'], 'status', new TypeError(MARKER), ['서비스 상태를 확인하지 못했습니다 (TypeError).']],
+      [['status'], 'status', MARKER, ['서비스 상태를 확인하지 못했습니다 (string).']],
+    ];
+    for (const [action, method, error, lines] of cases) {
+      it(`service ${action.join(' ')}, when ${method} fails: ${lines[0]}`, async () => {
+        const stub = stubSystemd({ fail: { [method]: error } });
+        const result = await runReal(['service', ...action], linuxWiring(stub.systemd), {
+          ...LINUX,
+          root: programRoot(),
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+        });
+        assert.equal(result.code, EXIT.failed);
+        assert.deepEqual(result.err, lines);
+        assert.deepEqual(result.out, []);
+        assert.equal(result.err.join('\n').includes(MARKER), false);
+        assert.equal(asked(stub).at(-1), method, 'nothing is asked of the service after a failure');
+      });
+    }
+  });
+
+  describe('says a user manager that cannot be reached in one line of its own, with its usual cause and what to do', () => {
+    /** Every form of the command, and each thing it asks the user manager that can find it out of reach. */
+    const asks: readonly (readonly [
+      readonly string[],
+      SystemdMethod,
+      'show' | 'stop' | 'start' | 'restart' | 'enable',
+    ])[] = [
+      [['install', '--dev'], 'status', 'show'],
+      [['install', '--dev'], 'install', 'enable'],
+      [['uninstall'], 'status', 'show'],
+      [['uninstall'], 'uninstall', 'stop'],
+      [['stop'], 'status', 'show'],
+      [['stop'], 'stop', 'stop'],
+      [['start'], 'status', 'show'],
+      [['start'], 'start', 'start'],
+      [['restart'], 'restart', 'restart'],
+      [['status'], 'status', 'show'],
+    ];
+    for (const [action, method, verb] of asks) {
+      it(`service ${action.join(' ')}, when ${method} finds it out of reach`, async () => {
+        const error = new SystemdError(`a message that says something else ${MARKER}`, verb, 1, {
+          unreachable: true,
+        });
+        const stub = stubSystemd({ fail: { [method]: error } });
+        const result = await runReal(['service', ...action], linuxWiring(stub.systemd), {
+          ...LINUX,
+          root: programRoot(),
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+        });
+        assert.deepEqual([result.code, result.out, result.err], [EXIT.failed, [], [UNREACHABLE]]);
+        assert.equal(asked(stub).at(-1), method, 'nothing more is asked of it');
+      });
+    }
+
+    it('says so for every form of the command where systemctl itself cannot connect', async () => {
+      const said: readonly string[] = [
+        'Failed to connect to bus: No such file or directory\n',
+        'Failed to connect to user scope bus via local transport: No medium found\n',
+      ];
+      for (const stderr of said) {
+        const out = { code: 1, stderr };
+        const everything = {
+          show: out,
+          restart: out,
+          stop: out,
+          start: out,
+          enable: out,
+          'daemon-reload': out,
+        };
+        for (const [action] of ACTIONS) {
+          const { systemd, asked: acts } = systemdOver(everything);
+          const result = await runReal(['service', ...action], linuxWiring(systemd), {
+            ...LINUX,
+            root: programRoot(),
+            env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+          });
+          const command = `service ${action.join(' ')}`;
+          assert.deepEqual([result.code, result.out, result.err], [EXIT.failed, [], [UNREACHABLE]], command);
+          assert.deepEqual(acts, action[0] === 'restart' ? ['restart'] : [], command);
+        }
+      }
+    });
+
+    it('is one line of Korean that names the command to run for the account of this program, at its end', async () => {
+      assert.match(UNREACHABLE, HANGUL);
+      assert.equal(/[\n\r]/.test(UNREACHABLE), false);
+      assert.match(UNREACHABLE, /su나 sudo/);
+      const error = new SystemdError(MARKER, 'show', 1, { unreachable: true });
+      const stub = stubSystemd({ fail: { status: error } });
+      const result = await runReal(['service', 'status'], linuxWiring(stub.systemd, { uid: 1000 }), {
+        ...LINUX,
+        env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+      });
+      assert.deepEqual(result.err, [UNREACHABLE.replace(/4321$/, '1000')]);
+      assert.match(result.err[0] ?? '', /: sudo loginctl enable-linger 1000$/);
+    });
+
+    it('reads that from the field of the error of the systemd adapter, never from a message', async () => {
+      const others: readonly (readonly [unknown, string])[] = [
+        [
+          new SystemdError('Failed to connect to bus: No such file or directory', 'show', 1),
+          '서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 1).',
+        ],
+        [
+          new SystemdError(MARKER, 'show', 1, { unreachable: 'yes' as never }),
+          '서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 1).',
+        ],
+        // Only a plain yes in the field says so.
+        [
+          Object.assign(new SystemdError(MARKER, 'show', 1), { unreachable: 'yes' }),
+          '서비스 상태를 확인하지 못했습니다 (systemctl show 종료 코드 1).',
+        ],
+        [
+          Object.assign(new Error(MARKER), {
+            name: 'SystemdError',
+            verb: 'show',
+            code: 1,
+            unreachable: true,
+          }),
+          '서비스 상태를 확인하지 못했습니다 (SystemdError).',
+        ],
+        [
+          Object.assign(new LaunchdError(MARKER, 'print', 1), { unreachable: true }),
+          '서비스 상태를 확인하지 못했습니다 (launchctl print 종료 코드 1).',
+        ],
+        [
+          new Error('the user manager of the account could not be reached'),
+          '서비스 상태를 확인하지 못했습니다 (Error).',
+        ],
+      ];
+      for (const [error, line] of others) {
+        const stub = stubSystemd({ fail: { status: error } });
+        const result = await runReal(['service', 'status'], linuxWiring(stub.systemd), {
+          ...LINUX,
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+        });
+        assert.deepEqual(result.err, [line]);
+      }
+    });
+  });
+
+  describe('install sees to lingering, once the service is installed', () => {
+    const INSTALLED = ['서비스를 설치했습니다.', '이 디렉터리의 코드로 실행합니다.'];
+    const TURNED_ON = '부팅할 때 브리지가 시작되도록 이 계정의 lingering을 켰습니다.';
+    const NOT_AT_BOOT =
+      'lingering을 켜지 못해 브리지는 부팅할 때가 아니라 이 계정이 로그인할 때 시작하고 로그아웃하면 멈춥니다. 부팅할 때 시작하게 하려면 다음 명령을 한 번 실행해 주세요: sudo loginctl enable-linger 4321';
+    const broken = (): Error => new Error(`logind broke ${MARKER}`);
+
+    type Row = readonly [
+      name: string,
+      logind: Parameters<typeof stubSystemd>[0],
+      said: readonly string[],
+      asked: readonly string[],
+    ];
+    const rows: readonly Row[] = [
+      ['lingering is on: nothing is asked for, and nothing said', { linger: 'on' }, [], ['lingering']],
+      [
+        'lingering is off and logind turns it on: one line says so',
+        { linger: 'off', grants: true },
+        [TURNED_ON],
+        ['lingering', 'enableLinger'],
+      ],
+      [
+        'lingering is off and logind refuses: one line says what follows, and the command to run with root',
+        { linger: 'off', grants: false },
+        [NOT_AT_BOOT],
+        ['lingering', 'enableLinger'],
+      ],
+      [
+        'logind does not say whether it is on, and turns it on',
+        { linger: 'unknown', grants: true },
+        [TURNED_ON],
+        ['lingering', 'enableLinger'],
+      ],
+      [
+        'logind does not say whether it is on, and refuses',
+        { linger: 'unknown', grants: false },
+        [NOT_AT_BOOT],
+        ['lingering', 'enableLinger'],
+      ],
+      [
+        'logind cannot be asked whether it is on',
+        { linger: 'off', grants: true, fail: { lingering: broken() } },
+        [NOT_AT_BOOT],
+        ['lingering'],
+      ],
+      [
+        'logind cannot be asked to turn it on',
+        { linger: 'off', fail: { enableLinger: broken() } },
+        [NOT_AT_BOOT],
+        ['lingering', 'enableLinger'],
+      ],
+    ];
+    for (const [name, logind, said, methods] of rows) {
+      it(name, async () => {
+        const stub = stubSystemd(logind);
+        const result = await runReal(['service', 'install', '--dev'], linuxWiring(stub.systemd), {
+          ...LINUX,
+          root: programRoot(),
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+        });
+        // The service is installed whatever logind says.
+        assert.deepEqual([result.code, result.out, result.err], [EXIT.ok, [...INSTALLED, ...said], []]);
+        assert.deepEqual(asked(stub), ['status', 'install', ...methods]);
+        for (const line of result.out) {
+          assert.match(line, HANGUL);
+          assert.equal(/[\n\r]/.test(line), false, 'one line');
+        }
+      });
+    }
+
+    it('takes only a plain yes for lingering that is on, and for a logind that turned it on', async () => {
+      for (const answer of ['yes', 1, {}, null]) {
+        const stub = stubSystemd();
+        const odd: Wiring['systemd'] = (home, runtimeDir) => ({
+          ...stub.systemd(home, runtimeDir),
+          lingering: async () => answer as never,
+          enableLinger: async () => answer as never,
+        });
+        const result = await runReal(['service', 'install', '--dev'], linuxWiring(odd), {
+          ...LINUX,
+          root: programRoot(),
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+        });
+        assert.deepEqual(result.out, [...INSTALLED, NOT_AT_BOOT], String(answer));
+      }
+    });
+
+    it('names the command for the account of this program', async () => {
+      const stub = stubSystemd({ linger: 'off' });
+      const result = await runReal(
+        ['service', 'install', '--dev'],
+        linuxWiring(stub.systemd, { uid: 1000 }),
+        { ...LINUX, root: programRoot(), env: { HOME: scratch(), PATH: '/usr/bin:/bin' } },
+      );
+      assert.match(result.out.at(-1) ?? '', /: sudo loginctl enable-linger 1000$/);
+    });
+
+    it('looks at lingering only after an install that succeeded', async () => {
+      for (const method of ['status', 'install'] as const) {
+        const stub = stubSystemd({ linger: 'off', fail: { [method]: new SystemdError(MARKER, 'show', 1) } });
+        const result = await runReal(['service', 'install', '--dev'], linuxWiring(stub.systemd), {
+          ...LINUX,
+          root: programRoot(),
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+        });
+        assert.equal(result.code, EXIT.failed);
+        assert.equal(asked(stub).at(-1), method);
+        assert.deepEqual(result.out, []);
+      }
+    });
+
+    it('is the only form of the command that looks at lingering', async () => {
+      for (const [action] of ACTIONS) {
+        if (action[0] === 'install') continue;
+        const stub = stubSystemd({ linger: 'off', status: RUNNING });
+        await runReal(['service', ...action], linuxWiring(stub.systemd), {
+          ...LINUX,
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin' },
+        });
+        const about = asked(stub).filter((method) => method === 'lingering' || method === 'enableLinger');
+        assert.deepEqual(about, [], action.join(' '));
+      }
+    });
+  });
+
+  it('asks for the user manager with the XDG_RUNTIME_DIR of its environment as it stands, once for a command', async () => {
+    const dirs: readonly (readonly [Record<string, string>, string | undefined])[] = [
+      [{ XDG_RUNTIME_DIR: '/run/user/4321' }, '/run/user/4321'],
+      [{ XDG_RUNTIME_DIR: 'relative/dir' }, 'relative/dir'],
+      [{ XDG_RUNTIME_DIR: '' }, ''],
+      [{}, undefined],
+    ];
+    for (const [variables, dir] of dirs) {
+      for (const [action] of ACTIONS) {
+        const stub = stubSystemd({ status: RUNNING });
+        const result = await runReal(['service', ...action], linuxWiring(stub.systemd), {
+          ...LINUX,
+          root: programRoot(),
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin', ...variables },
+        });
+        assert.equal(result.code, EXIT.ok, action.join(' '));
+        assert.deepEqual(stub.runtimeDirs, [dir], action.join(' '));
+      }
+    }
+  });
+
+  it('needs HOME, and PATH to install, as on macOS', async () => {
+    const cases: readonly (readonly [readonly string[], Record<string, string>, RegExp])[] = [
+      [['install', '--dev'], { PATH: '/usr/bin' }, /^HOME /],
+      [['install', '--dev'], { HOME: '/home/user' }, /^PATH /],
+      [['status'], {}, /^HOME /],
+    ];
+    for (const [action, env, words] of cases) {
+      const stub = stubSystemd();
+      const result = await runReal(['service', ...action], linuxWiring(stub.systemd), {
+        ...LINUX,
+        root: programRoot(),
+        env,
+      });
+      assert.equal(result.code, EXIT.failed);
+      assert.match(result.err[0] ?? '', words);
+      assert.deepEqual(stub.calls, []);
+    }
+  });
+
+  describe('start and restart look at the installed unit before they ask the user manager anything', () => {
+    const NOT_DONE = {
+      start: '서비스를 시작하지 않았습니다.',
+      restart: '서비스를 다시 시작하지 않았습니다.',
+    } as const;
+    const INSTALL_AGAIN = 'service install을 다시 실행해 주세요.';
+    const UNINSTALL_FIRST =
+      'service uninstall로 서비스를 제거하고 배포한 뒤 service install을 실행해 주세요.';
+    /** A user manager nobody may ask: nothing can run from such a definition. */
+    const notAsked: Wiring['systemd'] = () => assert.fail('the user manager is not to be asked');
+    const env = (home: string) => ({ HOME: home, PATH: '/usr/bin:/bin' });
+
+    for (const action of ['start', 'restart'] as const) {
+      for (const [name, there, put] of BINARIES) {
+        if (there) continue;
+        for (const released of [true, false]) {
+          it(`service ${action}: a unit that names ${name} is left alone, ${released ? 'and an install is named' : 'and the way out without a release'}`, async () => {
+            const home = homeWithUnit(releaseEntry, put(scratch()));
+            if (released) withRelease(home);
+            const before = everythingBelow(home);
+            const { code, out, err } = await runReal(['service', action], linuxWiring(notAsked), {
+              ...LINUX,
+              env: env(home),
+            });
+            assert.deepEqual(
+              [code, out, err],
+              [
+                EXIT.failed,
+                [],
+                [
+                  `서비스 정의에 적힌 Node 실행 파일이 없어 ${NOT_DONE[action]}`,
+                  released ? INSTALL_AGAIN : UNINSTALL_FIRST,
+                ],
+              ],
+            );
+            assert.deepEqual(everythingBelow(home), before, 'nothing below the home directory was touched');
+          });
+        }
+      }
+
+      it(`service ${action}: the release link without a current release is left alone, and the deploy that makes one is named`, async () => {
+        const home = homeWithUnit(releaseEntry);
+        const { code, out, err } = await runReal(['service', action], linuxWiring(notAsked), {
+          ...LINUX,
+          env: env(home),
+        });
+        assert.deepEqual(
+          [code, out, err],
+          [
+            EXIT.failed,
+            [],
+            [`서비스가 실행할 현재 릴리스가 없어 ${NOT_DONE[action]}`, 'deploy로 릴리스를 만들어 주세요.'],
+          ],
+        );
+      });
+
+      it(`service ${action}: a working copy that is gone is left alone, and an install is named`, async () => {
+        const home = homeWithUnit(() => join(scratch(), 'gone', 'src', 'cli.ts'));
+        withRelease(home);
+        const { code, out, err } = await runReal(['service', action], linuxWiring(notAsked), {
+          ...LINUX,
+          env: env(home),
+        });
+        assert.deepEqual(
+          [code, out, err],
+          [EXIT.failed, [], [`서비스 정의에 적힌 프로그램 파일이 없어 ${NOT_DONE[action]}`, INSTALL_AGAIN]],
+        );
+      });
+    }
+
+    it('start and restart a service whose unit names a Node binary and an entry file that are there, and one that is not installed', async () => {
+      const homes: readonly (readonly [string, () => string])[] = [
+        ...BINARIES.filter(([, there]) => there).map(
+          ([name, , put]) =>
+            [
+              `the unit names ${name}`,
+              () => {
+                const home = homeWithUnit(releaseEntry, put(scratch()));
+                withRelease(home);
+                return home;
+              },
+            ] as const,
+        ),
+        ['no service was ever installed', () => scratch()],
+      ];
+      for (const [name, arrange] of homes) {
+        const home = arrange();
+        const starting = stubSystemd();
+        const started = await runReal(['service', 'start'], linuxWiring(starting.systemd), {
+          ...LINUX,
+          env: env(home),
+        });
+        assert.deepEqual(
+          [started.code, started.out, started.err],
+          [EXIT.ok, ['서비스를 시작했습니다.'], []],
+          name,
+        );
+        assert.deepEqual(asked(starting), ['status', 'start'], name);
+        const restarting = stubSystemd();
+        const restarted = await runReal(['service', 'restart'], linuxWiring(restarting.systemd), {
+          ...LINUX,
+          env: env(home),
+        });
+        assert.equal(restarted.code, EXIT.ok, name);
+        assert.deepEqual(asked(restarting), ['restart'], name);
+      }
+    });
+
+    it('each platform reads the definition of its own service manager, and not the one of the other that lies in the home directory', async () => {
+      const gone = join(scratch(), 'node');
+      // A property list of launchd on Linux, and a unit of systemd on macOS: neither is this machine's service.
+      const plistOnLinux = homeWithService(releaseEntry, gone);
+      const unitOnMac = homeWithUnit(releaseEntry, gone);
+      for (const action of ['start', 'restart'] as const) {
+        const linux = stubSystemd();
+        const onLinux = await runReal(['service', action], linuxWiring(linux.systemd), {
+          ...LINUX,
+          env: env(plistOnLinux),
+        });
+        assert.deepEqual([onLinux.code, onLinux.err], [EXIT.ok, []], action);
+        const mac = stubLaunchd();
+        const onMac = await runReal(['service', action], testWiring({ launchd: mac.launchd }), {
+          env: env(unitOnMac),
+        });
+        assert.deepEqual([onMac.code, onMac.err], [EXIT.ok, []], action);
+      }
+      // Each is found by the platform whose service manager it belongs to.
+      const linux = await runReal(['service', 'start'], linuxWiring(notAsked), {
+        ...LINUX,
+        env: env(unitOnMac),
+      });
+      assert.match(linux.err[0] ?? '', /^서비스 정의에 적힌 Node 실행 파일이 없어 /);
+      const mac = await runReal(
+        ['service', 'start'],
+        testWiring({ launchd: () => assert.fail('launchd is not to be asked') }),
+        { env: env(plistOnLinux) },
+      );
+      assert.match(mac.err[0] ?? '', /^서비스 정의에 적힌 Node 실행 파일이 없어 /);
+    });
+  });
+});
+
+// ----------------------------------------------------------------------------- deploy and doctor on Linux
+
+describe('deploy on Linux', { timeout: 30_000 }, () => {
+  const DEPLOYED: DeployResult = { outcome: 'deployed', sha: SHA, version: '1.2.3+0123456', started: true };
+
+  /** Run `deploy` on Linux with a deploy module that records what it was given. */
+  const deployOnLinux = async (
+    env: Record<string, string>,
+    systemd: Wiring['systemd'],
+    args: readonly string[] = [],
+  ) => {
+    const seen: DeployDeps[] = [];
+    let loads = 0;
+    const run = await runReal(
+      ['deploy', ...args],
+      linuxWiring(systemd, {
+        modules: {
+          deploy: async () => {
+            loads += 1;
+            return {
+              async deploy(deps) {
+                seen.push(deps);
+                return DEPLOYED;
+              },
+            };
+          },
+        },
+      }),
+      { platform: 'linux', root: programRoot(), env },
+    );
+    return { ...run, seen, loads: () => loads };
+  };
+  const notAsked: Wiring['systemd'] = () => assert.fail('the user manager is not to be asked');
+
+  describe('is handed the systemd service of the account when its installed unit runs the release link with a Node binary that is there', () => {
+    for (const [name, there, put] of BINARIES) {
+      if (!there) continue;
+      it(`the unit names ${name}`, async () => {
+        const home = homeWithUnit(releaseEntry, put(scratch()));
+        const stub = stubSystemd({ status: { loaded: true, running: false } });
+        const linux = await deployOnLinux(
+          { HOME: home, PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: '/run/user/4321' },
+          stub.systemd,
+        );
+        assert.equal(linux.code, EXIT.ok);
+        assert.deepEqual(linux.err, []);
+        const service = linux.seen[0]?.service;
+        assert.ok(service);
+        assert.deepEqual(stub.calls, [], 'the service is asked nothing before the deploy asks');
+        assert.deepEqual(stub.runtimeDirs, ['/run/user/4321']);
+        assert.equal(await service.loaded(), true);
+        await service.stop();
+        await service.start();
+        assert.deepEqual(stub.calls, [
+          { method: 'status', home, argument: 'slack-agent-bridge' },
+          { method: 'stop', home, argument: 'slack-agent-bridge' },
+          { method: 'start', home, argument: 'slack-agent-bridge' },
+        ]);
+
+        const unloaded = await deployOnLinux({ HOME: home, PATH: '/usr/bin:/bin' }, stubSystemd().systemd);
+        assert.equal(await unloaded.seen[0]?.service?.loaded(), false);
+      });
+    }
+  });
+
+  it('is handed no service, and asks the user manager nothing, where no unit is installed as an install writes one', async () => {
+    const without: readonly (readonly [string, () => string])[] = [
+      ['no service was ever installed', () => scratch()],
+      [
+        'what is in the place of the unit is none an install writes',
+        () => {
+          const home = scratch();
+          const file = unitPath(home, DEFAULT_SERVICE_LABEL);
+          mkdirSync(dirname(file), { recursive: true });
+          writeFileSync(file, '[Service]\nExecStart=/usr/bin/node /srv/bridge/src/cli.ts run\n');
+          return home;
+        },
+      ],
+    ];
+    for (const [name, arrange] of without) {
+      const { code, seen, err } = await deployOnLinux({ HOME: arrange(), PATH: '/usr/bin:/bin' }, notAsked);
+      assert.deepEqual([code, err], [EXIT.ok, []], name);
+      assert.equal(Object.hasOwn(seen[0] ?? {}, 'service'), false, name);
+    }
+  });
+
+  it('refuses for a unit that runs a working copy, or names a Node binary that is not there, in the words it has on macOS, and touches nothing', async () => {
+    const WORKING_COPY = '서비스가 작업 사본의 코드를 실행하도록 설치되어 있어 배포하지 않았습니다.';
+    const NO_NODE = '서비스 정의에 적힌 Node 실행 파일이 없어 배포하지 않았습니다.';
+    const UNINSTALL_FIRST =
+      'service uninstall로 서비스를 제거하고 배포한 뒤 service install을 실행해 주세요.';
+    const rows: readonly (readonly [string, () => string, boolean, readonly string[]])[] = [
+      [
+        'installed with --dev, with a release it could run',
+        () => homeWithUnit(() => join(programRoot(), 'src', 'cli.ts')),
+        true,
+        [WORKING_COPY, 'service install을 실행해 현재 릴리스로 실행하게 바꾼 뒤 다시 배포해 주세요.'],
+      ],
+      [
+        'installed with --dev, and nothing was ever deployed',
+        () => homeWithUnit(() => join(programRoot(), 'src', 'cli.ts')),
+        false,
+        [WORKING_COPY, UNINSTALL_FIRST],
+      ],
+      [
+        'a Node binary that is gone, with a release an install could run',
+        () => homeWithUnit(releaseEntry, join(scratch(), 'node')),
+        true,
+        [NO_NODE, 'service install을 다시 실행한 뒤 배포해 주세요.'],
+      ],
+      [
+        'a Node binary that is gone, and nothing was ever deployed',
+        () => homeWithUnit(releaseEntry, join(scratch(), 'node')),
+        false,
+        [NO_NODE, UNINSTALL_FIRST],
+      ],
+    ];
+    for (const [name, arrange, released, lines] of rows) {
+      const home = arrange();
+      if (released) withRelease(home);
+      const before = everythingBelow(home);
+      const { code, seen, loads, out, err } = await deployOnLinux(
+        { HOME: home, PATH: '/usr/bin:/bin' },
+        notAsked,
+        ['--force', '--no-ci-check'],
+      );
+      assert.deepEqual([code, out, err], [EXIT.failed, [], lines], name);
+      assert.deepEqual(seen, [], name);
+      assert.equal(loads(), 0, `${name}: the deploy is not even loaded`);
+      assert.deepEqual(everythingBelow(home), before, name);
+    }
+  });
+
+  it('is handed, with the service, what service start says about a start that left the service loaded without a daemon, and nothing about any other failure', async () => {
+    const home = homeWithUnit(releaseEntry);
+    withRelease(home);
+    const env = { HOME: home, PATH: '/usr/bin:/bin' };
+    /** A systemd that keeps starting a daemon that exits, whatever it is asked. */
+    const stuck = systemdOver({ show: { stdout: SHOWS['between two starts'] } }).systemd;
+
+    const started = await runReal(['service', 'start'], linuxWiring(stuck), { platform: 'linux', env });
+    assert.equal(started.code, EXIT.failed);
+    assert.deepEqual(started.err, [
+      '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
+      'doctor로 원인을 확인해 주세요.',
+    ]);
+
+    const { seen } = await deployOnLinux(env, stuck);
+    const service = seen[0]?.service;
+    assert.ok(service);
+    const refusal: unknown = await service.start().then(
+      () => assert.fail('the start is to fail'),
+      (error: unknown) => error,
+    );
+    assert.ok(refusal instanceof SystemdError);
+    assert.deepEqual(service.startFailure?.(refusal), started.err, 'the lines of service start, as they are');
+
+    const others: readonly unknown[] = [
+      new SystemdError(MARKER, 'show', 1),
+      new SystemdError(MARKER, 'show'),
+      new SystemdError(MARKER, 'start', 0),
+      new SystemdError(MARKER, 'stop', 0),
+      new SystemdError(MARKER, 'unit'),
+      new SystemdError(MARKER, 'print' as 'show', 0),
+      Object.assign(new Error(MARKER), { name: 'SystemdError', verb: 'show', code: 0 }),
+      new Error(MARKER),
+      MARKER,
+      undefined,
+    ];
+    for (const other of others) assert.equal(service.startFailure?.(other), undefined, String(other));
+  });
+
+  it('says the line about a user manager that cannot be reached once, when the deploy meets it, and passes the error on', async () => {
+    const home = homeWithUnit(releaseEntry);
+    const out = { code: 1, stderr: 'Failed to connect to bus: No medium found\n' };
+    const { systemd } = systemdOver({ show: out, stop: out, start: out });
+    const { seen, err } = await deployOnLinux({ HOME: home, PATH: '/usr/bin:/bin' }, systemd);
+    const service = seen[0]?.service;
+    assert.ok(service);
+    assert.deepEqual(err, [], 'nothing is said before the deploy asks');
+
+    const unreached = (error: unknown): boolean => error instanceof SystemdError && error.unreachable;
+    await assert.rejects(service.loaded(), unreached);
+    assert.equal(err.length, 1);
+    assert.match(
+      err[0] ?? '',
+      /^이 계정의 systemd 사용자 관리자에 연결하지 못했습니다\. .+: sudo loginctl enable-linger 4321$/,
+    );
+    await assert.rejects(service.stop(), unreached);
+    await assert.rejects(service.start(), unreached);
+    await assert.rejects(service.loaded(), unreached);
+    assert.equal(err.length, 1, 'it is said once');
+  });
+
+  it('says nothing of its own about any other failure of the service: the deploy names it', async () => {
+    const home = homeWithUnit(releaseEntry);
+    const stub = stubSystemd({
+      fail: {
+        status: new SystemdError('Failed to connect to bus', 'show', 1),
+        stop: new SystemdError(MARKER, 'stop', 5),
+        start: new TypeError(MARKER),
+      },
+    });
+    const { seen, err } = await deployOnLinux({ HOME: home, PATH: '/usr/bin:/bin' }, stub.systemd);
+    const service = seen[0]?.service;
+    assert.ok(service);
+    await assert.rejects(service.loaded(), SystemdError);
+    await assert.rejects(service.stop(), SystemdError);
+    await assert.rejects(service.start(), TypeError);
+    assert.deepEqual(err, []);
+  });
+});
+
+describe('a platform whose service manager the command line does not know', { timeout: 30_000 }, () => {
+  it('hands a deploy no service and asks no service manager, whatever definitions lie in the home directory', async () => {
+    for (const platform of ['freebsd', 'win32', 'aix'] as const) {
+      // A property list of launchd and a unit of systemd, each as an install writes it, and each
+      // with a Node binary that is gone: on its own platform the deploy would be refused.
+      const gone = join(scratch(), 'node');
+      const home = homeWithUnit(releaseEntry, gone, homeWithService(releaseEntry, gone));
+      const seen: DeployDeps[] = [];
+      const result = await runReal(
+        ['deploy'],
+        testWiring({
+          modules: {
+            deploy: async () => ({
+              async deploy(deps) {
+                seen.push(deps);
+                return { outcome: 'deployed', sha: SHA, version: '1.2.3+0123456', started: false };
+              },
+            }),
+          },
+        }),
+        { platform, root: programRoot(), env: { HOME: home, PATH: '/usr/bin:/bin' } },
+      );
+      assert.deepEqual([result.code, result.err], [EXIT.ok, []], platform);
+      assert.equal(seen.length, 1, platform);
+      assert.equal(Object.hasOwn(seen[0] ?? {}, 'service'), false, platform);
+    }
+  });
+});
+
+describe('deploy: the question to GitHub itself', { timeout: 30_000 }, () => {
+  it('hands the deploy commitRuns of the adapter with the fetch of the wiring, on every platform, and asks nothing before the deploy asks', async () => {
+    const answer = JSON.stringify({
+      total_count: 1,
+      workflow_runs: [{ head_sha: SHA, status: 'completed', conclusion: 'success', name: 'ci' }],
+    });
+    for (const platform of ['darwin', 'linux', 'freebsd'] as const) {
+      const asked: { url: string; init: RequestInit | undefined }[] = [];
+      const fetchStub = (async (input: unknown, init?: RequestInit) => {
+        asked.push({ url: String(input), init });
+        return new Response(answer, { status: 200 });
+      }) as typeof fetch;
+      const seen: DeployDeps[] = [];
+      const result = await runReal(
+        ['deploy'],
+        testWiring({
+          fetch: fetchStub,
+          modules: {
+            deploy: async () => ({
+              async deploy(deps) {
+                seen.push(deps);
+                return { outcome: 'refused', reason: 'ci' };
+              },
+            }),
+          },
+        }),
+        {
+          platform,
+          root: programRoot(),
+          env: { HOME: scratch(), PATH: '/usr/bin:/bin', GH_TOKEN: MARKER, GITHUB_TOKEN: MARKER },
+        },
+      );
+      assert.equal(result.code, EXIT.failed);
+      const [deps] = seen;
+      assert.ok(deps);
+      assert.equal(asked.length, 0, `${platform}: nothing is asked before the deploy asks`);
+
+      assert.deepEqual(await deps.checks('https://github.com/example/bridge.git', SHA), {
+        ok: true,
+        runs: [{ status: 'completed', conclusion: 'success' }],
+      });
+      assert.deepEqual(
+        asked.map((call) => call.url),
+        [`https://api.github.com/repos/example/bridge/actions/runs?head_sha=${SHA}&per_page=100&page=1`],
+        platform,
+      );
+      const headers = { ...(asked[0]?.init?.headers as Record<string, string>) };
+      assert.deepEqual(headers, {
+        'user-agent': 'slack-agent-bridge',
+        accept: 'application/vnd.github+json',
+      });
+      assert.equal(asked[0]?.init?.redirect, 'manual');
+      assert.equal(asked[0]?.init?.body, undefined);
+
+      // An address that names no repository on github.com is not asked about.
+      assert.deepEqual(await deps.checks('https://example.org/example/bridge.git', SHA), {
+        ok: false,
+        problem: 'not_github',
+      });
+      assert.equal(asked.length, 1);
+    }
+  });
+
+  it('tells the deploy that a program is not there with 127, which is how the deploy knows a machine without gh', async () => {
+    const seen: DeployDeps[] = [];
+    const home = scratch();
+    await runReal(
+      ['deploy'],
+      testWiring({
+        modules: {
+          deploy: async () => ({
+            async deploy(deps) {
+              seen.push(deps);
+              return { outcome: 'refused', reason: 'ci' };
+            },
+          }),
+        },
+      }),
+      { platform: 'linux', root: programRoot(), env: { HOME: home, PATH: `${home}:/usr/bin:/bin` } },
+    );
+    const [deps] = seen;
+    assert.ok(deps);
+    // Looked for by its name on the PATH of the deploy, as `gh` is, and by its path.
+    const byName = await deps.run('no-such-program-of-the-bridge', ['run', 'list'], { cwd: home });
+    assert.equal(byName.code, 127);
+    assert.equal((await deps.run(join(home, 'no-such-program'), [])).code, 127);
+    // A program that is there and fails says so with its own exit code.
+    fileAt(join(home, 'there'), 0o755);
+    writeFileSync(join(home, 'there'), '#!/bin/sh\nexit 4\n');
+    assert.equal((await deps.run('there', [], { cwd: home })).code, 4);
+  });
+});
+
+describe('doctor on Linux', { timeout: 30_000 }, () => {
+  const okReport: DoctorReport = { checks: [{ id: 'node', title: 'Node', status: 'ok' }], ok: true };
+
+  /** Run `doctor` on a platform with a doctor module that records what it was given. */
+  const depsOf = async (
+    platform: NodeJS.Platform,
+    wiring: Parameters<typeof testWiring>[0],
+    env: Record<string, string> = { HOME: '/home/user', PATH: '/usr/bin:/bin' },
+    args: readonly string[] = [],
+  ): Promise<DoctorDeps> => {
+    const seen: DoctorDeps[] = [];
+    const result = await runReal(
+      ['doctor', ...args],
+      testWiring({
+        ...wiring,
+        modules: {
+          doctor: async () => ({
+            runDoctor: async (deps) => {
+              seen.push(deps);
+              return okReport;
+            },
+            formatReport: () => '✔ Node 26\n',
+          }),
+        },
+      }),
+      { platform, root: programRoot(), env },
+    );
+    assert.equal(result.code, EXIT.ok);
+    const [deps] = seen;
+    assert.ok(deps);
+    return deps;
+  };
+
+  it('asks the user manager of systemd about the service of the bridge, logind about lingering, and launchd nothing', async () => {
+    const stub = stubSystemd({ status: { loaded: true, running: true, pid: 4242 }, linger: 'off' });
+    const deps = await depsOf(
+      'linux',
+      { systemd: stub.systemd, launchd: noLaunchd },
+      { HOME: '/home/user', PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: '/run/user/4321' },
+    );
+    assert.deepEqual(stub.calls, [], 'nothing is asked before a check asks');
+    assert.deepEqual(stub.runtimeDirs, ['/run/user/4321']);
+    assert.deepEqual(await deps.service?.status(), { loaded: true, running: true, pid: 4242 });
+    assert.equal(await deps.service?.linger?.on(), false);
+    assert.deepEqual(stub.calls, [
+      { method: 'status', home: '/home/user', argument: 'slack-agent-bridge' },
+      { method: 'lingering', home: '/home/user', argument: undefined },
+    ]);
+    // The command a hint names is the one for the account of this program.
+    assert.equal(deps.service?.linger?.command, 'sudo loginctl enable-linger 4321');
+    const other = await depsOf('linux', { systemd: stubSystemd().systemd, launchd: noLaunchd, uid: 1000 });
+    assert.equal(other.service?.linger?.command, 'sudo loginctl enable-linger 1000');
+  });
+
+  it('passes on what logind says about lingering as it says it: on, off, or nothing', async () => {
+    for (const [linger, answer] of [
+      ['on', true],
+      ['off', false],
+      ['unknown', undefined],
+    ] as const) {
+      const deps = await depsOf('linux', { systemd: stubSystemd({ linger }).systemd, launchd: noLaunchd });
+      assert.equal(await deps.service?.linger?.on(), answer);
+    }
+  });
+
+  it('hands the checks no lingering on macOS, where launchd starts the service at boot by itself', async () => {
+    const deps = await depsOf('darwin', {
+      launchd: stubLaunchd().launchd,
+      systemd: () => assert.fail('the user manager of systemd is not to be asked on macOS'),
+    });
+    assert.ok(deps.service);
+    assert.deepEqual(Object.keys(deps.service), ['status']);
+  });
+
+  it('hands the checks the service with --fit as well, and asks nothing of it', async () => {
+    const stub = stubSystemd();
+    const deps = await depsOf('linux', { systemd: stub.systemd, launchd: noLaunchd }, undefined, ['--fit']);
+    assert.equal(deps.fit, true);
+    assert.ok(deps.service?.linger);
+    assert.deepEqual(stub.calls, []);
+  });
+
+  /** What the checks themselves say of the service and of its start at boot, run by the command as it is. */
+  const saidOfService = async (
+    home: string,
+    systemd: Wiring['systemd'],
+  ): Promise<{ service: string[]; boot: string[]; daemon: string[] }> => {
+    const wiring = linuxWiring(systemd, {
+      sandbox: async () => ({ ok: true }),
+      agentVersion: () => ({ pinned: '2.1.0', reported: async () => '2.1.0' }),
+      modules: { doctor: () => import('../../src/doctor.ts') },
+    });
+    const { out } = await runReal(['doctor', '--offline'], wiring, {
+      platform: 'linux',
+      root: programRoot(),
+      env: { HOME: home, PATH: '/usr/bin:/bin' },
+    });
+    const rowOf = (title: string): string[] => {
+      const at = out.findIndex((line) => new RegExp(`^\\S ${title}(?::|$)`).test(line));
+      assert.notEqual(at, -1, out.join('\n'));
+      return out.slice(at, out[at + 1]?.startsWith('  ') ? at + 2 : at + 1);
+    };
+    return { service: rowOf('서비스'), boot: rowOf('부팅 시 시작'), daemon: rowOf('데몬 상태') };
+  };
+
+  it('checks the service of a machine as the checks say it: the unit, the user manager and lingering', async () => {
+    const node = fileAt(join(scratch(), 'node'), 0o755);
+    const home = homeWithUnit(releaseEntry, node);
+    withRelease(home);
+    const running = stubSystemd({ status: { loaded: true, running: true, pid: 4242 }, linger: 'on' });
+    assert.deepEqual(await saidOfService(home, running.systemd), {
+      service: ['✔ 서비스: 실행 중 (pid 4242)'],
+      boot: ['✔ 부팅 시 시작: lingering이 켜져 있어 부팅할 때 시작합니다.'],
+      daemon: [
+        '⚠ 데몬 상태: 데몬이 남긴 상태 기록이 없습니다.',
+        '  서비스를 등록하고 시작했는지 확인해 주세요.',
+      ],
+    });
+
+    // The Node binary of the unit lost its execute permission: the command line's own judgement of it.
+    chmodSync(node, 0o644);
+    assert.deepEqual((await saidOfService(home, running.systemd)).service, [
+      '✖ 서비스: 서비스 정의에 적힌 Node 실행 파일이 없습니다.',
+      '  service install을 다시 실행해 주세요.',
+    ]);
+    chmodSync(node, 0o755);
+
+    const withoutLinger = stubSystemd({ status: { loaded: true, running: true, pid: 4242 }, linger: 'off' });
+    assert.deepEqual((await saidOfService(home, withoutLinger.systemd)).boot, [
+      '⚠ 부팅 시 시작: lingering이 꺼져 있어 브리지가 부팅할 때가 아니라 이 계정이 로그인할 때 시작하고 로그아웃하면 멈춥니다.',
+      '  부팅할 때 시작하게 하려면 다음 명령을 한 번 실행해 주세요: sudo loginctl enable-linger 4321',
+    ]);
+
+    const out = { code: 1, stderr: 'Failed to connect to bus: No medium found\n' };
+    assert.deepEqual((await saidOfService(home, systemdOver({ show: out }).systemd)).service, [
+      '⚠ 서비스: 이 계정의 systemd 사용자 관리자에 연결하지 못해 서비스 상태를 알 수 없습니다.',
+      '  이 계정으로 직접 로그인하거나(su나 sudo로 들어온 셸은 세션이 아닙니다) lingering을 켠 뒤 다시 실행해 주세요: sudo loginctl enable-linger 4321',
+    ]);
+  });
+
+  it('names the order of a first installation, and the command that runs the bridge by hand, on a machine without a service', async () => {
+    const said = await saidOfService(scratch(), stubSystemd({ linger: 'off' }).systemd);
+    assert.deepEqual(said, {
+      service: [
+        '⚠ 서비스: 서비스가 등록되어 있지 않습니다.',
+        '  먼저 deploy로 릴리스를 만들고, 그다음 service install로 서비스를 등록해 시작해 주세요.',
+      ],
+      boot: ['– 부팅 시 시작: 서비스가 설치되어 있지 않아 건너뜁니다.'],
+      daemon: [
+        '⚠ 데몬 상태: 데몬이 남긴 상태 기록이 없습니다.',
+        '  deploy로 릴리스를 만든 다음 service install로 서비스를 등록해 시작해 주세요. 직접 실행하려면 node src/cli.ts run을 쓰면 됩니다.',
+      ],
+    });
+  });
+
+  it('skips the service check on a Linux without systemd, where systemctl cannot be started; a systemctl that is there and fails is a check that could not be run', async () => {
+    // The wiring of the process on its own runner, which looks for the two programs where there
+    // are none: what it answers is what it answers on a machine that has no systemctl.
+    const started: string[] = [];
+    const without = processWiring((command, args, options) => {
+      started.push(command);
+      return runProgram(join(scratch(), command), args, options);
+    });
+    const said = await saidOfService(scratch(), without.systemd);
+    assert.deepEqual(said, {
+      service: ['– 서비스: 이 운영체제의 서비스 관리자는 아직 다루지 않습니다.'],
+      boot: ['– 부팅 시 시작: 서비스가 설치되어 있지 않아 건너뜁니다.'],
+      daemon: [
+        '⚠ 데몬 상태: 데몬이 남긴 상태 기록이 없습니다.',
+        '  deploy로 릴리스를 만든 다음 service install로 서비스를 등록해 시작해 주세요. 직접 실행하려면 node src/cli.ts run을 쓰면 됩니다.',
+      ],
+    });
+    assert.deepEqual(started, ['systemctl'], 'the service manager was looked for, once');
+
+    // A systemctl that is there and fails is a check that could not be run.
+    const failing = await saidOfService(scratch(), systemdOver({ show: { code: 1 } }).systemd);
+    assert.deepEqual(failing.service, ['✖ 서비스: 검사를 실행하지 못했습니다 (SystemdError).']);
+  });
+});
+
+describe('the next steps init names', { timeout: 30_000 }, () => {
+  it('are commands the command line carries out on Linux as on macOS: none says that the platform has no service', async () => {
+    // The four lines of step 9 of `init`, in their order: doctor, deploy, service install, and
+    // service install --dev for a try from the working copy.
+    const steps: readonly (readonly [keyof Commands, ...string[]])[] = [
+      ['doctor'],
+      ['deploy'],
+      ['service', 'install'],
+      ['service', 'install', '--dev'],
+    ];
+    for (const platform of ['darwin', 'linux'] as const) {
+      const wiring = testWiring({
+        launchd: stubLaunchd().launchd,
+        systemd: stubSystemd().systemd,
+        signals: new EventEmitter(),
+        modules: {
+          doctor: async () => ({
+            runDoctor: async () => ({ checks: [], ok: true }),
+            formatReport: () => '\n',
+          }),
+          deploy: async () => ({
+            deploy: async () => ({ outcome: 'deployed', sha: SHA, version: '1.2.3+0123456', started: false }),
+          }),
+        },
+      });
+      const home = releasedHome();
+      for (const step of steps) {
+        const result = await runReal(step, wiring, {
+          platform,
+          root: programRoot(),
+          env: { HOME: home, PATH: '/usr/bin:/bin' },
+        });
+        const command = `${step.join(' ')} on ${platform}`;
+        assert.equal(result.code, EXIT.ok, command);
+        assert.deepEqual(result.err, [], command);
+      }
+    }
+  });
+});
+
 describe('the environment of the process', { timeout: 30_000 }, () => {
   it('is read by no command beyond HOME, PATH, TMPDIR, LANG and USER', async () => {
     const read = new Set<string>();
@@ -3942,6 +5692,130 @@ describe('the environment of the process', { timeout: 30_000 }, () => {
       assert.equal(result.out.join('\n').includes(MARKER), false, line.join(' '));
     }
     assert.deepEqual([...read].sort(), ['HOME', 'LANG', 'PATH', 'TMPDIR', 'USER']);
+  });
+});
+
+describe('the environment of the process, on Linux', { timeout: 30_000 }, () => {
+  /** An environment that notes what is read of it, and may not be listed. */
+  const watched = (home: string): { env: Record<string, string>; read: Set<string> } => {
+    const read = new Set<string>();
+    const env = new Proxy<Record<string, string>>(
+      {
+        HOME: home,
+        PATH: '/usr/bin:/bin',
+        XDG_RUNTIME_DIR: '/run/user/4321',
+        DBUS_SESSION_BUS_ADDRESS: MARKER,
+        SLACK_BOT_TOKEN: MARKER,
+        AWS_SECRET_ACCESS_KEY: MARKER,
+        GH_TOKEN: MARKER,
+      },
+      {
+        get(target, key) {
+          if (typeof key === 'string') read.add(key);
+          return Reflect.get(target, key);
+        },
+        ownKeys: () => assert.fail('the environment is never listed'),
+      },
+    );
+    return { env, read };
+  };
+
+  it('is read by no command beyond the five variables and XDG_RUNTIME_DIR, which only a command that asks the user manager reads', async () => {
+    const stub = stubSystemd({ status: { loaded: true, running: true } });
+    const wiring = linuxWiring(stub.systemd, {
+      runDaemon: async () => EXIT.ok,
+      daemon: async () => undefined,
+      signals: new EventEmitter(),
+      terminal: () => ({ input: new PassThrough(), output: new PassThrough() }),
+      cwd: () => '/started/here',
+      modules: {
+        doctor: async () => ({ runDoctor: async () => ({ checks: [], ok: true }), formatReport: () => '\n' }),
+        slackCheck: async () => ({
+          askBotToken: async () => ({ ok: false, problem: 'unreachable' }) as const,
+          askAppToken: async () => ({ ok: false, problem: 'unreachable' }) as const,
+        }),
+        init: async () => ({
+          PAIRING_CODE_DIGITS: 8,
+          runInit: async () => ({ outcome: 'cancelled' }) as const,
+          pairWithOwner: async () => ({ userId: 'U0000000001' }),
+          importClaudeSettings: () => ({}),
+        }),
+        terminal: async () => ({
+          createTerminalPrompter: () => ({ say() {}, ask: async () => '', close() {} }),
+        }),
+        project: async () => ({
+          addProject: () => ({ outcome: 'done', lines: ['등록했습니다.'] }),
+          listProjects: () => ({ outcome: 'done', lines: [] }),
+          removeProject: () => ({ outcome: 'refused', lines: ['등록되지 않은 별칭입니다.'] }),
+          renameProject: () => ({ outcome: 'done', lines: ['별칭을 바꿨습니다.'] }),
+        }),
+        deploy: async () => ({ deploy: async () => ({ outcome: 'refused', reason: 'dirty' }) as const }),
+      },
+    });
+    const FIVE = ['HOME', 'LANG', 'PATH', 'TMPDIR', 'USER'];
+    /** Each command line, and whether it asks the user manager of systemd for anything. */
+    const lines: readonly (readonly [readonly [keyof Commands, ...string[]], boolean])[] = [
+      [['run'], false],
+      [['doctor', '--live', '--fit'], true],
+      [['doctor', '--offline'], true],
+      [['init', '--force'], false],
+      [['project', 'add', 'work/site', 'site'], false],
+      [['project', 'list'], false],
+      [['service', 'install', '--dev'], true],
+      [['service', 'uninstall'], true],
+      [['service', 'restart'], true],
+      [['service', 'stop'], true],
+      [['service', 'start'], true],
+      [['service', 'status'], true],
+      // A machine without a service: the deploy has no user manager to ask.
+      [['deploy', '--force'], false],
+      [['version'], false],
+    ];
+    for (const [line, asks] of lines) {
+      const { env, read } = watched('/home/user');
+      const result = await runReal(line, wiring, { platform: 'linux', env, root: programRoot() });
+      const command = line.join(' ');
+      assert.equal(result.err.join('\n').includes(MARKER), false, command);
+      assert.equal(result.out.join('\n').includes(MARKER), false, command);
+      const beyond = [...read].filter((name) => !FIVE.includes(name));
+      assert.deepEqual(beyond, asks ? ['XDG_RUNTIME_DIR'] : [], command);
+    }
+
+    // A deploy on a machine with a service asks the user manager, and reads where it is reached.
+    const { env, read } = watched(homeWithUnit(releaseEntry));
+    await runReal(['deploy'], wiring, { platform: 'linux', env, root: programRoot() });
+    assert.deepEqual(
+      [...read].filter((name) => !FIVE.includes(name)),
+      ['XDG_RUNTIME_DIR'],
+    );
+  });
+
+  it('hands XDG_RUNTIME_DIR to the user manager alone: an agent, a deploy and the daemon are given nothing of it', async () => {
+    const seen: { base?: BaseEnv; deploy?: DeployDeps } = {};
+    const stub = stubSystemd();
+    const wiring = linuxWiring(stub.systemd, {
+      runDaemon: async (options) => {
+        seen.base = options.app.base;
+        return EXIT.ok;
+      },
+      signals: new EventEmitter(),
+      modules: {
+        deploy: async () => ({
+          async deploy(deps) {
+            seen.deploy = deps;
+            return { outcome: 'refused', reason: 'dirty' };
+          },
+        }),
+      },
+    });
+    const env = { HOME: scratch(), PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: `/run/user/${MARKER}` };
+    await runReal(['run'], wiring, { platform: 'linux', env, root: programRoot() });
+    await runReal(['deploy'], wiring, { platform: 'linux', env, root: programRoot() });
+    assert.equal(JSON.stringify(seen.base).includes(MARKER), false);
+    const listed = await seen.deploy?.run('/usr/bin/env', []);
+    assert.equal(listed?.code, 0);
+    assert.equal(listed?.stdout.includes(MARKER), false);
+    assert.equal(listed?.stdout.includes('XDG_RUNTIME_DIR'), false);
   });
 });
 
@@ -4399,6 +6273,225 @@ describe('the wiring of the process', { timeout: 30_000 }, () => {
       assert.deepEqual(await wiring.launchd('/home/user').status(DEFAULT_SERVICE_LABEL), { loaded: false });
       assert.equal(calls, 2);
       assert.ok(Date.now() - began >= 240, 'not before the pause');
+    });
+  });
+});
+
+describe('the wiring of the process, for the user manager of systemd', { timeout: 30_000 }, () => {
+  const UNIT = 'slack-agent-bridge.service';
+  const SHOW = [
+    '--user',
+    'show',
+    '--property=ActiveState,SubState,MainPID,ExecMainCode,ExecMainStatus',
+    UNIT,
+  ];
+  const GONE: ProgramResult = {
+    code: 0,
+    stdout: 'ActiveState=inactive\nSubState=dead\nMainPID=0\n',
+    stderr: '',
+  };
+  const UP: ProgramResult = {
+    code: 0,
+    stdout: 'ActiveState=active\nSubState=running\nMainPID=4242\n',
+    stderr: '',
+  };
+  const uid = process.getuid?.() ?? -1;
+
+  it('runs systemctl and loginctl in a small environment of their own', () => {
+    assert.deepEqual(SYSTEMCTL_ENV, { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'C' });
+    assert.equal(Object.isFrozen(SYSTEMCTL_ENV), true);
+  });
+
+  it('is the user manager of the account of this process and the fetch of this Node, and does nothing until it is used', () => {
+    const before = process.eventNames();
+    const wiring = processWiring(async () =>
+      assert.fail('no program is started before the service is asked'),
+    );
+    assert.equal(wiring.uid, uid, 'the account of this very process');
+    assert.equal(wiring.fetch, fetch);
+    const service = wiring.systemd('/home/user', undefined);
+    assert.deepEqual(Object.keys(service).sort(), [
+      'enableLinger',
+      'install',
+      'lingering',
+      'restart',
+      'start',
+      'status',
+      'stop',
+      'uninstall',
+    ]);
+    assert.deepEqual(process.eventNames(), before);
+  });
+
+  it('starts systemctl and loginctl by their names, in that environment and the runtime directory of the account alone, with a time limit', async () => {
+    const started: { command: string; args: readonly string[]; options: Record<string, unknown> }[] = [];
+    const planted = ['BRIDGE_CLI_TEST_VARIABLE', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'];
+    const before = planted.map((name) => process.env[name]);
+    for (const name of planted) process.env[name] = MARKER;
+    try {
+      // The runner of the test starts nothing: no systemctl and no loginctl run here.
+      const wiring = processWiring(async (command, args, options) => {
+        started.push({ command, args, options: { ...options } });
+        return command === 'systemctl' ? GONE : { code: 0, stdout: 'Linger=yes\n', stderr: '' };
+      });
+      const service = wiring.systemd('/home/user', undefined);
+      assert.equal(started.length, 0, 'nothing is started before the service is asked about');
+      assert.deepEqual(await service.status(DEFAULT_SERVICE_LABEL), { loaded: false });
+      assert.equal(await service.lingering(), true);
+      assert.equal(await service.enableLinger(), true);
+    } finally {
+      for (const [index, name] of planted.entries()) {
+        if (before[index] === undefined) delete process.env[name];
+        else process.env[name] = before[index];
+      }
+    }
+
+    assert.deepEqual(
+      started.map((call) => [call.command, call.args]),
+      [
+        ['systemctl', SHOW],
+        ['loginctl', ['show-user', String(uid), '--property=Linger']],
+        ['loginctl', ['--no-ask-password', 'enable-linger', String(uid)]],
+      ],
+    );
+    for (const call of started) {
+      assert.deepEqual(Object.keys(call.options).sort(), ['env', 'timeoutMs']);
+      // The environment of the process is not where the user manager is looked for: only the command says that.
+      assert.deepEqual(call.options.env, {
+        PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+        LANG: 'C',
+        XDG_RUNTIME_DIR: `/run/user/${uid}`,
+      });
+      const limit = call.options.timeoutMs;
+      assert.ok(
+        typeof limit === 'number' && Number.isSafeInteger(limit) && limit > EXIT_TIMEOUT_SEC * 1000,
+        'systemctl gets longer than systemd gives the daemon to stop, and not for ever',
+      );
+      assert.ok(typeof limit === 'number' && limit <= 10 * 60_000);
+    }
+  });
+
+  describe('reaches the user manager through the XDG_RUNTIME_DIR of the command only where a directory of the account stands there', () => {
+    const DEFAULT = `/run/user/${uid}`;
+    /** What the environment can name, and whether the user manager is looked for there. */
+    const named: readonly (readonly [string, () => string | undefined, boolean])[] = [
+      ['a directory of the account', () => scratch(), true],
+      [
+        'a link to a directory of the account',
+        () => {
+          const link = join(scratch(), 'runtime');
+          symlinkSync(scratch(), link);
+          return link;
+        },
+        true,
+      ],
+      ['nothing', () => undefined, false],
+      ['an empty text', () => '', false],
+      ['a path where nothing stands', () => join(scratch(), 'gone'), false],
+      ['a file', () => fileAt(join(scratch(), 'file'), 0o600), false],
+      [
+        'a link that leads nowhere',
+        () => {
+          const link = join(scratch(), 'runtime');
+          symlinkSync(join(scratch(), 'gone'), link);
+          return link;
+        },
+        false,
+      ],
+      ['a path that is not absolute', () => '.', false],
+      ['a text that is no path', () => 7 as never, false],
+    ];
+    for (const [name, make, own] of named) {
+      it(`${name}: ${own ? 'there' : 'in /run/user/<uid>'}`, async () => {
+        const envs: unknown[] = [];
+        const wiring = processWiring(async (_command, _args, options) => {
+          envs.push(options.env);
+          return GONE;
+        });
+        const dir = make();
+        await wiring.systemd('/home/user', dir).status(DEFAULT_SERVICE_LABEL);
+        assert.deepEqual(envs, [{ ...SYSTEMCTL_ENV, XDG_RUNTIME_DIR: own ? dir : DEFAULT }]);
+      });
+    }
+
+    it('a directory of another account, as a shell entered with plain su keeps it: in /run/user/<uid>', {
+      skip: uid === 0 ? 'the directories of the system belong to this account' : false,
+    }, async () => {
+      // The root of the file system is a directory, and belongs to the first account of the system.
+      assert.notEqual(lstatSync('/').uid, uid);
+      for (const dir of ['/', '/usr']) {
+        const envs: unknown[] = [];
+        const wiring = processWiring(async (_command, _args, options) => {
+          envs.push(options.env);
+          return GONE;
+        });
+        await wiring.systemd('/home/user', dir).status(DEFAULT_SERVICE_LABEL);
+        assert.deepEqual(envs, [{ ...SYSTEMCTL_ENV, XDG_RUNTIME_DIR: DEFAULT }], dir);
+      }
+    });
+  });
+
+  describe('makes a call of systemctl again that a signal of the terminal ended', () => {
+    const endedBy = (signal: NodeJS.Signals): ProgramResult => ({ code: 1, stdout: '', stderr: '', signal });
+
+    /** The wiring on a stand-in for systemctl that gives these answers in turn, the last one for ever. */
+    const answering = (answers: readonly ProgramResult[]) => {
+      const started: { command: string; args: readonly string[]; options: unknown }[] = [];
+      const pauses: number[] = [];
+      const wiring = processWiring(
+        async (command, args, options) => {
+          const answer = answers[Math.min(started.length, answers.length - 1)];
+          started.push({ command, args, options: { ...options } });
+          assert.ok(answer);
+          return answer;
+        },
+        async (ms) => {
+          pauses.push(ms);
+        },
+      );
+      return { service: wiring.systemd('/home/user', undefined), started, pauses };
+    };
+
+    for (const signal of ['SIGINT', 'SIGHUP', 'SIGTERM'] as const) {
+      it(`${signal}: the same call is made again after a pause, and its answer is the one that counts`, async () => {
+        const { service, started, pauses } = answering([endedBy(signal), endedBy(signal), UP]);
+        assert.deepEqual(await service.status(DEFAULT_SERVICE_LABEL), {
+          loaded: true,
+          running: true,
+          pid: 4242,
+        });
+        assert.equal(started.length, 3);
+        assert.deepEqual(started[1], started[0], 'the very same call');
+        assert.deepEqual(started[2], started[0]);
+        assert.deepEqual(pauses, [250, 250]);
+      });
+    }
+
+    it('passes the answer on as it is when forty more calls were ended as well', async () => {
+      const { service, started, pauses } = answering([endedBy('SIGINT')]);
+      await assert.rejects(service.status(DEFAULT_SERVICE_LABEL), (error: unknown) => {
+        assert.ok(error instanceof SystemdError);
+        assert.deepEqual([error.verb, error.code, error.unreachable], ['show', 1, false]);
+        return true;
+      });
+      assert.equal(started.length, 41, 'the call and forty more');
+      assert.equal(pauses.length, 40);
+    });
+
+    it('makes no call again that ended in another way, and repeats a call of loginctl as one of systemctl', async () => {
+      for (const answer of [UP, GONE, { code: 1, stdout: '', stderr: '' }, endedBy('SIGKILL')]) {
+        const { service, started, pauses } = answering([answer, UP]);
+        await service.status(DEFAULT_SERVICE_LABEL).catch(() => {});
+        assert.equal(started.length, 1);
+        assert.deepEqual(pauses, []);
+      }
+      const logind = answering([endedBy('SIGINT'), { code: 0, stdout: 'Linger=no\n', stderr: '' }]);
+      assert.equal(await logind.service.lingering(), false);
+      assert.deepEqual(
+        logind.started.map((call) => call.command),
+        ['loginctl', 'loginctl'],
+      );
+      assert.deepEqual(logind.pauses, [250]);
     });
   });
 });

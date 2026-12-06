@@ -31,9 +31,12 @@
  * - `doctor` exits with 0 only when no check failed. `service status` exits with 0 when the
  *   service is loaded and running and with 1 otherwise.
  * - Of the environment of the process only `PATH`, `HOME`, `LANG`, `TMPDIR` and `USER` are ever
- *   read (`baseEnvOf`). Nothing else of it reaches the bridge, an agent or a command: the shell
- *   a person types in can hold credentials. A command that needs `HOME` or `PATH` and finds it
- *   missing, empty or not absolute says so and exits with 1.
+ *   read (`baseEnvOf`), and on Linux `XDG_RUNTIME_DIR` as well, by the commands that ask the
+ *   service manager (`service`, `doctor`, and a `deploy` on a machine with a service): it says
+ *   where the user manager of the account is reached, and goes to `systemctl` and `loginctl`
+ *   and nowhere else. Nothing else of the environment reaches the bridge, an agent or a command:
+ *   the shell a person types in can hold credentials. A command that needs `HOME` or `PATH` and
+ *   finds it missing, empty or not absolute says so and exits with 1.
  * - `doctor` and `init` need the app manifest of the directory the program lives in
  *   (`manifest/slack-app.json`). When it cannot be read or is no JSON, the command says so and
  *   exits with 1; `init --force` looks for a running daemon before it looks for the manifest.
@@ -67,7 +70,10 @@
  * real turn. `--fit` is the form a deploy runs before it replaces a release: the checks of the
  * daemon that is running now are left out (`DoctorDeps.fit`). Whether the Node binary of the
  * installed service definition is there, the checks ask the command line's own judgement of a
- * binary (`isProgram`, see `service`). The report is printed with `formatReport`. What the real
+ * binary (`isProgram`, see `service`). The checks are handed the service of the platform, on
+ * macOS and on Linux, and none anywhere else; on Linux also whether lingering is on for the
+ * account, with the command that turns it on (`DoctorDeps.service.linger`, see `service`). The
+ * report is printed with `formatReport`. What the real
  * turn logs goes to the error output, so that an agent that could not be closed is not lost in
  * silence: one line per entry with its level, its message and those of its fields that name
  * something, and without any secret of `agent.env` (`liveLogger`).
@@ -92,9 +98,12 @@
  * of the service and nothing of a daemon: a daemon that runs reads the configuration when it
  * starts, and a line of `add`, of `remove` and of `rename` says so.
  *
- * `service`: on macOS the launchd agent of `service-launchd.ts`, under `DEFAULT_SERVICE_LABEL`.
- * On another platform the command says that the service is not supported there yet and exits
- * with 1.
+ * `service`: on macOS the launchd agent of `service-launchd.ts`, on Linux the systemd user
+ * service of `service-systemd.ts`, each under `DEFAULT_SERVICE_LABEL`. The two adapters offer
+ * the same operations with the same meaning of their answers, and the rules below hold for
+ * both: the service manager is launchd or the user manager of systemd, and its program
+ * `launchctl` or `systemctl`. On any other platform the command says that the service is not
+ * supported there yet and exits with 1.
  *
  * - `install` writes a definition that runs `run` from the current release
  *   (`<installDir>/current`), and refuses when there is none: a service must not run from a
@@ -110,14 +119,16 @@
  *   (`isProgram`). The command line has this one judgement of it: `install` finds `node` on the
  *   PATH by it, `doctor` is handed it for the binary the installed definition names, and
  *   `deploy`, `start` and `restart` ask it about that binary before they touch the service
- *   (`installedService`). Once the path that was written names no such binary any more, launchd
- *   has nothing to start: `service install` has to be run again, and `doctor` says so.
+ *   (`installedService`, which reads the definition of the platform's service manager). Once
+ *   the path that was written names no such binary any more, the service manager has nothing to
+ *   start: `service install` has to be run again, and `doctor` says so.
  * - A service whose definition names a Node binary that is not there is neither started nor
  *   restarted. launchd takes such a definition and starts nothing from it, and a restart, which
- *   ends the daemon that runs, never answers for such a service (docs/probes.md). So `start`
+ *   ends the daemon that runs, never answers for such a service (docs/probes.md); a restart of
+ *   systemd ends the daemon that runs as well, and has nothing to start in its place. So `start`
  *   and `restart` take the look at the installed definition that `deploy` takes, before they
- *   ask launchd anything. When the binary is not there, they ask launchd nothing and change
- *   nothing, say that the binary is not there and name the way out as `deploy` does (see
+ *   ask the service manager anything. When the binary is not there, they ask it nothing and
+ *   change nothing, say that the binary is not there and name the way out as `deploy` does (see
  *   `deploy`), and exit with 1: also where the service is loaded and its daemon runs. The same
  *   holds, looked at second, for a definition whose entry file is not there: for the release
  *   link without a current release they name `deploy`, which makes one, and for any other
@@ -125,38 +136,64 @@
  *   definition stands on a machine without a current release, `service install` installs
  *   nothing, and they name the way out a `deploy` names there (see `deploy`). A `deploy` is not
  *   kept from running by a missing entry file: it is what makes it.
- * - `stop` unloads the service and waits until launchd has let go of it; `start` loads it again
- *   from the installed definition. Each asks first how the service stands and says so when
- *   there was nothing to do: `stop` when the service is not loaded, `start` when it is loaded
- *   and running. A `start` without a definition says that the service is not installed and
- *   names `service install`.
- * - A service that is loaded and not running is neither up nor gone: launchd is letting go of
- *   it, or is between two starts of its daemon. `start` waits until it is one of the two and
- *   loads it once it is gone (`service-launchd.ts`). When it is still loaded without running
- *   after that wait, nothing was started: the command says so, names `doctor` and exits with 1.
- * - `stop`, `uninstall` and `install` unload a service that is loaded, and that waits for the
- *   daemon to stop; `start` waits for a service that is loaded and not running. Each asks
- *   first, and where it is going to wait, one line says before the wait what the command waits
- *   for, so that nobody takes the silence for a hang.
- * - A failure of the service is named from the fields of the `LaunchdError`, never from its
- *   message: the verb of `launchctl` and what it exited with, or the definition, with the
- *   system's code where the system refused a file. Any other error is named like every error.
- * - A call of `launchctl` that `SIGINT`, `SIGHUP` or `SIGTERM` ended is made again, a bounded
- *   number of times (`callLaunchctl`): a terminal sends its signals to every process of the
- *   command line, also to a `launchctl` that is at work for it.
+ * - `stop` unloads the service and waits until the service manager has let go of it; `start`
+ *   loads it again from the installed definition. Each asks first how the service stands and
+ *   says so when there was nothing to do: `stop` when the service is not loaded, `start` when
+ *   it is loaded and running. A `start` without a definition says that the service is not
+ *   installed and names `service install`.
+ * - A service that is loaded and not running is neither up nor gone: the service manager is
+ *   letting go of it, or is between two starts of its daemon. `start` waits until it is one of
+ *   the two and loads it once it is gone (`service-launchd.ts`, `service-systemd.ts`). When it
+ *   is still loaded without running after that wait, nothing was started: the command says so,
+ *   names `doctor` and exits with 1.
+ * - `stop`, `uninstall` and `install` end the daemon of a service that is loaded, and wait for
+ *   it to stop; `start` waits for a service that is loaded and not running. Each asks first,
+ *   and where it is going to wait, one line says before the wait what the command waits for, so
+ *   that nobody takes the silence for a hang.
+ * - A failure of the service is named from the fields of the adapter's error (`LaunchdError`,
+ *   `SystemdError`), never from its message: the verb of the service manager's program and what
+ *   it exited with, or the definition, with the system's code where the system refused a file.
+ *   Any other error is named like every error.
+ * - A call of the service manager's program that `SIGINT`, `SIGHUP` or `SIGTERM` ended is made
+ *   again, a bounded number of times (`callAgain`): a terminal sends its signals to every
+ *   process of the command line, also to a `launchctl` or a `systemctl` that is at work for it.
+ * - On Linux the user manager of the account is reached through its runtime directory. The
+ *   `XDG_RUNTIME_DIR` of the environment is taken for it only where a directory stands there
+ *   that belongs to the account (`ownRuntimeDir`), and `/run/user/<uid>` otherwise: a shell
+ *   entered with plain `su` keeps the runtime directory of the account it came from, and the
+ *   commands have to find the user manager of their own account.
+ * - On Linux a user manager that cannot be reached is a failure of its own
+ *   (`SystemdError.unreachable`), whatever the command was about to do. One line says so in
+ *   place of the line of the command, with its usual cause and what to do: the account has no
+ *   session of its own (a shell entered with `su` or `sudo` is none) while lingering is off,
+ *   and logging in as the account, or the command that turns lingering on, brings its user
+ *   manager up.
+ * - On Linux `install` also sees to lingering, once the service is installed: the user manager
+ *   starts a service at boot only where lingering is on for the account, and otherwise with the
+ *   account's first login, and stops it with the last logout. Where lingering is not on,
+ *   `install` asks logind for it, and one line says so when logind turned it on. Where logind
+ *   refuses, which differs by distribution, one line says that the bridge starts at login
+ *   instead of at boot and stops at logout, and names the command to run once with root
+ *   (`lingerCommand`). The service is installed either way, and the command exits with 0.
  *
  * `deploy`: `deploy` for the working copy the program lives in.
  *
- * - On macOS the deploy is handed the service only when the installed definition runs the
- *   release link with a Node binary that is there: `installedProgram` names the entry file
+ * - On macOS and on Linux the deploy is handed the service of the platform only when the
+ *   installed definition runs the release link with a Node binary that is there:
+ *   `installedProgram` of the platform's adapter names the entry file
  *   `<installDir>/current/src/cli.ts` and a Node binary that is a program (`isProgram`).
- *   Without a definition as `service install` writes it, the deploy gets no service. So a
- *   service the deploy is handed is an installed one: where launchd does not have it loaded, it
- *   was stopped by hand, and the deploy names `service start` where it names `service install`
- *   on a machine without a service (`deploy.ts`).
+ *   Without a definition as `service install` writes it, and on any other platform, the deploy
+ *   gets no service. So a service the deploy is handed is an installed one: where the service
+ *   manager does not have it loaded, it was stopped by hand, and the deploy names `service
+ *   start` where it names `service install` on a machine without a service (`deploy.ts`).
  * - With the service the deploy is handed what `service start` says about a start that left the
  *   service loaded without a daemon (`DeployDeps.service.startFailure`). The two lines are
  *   written once (`NOT_RUNNING`), and a deploy whose start fails that way says them as well.
+ *   Where the deploy meets a user manager that cannot be reached, the line of `service` about
+ *   that is said once, before the deploy names the error and goes back.
+ * - The deploy asks GitHub for the checks of the commit through `gh`, and where there is no
+ *   `gh` through `DeployDeps.checks`: `commitRuns` of `adapters/github-checks.ts` with the
+ *   `fetch` of this process (`Wiring.fetch`), which sends nothing of the environment.
  * - A definition that runs anything but the release link was installed with `--dev` or by
  *   hand. A deploy would stop that service, switch a link it does not use and wait in vain for
  *   the new version. So the command says that the service runs from a working copy and how to
@@ -176,8 +213,8 @@
  *   until it is through), `SIGINT`, `SIGHUP` and `SIGTERM` do not end the process. The first of
  *   them says in one line that the deploy cannot be interrupted between stopping and starting
  *   the service; the later ones say nothing. Afterwards the signals act as before. A call of
- *   `launchctl` that such a signal ended meanwhile is made again (see `service`), so the signal
- *   does not fail the deploy that it cannot end.
+ *   the service manager's program that such a signal ended meanwhile is made again (see
+ *   `service`), so the signal does not fail the deploy that it cannot end.
  *
  * `version`: one line, `slack-agent-bridge <version>`.
  */
@@ -195,6 +232,7 @@ import {
   pinnedClaudeCodeVersion,
 } from './adapters/binaries.ts';
 import { type BaseEnv, buildChildEnv } from './adapters/env.ts';
+import { commitRuns } from './adapters/github-checks.ts';
 import { createProcessPort } from './adapters/processes.ts';
 import { probeSandbox } from './adapters/sandbox-probe.ts';
 import {
@@ -206,6 +244,13 @@ import {
   type LaunchdService,
   STOP_WAIT_MS,
 } from './adapters/service-launchd.ts';
+import {
+  createSystemdService,
+  installedProgram as installedUnit,
+  lingerCommand,
+  SystemdError,
+  type SystemdService,
+} from './adapters/service-systemd.ts';
 import type { TerminalInput } from './adapters/terminal.ts';
 import type { AppOptions } from './app.ts';
 import { bridgePaths, type Config, loadSecrets, readRegularFile, secretValues } from './config.ts';
@@ -221,7 +266,7 @@ import { bridgeVersion, readRelease } from './release.ts';
 export type CliIo = {
   /** The arguments after the program's own name. */
   argv: readonly string[];
-  /** The environment of the process. Only the five variables named in the header are read. */
+  /** The environment of the process. Only the variables named in the header are read. */
   env: Readonly<Record<string, string | undefined>>;
   /** Writes one line to the standard output. */
   print(line: string): void;
@@ -622,40 +667,105 @@ export const LAUNCHCTL_ENV: Readonly<Record<string, string>> = Object.freeze({
  */
 const LAUNCHCTL_TIMEOUT_MS = STOP_WAIT_MS + 20_000;
 
+/**
+ * What `systemctl` and `loginctl` run in, beside the variables the systemd adapter hands them
+ * (the runtime directory of the account). The two are found on this PATH, and they answer
+ * without a locale: the adapter reads what they say.
+ */
+export const SYSTEMCTL_ENV: Readonly<Record<string, string>> = Object.freeze({
+  PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+  LANG: 'C',
+});
+
+/**
+ * How long one call of `systemctl` or `loginctl` may take. `systemctl stop` and `restart`
+ * answer only once the daemon is gone, so a call gets longer than systemd gives the daemon to
+ * stop.
+ */
+const SYSTEMCTL_TIMEOUT_MS = STOP_WAIT_MS + 20_000;
+
 /** The signals a person, a terminal that closes and the system end a command with. */
 const INTERRUPTS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGHUP', 'SIGTERM'];
 
 /**
- * How often a call of `launchctl` that such a signal ended is made again, and how long the
- * command waits before each time: together long enough for a key that is held down to be let
- * go of.
+ * How often a call of a service manager's program that such a signal ended is made again, and
+ * how long the command waits before each time: together long enough for a key that is held down
+ * to be let go of.
  */
-const LAUNCHCTL_REPEATS = 40;
-const LAUNCHCTL_REPEAT_MS = 250;
+const CALL_REPEATS = 40;
+const CALL_REPEAT_MS = 250;
 
 /**
- * One call of `launchctl`, in its own environment and with its time limit.
+ * One call of a service manager's program, made again when a signal of the terminal ended it.
  *
- * A terminal sends its signals to every process of a command line, so to a `launchctl` that is
- * at work as well: the signal ends that program, while this process lives on where it holds
- * the signal. A deploy that holds must not lose the call either. So a call that `SIGINT`,
- * `SIGHUP` or `SIGTERM` ended is made again after `LAUNCHCTL_REPEAT_MS`, at most
- * `LAUNCHCTL_REPEATS` times; then its answer is passed on as it is. Every call the service
- * makes can be made again without harm: `print` only asks, a `bootout` of a service that is
- * going or gone and a `bootstrap` of one that is loaded change nothing, and a second
+ * A terminal sends its signals to every process of a command line, so to a `launchctl` or a
+ * `systemctl` that is at work as well: the signal ends that program, while this process lives
+ * on where it holds the signal. A deploy that holds must not lose the call either. So a call
+ * that `SIGINT`, `SIGHUP` or `SIGTERM` ended is made again after `CALL_REPEAT_MS`, at most
+ * `CALL_REPEATS` times; then its answer is passed on as it is.
+ * @param call Makes the call once. Every call a service makes can be made again without harm.
+ */
+async function callAgain(
+  call: () => Promise<ProgramResult>,
+  pause: (ms: number) => Promise<void>,
+): Promise<ProgramResult> {
+  for (let repeats = 0; ; repeats += 1) {
+    const result = await call();
+    const interrupted = result.signal !== undefined && INTERRUPTS.includes(result.signal);
+    if (!interrupted || repeats >= CALL_REPEATS) return result;
+    await pause(CALL_REPEAT_MS);
+  }
+}
+
+/**
+ * One call of `launchctl`, in its own environment and with its time limit, made again when a
+ * signal of the terminal ended it (`callAgain`): `print` only asks, a `bootout` of a service
+ * that is going or gone and a `bootstrap` of one that is loaded change nothing, and a second
  * `kickstart -k` restarts the daemon once more.
  */
-async function callLaunchctl(
+function callLaunchctl(
   run: typeof runProgram,
   pause: (ms: number) => Promise<void>,
   command: string,
   args: readonly string[],
 ): Promise<ProgramResult> {
-  for (let repeats = 0; ; repeats += 1) {
-    const result = await run(command, args, { env: LAUNCHCTL_ENV, timeoutMs: LAUNCHCTL_TIMEOUT_MS });
-    const interrupted = result.signal !== undefined && INTERRUPTS.includes(result.signal);
-    if (!interrupted || repeats >= LAUNCHCTL_REPEATS) return result;
-    await pause(LAUNCHCTL_REPEAT_MS);
+  return callAgain(() => run(command, args, { env: LAUNCHCTL_ENV, timeoutMs: LAUNCHCTL_TIMEOUT_MS }), pause);
+}
+
+/**
+ * One call of `systemctl` or `loginctl`, in an environment of its own, `SYSTEMCTL_ENV` and what
+ * the adapter hands over, and with its time limit, made again when a signal of the terminal
+ * ended it (`callAgain`): `show` and `loginctl show-user` only ask; a second `daemon-reload`,
+ * `enable`, `disable`, `reset-failed` or `enable-linger` leaves things as the first left them;
+ * a `start` of a service that is started and a `stop` of one that is going or gone change
+ * nothing; and a second `restart` restarts the daemon once more.
+ */
+function callSystemctl(
+  run: typeof runProgram,
+  pause: (ms: number) => Promise<void>,
+  command: string,
+  args: readonly string[],
+  env: Readonly<Record<string, string>>,
+): Promise<ProgramResult> {
+  return callAgain(
+    () => run(command, args, { env: { ...SYSTEMCTL_ENV, ...env }, timeoutMs: SYSTEMCTL_TIMEOUT_MS }),
+    pause,
+  );
+}
+
+/**
+ * The runtime directory of the account among what the environment names (see `service` in the
+ * header): `dir` when a directory stands there that belongs to the account `uid`, and nothing
+ * otherwise, also where the system does not say what stands there. A link counts as what it
+ * leads to.
+ */
+function ownRuntimeDir(dir: string | undefined, uid: number): string | undefined {
+  if (typeof dir !== 'string' || !dir.startsWith('/')) return undefined;
+  try {
+    const entry = statSync(dir);
+    return entry.isDirectory() && entry.uid === uid ? dir : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -851,8 +961,17 @@ export type Modules = {
 export type Wiring = {
   /** Absolute path of the Node binary that runs this program. */
   node: string;
+  /** The numeric id of the account that runs this program. */
+  uid: number;
   /** The service of the bridge in the account with that home directory. Only asked for on macOS. */
   launchd(home: string): LaunchdService;
+  /**
+   * The service of the bridge in the user manager of the account with that home directory.
+   * `runtimeDir` is `XDG_RUNTIME_DIR` of the environment of the command: the user manager is
+   * reached through it only where a directory of the account stands there (`ownRuntimeDir`).
+   * Only asked for on Linux.
+   */
+  systemd(home: string, runtimeDir: string | undefined): SystemdService;
   /** Whether the sandbox works on a platform with a PATH: `probeSandbox`. */
   sandbox: typeof probeSandbox;
   /** The pinned binary of an agent, asked in the environment it is given: `pinnedAgent`. */
@@ -869,6 +988,8 @@ export type Wiring = {
   terminal(): { input: TerminalInput; output: NodeJS.WritableStream };
   /** The directory the command was started in, as an absolute path. Throws when the system cannot tell. */
   cwd(): string;
+  /** Asks a server on the network. Only a deploy that finds no `gh` uses it, to ask GitHub. */
+  fetch: typeof fetch;
   modules: Modules;
 };
 
@@ -882,20 +1003,32 @@ function wait(ms: number): Promise<void> {
 /**
  * The wiring of this process. Building it does nothing: every part acts only when it is called.
  * @param run Starts the programs of the service manager; `runProgram` unless a test replaces it.
- * @param pause Waits before a call of `launchctl` is made again; a timer unless a test replaces it.
+ * @param pause Waits before a call of a service manager's program is made again; a timer unless
+ *   a test replaces it.
  */
 export function processWiring(
   run: typeof runProgram = runProgram,
   pause: (ms: number) => Promise<void> = wait,
 ): Wiring {
+  const uid = process.getuid?.() ?? userInfo().uid;
   return {
     node: process.execPath,
+    uid,
     launchd: (home) =>
       createLaunchdService({
         // launchctl gets a fixed environment of its own and nothing of this process's.
         run: (command, args) => callLaunchctl(run, pause, command, args),
-        uid: process.getuid?.() ?? userInfo().uid,
+        uid,
         home,
+      }),
+    systemd: (home, runtimeDir) =>
+      createSystemdService({
+        // systemctl and loginctl get a fixed environment of their own, the runtime directory of
+        // the account, and nothing else of this process's.
+        run: (command, args, env) => callSystemctl(run, pause, command, args, env),
+        uid,
+        home,
+        runtimeDir: ownRuntimeDir(runtimeDir, uid),
       }),
     sandbox: probeSandbox,
     agentVersion: pinnedAgent,
@@ -908,6 +1041,7 @@ export function processWiring(
     signals: process,
     terminal: () => ({ input: process.stdin, output: process.stdout }),
     cwd: () => process.cwd(),
+    fetch,
     modules: {
       doctor: () => import('./doctor.ts'),
       slackCheck: () => import('./adapters/slack-check.ts'),
@@ -1076,6 +1210,13 @@ async function doctorCommand({ io, args }: CommandContext, wiring: Wiring): Prom
     const service = wiring.launchd(base.home);
     deps.service = { status: () => service.status(DEFAULT_SERVICE_LABEL) };
   }
+  if (io.platform === 'linux') {
+    const service = wiring.systemd(base.home, io.env.XDG_RUNTIME_DIR);
+    deps.service = {
+      status: () => service.status(DEFAULT_SERVICE_LABEL),
+      linger: { on: () => service.lingering(), command: lingerCommand(wiring.uid) },
+    };
+  }
   if (!args.includes('--offline')) {
     deps.slack = {
       askBotToken: async (token) => (await wiring.modules.slackCheck()).askBotToken(token),
@@ -1180,31 +1321,106 @@ async function projectCommand({ io, args }: CommandContext, wiring: Wiring): Pro
   return did ? EXIT.ok : EXIT.failed;
 }
 
-/** The verbs of `launchctl` a failure of the service names. */
-const LAUNCHCTL_VERBS: readonly string[] = ['print', 'bootstrap', 'bootout', 'kickstart'];
+/**
+ * The service manager of a platform, as the command line knows it: launchd on macOS, the user
+ * manager of systemd on Linux, and none anywhere else.
+ */
+function managerOf(platform: NodeJS.Platform): 'launchd' | 'systemd' | undefined {
+  if (platform === 'darwin') return 'launchd';
+  return platform === 'linux' ? 'systemd' : undefined;
+}
+
+/**
+ * The service of the bridge as the commands use it: the operations both adapters offer, and
+ * lingering where the service manager leaves it to the account whether its services start at
+ * boot, which only the user manager of systemd does.
+ */
+type Service = LaunchdService & Partial<Pick<SystemdService, 'lingering' | 'enableLinger'>>;
+
+/**
+ * The service of the bridge in the account, through the adapter of the platform's service
+ * manager. Asked for only on a platform that has one the command line knows (`managerOf`).
+ */
+function serviceOf(io: CliIo, wiring: Wiring, home: string): Service {
+  return managerOf(io.platform) === 'systemd'
+    ? wiring.systemd(home, io.env.XDG_RUNTIME_DIR)
+    : wiring.launchd(home);
+}
+
+/**
+ * How each adapter names a failure: the program of its service manager, the verbs of that
+ * program a failure can name, and the word it has for the definition in the place of a verb.
+ */
+const LAUNCHCTL = {
+  program: 'launchctl',
+  verbs: ['print', 'bootstrap', 'bootout', 'kickstart'],
+  definition: 'plist',
+};
+const SYSTEMCTL = {
+  program: 'systemctl',
+  verbs: ['show', 'daemon-reload', 'enable', 'disable', 'start', 'stop', 'restart'],
+  definition: 'unit',
+};
+
+/** How the adapter that threw an error names its failures; undefined for an error of no adapter. */
+function namingOf(error: unknown): typeof LAUNCHCTL | undefined {
+  if (error instanceof LaunchdError) return LAUNCHCTL;
+  return error instanceof SystemdError ? SYSTEMCTL : undefined;
+}
 
 /**
  * What a failure of the service was about, read from the fields of the adapter's error and
- * never from its message: the verb of `launchctl` and what it exited with, or the definition,
- * with the system's code where the system refused a file of it. An error that is no
- * `LaunchdError` is named like every other error.
+ * never from its message: the verb of the service manager's program and what it exited with, or
+ * the definition, with the system's code where the system refused a file of it. An error that
+ * is neither a `LaunchdError` nor a `SystemdError` is named like every other error.
  */
 function serviceFailure(error: unknown): string {
-  if (!(error instanceof LaunchdError)) return nameAndCode(error);
+  const naming = namingOf(error);
+  if (naming === undefined) return nameAndCode(error);
   let verb: unknown;
   let code: unknown;
   let cause: unknown;
   try {
-    ({ verb, code, cause } = error);
+    ({ verb, code, cause } = error as LaunchdError | SystemdError);
   } catch {
     return nameAndCode(error);
   }
-  if (verb === 'plist') {
+  if (verb === naming.definition) {
     return cause === undefined ? '서비스 정의에 쓸 수 없는 값' : `서비스 정의 파일, ${codeOrName(cause)}`;
   }
-  if (typeof verb !== 'string' || !LAUNCHCTL_VERBS.includes(verb)) return nameAndCode(error);
+  if (typeof verb !== 'string' || !naming.verbs.includes(verb)) return nameAndCode(error);
   const exit = typeof code === 'number' && Number.isSafeInteger(code) ? String(code) : '?';
-  return `launchctl ${verb} 종료 코드 ${exit}`;
+  return `${naming.program} ${verb} 종료 코드 ${exit}`;
+}
+
+/**
+ * Whether a failure is the user manager of the account that cannot be reached, as the systemd
+ * adapter says it in a field of its error (see `service` in the header).
+ */
+function managerUnreachable(error: unknown): boolean {
+  try {
+    return error instanceof SystemdError && error.unreachable === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Said for a user manager that cannot be reached, whatever the command was about to do: the
+ * usual cause, and what to do about it. The command stands at the end of the line, where no
+ * word has to follow it.
+ */
+const unreachableLine = (uid: number): string =>
+  `이 계정의 systemd 사용자 관리자에 연결하지 못했습니다. 이 계정으로 직접 로그인한 세션이 없고(su나 sudo로 들어온 셸은 세션이 아닙니다) lingering이 꺼져 있으면 그렇습니다. 이 계정으로 직접 로그인하거나 다음 명령을 실행한 뒤 다시 실행해 주세요: ${lingerCommand(uid)}`;
+
+/**
+ * The line that says why a command did not do with the service what it was asked: what it did
+ * not do, and what the failure was about (`serviceFailure`). A user manager that cannot be
+ * reached is said in its own line instead.
+ * @param notDone What the command did not do, without a full stop.
+ */
+function failedLine(wiring: Wiring, notDone: string, error: unknown): string {
+  return managerUnreachable(error) ? unreachableLine(wiring.uid) : `${notDone} (${serviceFailure(error)}).`;
 }
 
 /** Said before a call that waits for the daemon to stop: the wait is silent and can be long. */
@@ -1217,11 +1433,54 @@ const WAITS_FOR_DAEMON = `데몬이 멈추기를 기다립니다 (길면 ${STOP_
 const WAITS_FOR_SERVICE = `데몬이 실행되거나 서비스가 내려가기를 기다립니다 (길면 ${STOP_WAIT_MS / 1000}초쯤).`;
 
 /**
- * What `start` alone reports: launchd could be asked, and the service stayed loaded without
- * running for as long as the adapter waited (`service-launchd.ts`). Nothing was started.
+ * What `start` alone reports: the service manager could be asked, and the service stayed loaded
+ * without running for as long as the adapter waited (`service-launchd.ts`,
+ * `service-systemd.ts`). Nothing was started.
  */
 function stayedLoaded(error: unknown): boolean {
-  return error instanceof LaunchdError && error.verb === 'print' && error.code === 0;
+  if (error instanceof LaunchdError) return error.verb === 'print' && error.code === 0;
+  return error instanceof SystemdError && error.verb === 'show' && error.code === 0;
+}
+
+/** Of `start`, a failure about the definition is that there is none: the service is not installed. */
+function notInstalled(error: unknown): boolean {
+  if (error instanceof LaunchdError) return error.verb === 'plist';
+  return error instanceof SystemdError && error.verb === 'unit';
+}
+
+/** Said by `service install` on Linux when logind turned lingering on for it. */
+const LINGERS_NOW = '부팅할 때 브리지가 시작되도록 이 계정의 lingering을 켰습니다.';
+
+/**
+ * Said by `service install` on Linux when lingering is not on and logind did not turn it on:
+ * what follows from that, and the command to run once with root. The command stands at the end
+ * of the line, where no word has to follow it.
+ */
+const notAtBootLine = (uid: number): string =>
+  `lingering을 켜지 못해 브리지는 부팅할 때가 아니라 이 계정이 로그인할 때 시작하고 로그아웃하면 멈춥니다. 부팅할 때 시작하게 하려면 다음 명령을 한 번 실행해 주세요: ${lingerCommand(uid)}`;
+
+/**
+ * What `service install` does about lingering, once the service is installed (see `service` in
+ * the header): where it is not on, logind is asked for it, and one line says what came of that.
+ * Lingering that is on already needs no line, and neither does a service manager that knows no
+ * lingering. A logind that cannot be asked has not turned it on.
+ */
+async function seeToLingering(io: CliIo, wiring: Wiring, service: Service): Promise<void> {
+  if (service.lingering === undefined || service.enableLinger === undefined) return;
+  let lingers = false;
+  let asked = false;
+  try {
+    lingers = (await service.lingering()) === true;
+    if (!lingers) {
+      asked = true;
+      lingers = (await service.enableLinger()) === true;
+    }
+  } catch {
+    // What could not be asked for was not turned on.
+    lingers = false;
+  }
+  if (!lingers) io.print(notAtBootLine(wiring.uid));
+  else if (asked) io.print(LINGERS_NOW);
 }
 
 /** Said about a start that failed that way: by `service start`, and by a deploy, which is handed it. */
@@ -1233,12 +1492,19 @@ const NOT_RUNNING: readonly string[] = Object.freeze([
 /**
  * What the installed definition of the service runs, for a command that is about to touch the
  * service (see `service` in the header): its entry file, whether the Node binary it names is
- * there, and whether the entry file is (`file`: a stat, nothing is opened). Undefined where
- * there is no definition as `service install` writes it. The one look of `deploy`, `service
- * start` and `service restart` at the definition.
+ * there, and whether the entry file is (`file`: a stat, nothing is opened). The definition is
+ * the one of the platform's service manager, read by its adapter. Undefined where there is no
+ * definition as `service install` writes it, and on a platform without a service manager the
+ * command line knows. The one look of `deploy`, `service start` and `service restart` at the
+ * definition.
  */
-function installedService(home: string): { entry: string; node: boolean; file: boolean } | undefined {
-  const program = installedProgram(home, DEFAULT_SERVICE_LABEL);
+function installedService(
+  platform: NodeJS.Platform,
+  home: string,
+): { entry: string; node: boolean; file: boolean } | undefined {
+  const manager = managerOf(platform);
+  if (manager === undefined) return undefined;
+  const program = (manager === 'systemd' ? installedUnit : installedProgram)(home, DEFAULT_SERVICE_LABEL);
   if (program === undefined) return undefined;
   let file = false;
   try {
@@ -1298,7 +1564,7 @@ function refuseWithoutEntry(io: CliIo, home: string, entry: string, notDone: str
 }
 
 async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Promise<number> {
-  if (io.platform !== 'darwin') {
+  if (managerOf(io.platform) === undefined) {
     io.printError('이 플랫폼에서는 아직 서비스를 지원하지 않습니다.');
     return EXIT.failed;
   }
@@ -1310,7 +1576,7 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
    * Whether the service is loaded, asked before a call that unloads it. Such a call waits for
    * the daemon of a loaded service to stop, and one line says so before the wait begins.
    */
-  const loadedBeforeWait = async (service: LaunchdService): Promise<boolean> => {
+  const loadedBeforeWait = async (service: Service): Promise<boolean> => {
     const { loaded } = await service.status(label);
     if (loaded) io.print(WAITS_FOR_DAEMON);
     return loaded;
@@ -1326,8 +1592,9 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
       io.printError('먼저 deploy를 실행하세요. 시험해 보려면 service install --dev를 쓸 수 있습니다.');
       return EXIT.failed;
     }
+    let service: Service;
     try {
-      const service = wiring.launchd(home);
+      service = serviceOf(io, wiring, home);
       await loadedBeforeWait(service);
       await service.install({
         label,
@@ -1341,21 +1608,22 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
         outputDir: join(paths.stateDir, 'logs'),
       });
     } catch (error) {
-      io.printError(`서비스를 설치하지 못했습니다 (${serviceFailure(error)}).`);
+      io.printError(failedLine(wiring, '서비스를 설치하지 못했습니다', error));
       return EXIT.failed;
     }
     io.print('서비스를 설치했습니다.');
     io.print(dev ? '이 디렉터리의 코드로 실행합니다.' : '현재 릴리스로 실행합니다.');
+    await seeToLingering(io, wiring, service);
     return EXIT.ok;
   }
 
   if (action === 'uninstall') {
     try {
-      const service = wiring.launchd(home);
+      const service = serviceOf(io, wiring, home);
       await loadedBeforeWait(service);
       await service.uninstall(label);
     } catch (error) {
-      io.printError(`서비스를 제거하지 못했습니다 (${serviceFailure(error)}).`);
+      io.printError(failedLine(wiring, '서비스를 제거하지 못했습니다', error));
       return EXIT.failed;
     }
     io.print('서비스를 제거했습니다.');
@@ -1365,21 +1633,21 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
   if (action === 'stop') {
     let loaded: boolean;
     try {
-      const service = wiring.launchd(home);
+      const service = serviceOf(io, wiring, home);
       loaded = await loadedBeforeWait(service);
       await service.stop(label);
     } catch (error) {
-      io.printError(`서비스를 멈추지 못했습니다 (${serviceFailure(error)}).`);
+      io.printError(failedLine(wiring, '서비스를 멈추지 못했습니다', error));
       return EXIT.failed;
     }
     io.print(loaded ? '서비스를 멈췄습니다.' : '서비스가 올라와 있지 않습니다.');
     return EXIT.ok;
   }
 
-  // Looked at before launchd is asked anything: from a definition whose binary or entry file is
-  // gone nothing starts, and a restart would end the daemon that runs.
+  // Looked at before the service manager is asked anything: from a definition whose binary or
+  // entry file is gone nothing starts, and a restart would end the daemon that runs.
   if (action === 'start' || action === 'restart') {
-    const installed = installedService(home);
+    const installed = installedService(io.platform, home);
     const notDone =
       action === 'start' ? '서비스를 시작하지 않았습니다.' : '서비스를 다시 시작하지 않았습니다.';
     if (installed?.node === false) {
@@ -1391,21 +1659,20 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
   if (action === 'start') {
     let up: boolean;
     try {
-      const service = wiring.launchd(home);
+      const service = serviceOf(io, wiring, home);
       const status = await service.status(label);
       up = status.loaded && status.running;
       // Loaded and not running, the service is waited for until its daemon runs or it is gone.
       if (status.loaded && !status.running) io.print(WAITS_FOR_SERVICE);
       await service.start(label);
     } catch (error) {
-      if (error instanceof LaunchdError && error.verb === 'plist') {
-        // Of `start`, a failure about the definition is that there is none.
+      if (notInstalled(error)) {
         io.printError('서비스가 설치되어 있지 않아 시작하지 못했습니다.');
         io.printError('먼저 service install을 실행해 주세요.');
       } else if (stayedLoaded(error)) {
         for (const line of NOT_RUNNING) io.printError(line);
       } else {
-        io.printError(`서비스를 시작하지 못했습니다 (${serviceFailure(error)}).`);
+        io.printError(failedLine(wiring, '서비스를 시작하지 못했습니다', error));
       }
       return EXIT.failed;
     }
@@ -1415,9 +1682,11 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
 
   if (action === 'restart') {
     try {
-      await wiring.launchd(home).restart(label);
+      await serviceOf(io, wiring, home).restart(label);
     } catch (error) {
-      io.printError(`서비스를 다시 시작하지 못했습니다 (${serviceFailure(error)}).`);
+      io.printError(failedLine(wiring, '서비스를 다시 시작하지 못했습니다', error));
+      // A user manager that cannot be reached says nothing about whether the service is installed.
+      if (managerUnreachable(error)) return EXIT.failed;
       io.printError('서비스가 설치되어 있는지 service status로 확인해 주세요.');
       return EXIT.failed;
     }
@@ -1427,9 +1696,9 @@ async function serviceCommand({ io, args }: CommandContext, wiring: Wiring): Pro
 
   let status: Awaited<ReturnType<LaunchdService['status']>>;
   try {
-    status = await wiring.launchd(home).status(label);
+    status = await serviceOf(io, wiring, home).status(label);
   } catch (error) {
-    io.printError(`서비스 상태를 확인하지 못했습니다 (${serviceFailure(error)}).`);
+    io.printError(failedLine(wiring, '서비스 상태를 확인하지 못했습니다', error));
     return EXIT.failed;
   }
   if (!status.loaded) {
@@ -1451,7 +1720,7 @@ async function deployCommand({ io, args }: CommandContext, wiring: Wiring): Prom
   const base = baseEnvOf(io.env);
   // What the installed service runs (see `deploy` in the header): the release link with a Node
   // binary that is there, or something a deploy does not touch.
-  const installed = io.platform === 'darwin' ? installedService(base.home) : undefined;
+  const installed = installedService(io.platform, base.home);
   if (installed !== undefined) {
     if (installed.entry !== join(bridgePaths(base.home).installDir, 'current', 'src', 'cli.ts')) {
       io.printError('서비스가 작업 사본의 코드를 실행하도록 설치되어 있어 배포하지 않았습니다.');
@@ -1488,13 +1757,34 @@ async function deployCommand({ io, args }: CommandContext, wiring: Wiring): Prom
     hold: () => signals.hold(),
     force: args.includes('--force'),
     ciCheck: !args.includes('--no-ci-check'),
+    checks: (remote, sha) => commitRuns(remote, sha, { fetch: wiring.fetch }),
   };
   if (installed !== undefined) {
-    const service = wiring.launchd(base.home);
+    const service = serviceOf(io, wiring, base.home);
+    let said = false;
+    /**
+     * What the deploy asks of the service. Where that fails on a user manager that cannot be
+     * reached, the command line's line about it is said, once: the deploy names the error only.
+     */
+    const asked = async <T>(act: () => Promise<T>): Promise<T> => {
+      try {
+        return await act();
+      } catch (error) {
+        if (!said && managerUnreachable(error)) {
+          said = true;
+          try {
+            io.printError(unreachableLine(wiring.uid));
+          } catch {
+            // The terminal is gone. The deploy goes back all the same.
+          }
+        }
+        throw error;
+      }
+    };
     deps.service = {
-      loaded: async () => (await service.status(DEFAULT_SERVICE_LABEL)).loaded,
-      stop: () => service.stop(DEFAULT_SERVICE_LABEL),
-      start: () => service.start(DEFAULT_SERVICE_LABEL),
+      loaded: () => asked(async () => (await service.status(DEFAULT_SERVICE_LABEL)).loaded),
+      stop: () => asked(() => service.stop(DEFAULT_SERVICE_LABEL)),
+      start: () => asked(() => service.start(DEFAULT_SERVICE_LABEL)),
       startFailure: (error) => (stayedLoaded(error) ? NOT_RUNNING : undefined),
     };
   }

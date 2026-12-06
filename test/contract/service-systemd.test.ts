@@ -32,9 +32,11 @@ import {
   systemdUnit,
   unitPath,
 } from '../../src/adapters/service-systemd.ts';
+import { processWiring } from '../../src/cli.ts';
 
 // The systemd adapter against the user manager of the account that runs the tests: what the unit
-// tests take from the manual pages of systemd is shown here by systemd itself.
+// tests take from the manual pages of systemd is shown here by systemd itself. The last step asks
+// that manager through the wiring of the command line, whose runner is not the one of this test.
 //
 // It installs a unit among the units of that account, so it runs only where that is asked for:
 // with BRIDGE_REQUIRE_SYSTEMD=1, which CI sets on Linux. Everywhere else it is skipped, and no
@@ -550,9 +552,11 @@ describe('the bridge as a user service of a real systemd', {
     },
   );
 
-  step('uninstall leaves no unit and no process, and succeeds again when there is nothing', async () => {
+  step('uninstall leaves no unit and no process, and succeeds again when there is nothing', async (t) => {
     const fifth = await started(odd.record, 1);
     await service.uninstall(label);
+    // The last thing an uninstall asks is that systemd forget a failure of the service.
+    t.diagnostic(`what systemd answers at the end of an uninstall: ${asked.at(-1) ?? ''}`);
     assert.equal(gone(fifth.pid), true, 'the daemon is gone when uninstall resolves');
     await until(() => gone(fifth.child), 10_000, 'the child the daemon left is gone');
     assert.equal(existsSync(file), false);
@@ -589,4 +593,24 @@ describe('the bridge as a user service of a real systemd', {
     // A request logind granted is in effect, and one for an account that lingers changes nothing.
     if (enabled || lingering === true) assert.equal(afterwards, true);
   });
+
+  step(
+    'the wiring of the command line reaches that user manager with its own runner, also where the environment names the runtime directory of another account',
+    async (t) => {
+      // What the commands of the bridge run systemctl and loginctl with: no part of this test's runner.
+      const wiring = processWiring();
+      assert.equal(wiring.uid, account.uid);
+      const asItStands = wiring.systemd(home, process.env.XDG_RUNTIME_DIR);
+      assert.deepEqual(await asItStands.status(label), { loaded: false });
+      // The root of the file system is a directory of another account, as the runtime directory is
+      // that a shell entered with plain su keeps: the manager of this account is asked all the same.
+      if (statSync('/').uid !== account.uid) {
+        const elsewhere = wiring.systemd(home, '/');
+        assert.deepEqual(await elsewhere.status(label), { loaded: false });
+        const lingering = await elsewhere.lingering();
+        assert.ok(lingering === undefined || typeof lingering === 'boolean');
+        t.diagnostic(`lingering, as the wiring of the command line is told: ${lingering}`);
+      }
+    },
+  );
 });

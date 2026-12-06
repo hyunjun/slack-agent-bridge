@@ -22,6 +22,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { afterEach, describe, it, mock } from 'node:test';
 
+import { type ChecksAnswer, commitRuns } from '../../src/adapters/github-checks.ts';
 import {
   type CommandResult,
   createLaunchdService,
@@ -29,6 +30,7 @@ import {
   LaunchdError,
   plistPath,
 } from '../../src/adapters/service-launchd.ts';
+import { createSystemdService, SystemdError, unitPath } from '../../src/adapters/service-systemd.ts';
 import { inspectStateFile, SCHEMA_VERSION } from '../../src/adapters/store-file.ts';
 import { bridgePaths } from '../../src/config.ts';
 import {
@@ -102,7 +104,7 @@ const STATE = stateText(['idle', 'dormant']);
 const CHANGED = '{"schemaVersion":2,"written":"by the new release"}\n';
 
 type Call = { command: string; args: readonly string[]; cwd: string | undefined };
-type Program = 'head' | 'status' | 'gh' | 'archive' | 'tar' | 'npm' | 'doctor';
+type Program = 'head' | 'status' | 'gh' | 'remote' | 'archive' | 'tar' | 'npm' | 'doctor';
 type Answer = Partial<CommandResult>;
 /** `letGo` is what `hold` returned. */
 type Dependency =
@@ -150,6 +152,11 @@ type Options = {
    * the program gave, in place of that answer.
    */
   broken?: Partial<Record<Program, (answer: CommandResult) => unknown>>;
+  /**
+   * What GitHub itself answers about the runs of a commit, asked without `gh`. Without it nobody
+   * may ask: a deploy that does has left the script.
+   */
+  checks?: (remote: string, sha: string) => unknown;
   /** The files of the commit. */
   files?: Readonly<Record<string, string | null>>;
   /** Run the real `git` and `tar`, in a minimal environment. */
@@ -215,6 +222,8 @@ function machine(options: Options = {}) {
   const health = healthFile(stateDir);
 
   const calls: Call[] = [];
+  /** Every question put to GitHub itself, without `gh`. */
+  const direct: { remote: string; sha: string }[] = [];
   const lines: string[] = [];
   const naps: number[] = [];
   const serviceLog: string[] = [];
@@ -309,6 +318,7 @@ function machine(options: Options = {}) {
     if (command === 'git' && args[0] === 'rev-parse') return 'head';
     if (command === 'git' && args[0] === 'status') return 'status';
     if (command === 'git' && args[0] === 'archive') return 'archive';
+    if (command === 'git' && args[0] === 'remote') return 'remote';
     if (command === 'gh' || command === 'tar' || command === 'npm') return command;
     return command === NODE ? 'doctor' : undefined;
   };
@@ -346,6 +356,8 @@ function machine(options: Options = {}) {
     head: { stdout: `${NEW}\n` },
     status: {},
     gh: { stdout: JSON.stringify([{ status: 'completed', conclusion: 'success' }]) },
+    // The working copy of these machines has no remote, unless a test gives it one.
+    remote: { code: 2, stderr: "error: No such remote 'origin'\n" },
     archive: {},
     tar: {},
     npm: { stdout: 'added 1 package in 1s\n' },
@@ -406,6 +418,15 @@ function machine(options: Options = {}) {
       const broken = options.broken?.[program];
       return broken === undefined ? result : (broken(result) as CommandResult);
     },
+    checks: async (remote, sha) => {
+      direct.push({ remote, sha });
+      if (over) problems.push('GitHub was asked after the deploy had let go of its hold');
+      if (options.checks === undefined) {
+        problems.push('GitHub was asked itself, and nobody scripted its answer');
+        return { ok: false, problem: 'unreachable' };
+      }
+      return options.checks(remote, sha) as ChecksAnswer;
+    },
     isAlive: (candidate) => atOnce('isAlive', () => loaded && daemon !== undefined && candidate === pid),
     now: () => atOnce('now', () => (options.now === undefined ? clock : options.now())),
     sleep: (ms) =>
@@ -462,6 +483,7 @@ function machine(options: Options = {}) {
     backup,
     health,
     calls,
+    direct,
     lines,
     naps,
     serviceLog,
@@ -1505,6 +1527,384 @@ describe('deploy: what GitHub says about the commit', () => {
       });
     }
   }
+});
+
+describe('deploy: on a machine without gh, GitHub is asked itself', () => {
+  /** What the runner of the command line answers for a program that is not there. */
+  const NO_GH: Answer = { code: 127 };
+  const ORIGIN = 'https://github.com/example/bridge.git';
+  /** What git prints for the remote of a working copy that was cloned from there. */
+  const REMOTE: Answer = { code: 0, stdout: `${ORIGIN}\n`, stderr: '' };
+  const run = (status: string, conclusion: unknown = ''): Record<string, unknown> => ({ status, conclusion });
+  const passed = run('completed', 'success');
+  const said = (runs: unknown): ChecksAnswer => ({ ok: true, runs }) as ChecksAnswer;
+
+  /** A machine without `gh`, whose working copy has that remote and for which the API answers that. */
+  const without = (answer: unknown, options: Options = {}): Machine =>
+    installed({
+      ...options,
+      programs: { gh: NO_GH, remote: REMOTE, ...options.programs },
+      checks: () => answer,
+    });
+
+  /** The line of a deploy that is refused because neither way could say. */
+  const neither = (api: string): string =>
+    `배포하지 않습니다: gh로 CI 결과를 물을 수 없습니다 (종료 코드 127). ${api} gh를 설치해 로그인하거나 --no-ci-check를 붙여 배포해 주세요.`;
+  const NOT_GITHUB = 'origin의 주소에서 github.com의 저장소를 읽지 못해 GitHub API에도 묻지 못했습니다.';
+  const UNREACHABLE = 'GitHub API에도 연결하지 못했습니다.';
+  const UNREAD = 'GitHub API가 답한 CI 결과도 읽을 수 없습니다.';
+
+  it(
+    'asks the API about the repository of the remote origin once gh could not be started, says so, and deploys a commit whose runs all succeeded',
+    LIMIT,
+    async () => {
+      const m = without(said([passed, passed]));
+
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      assert.deepEqual(m.calls.slice(0, 4), [
+        { command: 'git', args: ['rev-parse', 'HEAD'], cwd: m.checkout },
+        { command: 'git', args: ['status', '--porcelain'], cwd: m.checkout },
+        {
+          command: 'gh',
+          args: ['run', 'list', '--commit', NEW, '--json', 'status,conclusion'],
+          cwd: m.checkout,
+        },
+        { command: 'git', args: ['remote', 'get-url', 'origin'], cwd: m.checkout },
+      ]);
+      assert.deepEqual(m.direct, [{ remote: ORIGIN, sha: NEW }], 'the address without its line break');
+      assert.deepEqual(m.lines.slice(0, 4), [
+        '배포할 커밋을 확인합니다.',
+        'GitHub에 커밋 aaaaaaa의 CI 결과를 묻습니다.',
+        'gh가 없어 GitHub API에 직접 묻습니다.',
+        '작업 중인 세션이 있는지 확인합니다.',
+      ]);
+      assert.equal(m.running(), versionOf(NEW));
+    },
+  );
+
+  describe('judges what the API answers by the rule that judges the answer of gh', () => {
+    /** The runs of a commit, and the line that says what was found; nothing: the deploy goes on. */
+    const table: readonly (readonly [string, readonly unknown[], RegExp | undefined])[] = [
+      ['one run that succeeded', [passed], undefined],
+      ['several runs that all succeeded', [passed, passed, passed], undefined],
+      ['no run', [], /^배포하지 않습니다: 이 커밋의 CI 실행이 없습니다\.$/],
+      ['a run in progress', [run('in_progress', null)], /CI 실행 1개 중 1개가 아직 끝나지 않았습니다/],
+      ['a run that waits', [passed, run('queued', null)], /CI 실행 2개 중 1개가 아직 끝나지 않았습니다/],
+      [
+        'a run that failed',
+        [passed, run('completed', 'failure')],
+        /CI 실행 2개 중 1개가 성공하지 못했습니다/,
+      ],
+      ['a run that was cancelled', [run('completed', 'cancelled')], /1개가 성공하지 못했습니다/],
+      ['a completed run without a conclusion', [{ status: 'completed' }], /1개가 성공하지 못했습니다/],
+      ['a conclusion in other letters', [run('completed', 'SUCCESS')], /성공하지 못했습니다/],
+      [
+        'runs that succeeded, failed and still run',
+        [passed, run('completed', 'failure'), run('in_progress', null), run('queued', null)],
+        /CI 실행 4개 중 1개가 성공하지 못했고 2개가 아직 끝나지 않았습니다/,
+      ],
+    ];
+    for (const [name, runs, line] of table) {
+      it(`${name}: ${line === undefined ? 'deploys' : 'refused'}`, LIMIT, async () => {
+        const direct = without(said(runs));
+        const result = await direct.deploy();
+        // The same runs, answered by a gh that is there.
+        const through = installed({ programs: { gh: { stdout: JSON.stringify(runs) } } });
+        assert.deepEqual(result, await through.deploy(), 'both ways end alike');
+        assert.equal(direct.lines.at(-1), through.lines.at(-1), 'and say the same about the runs');
+        assert.deepEqual(through.direct, [], 'a gh that is there is the only one asked');
+
+        if (line === undefined) {
+          assert.deepEqual(result, deployed(true));
+          return;
+        }
+        assert.deepEqual(result, refused('ci'));
+        assert.match(direct.lines.at(-1) ?? '', line);
+        assert.deepEqual(direct.serviceLog, []);
+        assert.equal(existsSync(join(direct.releases, NEW)), false, 'nothing is built');
+      });
+    }
+  });
+
+  it('does not ask GitHub itself while gh is there, whatever gh answers', LIMIT, async () => {
+    const there: readonly Answer[] = [
+      {},
+      { stdout: '[]' },
+      { stdout: 'no runs found\n' },
+      { code: 1, stderr: 'gh: could not connect\n' },
+      { code: 4, stderr: 'gh auth login\n' },
+      { code: 126, stderr: 'gh: permission denied\n' },
+      { code: 128 },
+      { code: -1 },
+      { code: 1270 },
+      { code: '127' as never },
+    ];
+    for (const gh of there) {
+      const m = installed({
+        programs: { gh, remote: REMOTE },
+        checks: () => said([passed]),
+      });
+      await m.deploy();
+      assert.deepEqual(m.direct, [], JSON.stringify(gh));
+      assert.equal(
+        m.calls.some((call) => call.command === 'git' && call.args[0] === 'remote'),
+        false,
+        'the remote is not even read',
+      );
+      assert.equal(m.lines.includes('gh가 없어 GitHub API에 직접 묻습니다.'), false);
+    }
+  });
+
+  describe('refuses where neither way can say: its line says what was tried and names both ways out', () => {
+    type Row = { name: string; remote?: Answer; answer?: unknown; line: string; asked: boolean };
+    const rows: readonly Row[] = [
+      {
+        name: 'a working copy without a remote origin',
+        remote: { code: 2, stderr: "error: No such remote 'origin'\n" },
+        line: neither(NOT_GITHUB),
+        asked: false,
+      },
+      {
+        name: 'a git that cannot name the remote',
+        remote: { code: 128, stdout: `${ORIGIN}\n` },
+        line: neither(NOT_GITHUB),
+        asked: false,
+      },
+      {
+        name: 'a remote that is not on github.com',
+        remote: { ...REMOTE, stdout: 'https://gitlab.com/example/bridge.git\n' },
+        answer: { ok: false, problem: 'not_github' },
+        line: neither(NOT_GITHUB),
+        asked: true,
+      },
+      {
+        name: 'a network that is away',
+        answer: { ok: false, problem: 'unreachable' },
+        line: neither(UNREACHABLE),
+        asked: true,
+      },
+      {
+        name: 'a repository that is not public',
+        answer: { ok: false, problem: 'refused', status: 404 },
+        line: neither('GitHub API는 공개 저장소가 아니거나 없는 저장소라고 답했습니다 (HTTP 404).'),
+        asked: true,
+      },
+      {
+        name: 'the limit on requests without credentials',
+        answer: { ok: false, problem: 'refused', status: 403 },
+        line: neither('GitHub API도 CI 결과를 주지 않았습니다 (HTTP 403).'),
+        asked: true,
+      },
+      {
+        name: 'too many requests',
+        answer: { ok: false, problem: 'refused', status: 429 },
+        line: neither('GitHub API도 CI 결과를 주지 않았습니다 (HTTP 429).'),
+        asked: true,
+      },
+      {
+        name: 'an API that is down',
+        answer: { ok: false, problem: 'refused', status: 503 },
+        line: neither('GitHub API도 CI 결과를 주지 않았습니다 (HTTP 503).'),
+        asked: true,
+      },
+      {
+        name: 'an answer that is not the runs of the commit',
+        answer: { ok: false, problem: 'unreadable' },
+        line: neither(UNREAD),
+        asked: true,
+      },
+      { name: 'runs that are no list', answer: said('completed'), line: neither(UNREAD), asked: true },
+      {
+        name: 'a run without a status',
+        answer: said([passed, { conclusion: 'success' }]),
+        line: neither(UNREAD),
+        asked: true,
+      },
+      { name: 'a run that is nothing', answer: said([passed, null]), line: neither(UNREAD), asked: true },
+    ];
+    for (const row of rows) {
+      for (const force of [false, true]) {
+        it(`${row.name}${force ? ', with force' : ''}`, LIMIT, async () => {
+          const m = without(row.answer, {
+            force,
+            ...(row.remote === undefined ? {} : { programs: { remote: row.remote } }),
+          });
+          const before = snapshot(m.root);
+
+          assert.deepEqual(await m.deploy(), refused('ci'));
+
+          assert.equal(m.lines.at(-1), row.line);
+          assert.equal(m.lines.at(-2), 'gh가 없어 GitHub API에 직접 묻습니다.');
+          assert.equal(m.direct.length, row.asked ? 1 : 0);
+          assert.deepEqual(m.serviceLog, [], 'the service is not stopped, and not even asked');
+          assert.equal(m.running(), versionOf(OLD));
+          assert.deepEqual(snapshot(m.root), before, 'the machine is as it was');
+          assert.match(row.line, /gh를 설치해 로그인하거나 --no-ci-check를 붙여 배포해 주세요\.$/);
+          assert.equal(/[\n\r]/.test(row.line), false, 'one line');
+        });
+      }
+    }
+  });
+
+  it(
+    'says of an address it does not read that it read no repository from it, also where the repository is on github.com, and sends, prints and keeps nothing of the address',
+    LIMIT,
+    async () => {
+      /** What stands in an address in the place of a credential; nothing may repeat it. */
+      const SECRET = 'not-a-real-token-4f1c';
+      // Put together here: written out, an address with a user in front reads like an e-mail address.
+      const at = (user: string, rest: string): string => [user, rest].join('@');
+      const addresses: readonly string[] = [
+        `https://${at(`someone:${SECRET}`, 'github.com/example/bridge.git')}`,
+        `https://${at(SECRET, 'github.com/example/bridge.git')}`,
+        `ssh://${at('git', 'github.com/example/bridge.git')}`,
+        'git://github.com/example/bridge.git',
+        `https://gitlab.com/example/bridge.git?token=${SECRET}`,
+      ];
+      for (const address of addresses) {
+        const sent: unknown[] = [];
+        const m = installed({
+          programs: { gh: NO_GH, remote: { code: 0, stdout: `${address}\n`, stderr: '' } },
+          // The adapter of the command line itself, on a `fetch` that notes what would leave the machine.
+          checks: (remote, sha) =>
+            commitRuns(remote, sha, {
+              fetch: (async (...request: unknown[]) => {
+                sent.push(request);
+                throw new Error('nothing is to be sent');
+              }) as typeof fetch,
+            }),
+        });
+        const before = snapshot(m.root);
+
+        assert.deepEqual(await m.deploy(), refused('ci'), address);
+
+        assert.deepEqual(sent, [], 'nothing was sent');
+        assert.equal(m.lines.at(-1), neither(NOT_GITHUB));
+        for (const line of m.lines) {
+          assert.equal(line.includes(SECRET), false, 'no line repeats a part of the address');
+          assert.doesNotMatch(line, /someone|example|bridge\.git/);
+        }
+        assert.deepEqual(snapshot(m.root), before, 'the machine is as it was');
+      }
+      // The repository of three of those addresses is on github.com: the line does not say otherwise.
+      assert.doesNotMatch(NOT_GITHUB, /저장소가 아니/);
+      assert.match(NOT_GITHUB, /^origin의 주소에서 github\.com의 저장소를 읽지 못해 /);
+    },
+  );
+
+  it(
+    'takes an answer of another shape for one that cannot be read, deploys on none, and repeats no word of it',
+    LIMIT,
+    async () => {
+      const HOSTILE = 'text-of-an-answer /etc/passwd';
+      const shapes: readonly (readonly [string, unknown, string])[] = [
+        ['an empty object', {}, neither(UNREAD)],
+        ['a yes that is no true', { ok: 'yes', runs: [passed] }, neither(UNREAD)],
+        ['a one', { ok: 1, runs: [passed] }, neither(UNREAD)],
+        ['a yes without runs', { ok: true }, neither(UNREAD)],
+        ['a no without a reason', { ok: false }, neither(UNREAD)],
+        ['a no with runs that succeeded', { ok: false, runs: [passed] }, neither(UNREAD)],
+        ['a reason nobody knows', { ok: false, problem: HOSTILE }, neither(UNREAD)],
+        [
+          'a status that is no number',
+          { ok: false, problem: 'refused', status: HOSTILE },
+          neither('GitHub API도 CI 결과를 주지 않았습니다 (HTTP ?).'),
+        ],
+        [
+          'a refusal without a status',
+          { ok: false, problem: 'refused' },
+          neither('GitHub API도 CI 결과를 주지 않았습니다 (HTTP ?).'),
+        ],
+        ['a list', [passed], neither(UNREAD)],
+        ['a text', HOSTILE, neither(UNREAD)],
+        ['a number', 7, neither(UNREAD)],
+        ['nothing', undefined, '배포하지 않습니다: 확인하는 중에 오류가 났습니다 (TypeError).'],
+        ['null', null, '배포하지 않습니다: 확인하는 중에 오류가 났습니다 (TypeError).'],
+      ];
+      for (const [name, answer, line] of shapes) {
+        const m = without(answer);
+        assert.deepEqual(await m.deploy(), refused('ci'), name);
+        assert.equal(m.lines.at(-1), line, name);
+        for (const said of m.lines)
+          assert.doesNotMatch(said, /text-of-an-answer|passwd|undefined|null|object/, name);
+        assert.deepEqual(m.serviceLog, [], name);
+        assert.equal(existsSync(join(m.releases, NEW)), false, name);
+      }
+    },
+  );
+
+  it('ends as refused when the question itself fails, or the remote cannot be read', LIMIT, async () => {
+    const failing: readonly (readonly [string, Options])[] = [
+      [
+        'the question throws',
+        {
+          checks: () => {
+            throw new Error('fetch failed below /home/user');
+          },
+        },
+      ],
+      ['the question rejects', { checks: () => Promise.reject(new RangeError('boom')) }],
+      [
+        'git cannot be run for the remote',
+        {
+          programs: {
+            remote: () => {
+              throw new Error('spawn git ENOENT');
+            },
+          },
+          checks: () => said([passed]),
+        },
+      ],
+      [
+        'the runner answers nothing for the remote',
+        { broken: { remote: () => undefined }, checks: () => said([passed]) },
+      ],
+      [
+        'the runner answers no text for the remote',
+        { broken: { remote: (answer) => ({ ...answer, code: 0, stdout: 7 }) }, checks: () => said([passed]) },
+      ],
+    ];
+    for (const [name, options] of failing) {
+      const m = installed({
+        ...options,
+        programs: { gh: NO_GH, remote: REMOTE, ...options.programs },
+      });
+      const before = snapshot(m.root);
+      assert.deepEqual(await m.deploy(), refused('ci'), name);
+      assert.match(
+        m.lines.at(-1) ?? '',
+        /^배포하지 않습니다: 확인하는 중에 오류가 났습니다 \((?:Error|RangeError|TypeError)\)\.$/,
+        name,
+      );
+      assert.deepEqual(snapshot(m.root), before, name);
+    }
+  });
+
+  it('asks neither way without ciCheck', LIMIT, async () => {
+    const m = without(said([run('completed', 'failure')]), { ciCheck: false });
+    assert.deepEqual(await m.deploy(), deployed(true));
+    assert.deepEqual(m.direct, []);
+    assert.equal(
+      m.calls.some((call) => call.command === 'gh' || call.args[0] === 'remote'),
+      false,
+    );
+    assert.ok(m.lines.includes('CI 결과는 확인하지 않습니다.'));
+  });
+
+  it(
+    'asks about the commit that is deployed, on a machine that has nothing installed as well',
+    LIMIT,
+    async () => {
+      const m = machine({
+        service: 'absent',
+        programs: { gh: NO_GH, remote: { ...REMOTE, stdout: `  ${ORIGIN}\n\n` } },
+        checks: (_remote, sha) => said(sha === NEW ? [passed] : [run('completed', 'failure')]),
+      });
+      assert.deepEqual(await m.deploy(), deployed(false));
+      assert.deepEqual(m.direct, [{ remote: ORIGIN, sha: NEW }]);
+    },
+  );
 });
 
 describe('deploy: sessions at work', () => {
@@ -4342,6 +4742,255 @@ describe('deploy: with the launchd service of the bridge', () => {
       ]);
     },
   );
+});
+
+// ----------------------------------------------------------------------------- the systemd service
+
+describe('deploy: with the systemd service of the bridge', () => {
+  /** What `systemctl show` prints for a service that runs, one that is gone, and one between two starts. */
+  const SHOWS = {
+    running: 'ActiveState=active\nSubState=running\nMainPID=4242\n',
+    gone: 'ActiveState=inactive\nSubState=dead\nMainPID=0\n',
+    stopping: 'ActiveState=deactivating\nSubState=stop-sigterm\nMainPID=4242\n',
+    waiting: 'ActiveState=activating\nSubState=auto-restart\nMainPID=0\nExecMainCode=1\nExecMainStatus=78\n',
+  } as const;
+  const answer = (stdout = '', code = 0): CommandResult => ({ code, stdout, stderr: '' });
+
+  /** Puts the unit of the service where an earlier `service install` left it. */
+  const define = (m: Machine): void => {
+    const unit = unitPath(m.home, DEFAULT_SERVICE_LABEL);
+    mkdirSync(dirname(unit), { recursive: true });
+    writeFileSync(unit, '[Service]\n');
+  };
+
+  /** Hands the deploy the service through the adapter, as the command line does on Linux. */
+  const handOver = (m: Machine, systemd: ReturnType<typeof createSystemdService>): void => {
+    m.deps.service = {
+      loaded: async () => (await systemd.status(DEFAULT_SERVICE_LABEL)).loaded,
+      stop: () => systemd.stop(DEFAULT_SERVICE_LABEL),
+      start: () => systemd.start(DEFAULT_SERVICE_LABEL),
+    };
+  };
+
+  /**
+   * Puts the systemd adapter between the deploy and the scripted service: `systemctl` is
+   * scripted, and starts and stops the scripted service. The unit is the temporary home's own.
+   * @param defined Whether an earlier `service install` left the unit of the service.
+   * @returns What was asked of `systemctl`, apart from how the service stands.
+   */
+  const throughSystemd = (m: Machine, defined: boolean): string[] => {
+    const scripted = m.deps.service;
+    assert.ok(scripted !== undefined);
+    const asked: string[] = [];
+    const systemd = createSystemdService({
+      uid: 1000,
+      home: m.home,
+      sleep: async () => {},
+      run: async (_command, args) => {
+        const verb = args[1] ?? '';
+        if (verb === 'show') return answer((await scripted.loaded()) ? SHOWS.running : SHOWS.gone);
+        asked.push(verb);
+        if (verb === 'stop') await scripted.stop();
+        if (verb === 'start') await scripted.start();
+        return answer();
+      },
+    });
+    if (defined) define(m);
+    handOver(m, systemd);
+    return asked;
+  };
+
+  it(
+    'stops the service, switches, and starts it again from its unit, which systemd reads again first',
+    LIMIT,
+    async () => {
+      const m = installed();
+      const asked = throughSystemd(m, true);
+
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      assert.deepEqual(asked, ['stop', 'daemon-reload', 'start']);
+      assert.equal(m.running(), versionOf(NEW));
+    },
+  );
+
+  it('goes back through the same service when the new release does not come up', LIMIT, async () => {
+    const m = installed({ reports: onlyOldComesUp });
+    const asked = throughSystemd(m, true);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.deepEqual(asked, ['stop', 'daemon-reload', 'start', 'stop', 'daemon-reload', 'start']);
+    assert.equal(m.running(), versionOf(OLD));
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+  });
+
+  it('asks nothing of a service that was stopped by hand, and names service start', LIMIT, async () => {
+    for (const defined of [false, true]) {
+      const m = machine();
+      const asked = throughSystemd(m, defined);
+
+      assert.deepEqual(await m.deploy(), deployed(false));
+
+      assert.deepEqual(asked, []);
+      assert.equal(m.isLoaded(), false);
+      assert.deepEqual(m.lines.slice(-2), [
+        '서비스가 멈춰 있어 데몬은 시작하지 않았습니다.',
+        'service start 명령으로 서비스를 시작해 주세요.',
+      ]);
+    }
+  });
+
+  it('goes back when the service that was stopped has lost its unit', LIMIT, async () => {
+    const m = installed();
+    const asked = throughSystemd(m, false);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+    assert.deepEqual(asked, ['stop'], 'there is nothing to start the service from');
+    assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+    assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+    assert.deepEqual(m.lines.slice(-4), [
+      '서비스가 시작되지 않아 되돌립니다 (SystemdError).',
+      '서비스를 시작하지 못했습니다 (SystemdError).',
+      '서비스를 시작하지 못했습니다 (SystemdError).',
+      '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+    ]);
+  });
+
+  it(
+    'waits for a daemon that is still stopping when systemctl was cut off, and switches only once it is gone',
+    LIMIT,
+    async () => {
+      const m: Machine = installed({
+        onStop: () => {
+          // The release is switched only after the daemon is gone.
+          assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+        },
+      });
+      const scripted = m.deps.service;
+      assert.ok(scripted !== undefined);
+      const asked: string[] = [];
+      /** The looks the daemon is still there for; 0 when no stop is under way. */
+      let going = 0;
+      const systemd = createSystemdService({
+        uid: 1000,
+        home: m.home,
+        sleep: async () => {},
+        run: async (_command, args) => {
+          const verb = args[1] ?? '';
+          if (verb === 'show') {
+            if (going > 0) {
+              going -= 1;
+              if (going > 0) return answer(SHOWS.stopping);
+              await scripted.stop();
+            }
+            return answer(m.isLoaded() ? SHOWS.running : SHOWS.gone);
+          }
+          asked.push(verb);
+          if (verb === 'stop') {
+            // The program was ended before systemd had stopped the daemon.
+            going = 3;
+            return answer('', 1);
+          }
+          if (verb === 'start') await scripted.start();
+          return answer();
+        },
+      });
+      define(m);
+      handOver(m, systemd);
+
+      assert.deepEqual(await m.deploy(), deployed(true));
+
+      assert.deepEqual(asked, ['stop', 'daemon-reload', 'start']);
+      assert.equal(m.running(), versionOf(NEW));
+    },
+  );
+
+  it(
+    'says what service start says when systemd keeps the service loaded without running it: nothing was started on the way back',
+    LIMIT,
+    async () => {
+      const m = installed({ reports: onlyOldComesUp });
+      const scripted = m.deps.service;
+      assert.ok(scripted !== undefined);
+      const asked: string[] = [];
+      /** From the moment the new release is started, systemd keeps starting a daemon that exits. */
+      let stuck = false;
+      const systemd = createSystemdService({
+        uid: 1000,
+        home: m.home,
+        sleep: async () => {},
+        run: async (_command, args) => {
+          const verb = args[1] ?? '';
+          if (verb === 'show') {
+            if (stuck) return answer(SHOWS.waiting);
+            return answer((await scripted.loaded()) ? SHOWS.running : SHOWS.gone);
+          }
+          asked.push(verb);
+          if (verb === 'stop' && !stuck) await scripted.stop();
+          if (verb === 'start') stuck = true;
+          return answer();
+        },
+      });
+      define(m);
+      /** The words of the command line for the one failure only a start reports. */
+      const ownWords = [
+        '서비스가 올라와 있지만 데몬이 실행되지 않아 시작하지 못했습니다.',
+        'doctor로 원인을 확인해 주세요.',
+      ];
+      handOver(m, systemd);
+      assert.ok(m.deps.service !== undefined);
+      m.deps.service.startFailure = (error) =>
+        error instanceof SystemdError && error.verb === 'show' && error.code === 0 ? ownWords : undefined;
+
+      assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: false });
+
+      assert.deepEqual(
+        asked,
+        ['stop', 'daemon-reload', 'start', 'stop', 'stop'],
+        'systemd is asked to start nothing while it keeps the service',
+      );
+      assert.equal(readlinkSync(m.current), `releases/${OLD}`);
+      assert.equal(readFileSync(m.stateFile, 'utf8'), STATE);
+      assert.deepEqual(m.lines.slice(-8), [
+        `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`,
+        '서비스를 멈추지 못했습니다 (SystemdError).',
+        '서비스를 멈추지 못했습니다 (SystemdError).',
+        ...ownWords,
+        ...ownWords,
+        '되돌렸지만 이전 버전(1.2.3+bbbbbbb)이 연결되지 않았습니다.',
+      ]);
+    },
+  );
+
+  it('goes back with nothing changed when the user manager cannot be reached', LIMIT, async () => {
+    const m = installed();
+    const asked: string[] = [];
+    const systemd = createSystemdService({
+      uid: 1000,
+      home: m.home,
+      sleep: async () => {},
+      run: async (_command, args) => {
+        asked.push(args[1] ?? '');
+        return { code: 1, stdout: '', stderr: 'Failed to connect to bus: No medium found\n' };
+      },
+    });
+    define(m);
+    handOver(m, systemd);
+    const before = snapshot(m.root);
+
+    assert.deepEqual(await m.deploy(), { outcome: 'rolled_back', sha: NEW, healthy: true });
+
+    assert.deepEqual(asked, ['show'], 'the user manager is asked once, how the service stands');
+    assert.deepEqual(m.holds, [], 'nothing is held for a deploy that stops nothing');
+    assert.equal(m.running(), versionOf(OLD));
+    assert.deepEqual(withoutRelease(m, snapshot(m.root), NEW), before);
+    assert.deepEqual(m.lines.slice(-2), [
+      '오류가 나서 되돌립니다 (SystemdError).',
+      '되돌렸습니다: 이전 버전(1.2.3+bbbbbbb)이 연결되어 있습니다.',
+    ]);
+  });
 });
 
 // ----------------------------------------------------------------------------- the real git and tar

@@ -122,6 +122,22 @@ CI의 Ubuntu 러너에서 같은 계약·보안 테스트를 돌리며 확인했
 | Amazon Linux 2023과 CentOS Stream 9의 컨테이너 이미지는 coreutils를 단일 바이너리로 갖고 있어, `sleep 5`가 프로세스 목록에 `/usr/bin/coreutils --coreutils-prog-shebang=sleep /usr/bin/sleep 5`로 보인다. 일반 `coreutils` 패키지를 설치한 뒤에는 `sleep 5`로 보인다. Debian 12에서는 처음부터 `sleep 5`다                                                                                                                                                                                        | 테스트는 자기가 시작시킨 명령을 명령줄로 찾으므로(그 이미지에서 6개가 시간 초과) CI 컨테이너에는 일반 패키지를 설치한다. 브리지는 프로세스를 그룹 번호로만 다룬다                                                                                                                         |
 | 컨테이너의 첫 프로세스에서 이어받은 채로 돌린 테스트는 '자기 프로세스 그룹 번호가 1보다 크다'는 확인에서 실패하고, `setsid`로 별도 세션에서 시작하면 통과한다(그룹 번호 자체는 찍어 보지 않았다)                                                                                                                                                                                                                                                                                                  | 브리지는 2 미만의 그룹에는 신호를 보내지 않는다(기존 규칙). CI는 테스트를 별도 세션에서 시작한다                                                                                                                                                                                          |
 
+## Linux: systemd 사용자 서비스
+
+CI의 Ubuntu 러너(systemd 259)에서 실제 사용자 관리자를 상대로 돌린 테스트(`test/contract/service-systemd.test.ts`)와,
+이 Mac에서 잰 `fetch`의 동작입니다.
+
+| 관찰                                                                                                                                                                                                                                          | 설계 반영                                                                                                                  |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| 사용자 유닛으로 설치하면 데몬이 뜨고 `systemctl --user show`의 `MainPID`가 그 프로세스다. 유닛 파일은 0644이고 enabled다. 데몬은 유닛에 적은 인자, 작업 디렉터리, umask, `PATH` `HOME` `LANG`으로 시작한다. 출력 파일 두 개는 0600으로 생긴다 | 유닛의 내용과 설치 절차를 이 테스트가 고정한다. CI의 Linux 잡이 커밋마다 실행한다                                          |
+| 종료 코드 7로 끝난 데몬은 `RestartSec`(10초) 뒤 다시 시작된다. 그 사이 상태는 "올라와 있지만 실행 중이 아님"이고 종료 코드 7이 읽힌다                                                                                                         | launchd와 같은 뜻의 상태(`loaded`, `running`, 마지막 종료 코드)로 옮긴다                                                   |
+| `systemctl --user stop`은 데몬이 끝난 뒤에 돌아오고, 데몬이 제어 그룹에 남긴 자식 프로세스도 사라진다(`KillMode=mixed`)                                                                                                                       | 중지는 데몬에게만 요청해 세션을 순서대로 끝내게 하고, 남은 프로세스는 systemd가 정리한다                                   |
+| 공백, 따옴표, 백슬래시, `%`, `$`, `;`가 든 인자와 경로를 유닛에 적은 대로 데몬이 받는다                                                                                                                                                       | `ExecStart`와 `Environment`는 큰따옴표와 `%%`·`$$`로 쓰고, 그렇게 쓸 수 없는 값은 설치를 거부한다                          |
+| 사용자 관리자는 유닛의 `Environment=` 밖에 자기 환경의 변수도 데몬에 넘긴다(러너에서는 러너 계정의 변수 약 100개)                                                                                                                             | 유닛은 `PATH` `HOME` `LANG`만 정한다. 데몬은 에이전트의 환경을 허용 목록으로만 만들므로 그 변수들은 에이전트에 닿지 않는다 |
+| 사용자 관리자가 없는 런타임 디렉터리를 주면 `systemctl --user`는 `Failed to connect to bus`로 실패한다                                                                                                                                        | 이 실패를 다른 실패와 구분해, `service` 명령과 `doctor`가 원인(세션 없음, lingering 꺼짐)을 한 줄로 말한다                 |
+| lingering이 켜진 계정에서 `loginctl show-user <uid> --property=Linger`는 `Linger=yes`를, `loginctl --no-ask-password enable-linger <uid>`는 0을 돌려준다                                                                                      | `service install`이 lingering을 확인하고 꺼져 있으면 켜 본다. 거절은 오류가 아니라 답이다                                  |
+| Node 26.14의 `fetch`는 `redirect: 'manual'`일 때 3xx 응답 자체를 돌려주고(`location`을 읽을 수 있다), 준 헤더 밖에 `host` `connection` `accept-language` `sec-fetch-mode` `accept-encoding`을 보낸다                                          | `deploy`가 `gh` 없이 GitHub에 물을 때 다른 호스트로 가는 리다이렉트를 따르지 않고, 고정된 `User-Agent`와 `Accept`만 정한다 |
+
 ## Codex app-server
 
 | 관찰                                                                                                                                                                                                                                                              | 설계 반영                                                                                                                                                    |
@@ -231,6 +247,10 @@ CI의 Ubuntu 러너에서 같은 계약·보안 테스트를 돌리며 확인했
   명령은 제한 시간 뒤 약 1.5초 동안 남아 있으므로 그 사이에 턴이 끝날 수 있다.
 - Linux: Codex 권한 프로파일과 샌드박스. 배포판 자신의 커널과 SELinux 아래에서의 샌드박스(컨테이너 확인은 러너의 커널을 쓴다).
   EC2의 Amazon Linux 2023 기본 설치에 `libatomic`과 일반 `coreutils`가 들어 있는지. Amazon Linux 2023 외 배포판의 ARM64.
+- Linux: systemd 249~257에서의 서비스 어댑터(Ubuntu 러너의 259에서만 돌렸다), 일반 계정이 스스로 lingering을 켤 수 있는지(Amazon Linux 2023),
+  lingering을 켠 직후 사용자 관리자가 바로 뜨는지, SELinux가 enforcing일 때 사용자 서비스가 홈 아래 로그 파일에 쓰는 것.
+- GitHub: 자격증명 없이 물은 `actions/runs`의 응답 모양(공개 저장소의 200, 비공개의 404, 한도에서의 403·429). `deploy`의 그 경로는
+  로컬 서버를 상대로만 테스트했다.
 - Linux: 자격증명 스크럽이 켜진 세션에서 바이너리가 `allowed_domains`를 제시하고 그런 호출을 게이트에 넘기는지.
 - Linux: 샌드박스가 빈 자리 파일을 첫 프롬프트 전에(프로세스가 시작한 디렉터리에) 만드는지, 명령을 처음 실행할 때 만드는지.
 - Linux: 존재하지 않는 쓰기 금지 항목을 샌드박스가 어떻게 다루는지(빈 파일을 만든다면 `.husky`·`.codex`·`.claude`·`.github` 자리에 디렉터리 대신

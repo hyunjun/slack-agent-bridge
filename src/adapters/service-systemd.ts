@@ -43,16 +43,18 @@
  *
  * The user manager. `systemctl --user` talks to the manager of the account through the runtime
  * directory of the account (`XDG_RUNTIME_DIR`). This module hands it to every program it runs:
- * the one of the environment the command runs in, and `/run/user/<uid>` where that names none.
- * In a shell entered with `su` or `sudo -u`, and on a machine where the account has no session
- * and lingering is off, there is no such directory or no manager behind it. That is a failure
- * of its own: the error says so in its field `unreachable`, whatever the verb was.
+ * the one it was given, and `/run/user/<uid>` where it was given none. The command line gives
+ * the one of its environment only where a directory of the account stands there: a shell
+ * entered with plain `su` keeps the runtime directory of the account it came from. Where the
+ * account has no session of its own (a shell entered with `su` or `sudo -u` is none) and
+ * lingering is off, there is no such directory or no manager behind it. That is a failure of
+ * its own: the error says so in its field `unreachable`, whatever the verb was.
  *
  * Lingering. A user manager, and with it the service, is started at boot only where lingering
  * is on for the account; otherwise it starts with the first login and ends with the last
  * logout. `lingering` says whether it is on, and `enableLinger` asks logind for it. Whether an
  * ordinary account may turn it on differs by distribution, so a refusal is an answer, not an
- * error.
+ * error. `lingerCommand` is the same request as a person makes it with root.
  *
  * Every failure of the service is a `SystemdError`, which says in its fields what failed: the
  * verb of `systemctl` and what it exited with, or the definition itself. What an injected runner
@@ -498,8 +500,9 @@ export type SystemdDeps = {
   uid: number;
   home: string;
   /**
-   * `XDG_RUNTIME_DIR` of the environment the command runs in, where it has one. One that is no
-   * absolute path, or holds a control character, counts as none.
+   * The runtime directory of the account, where the caller knows one: the command line hands in
+   * `XDG_RUNTIME_DIR` of its environment where a directory of the account stands there. One that
+   * is no absolute path, or holds a control character, counts as none.
    */
   runtimeDir?: string | undefined;
   /** Waits that long; a timer by default. Tests replace it. */
@@ -522,6 +525,15 @@ const NO_MANAGER = /Failed to connect to (?:\w+ scope )?bus\b/;
  * `User ID … is not logged in or lingering`, and `No user … known or logged in` before that.
  */
 const NOT_KNOWN = /not logged in or lingering|known or logged in/;
+
+/**
+ * The command that turns lingering on for the account `uid`, for a person to run where logind
+ * refuses the account itself (`enableLinger`): the same request, made with root. It names the
+ * account by its number, so it means that account from whichever shell it is run.
+ */
+export function lingerCommand(uid: number): string {
+  return `sudo ${LOGINCTL} enable-linger ${uid}`;
+}
 
 /** What systemd asks about the service with: the properties `status` is read from. */
 const SHOWN = 'ActiveState,SubState,MainPID,ExecMainCode,ExecMainStatus';
@@ -588,6 +600,11 @@ export type SystemdService = {
   /**
    * Stop the service, the way `stop` stops it, disable it, remove its unit and have systemd
    * forget it. Succeeds when there was none.
+   *
+   * At the end systemd is asked to forget as well that the service failed (`reset-failed`): a
+   * service whose stop ended in a kill stays listed as failed under the name of a unit that is
+   * gone. What systemd answers to that is not looked at: it refuses for a service it holds
+   * nothing of, and the service is uninstalled either way.
    * @throws a `SystemdError`: of `show` when systemd cannot be asked about the service, of
    *   `stop` when the service is still loaded after `STOP_WAIT_MS` and of `disable` when systemd
    *   does not disable it (the unit stays then), of the `unit` when the unit cannot be removed,
@@ -765,6 +782,8 @@ export function createSystemdService(deps: SystemdDeps): SystemdService {
       // What an install that was cut off left beside the unit goes with it.
       removeQuietly(freshName(file));
       await done('daemon-reload', [], 'read its units again');
+      // The service is uninstalled. Whether systemd had a failure of it to forget does not matter.
+      await systemctl(['reset-failed', unitName(label)]);
     },
 
     async stop(label) {

@@ -31,6 +31,7 @@ import type { LaunchdService } from '../../src/adapters/service-launchd.ts';
 import {
   createSystemdService,
   installedProgram,
+  lingerCommand,
   SystemdError,
   type SystemdVerb,
   systemdUnit,
@@ -629,6 +630,7 @@ describe('createSystemdService', () => {
   const START = `systemctl --user start ${UNIT}`;
   const STOP = `systemctl --user stop ${UNIT}`;
   const RESTART = `systemctl --user restart ${UNIT}`;
+  const RESET = `systemctl --user reset-failed ${UNIT}`;
 
   /**
    * What `systemctl show` prints for a service in that state: `how` is how the last daemon ended
@@ -1126,8 +1128,8 @@ describe('createSystemdService', () => {
     });
     withUnit(ctx);
     await ctx.service.uninstall(LABEL);
-    assert.deepEqual(ctx.calls, [SHOW, STOP, SHOW, DISABLE, RELOAD]);
-    assert.deepEqual(seen, [true, true, true, true, false], 'the unit is there until it is disabled');
+    assert.deepEqual(ctx.calls, [SHOW, STOP, SHOW, DISABLE, RELOAD, RESET]);
+    assert.deepEqual(seen, [true, true, true, true, false, false], 'the unit is there until it is disabled');
     assert.equal(machine.state, 'gone');
     assert.equal(existsSync(ctx.file), false);
   });
@@ -1135,7 +1137,7 @@ describe('createSystemdService', () => {
   it('uninstalls a service that is not there: nothing to stop, nothing to disable', async () => {
     const ctx = setup(obedient('gone').answers);
     await ctx.service.uninstall(LABEL);
-    assert.deepEqual(ctx.calls, [SHOW, RELOAD]);
+    assert.deepEqual(ctx.calls, [SHOW, RELOAD, RESET]);
     assert.equal(existsSync(ctx.file), false);
   });
 
@@ -1143,8 +1145,42 @@ describe('createSystemdService', () => {
     const { machine, answers } = obedient('running');
     const ctx = setup(answers);
     await ctx.service.uninstall(LABEL);
-    assert.deepEqual(ctx.calls, [SHOW, STOP, SHOW, RELOAD]);
+    assert.deepEqual(ctx.calls, [SHOW, STOP, SHOW, RELOAD, RESET]);
     assert.equal(machine.state, 'gone');
+  });
+
+  it('has systemd forget at the end that the service failed, and takes no answer to that for a failure', async () => {
+    // systemd refuses for a service it holds nothing of; the other answers are no failure of an uninstall either.
+    const answers: readonly Partial<CommandResult>[] = [
+      {},
+      { code: 1, stderr: `Failed to reset failed state of unit ${UNIT}: Unit ${UNIT} not loaded.\n` },
+      { code: 1, stderr: 'Failed to connect to bus: No such file or directory\n' },
+      { code: 127 },
+      { code: Number.NaN, stdout: undefined as never, stderr: undefined as never },
+    ];
+    for (const answer of answers) {
+      const { machine, answers: obeys } = obedient('running');
+      const ctx = setup((verb) => (verb === 'reset-failed' ? answer : obeys(verb)));
+      withUnit(ctx);
+      await ctx.service.uninstall(LABEL);
+      assert.deepEqual(ctx.calls, [SHOW, STOP, SHOW, DISABLE, RELOAD, RESET], JSON.stringify(answer));
+      assert.deepEqual(ctx.envs.at(-1), { XDG_RUNTIME_DIR: '/run/user/1000' });
+      assert.equal(machine.state, 'gone');
+      assert.equal(existsSync(ctx.file), false);
+    }
+  });
+
+  it('asks systemd to forget a failure only of a service it has uninstalled', async () => {
+    // Stopped by hand, started, restarted or installed anew, the service is one systemd goes on holding.
+    const { answers } = obedient('running');
+    const ctx = setup(answers);
+    withUnit(ctx);
+    await ctx.service.stop(LABEL);
+    await ctx.service.start(LABEL);
+    await ctx.service.restart(LABEL);
+    await ctx.service.install(ctx.spec);
+    await ctx.service.status(LABEL);
+    assert.equal(ctx.calls.includes(RESET), false);
   });
 
   it('uninstalls what an install that was cut off left beside the unit as well, and nothing else', async () => {
@@ -1213,6 +1249,11 @@ describe('createSystemdService', () => {
       ),
     );
     assert.equal(existsSync(ctx.file), false);
+    assert.deepEqual(
+      ctx.calls,
+      [SHOW, DISABLE, RELOAD],
+      'nothing is asked of a systemd that did not do that',
+    );
   });
 
   it('stops the daemon and keeps its definition: resolves once the service is not loaded', async () => {
@@ -1581,6 +1622,13 @@ describe('createSystemdService', () => {
         assert.equal(await ctx.service.lingering(), lingering, JSON.stringify(answer));
         assert.deepEqual(ctx.calls, [SHOW_USER]);
       }
+    });
+
+    it('names the same request as a person makes it with root: the account by its number', () => {
+      assert.equal(lingerCommand(1000), 'sudo loginctl enable-linger 1000');
+      assert.equal(lingerCommand(0), 'sudo loginctl enable-linger 0');
+      // What the adapter itself runs for the account, with sudo in front and without the flag for a program.
+      assert.equal(lingerCommand(1000), `sudo ${ENABLE_LINGER.replace('--no-ask-password ', '')}`);
     });
 
     it('asks logind for it for the account itself, without a question to the person, and takes a refusal for an answer', async () => {

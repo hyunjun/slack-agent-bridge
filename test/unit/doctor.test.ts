@@ -23,6 +23,7 @@ import {
   plistPath,
   type ServiceStatus,
 } from '../../src/adapters/service-launchd.ts';
+import { SystemdError, systemdUnit, unitPath } from '../../src/adapters/service-systemd.ts';
 import type { BotTokenAnswer } from '../../src/adapters/slack-check.ts';
 import {
   type CheckResult,
@@ -162,10 +163,10 @@ const COMMIT = '0123456789abcdef0123456789abcdef01234567';
 const installDirOf = (home: string): string => join(home, '.local', 'share', 'slack-agent-bridge');
 
 /**
- * Write the definition of the service into a home directory, as `service install` writes it:
- * it runs the release link, and the release a deploy made before the install is in its place.
+ * The release link of a home directory, with the release a deploy made in its place: it is made
+ * where there is none yet.
  */
-function installService(home: string, node: string): void {
+function currentRelease(home: string): string {
   const release = join(installDirOf(home), 'current');
   if (lstatSync(release, { throwIfNoEntry: false }) === undefined) {
     mkdirSync(join(installDirOf(home), 'releases', COMMIT, 'src'), { recursive: true });
@@ -177,6 +178,15 @@ function installService(home: string, node: string): void {
     });
     symlinkSync(join('releases', COMMIT), release);
   }
+  return release;
+}
+
+/**
+ * Write the definition of the service into a home directory, as `service install` writes it:
+ * it runs the release link, and the release a deploy made before the install is in its place.
+ */
+function installService(home: string, node: string): void {
+  const release = currentRelease(home);
   const file = plistPath(home, DEFAULT_SERVICE_LABEL);
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(
@@ -305,11 +315,15 @@ const show = (value: unknown): string => String(JSON.stringify(value));
 /** Everything a report says to a person: every result, and the text the command prints. */
 const everythingSaid = (report: DoctorReport): string => `${JSON.stringify(report)}\n${formatReport(report)}`;
 
-/** What every result holds, whatever the machine looks like. */
-function assertWellFormed(report: DoctorReport): void {
+/**
+ * What every result holds, whatever the machine looks like.
+ * @param ids The checks of the platform the run was told: those of every platform but Linux,
+ *   unless the test names others.
+ */
+function assertWellFormed(report: DoctorReport, ids: readonly string[] = IDS): void {
   assert.deepEqual(
     report.checks.map((result) => result.id),
-    IDS,
+    ids,
     'one result per check, in the order of the table',
   );
   assert.equal(
@@ -1861,6 +1875,757 @@ describe('the form a deploy runs', () => {
     for (const fit of [false, null, 'true', 1, {}, []]) {
       const report = await runDoctor(stopped(fit).deps);
       assert.deepEqual(report, plain, show(fit));
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- Linux
+
+/** The ids of the checks on Linux, in the order of the table: one more than elsewhere, after the service. */
+const LINUX_IDS: readonly string[] = IDS.flatMap((id) => (id === 'service' ? [id, 'service.boot'] : [id]));
+
+/** The command that turns lingering on, as the command line hands it in for the account. */
+const LINGER = 'sudo loginctl enable-linger 1000';
+
+/** Lingering as a run is given it: what logind says of it, or the failure of asking. */
+const lingerOf = (on: unknown): NonNullable<NonNullable<DoctorDeps['service']>['linger']> => ({
+  on: async () => {
+    if (on instanceof Error) throw on;
+    return on as boolean | undefined;
+  },
+  command: LINGER,
+});
+
+/**
+ * The service of a machine on Linux: what the user manager of systemd says of it, and lingering,
+ * which is on unless the test says otherwise.
+ */
+const systemdOf = (
+  status: ServiceStatus | Error,
+  ...lingering: [] | [on: unknown]
+): NonNullable<DoctorDeps['service']> => ({
+  status: async () => {
+    if (status instanceof Error) throw status;
+    return status;
+  },
+  // What logind says is handed in as it is, also where it says nothing.
+  linger: lingerOf(lingering.length === 0 ? true : lingering[0]),
+});
+
+/**
+ * Write the unit of the service into a home directory, as `service install` writes it on Linux:
+ * it runs the release link, and the release a deploy made before the install is in its place.
+ */
+function installUnit(home: string, node: string): void {
+  const release = currentRelease(home);
+  const file = unitPath(home, DEFAULT_SERVICE_LABEL);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(
+    file,
+    systemdUnit({
+      label: DEFAULT_SERVICE_LABEL,
+      node,
+      entry: join(release, 'src', 'cli.ts'),
+      args: ['run'],
+      workingDirectory: release,
+      home,
+      path: '/usr/bin:/bin',
+      outputDir: join(home, '.local', 'state', 'slack-agent-bridge', 'logs'),
+    }),
+  );
+}
+
+/**
+ * A machine on Linux: the platform, and the service of its user manager, which runs unless the
+ * test says otherwise. With `unit`, the service is installed with that Node binary.
+ */
+function linux(options: FixtureOptions & { unit?: string } = {}): Fixture {
+  const { unit, ...rest } = options;
+  const machine = fixture({
+    ...rest,
+    deps: {
+      platform: 'linux',
+      service: systemdOf({ loaded: true, running: true, pid: PID }),
+      ...rest.deps,
+    },
+  });
+  if (unit !== undefined) installUnit(machine.home, unit);
+  return machine;
+}
+
+/** A machine on Linux on which everything is in place, the service is installed and a daemon runs. */
+const healthyLinux = (options: FixtureOptions = {}): Fixture =>
+  linux({ daemon: health(), unit: NODE, ...options });
+
+describe('on Linux', () => {
+  const NOT_LOADED: ServiceStatus = { loaded: false };
+  const FIRST_INSTALLATION =
+    '먼저 deploy로 릴리스를 만들고, 그다음 service install로 서비스를 등록해 시작해 주세요.';
+
+  it('reports one more check than elsewhere, after the service: whether the bridge starts at boot; and passes a machine where all is in place', async () => {
+    const machine = healthyLinux();
+    const report = await runDoctor(machine.deps);
+    assertWellFormed(report, LINUX_IDS);
+    assert.deepEqual(
+      report.checks.map((result) => result.status),
+      LINUX_IDS.map(() => 'ok'),
+      JSON.stringify(report.checks.filter((result) => result.status !== 'ok')),
+    );
+    assert.equal(LINUX_IDS.length, IDS.length + 1);
+    assert.deepEqual(resultOf(report, 'service.boot'), {
+      id: 'service.boot',
+      title: '부팅 시 시작',
+      status: 'ok',
+      detail: 'lingering이 켜져 있어 부팅할 때 시작합니다.',
+    });
+    assert.match(
+      formatReport(report),
+      /\n✔ 서비스: 실행 중 \(pid 4242\)\n✔ 부팅 시 시작: [^\n]+\n✔ 데몬 상태: /,
+    );
+  });
+
+  it('has no such row in the report of any other platform, whatever the run is given', async () => {
+    for (const platform of ['darwin', 'freebsd', 'win32', 'Linux', 'linux ', undefined, null, 7]) {
+      const machine = healthy({
+        deps: {
+          platform: platform as never,
+          service: systemdOf({ loaded: true, running: true, pid: PID }, false),
+        },
+      });
+      const report = await runDoctor(machine.deps);
+      assertWellFormed(report);
+      assert.equal(formatReport(report).includes('부팅'), false, String(platform));
+    }
+  });
+
+  it('never rejects, whatever it is given, and reports every check of Linux', async () => {
+    const strange: readonly unknown[] = [
+      { platform: 'linux' },
+      { platform: 'linux', home: 7, base: null, manifest: null },
+      { ...linux().deps, service: {} },
+      { ...linux().deps, service: { status: 7, linger: 7 } },
+      { ...linux().deps, service: { status: 'yes', linger: { on: 'yes', command: 7 } } },
+      { ...healthyLinux().deps, service: { linger: null }, isProgram: null },
+    ];
+    for (const deps of strange) {
+      const report = await runDoctor(deps as DoctorDeps);
+      assertWellFormed(report, LINUX_IDS);
+      assert.equal(report.ok, false);
+    }
+  });
+
+  describe('the service check: reads the unit of the user manager, and its hints name what works there', () => {
+    it('passes when the service is loaded and running, warns when it is not loaded, fails when it is loaded and not running', async () => {
+      type Row = readonly [
+        name: string,
+        ServiceStatus,
+        unit: boolean,
+        CheckStatus,
+        detail: string,
+        hint?: string,
+      ];
+      const rows: readonly Row[] = [
+        ['not installed', NOT_LOADED, false, 'warn', '서비스가 등록되어 있지 않습니다.', FIRST_INSTALLATION],
+        [
+          'installed and not loaded',
+          NOT_LOADED,
+          true,
+          'warn',
+          '서비스가 등록되어 있지 않습니다.',
+          'service start로 서비스를 시작해 주세요.',
+        ],
+        [
+          'loaded and not running, with its last exit code',
+          { loaded: true, running: false, lastExitCode: 7 },
+          true,
+          'fail',
+          '서비스가 등록되어 있지만 실행 중이 아닙니다 (마지막 종료 코드 7).',
+          '~/.local/state/slack-agent-bridge/logs 디렉터리의 로그를 확인한 뒤 service restart를 실행해 주세요.',
+        ],
+        [
+          'loaded and not running, a daemon a signal ended',
+          { loaded: true, running: false, lastExitCode: 137 },
+          true,
+          'fail',
+          '서비스가 등록되어 있지만 실행 중이 아닙니다 (마지막 종료 코드 137).',
+          '~/.local/state/slack-agent-bridge/logs 디렉터리의 로그를 확인한 뒤 service restart를 실행해 주세요.',
+        ],
+        ['running', { loaded: true, running: true, pid: PID }, true, 'ok', '실행 중 (pid 4242)'],
+        ['running, without a process id', { loaded: true, running: true }, true, 'ok', '실행 중'],
+      ];
+      for (const [name, status, unit, expected, detail, hint] of rows) {
+        const machine = linux({ ...(unit ? { unit: NODE } : {}), deps: { service: systemdOf(status) } });
+        const result = await check(machine, 'service');
+        assert.deepEqual(
+          result,
+          {
+            id: 'service',
+            title: '서비스',
+            status: expected,
+            detail,
+            ...(hint === undefined ? {} : { hint }),
+          },
+          name,
+        );
+      }
+    });
+
+    it('asks whether the Node binary of the unit is there as a program, whatever the user manager says, and fails when it is not', async () => {
+      const node = '/opt/tools/node 26 & more/bin/node';
+      const answers: readonly ServiceStatus[] = [
+        { loaded: true, running: true, pid: PID },
+        { loaded: true, running: false, lastExitCode: 78 },
+        NOT_LOADED,
+      ];
+      for (const status of answers) {
+        const there = linux({ unit: node, deps: { service: systemdOf(status) } });
+        await check(there, 'service');
+        assert.deepEqual(
+          there.asked.filter((line) => line.startsWith('program ')),
+          [`program ${node}`],
+          show(status),
+        );
+
+        const gone = linux({ unit: node, deps: { service: systemdOf(status), isProgram: () => false } });
+        assert.deepEqual(
+          await check(gone, 'service'),
+          {
+            id: 'service',
+            title: '서비스',
+            status: 'fail',
+            detail: '서비스 정의에 적힌 Node 실행 파일이 없습니다.',
+            hint: 'service install을 다시 실행해 주세요.',
+          },
+          show(status),
+        );
+      }
+    });
+
+    it('fails when the release the unit runs is not there, and when a working copy it runs has gone', async () => {
+      const released = linux({ unit: NODE, deps: { service: systemdOf(NOT_LOADED) } });
+      rmSync(join(installDirOf(released.home), 'current'));
+      const without = await check(released, 'service');
+      assert.deepEqual(
+        [without.status, without.detail, without.hint],
+        ['fail', '서비스가 실행할 현재 릴리스가 없습니다.', 'deploy로 릴리스를 만들어 주세요.'],
+      );
+
+      const copied = linux({ unit: NODE });
+      const unit = unitPath(copied.home, DEFAULT_SERVICE_LABEL);
+      // As `service install --dev` writes it: the service runs a working copy, which has moved away.
+      writeFileSync(
+        unit,
+        readFileSync(unit, 'utf8').replaceAll(
+          join(installDirOf(copied.home), 'current'),
+          join(copied.home, 'work', 'bridge'),
+        ),
+      );
+      const moved = await check(copied, 'service');
+      assert.deepEqual(
+        [moved.status, moved.detail, moved.hint],
+        ['fail', '서비스 정의에 적힌 프로그램 파일이 없습니다.', 'service install을 다시 실행해 주세요.'],
+      );
+    });
+
+    it('reads the definition of the service manager of its platform alone: no property list on Linux, no unit elsewhere', async () => {
+      // A property list in a home directory of Linux, with a binary that is gone: no service of this machine.
+      const onLinux = fixture({
+        installed: NODE,
+        deps: { platform: 'linux', service: systemdOf(NOT_LOADED), isProgram: () => false },
+      });
+      const linuxResult = await check(onLinux, 'service');
+      assert.deepEqual([linuxResult.status, linuxResult.hint], ['warn', FIRST_INSTALLATION]);
+
+      const onMac = fixture({ deps: { service: serviceOf(NOT_LOADED), isProgram: () => false } });
+      installUnit(onMac.home, NODE);
+      const macResult = await check(onMac, 'service');
+      assert.deepEqual([macResult.status, macResult.hint], ['warn', FIRST_INSTALLATION]);
+
+      // Each is found on the platform it belongs to.
+      onLinux.deps.platform = 'darwin';
+      assert.equal((await check(onLinux, 'service')).status, 'fail');
+      onMac.deps.platform = 'linux';
+      assert.equal((await check(onMac, 'service')).status, 'fail');
+    });
+  });
+
+  describe('a user manager that cannot be reached', () => {
+    /** What the systemd adapter throws for it: the field says it, the message is for a log. */
+    const unreached = (): Error =>
+      new SystemdError(`the message of the adapter ${BOT_TOKEN}`, 'show', 1, { unreachable: true });
+    const DETAIL = '이 계정의 systemd 사용자 관리자에 연결하지 못해 서비스 상태를 알 수 없습니다.';
+
+    it('warns: nothing is known of the service, and the hint says how the manager comes up, with the command for lingering', async () => {
+      for (const unit of [NODE, undefined]) {
+        const machine = linux({
+          ...(unit === undefined ? {} : { unit }),
+          deps: { service: systemdOf(unreached()) },
+        });
+        const report = await runDoctor(machine.deps);
+        assertWellFormed(report, LINUX_IDS);
+        assert.deepEqual(resultOf(report, 'service'), {
+          id: 'service',
+          title: '서비스',
+          status: 'warn',
+          detail: DETAIL,
+          hint: `이 계정으로 직접 로그인하거나(su나 sudo로 들어온 셸은 세션이 아닙니다) lingering을 켠 뒤 다시 실행해 주세요: ${LINGER}`,
+        });
+        assert.equal(everythingSaid(report).includes(BOT_TOKEN), false);
+      }
+    });
+
+    it('names no command where the run was handed none', async () => {
+      const machine = linux({ deps: { service: { status: () => Promise.reject(unreached()) } } });
+      const result = await check(machine, 'service');
+      assert.deepEqual(
+        [result.status, result.detail, result.hint],
+        [
+          'warn',
+          DETAIL,
+          '이 계정으로 직접 로그인한 뒤(su나 sudo로 들어온 셸은 세션이 아닙니다) 다시 실행해 주세요.',
+        ],
+      );
+    });
+
+    it('still fails for a definition nothing can be started from: the unit is looked at all the same', async () => {
+      const noBinary = linux({
+        unit: NODE,
+        deps: { service: systemdOf(unreached()), isProgram: () => false },
+      });
+      const binary = await check(noBinary, 'service');
+      assert.deepEqual(
+        [binary.status, binary.detail],
+        ['fail', '서비스 정의에 적힌 Node 실행 파일이 없습니다.'],
+      );
+
+      const noRelease = linux({ unit: NODE, deps: { service: systemdOf(unreached()) } });
+      rmSync(join(installDirOf(noRelease.home), 'current'));
+      const release = await check(noRelease, 'service');
+      assert.deepEqual([release.status, release.detail], ['fail', '서비스가 실행할 현재 릴리스가 없습니다.']);
+    });
+
+    it('is told from every other failure by the field of the error of the systemd adapter', async () => {
+      const others: readonly (readonly [unknown, string])[] = [
+        [new SystemdError('Failed to connect to bus: No medium found', 'show', 1), 'SystemdError'],
+        [new SystemdError('a message', 'show', 1, { unreachable: 'yes' as never }), 'SystemdError'],
+        // Only a plain yes in the field says so.
+        [Object.assign(new SystemdError('a message', 'show', 1), { unreachable: 'yes' }), 'SystemdError'],
+        [Object.assign(new SystemdError('a message', 'show', 1), { unreachable: 1 }), 'SystemdError'],
+        [Object.assign(new Error('a message'), { unreachable: true }), 'Error'],
+        [
+          Object.assign(new RangeError('a message'), { name: 'SystemdError', unreachable: true }),
+          'SystemdError',
+        ],
+      ];
+      for (const [error, name] of others) {
+        const machine = linux({ unit: NODE, deps: { service: { status: () => Promise.reject(error) } } });
+        const result = await check(machine, 'service');
+        assert.deepEqual(
+          [result.status, result.detail, result.hint],
+          ['fail', `검사를 실행하지 못했습니다 (${name}).`, undefined],
+        );
+      }
+    });
+
+    it('tells the health check nothing about the service: what an earlier daemon left only warns', async () => {
+      const machine = linux({
+        unit: NODE,
+        daemon: health({ state: 'failed' }),
+        deps: { service: systemdOf(unreached()), isAlive: () => false },
+      });
+      const report = await runDoctor(machine.deps);
+      assert.equal(resultOf(report, 'service').status, 'warn');
+      assert.equal(resultOf(report, 'health').status, 'warn');
+      assert.equal(report.ok, true);
+    });
+  });
+
+  describe('a Linux without systemd', () => {
+    /**
+     * What the systemd adapter throws where `systemctl` could not be started: the exit code is the
+     * one a runner gives a program that is not there.
+     */
+    const notThere = (): Error =>
+      new SystemdError(`the message of the adapter ${BOT_TOKEN}`, 'show', 127, { unreachable: false });
+    const NO_MANAGER = '이 운영체제의 서비스 관리자는 아직 다루지 않습니다.';
+
+    it('skips the service check, in the words of a platform without a service manager: a bridge that is run by hand passes', async () => {
+      const machine = linux({ daemon: health(), deps: { service: systemdOf(notThere(), undefined) } });
+      const report = await runDoctor(machine.deps);
+      assertWellFormed(report, LINUX_IDS);
+      assert.deepEqual(resultOf(report, 'service'), {
+        id: 'service',
+        title: '서비스',
+        status: 'skip',
+        detail: NO_MANAGER,
+      });
+      // The same words as where the run is given no service at all.
+      const without = await check(linux({ deps: { service: undefined } }), 'service');
+      assert.deepEqual([without.status, without.detail], ['skip', NO_MANAGER]);
+      assert.equal(resultOf(report, 'service.boot').status, 'skip', 'no unit can be installed there');
+      assert.equal(resultOf(report, 'health').status, 'ok');
+      assert.equal(report.ok, true);
+      assert.deepEqual(
+        report.checks.filter((result) => result.status === 'fail' || result.status === 'warn'),
+        [],
+      );
+      assert.equal(everythingSaid(report).includes(BOT_TOKEN), false);
+    });
+
+    it('tells the health check nothing about the service, and names the command that runs the bridge by hand', async () => {
+      const never = await check(linux({ deps: { service: systemdOf(notThere(), undefined) } }), 'health');
+      assert.equal(never.status, 'warn');
+      assert.match(never.hint ?? '', /node src\/cli\.ts run/);
+      const left = linux({
+        daemon: health({ state: 'failed' }),
+        deps: { service: systemdOf(notThere(), undefined), isAlive: () => false },
+      });
+      assert.equal((await check(left, 'health')).status, 'warn');
+    });
+
+    it('is told from every other failure by the fields of the error of the systemd adapter: only a systemctl that could not be started', async () => {
+      const others: readonly (readonly [unknown, string])[] = [
+        [new SystemdError('a message', 'show', 1), 'SystemdError'],
+        [new SystemdError('a message', 'show', 126), 'SystemdError'],
+        [new SystemdError('a message', 'show'), 'SystemdError'],
+        [new SystemdError('a message', 'show', 0), 'SystemdError'],
+        [new SystemdError('a message', 'restart', 127), 'SystemdError'],
+        [new SystemdError('a message', 'unit'), 'SystemdError'],
+        [Object.assign(new SystemdError('a message', 'show', 1), { code: '127' }), 'SystemdError'],
+        [
+          Object.assign(new Error('a message'), { name: 'SystemdError', verb: 'show', code: 127 }),
+          'SystemdError',
+        ],
+        [Object.assign(new RangeError('a message'), { verb: 'show', code: 127 }), 'RangeError'],
+      ];
+      for (const [error, name] of others) {
+        const machine = linux({ deps: { service: { status: () => Promise.reject(error) } } });
+        const result = await check(machine, 'service');
+        assert.deepEqual(
+          [result.status, result.detail, result.hint],
+          ['fail', `검사를 실행하지 못했습니다 (${name}).`, undefined],
+          show(error),
+        );
+      }
+    });
+  });
+
+  describe('the service.boot check', () => {
+    const OFF =
+      'lingering이 꺼져 있어 브리지가 부팅할 때가 아니라 이 계정이 로그인할 때 시작하고 로그아웃하면 멈춥니다.';
+    const UNKNOWN =
+      'lingering이 켜져 있는지 확인하지 못했습니다. 꺼져 있다면 브리지는 부팅할 때 시작하지 않습니다.';
+    const HINT = `부팅할 때 시작하게 하려면 다음 명령을 한 번 실행해 주세요: ${LINGER}`;
+
+    it('passes when lingering is on, warns when it is off and when logind did not say, and names the command that turns it on', async () => {
+      const rows: readonly (readonly [unknown, CheckStatus, string, string | undefined])[] = [
+        [true, 'ok', 'lingering이 켜져 있어 부팅할 때 시작합니다.', undefined],
+        [false, 'warn', OFF, HINT],
+        [undefined, 'warn', UNKNOWN, HINT],
+        // Only a plain yes says that it is on, and only a plain no that it is off.
+        ['yes', 'warn', UNKNOWN, HINT],
+        [1, 'warn', UNKNOWN, HINT],
+        [null, 'warn', UNKNOWN, HINT],
+        [0, 'warn', UNKNOWN, HINT],
+        ['', 'warn', UNKNOWN, HINT],
+      ];
+      for (const [on, status, detail, hint] of rows) {
+        const machine = linux({ unit: NODE, deps: { service: systemdOf(NOT_LOADED, on) } });
+        const report = await runDoctor(machine.deps);
+        assertWellFormed(report, LINUX_IDS);
+        assert.deepEqual(
+          resultOf(report, 'service.boot'),
+          {
+            id: 'service.boot',
+            title: '부팅 시 시작',
+            status,
+            detail,
+            ...(hint === undefined ? {} : { hint }),
+          },
+          show(on),
+        );
+      }
+    });
+
+    it('never fails a run: lingering that is off is a warning', async () => {
+      const report = await runDoctor(healthyLinux({ deps: { service: systemdOf(NOT_LOADED, false) } }).deps);
+      assert.equal(resultOf(report, 'service.boot').status, 'warn');
+      assert.equal(report.ok, true);
+    });
+
+    it('is judged whatever the user manager says of the service, also where it cannot be reached', async () => {
+      const answers: readonly (ServiceStatus | Error)[] = [
+        { loaded: true, running: true, pid: PID },
+        { loaded: true, running: false, lastExitCode: 1 },
+        NOT_LOADED,
+        new SystemdError('a message', 'show', 1, { unreachable: true }),
+        new Error('the user manager broke'),
+      ];
+      for (const status of answers) {
+        const off = linux({ unit: NODE, deps: { service: systemdOf(status, false) } });
+        assert.equal((await check(off, 'service.boot')).detail, OFF, show(status));
+        const on = linux({ unit: NODE, deps: { service: systemdOf(status, true) } });
+        assert.equal((await check(on, 'service.boot')).status, 'ok', show(status));
+      }
+    });
+
+    it('is skipped where no service is installed, and logind is not asked: there is nothing to start at boot', async () => {
+      let asked = 0;
+      const machine = linux({
+        deps: {
+          service: {
+            status: async () => NOT_LOADED,
+            linger: {
+              on: async () => {
+                asked += 1;
+                return false;
+              },
+              command: LINGER,
+            },
+          },
+        },
+      });
+      assert.deepEqual(await check(machine, 'service.boot'), {
+        id: 'service.boot',
+        title: '부팅 시 시작',
+        status: 'skip',
+        detail: '서비스가 설치되어 있지 않아 건너뜁니다.',
+      });
+      assert.equal(asked, 0);
+
+      // A unit that is none an install writes counts as no service.
+      const file = unitPath(machine.home, DEFAULT_SERVICE_LABEL);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, '[Service]\nExecStart=/usr/bin/node /srv/bridge/src/cli.ts run\n');
+      assert.equal((await check(machine, 'service.boot')).status, 'skip');
+      assert.equal(asked, 0);
+    });
+
+    it('is skipped where the run was given no service', async () => {
+      const result = await check(linux({ unit: NODE, deps: { service: undefined } }), 'service.boot');
+      assert.equal(result.status, 'skip');
+      assert.ok(result.detail);
+    });
+
+    it('fails when logind cannot be asked, or the run was handed nothing to ask it with', async () => {
+      const broken = linux({
+        unit: NODE,
+        deps: { service: systemdOf(NOT_LOADED, new RangeError(BOT_TOKEN)) },
+      });
+      const report = await runDoctor(broken.deps);
+      assertWellFormed(report, LINUX_IDS);
+      assert.deepEqual(resultOf(report, 'service.boot'), {
+        id: 'service.boot',
+        title: '부팅 시 시작',
+        status: 'fail',
+        detail: '검사를 실행하지 못했습니다 (RangeError).',
+      });
+      assert.equal(everythingSaid(report).includes(BOT_TOKEN), false);
+
+      for (const linger of [undefined, null, {}, { on: 'yes', command: LINGER }]) {
+        const machine = linux({
+          unit: NODE,
+          deps: { service: { status: async () => NOT_LOADED, linger: linger as never } },
+        });
+        const result = await check(machine, 'service.boot');
+        assert.equal(result.status, 'fail', show(linger));
+        assert.match(result.detail ?? '', /^검사를 실행하지 못했습니다 \(TypeError\)\.$/, show(linger));
+      }
+    });
+
+    it('names the command it was handed on one line and without a secret of the machine, and none where it was handed none', async () => {
+      const withSecret = linux({
+        unit: NODE,
+        deps: {
+          service: {
+            status: async () => NOT_LOADED,
+            linger: { on: async () => false, command: `sudo loginctl enable-linger 1000\n${BOT_TOKEN}` },
+          },
+        },
+      });
+      const report = await runDoctor(withSecret.deps);
+      assertWellFormed(report, LINUX_IDS);
+      assert.equal(everythingSaid(report).includes(BOT_TOKEN), false);
+      assert.match(
+        resultOf(report, 'service.boot').hint ?? '',
+        /: sudo loginctl enable-linger 1000 \[가림\]$/,
+      );
+
+      // A text the run was handed is quoted as far as a command goes, and no further.
+      const endless = linux({
+        unit: NODE,
+        deps: {
+          service: {
+            status: async () => NOT_LOADED,
+            linger: { on: async () => false, command: `sudo loginctl enable-linger ${'1'.repeat(500)}` },
+          },
+        },
+      });
+      const quotedCommand = ((await check(endless, 'service.boot')).hint ?? '').split(': ')[1] ?? '';
+      assert.equal(quotedCommand.length, 120);
+      assert.match(quotedCommand, /^sudo loginctl enable-linger 1+…$/);
+
+      for (const command of ['', undefined, 7, null]) {
+        const machine = linux({
+          unit: NODE,
+          deps: {
+            service: {
+              status: async () => NOT_LOADED,
+              linger: { on: async () => false, command: command as never },
+            },
+          },
+        });
+        const result = await check(machine, 'service.boot');
+        assert.deepEqual(
+          [result.status, result.detail, result.hint],
+          ['warn', OFF, '부팅할 때 시작하게 하려면 이 계정의 lingering을 켜 주세요.'],
+          show(command),
+        );
+      }
+    });
+  });
+
+  describe('the health check names what brings a daemon up there', () => {
+    const BY_HAND =
+      'deploy로 릴리스를 만든 다음 service install로 서비스를 등록해 시작해 주세요. 직접 실행하려면 node src/cli.ts run을 쓰면 됩니다.';
+
+    it('where no service is installed: deploy, then service install, and the command that runs the bridge by hand', async () => {
+      const services: readonly DoctorDeps['service'][] = [
+        systemdOf(NOT_LOADED),
+        systemdOf(new SystemdError('a message', 'show', 1, { unreachable: true })),
+        undefined,
+      ];
+      for (const service of services) {
+        const never = await check(linux({ deps: { service } }), 'health');
+        assert.deepEqual(
+          [never.status, never.detail, never.hint],
+          ['warn', '데몬이 남긴 상태 기록이 없습니다.', BY_HAND],
+        );
+
+        // What a daemon that was run by hand left behind when it was killed.
+        const gone = linux({ daemon: health(), deps: { service, isAlive: () => false } });
+        const result = await check(gone, 'health');
+        assert.deepEqual(
+          [result.status, result.detail, result.hint],
+          ['warn', '상태를 기록한 데몬(pid 4242)이 실행 중이 아닙니다.', BY_HAND],
+        );
+      }
+      assert.match(BY_HAND, /deploy.+service install.+node src\/cli\.ts run/);
+    });
+
+    it('where a service is installed: the words it has everywhere', async () => {
+      const never = await check(linux({ unit: NODE, deps: { service: systemdOf(NOT_LOADED) } }), 'health');
+      assert.deepEqual([never.status, never.hint], ['warn', '서비스를 등록하고 시작했는지 확인해 주세요.']);
+      const gone = linux({
+        unit: NODE,
+        daemon: health(),
+        deps: { service: systemdOf(NOT_LOADED), isAlive: () => false },
+      });
+      assert.equal((await check(gone, 'health')).hint, '데몬을 돌리려면 서비스를 등록하거나 시작해 주세요.');
+    });
+
+    it('names the logs for a start that failed, and nothing for a daemon that is connected, as everywhere', async () => {
+      const failed = await check(
+        linux({ daemon: health({ state: 'failed' }), deps: { service: systemdOf(NOT_LOADED) } }),
+        'health',
+      );
+      assert.deepEqual(
+        [failed.status, failed.hint],
+        ['warn', '~/.local/state/slack-agent-bridge/logs 디렉터리의 로그를 확인해 주세요.'],
+      );
+      // A bridge that is run by hand, without a service, is a daemon that is up.
+      const byHand = await check(
+        linux({ daemon: health(), deps: { service: systemdOf(NOT_LOADED) } }),
+        'health',
+      );
+      assert.deepEqual([byHand.status, byHand.hint], ['ok', undefined]);
+    });
+
+    it('leaves the words of any other platform as they are, with or without a service', async () => {
+      for (const platform of ['darwin', 'freebsd'] as const) {
+        const never = await check(fixture({ deps: { platform, service: serviceOf(NOT_LOADED) } }), 'health');
+        assert.equal(never.hint, '서비스를 등록하고 시작했는지 확인해 주세요.', platform);
+        const gone = fixture({
+          daemon: health(),
+          deps: { platform, service: serviceOf(NOT_LOADED), isAlive: () => false },
+        });
+        assert.equal(
+          (await check(gone, 'health')).hint,
+          '데몬을 돌리려면 서비스를 등록하거나 시작해 주세요.',
+        );
+      }
+    });
+  });
+
+  it('in the form a deploy runs, leaves out the three checks of the daemon and of how it is kept up, and asks nothing about them', async () => {
+    const asked: string[] = [];
+    const machine = healthyLinux({
+      deps: {
+        fit: true,
+        service: {
+          status: async () => {
+            asked.push('status');
+            return NOT_LOADED;
+          },
+          linger: {
+            on: async () => {
+              asked.push('lingering');
+              return false;
+            },
+            command: LINGER,
+          },
+        },
+      },
+    });
+    const report = await runDoctor(machine.deps);
+    assertWellFormed(report, LINUX_IDS);
+    for (const id of ['service', 'service.boot', 'health']) {
+      const result = resultOf(report, id);
+      assert.deepEqual(result, {
+        id,
+        title: result.title,
+        status: 'skip',
+        detail: '배포 전 점검에서는 건너뜁니다.',
+      });
+    }
+    assert.equal(report.ok, true);
+    assert.deepEqual(asked, []);
+    assert.deepEqual(
+      machine.asked.filter((line) => /^(?:service|alive|program)\b/.test(line)),
+      [],
+    );
+  });
+
+  it('writes, creates and removes nothing, whatever it finds', async () => {
+    const entries = (root: string): string[] => {
+      const found: string[] = [];
+      const walk = (directory: string): void => {
+        for (const name of readdirSync(directory).sort()) {
+          const path = join(directory, name);
+          const stat = lstatSync(path);
+          found.push(`${path.slice(root.length)} ${stat.mode.toString(8)} ${stat.mtimeMs} ${stat.size}`);
+          if (stat.isDirectory()) walk(path);
+        }
+      };
+      walk(root);
+      return found;
+    };
+    const machines: readonly Fixture[] = [
+      healthyLinux(),
+      linux(),
+      linux({ unit: NODE, deps: { service: systemdOf(NOT_LOADED, false) } }),
+      linux({
+        unit: NODE,
+        deps: {
+          service: systemdOf(new SystemdError('a message', 'show', 1, { unreachable: true }), undefined),
+        },
+      }),
+      healthyLinux({ deps: { fit: true } }),
+    ];
+    for (const machine of machines) {
+      const before = entries(machine.home);
+      formatReport(await runDoctor(machine.deps));
+      assert.deepEqual(entries(machine.home), before);
     }
   });
 });

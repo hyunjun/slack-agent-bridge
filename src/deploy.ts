@@ -12,11 +12,24 @@
  *    must have no uncommitted change and no untracked file (`git status --porcelain` prints
  *    nothing); otherwise `refused: dirty`. A directory that is no working copy: `refused:
  *    not_a_checkout`.
- * 2. **Tested.** The commit's runs on GitHub are asked for (`gh run list --commit <sha> --json
- *    status,conclusion`, in the working copy). There must be at least one, and every one must be
- *    completed with the conclusion `success`; otherwise `refused: ci`, with a line that says what
- *    was found (none, still running, failed, or that `gh` could not be asked). Only `ciCheck:
- *    false` leaves this step out: any other value, or none, asks.
+ * 2. **Tested.** The commit's runs on GitHub are asked for. There must be at least one, and
+ *    every one must be completed with the conclusion `success`; otherwise `refused: ci`, with a
+ *    line that says what was found (none, still running, failed, or that GitHub could not be
+ *    asked). There are two ways to ask, and what either answers is judged by that one rule.
+ *    The first is `gh` (`gh run list --commit <sha> --json status,conclusion`, in the working
+ *    copy). A `gh` that is there and fails (one that is not logged in, say) is an answer: the
+ *    deploy is refused with its exit code, and the second way is not taken. Only where `gh` is
+ *    not there, which a runner says with 127 for a program it could not start, a line says so
+ *    and the public API of GitHub is asked, without credentials (`deps.checks`,
+ *    `adapters/github-checks.ts`), about the repository that the remote `origin` of the working
+ *    copy names (`git remote get-url origin`). That way says nothing where no repository on
+ *    github.com is read from the address of the remote (there is no such remote, it is on
+ *    another host, or its address has another form than the two the adapter reads: the line
+ *    says that none was read, not where the repository is), the repository is not public, the
+ *    network is away or the API has answered too many requests. Where neither way can say, the
+ *    deploy is refused, and its line says what was tried, `gh` and the API, and names both
+ *    ways out: to install `gh` and log in, or `--no-ci-check`. Only `ciCheck: false` leaves
+ *    this step out: any other value, or none, asks.
  * 3. **Idle.** The state file must hold no session that is at work (`inspectStateFile`: phases
  *    `queued`, `starting`, `running`, `waiting_approval`); otherwise `refused: busy` with their
  *    number. Only `force: true` lets the deploy go on and cut them off: any other value, or
@@ -83,15 +96,15 @@
  * A stop that fails can have begun all the same: the service may be on its way out, with a
  * daemon that still runs and can still write its state. What is put back meanwhile can be
  * written over, and a start that comes meanwhile only waits until the service is gone before
- * it loads it (`service-launchd.ts`). So the way back asks the service to stop again, where the
- * stop of step 6 failed and where its own stop fails, before it puts anything back or starts
- * the service.
+ * it loads it (`service-launchd.ts`, `service-systemd.ts`). So the way back asks the service to
+ * stop again, where the stop of step 6 failed and where its own stop fails, before it puts
+ * anything back or starts the service.
  *
  * A start that fails is said with the name of its error. Where the service has words of its own
- * for the failure (`service.startFailure`: launchd kept the service loaded without running it
- * for as long as the start waited), the deploy says those lines, which are the ones `service
- * start` says for it: in step 8 before the line that says the deploy goes back, and on the way
- * back in place of the line that names the error.
+ * for the failure (`service.startFailure`: the service manager kept the service loaded without
+ * running it for as long as the start waited), the deploy says those lines, which are the ones
+ * `service start` says for it: in step 8 before the line that says the deploy goes back, and on
+ * the way back in place of the line that names the error.
  *
  * # Rules
  *
@@ -119,9 +132,10 @@
  *   a file the deploy has just made beside the copy's place, and renamed into that place: what
  *   stood under the name of that file (what an earlier deploy left, a link, a named pipe) is
  *   removed and never opened.
- * - `deps.say` gets Korean lines, one per step begun and one per result. No secret can reach
- *   them: the deploy reads no secrets file. The output of `doctor` is passed on as it is, and so
- *   is what the service says about a start that failed.
+ * - `deps.say` gets Korean lines, one per step begun and one per result, and one where step 2
+ *   takes its second way. No secret can reach them: the deploy reads no secrets file. The
+ *   output of `doctor` is passed on as it is, and so is what the service says about a start
+ *   that failed.
  * - `deploy` never rejects.
  */
 
@@ -143,6 +157,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
+import type { ChecksAnswer } from './adapters/github-checks.ts';
 import type { CommandResult } from './adapters/service-launchd.ts';
 import { inspectStateFile } from './adapters/store-file.ts';
 import { bridgePaths, readRegularFile } from './config.ts';
@@ -170,9 +185,17 @@ export type DeployDeps = {
   node: string;
   /**
    * Runs a program and resolves with what it answered, also when it failed to start (then with
-   * a code other than 0). `cwd` is the directory it runs in.
+   * a code other than 0, and with 127 for a program that is not there). `cwd` is the directory
+   * it runs in.
    */
   run(command: string, args: readonly string[], options?: { cwd?: string }): Promise<CommandResult>;
+  /**
+   * Asks GitHub itself for the runs of a commit, without `gh` and without credentials:
+   * `commitRuns` of `adapters/github-checks.ts`. `remote` is the address of the remote `origin`
+   * as `git` printed it. Resolves with every run of the commit, or with why there is none to
+   * judge. It is called only where `gh` is not there.
+   */
+  checks(remote: string, sha: string): Promise<ChecksAnswer>;
   /**
    * The service of the bridge on this machine, where one is installed. Absent where none is:
    * a service that is handed in and says that it is not loaded counts as stopped by hand.
@@ -235,13 +258,14 @@ const exitCode = (code: unknown): string =>
 
 /**
  * Every line the deploy says of its own: one per step begun, one per result, and one for each
- * thing that could not be put back or tidied. A line names commits, versions, counts, exit codes
- * and the names of errors. It never holds a path, the output of a program or the message of an
- * error.
+ * thing that could not be put back or tidied. A line names commits, versions, counts, exit
+ * codes, the status of an answer of GitHub and the names of errors. It never holds a path, the
+ * output of a program or the message of an error.
  */
 const LINE = {
   commit: '배포할 커밋을 확인합니다.',
   ci: (commit: string): string => `GitHub에 커밋 ${commit}의 CI 결과를 묻습니다.`,
+  ciDirectly: 'gh가 없어 GitHub API에 직접 묻습니다.',
   ciSkipped: 'CI 결과는 확인하지 않습니다.',
   idle: '작업 중인 세션이 있는지 확인합니다.',
   forced: (count: number): string => `작업 중인 세션 ${count}개를 중단하고 배포합니다.`,
@@ -258,6 +282,14 @@ const LINE = {
   ciNotAsked: (code: unknown): string =>
     `배포하지 않습니다: gh로 CI 결과를 물을 수 없습니다 (종료 코드 ${exitCode(code)}).`,
   ciUnread: '배포하지 않습니다: gh가 답한 CI 결과를 읽을 수 없습니다.',
+  ciNeither: (code: unknown, api: string): string =>
+    `배포하지 않습니다: gh로 CI 결과를 물을 수 없습니다 (종료 코드 ${exitCode(code)}). ${api} gh를 설치해 로그인하거나 --no-ci-check를 붙여 배포해 주세요.`,
+  apiNotGitHub: 'origin의 주소에서 github.com의 저장소를 읽지 못해 GitHub API에도 묻지 못했습니다.',
+  apiUnreachable: 'GitHub API에도 연결하지 못했습니다.',
+  apiNotPublic: 'GitHub API는 공개 저장소가 아니거나 없는 저장소라고 답했습니다 (HTTP 404).',
+  apiRefused: (status: unknown): string =>
+    `GitHub API도 CI 결과를 주지 않았습니다 (HTTP ${exitCode(status)}).`,
+  apiUnread: 'GitHub API가 답한 CI 결과도 읽을 수 없습니다.',
   ciNone: '배포하지 않습니다: 이 커밋의 CI 실행이 없습니다.',
   ciRunning: (total: number, running: number): string =>
     `배포하지 않습니다: CI 실행 ${total}개 중 ${running}개가 아직 끝나지 않았습니다.`,
@@ -500,19 +532,14 @@ async function commitStep(deps: DeployDeps): Promise<Step<string>> {
 type Runs = { total: number; unfinished: number; unsuccessful: number };
 
 /**
- * What `gh run list --json status,conclusion` printed, as counts. Undefined for anything that is
- * not a list of runs with a status each: the answer of a program is never trusted to be well-formed.
+ * A list of runs, as counts: what either way of asking answered is counted here, and judged by
+ * the one rule. Undefined for anything that is not a list of runs with a status each: an answer
+ * is never trusted to be well-formed.
  */
-function runsOf(output: string): Runs | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(output);
-  } catch {
-    return undefined;
-  }
-  if (!Array.isArray(parsed)) return undefined;
-  const runs: Runs = { total: parsed.length, unfinished: 0, unsuccessful: 0 };
-  for (const entry of parsed as unknown[]) {
+function countRuns(listed: unknown): Runs | undefined {
+  if (!Array.isArray(listed)) return undefined;
+  const runs: Runs = { total: listed.length, unfinished: 0, unsuccessful: 0 };
+  for (const entry of listed as unknown[]) {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return undefined;
     const { status, conclusion } = entry as { status?: unknown; conclusion?: unknown };
     if (typeof status !== 'string') return undefined;
@@ -520,6 +547,17 @@ function runsOf(output: string): Runs | undefined {
     else if (conclusion !== 'success') runs.unsuccessful += 1;
   }
   return runs;
+}
+
+/** What `gh run list --json status,conclusion` printed, as counts. Undefined for what is no JSON. */
+function runsOf(output: string): Runs | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(output);
+  } catch {
+    return undefined;
+  }
+  return countRuns(parsed);
 }
 
 /** Why the runs of a commit do not allow a deploy; nothing when there is one and all succeeded. */
@@ -535,6 +573,51 @@ function ciProblem(runs: Runs | undefined): string | undefined {
 }
 
 /**
+ * What a runner answers for a program it could not start because it is not there, as a shell
+ * does. Only this answer of `gh` sends step 2 its second way.
+ */
+const NOT_THERE = 127;
+
+/**
+ * What the second way of step 2 came to: the runs of the commit, counted, or what it could not
+ * do, as the line that names both ways out says it. An answer of another shape than the API's
+ * adapter gives is one that cannot be read.
+ */
+function directAnswer(answer: ChecksAnswer): { runs: Runs } | { nothing: string } {
+  const { ok, runs, problem, status } = answer as {
+    ok?: unknown;
+    runs?: unknown;
+    problem?: unknown;
+    status?: unknown;
+  };
+  if (ok === true) {
+    const counted = countRuns(runs);
+    return counted === undefined ? { nothing: LINE.apiUnread } : { runs: counted };
+  }
+  if (problem === 'not_github') return { nothing: LINE.apiNotGitHub };
+  if (problem === 'unreachable') return { nothing: LINE.apiUnreachable };
+  if (problem === 'refused') return { nothing: status === 404 ? LINE.apiNotPublic : LINE.apiRefused(status) };
+  return { nothing: LINE.apiUnread };
+}
+
+/**
+ * The second way of step 2, for a machine without `gh`: the public API of GitHub is asked about
+ * the repository that the remote `origin` names. A working copy without such a remote names no
+ * repository on github.com, and nothing is asked.
+ * @param code What the runner answered for `gh`: the line of a refusal says what was tried.
+ */
+async function askedDirectly(deps: DeployDeps, sha: string, code: unknown): Promise<Step<undefined>> {
+  deps.say(LINE.ciDirectly);
+  const origin = await deps.run('git', ['remote', 'get-url', 'origin'], { cwd: deps.checkout });
+  const said = directAnswer(
+    origin.code === 0 ? await deps.checks(origin.stdout.trim(), sha) : { ok: false, problem: 'not_github' },
+  );
+  if ('nothing' in said) return refuse(deps, 'ci', LINE.ciNeither(code, said.nothing));
+  const problem = ciProblem(said.runs);
+  return problem === undefined ? GO : refuse(deps, 'ci', problem);
+}
+
+/**
  * Step 2: the commit passed its checks on GitHub. Only `ciCheck: false` leaves the question out;
  * a caller that says nothing about it has not asked for less.
  */
@@ -546,6 +629,7 @@ async function testedStep(deps: DeployDeps, sha: string): Promise<Step<undefined
   deps.say(LINE.ci(short(sha)));
   const args = ['run', 'list', '--commit', sha, '--json', 'status,conclusion'];
   const answer = await deps.run('gh', args, { cwd: deps.checkout });
+  if (answer.code === NOT_THERE) return askedDirectly(deps, sha, answer.code);
   if (answer.code !== 0) return refuse(deps, 'ci', LINE.ciNotAsked(answer.code));
   const problem = ciProblem(runsOf(answer.stdout));
   return problem === undefined ? GO : refuse(deps, 'ci', problem);

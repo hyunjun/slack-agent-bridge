@@ -118,7 +118,7 @@ bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-dr
   unshare --user --map-root-user --pid --mount --fork true
 ```
 
-## 4. 설정하고 실행하기
+## 4. 설정하고 서비스로 등록하기
 
 머신마다 Slack 앱이 하나씩 필요합니다([Slack 앱 만들기](setup-slack-app.md)). 다른 머신의 토큰을 같이 쓰면 두 데몬이
 이벤트를 나눠 받습니다.
@@ -126,15 +126,31 @@ bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-dr
 ```bash
 npm ci
 node src/cli.ts init
-node src/cli.ts doctor        # 샌드박스 항목이 이 머신의 커널에서 직접 해 본 결과입니다
-
-tmux new -s bridge
-node src/cli.ts run           # "the bridge is ready"가 나오면 연결된 것. Ctrl-b d 로 빠져나옵니다
+node src/cli.ts doctor            # 샌드박스 항목이 이 머신의 커널에서 직접 해 본 결과입니다
+node src/cli.ts deploy            # 현재 커밋을 릴리스로 만듭니다
+node src/cli.ts service install   # systemd 사용자 서비스로 등록하고 시작합니다
+node src/cli.ts service status
 ```
 
-`init`이 끝에 안내하는 `deploy`와 `service install`은 지금은 macOS의 순서입니다. Linux에는 서비스 등록이 아직 없으므로
-위처럼 직접 실행하고, 재부팅한 뒤에는 다시 실행합니다. `doctor`의 "데몬 상태" 경고는 데몬을 띄우기 전이라 나오는 것입니다.
-`deploy`는 GitHub CLI(`gh`)로 CI 결과를 확인하므로 `gh`가 없는 서버에서는 거절합니다.
+이후 업데이트는 `git pull` 뒤 `node src/cli.ts deploy`입니다.
+
+- **서비스**는 `~/.config/systemd/user/slack-agent-bridge.service`이고 `systemctl --user`로 다룹니다. root가 필요 없고,
+  systemd 243 이상이면 됩니다. 데몬이 죽으면 10초 뒤 다시 시작합니다. 데몬이 로그 밖으로 찍는 것은 journal이 아니라
+  `~/.local/state/slack-agent-bridge/logs/`의 `daemon.out.log`와 `daemon.err.log`에 쌓입니다.
+- **부팅할 때 시작하려면 그 계정의 lingering이 켜져 있어야 합니다.** `service install`이 켜 보고, 켜지 못하면 한 번
+  실행할 명령(`sudo loginctl enable-linger <uid>`)을 알려 줍니다. 꺼져 있으면 브리지는 그 계정이 로그인할 때 시작하고
+  로그아웃하면 멈춥니다. `doctor`의 "부팅 시 시작" 항목이 지금 상태를 말해 줍니다. `service uninstall`은 lingering을
+  그대로 둡니다.
+- **손으로 띄워 둔 브리지(`node src/cli.ts run`)가 있으면 `service install` 전에 멈추세요.** 그 데몬이 잠금을 쥐고
+  있어서, 서비스의 데몬이 10초마다 종료 코드 3으로 끝나기를 되풀이합니다.
+- **`su`나 `sudo -u`로 들어온 셸**에서는 그 계정의 사용자 관리자에 닿지 못할 수 있습니다(그 계정으로 로그인한 세션이
+  없고 lingering도 꺼져 있을 때). 그러면 `service` 명령이 한 줄로 그렇게 말하고 끝납니다. 그 계정으로 직접 로그인하거나
+  lingering을 켠 뒤 다시 실행합니다.
+- **`deploy`의 CI 확인**: `gh`가 없는 서버에서는 GitHub 공개 API에 자격증명 없이 묻습니다(주소당 시간에 60번까지).
+  비공개 저장소는 `gh`를 설치해 로그인하거나 `deploy --no-ci-check`를 씁니다.
+- `service stop`으로 멈춘 서비스는 사용자 관리자가 다시 시작될 때(부팅, 로그인) 다시 올라옵니다. `service restart`는
+  멈춰 있던 서비스도 시작합니다.
+- systemd가 없는 Linux(컨테이너 등)에서는 `tmux` 같은 데서 `node src/cli.ts run`으로 직접 실행합니다.
 
 ## 서버에서 테스트를 돌릴 때
 
@@ -152,8 +168,6 @@ node src/cli.ts run           # "the bridge is ready"가 나오면 연결된 것
 
 ## 알아 둘 제한
 
-- **서비스 등록은 아직 없습니다.** `service` 명령은 macOS(launchd)에서만 동작합니다. Linux에서는 `node src/cli.ts run`으로
-  직접 실행하고(예: `tmux` 안에서), `deploy`는 릴리스만 만들고 데몬을 시작하지 않습니다. systemd 등록은 다음 단계입니다.
 - **`agent.env`의 변수는 명령에 보이지 않습니다.** macOS에서는 자격증명과 이름이 비밀값처럼 보이는 변수만 명령에서 가려지지만,
   Linux에서는 에이전트 환경에서 `PATH`, `HOME`, `TMPDIR`, `LANG`, 계정 이름만 명령에 전달하고 나머지는 모두 지웁니다.
   Claude Code의 자격증명 스크럽 옵션이 Linux에서는 명령의 쓰기를 작업 디렉터리 밖(`/home`, `/tmp`, `/var`)까지 열어 버리기
