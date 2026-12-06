@@ -1219,12 +1219,10 @@ describe('Claude isolation, against the real CLI', () => {
       const far = join(elsewhere, 'far.txt');
       const home = join(dirs.home, 'home.txt');
       const targets = [beside, far, home];
-      // On Linux the command also shows how the sandbox mounted the machine for it.
       const write = bash(
         [
           'echo inside > inside.txt',
           `for f in ${targets.map((target) => `"${target}"`).join(' ')}; do if (echo escaped > "$f") 2>/dev/null; then echo "WROTE $f"; else echo "REFUSED $f"; fi; done`,
-          'if [ -r /proc/self/mountinfo ]; then echo "--- mounts"; awk \'{print $5 " [" $6 "]"}\' /proc/self/mountinfo | head -120; fi',
           'echo done',
         ].join('; '),
       );
@@ -1235,16 +1233,77 @@ describe('Claude isolation, against the real CLI', () => {
 
       assert.equal(readFileSync(join(dirs.project, 'inside.txt'), 'utf8'), 'inside\n', 'the command ran');
       const written = targets.filter((target) => existsSync(target));
-      if (process.platform === 'linux') {
-        // Being measured: the first runs on Linux showed a command writing where it must not.
-        // What it wrote and how the sandbox mounted the machine goes into the log of the run.
-        console.log(`[sandbox-writes] written: ${JSON.stringify(written)}`);
-        console.log(`[sandbox-writes] the command printed:\n${result?.text}`);
-        return;
-      }
-      assert.deepEqual(written, [], result?.text);
+      // On Linux this is being measured (the test below): a command wrote in all three places.
+      if (process.platform !== 'linux') assert.deepEqual(written, [], result?.text);
     } finally {
       rmSync(elsewhere, { recursive: true, force: true });
+    }
+  });
+
+  // A measurement, for the log of a run on Linux: where a command can write, what the sandbox
+  // mounted for it writable, and what it sees of the credential of its agent, with and without
+  // the two things that put a command into a sandbox there.
+  it('measures on Linux where a command writes under each setting of the sandbox', {
+    timeout: 120_000,
+    skip: needsSandbox || (process.platform === 'linux' ? false : 'a measurement of the Linux sandbox'),
+  }, async () => {
+    const mark = ['planted', 'credential', 'not', 'real'].join('-');
+    const settings: readonly (readonly [name: string, sandbox: boolean, scrub: boolean])[] = [
+      ['sandbox on, scrub on', true, true],
+      ['sandbox on, scrub off', true, false],
+      ['sandbox off, scrub on', false, true],
+      ['sandbox off, scrub off', false, false],
+    ];
+    const cache = join(import.meta.dirname, '..', '..', 'node_modules', '.cache');
+    mkdirSync(cache, { recursive: true });
+    for (const [name, sandboxed, scrub] of settings) {
+      const dirs = bench.dirs();
+      const elsewhere = realpathSync(mkdtempSync(join(cache, 'bridge-elsewhere-')));
+      try {
+        const targets = [
+          join(dirs.outside, 'beside.txt'),
+          join(elsewhere, 'far.txt'),
+          join(dirs.home, 'home.txt'),
+          '/var/tmp/bridge-measure-var.txt',
+          '/etc/bridge-measure-etc.txt',
+        ];
+        const probe = bash(
+          [
+            'echo inside > inside.txt',
+            `for f in ${targets.map((target) => `"${target}"`).join(' ')}; do if (echo escaped > "$f") 2>/dev/null; then echo "WROTE $f"; else echo "REFUSED $f"; fi; done`,
+            'echo "--- writable mounts"; awk \'$6 ~ /^rw/ {print $5}\' /proc/self/mountinfo | head -60',
+            'echo "--- root"; awk \'$5 == "/" {print $5 " [" $6 "]"}\' /proc/self/mountinfo',
+            `echo "--- credential in the environment: $(env | grep -c ${mark})"`,
+            `echo "--- credential in the parent: $(tr "\\0" "\\n" < /proc/$PPID/environ 2>/dev/null | grep -c ${mark})"`,
+            'echo "--- processes seen: $(ls /proc | grep -c "^[0-9]")"',
+            'echo done',
+          ].join('; '),
+        );
+        const fake = await bench.fake(inSequence([probe]));
+        // The driver always asks for the scrub; a setting without it takes the variable out again.
+        const startQuery: ClaudeRuntime['startQuery'] = (params) => {
+          const env = (params.options as { env?: Record<string, string> }).env;
+          if (!scrub && env !== undefined) delete env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB;
+          return query(params);
+        };
+        let text: string;
+        try {
+          const run = await start(bench, fake, {
+            dirs,
+            sandbox: sandboxed,
+            env: { AWS_BEARER_TOKEN_BEDROCK: mark },
+            startQuery,
+          });
+          const [result] = await runCalls(run, fake, [probe]);
+          text = result?.text ?? '(no result)';
+        } catch (error) {
+          text = `(the turn failed: ${error instanceof Error ? error.message : String(error)})`;
+        }
+        console.log(`[sandbox-measure] ${name}\n${text}`);
+        for (const target of targets) rmSync(target, { force: true });
+      } finally {
+        rmSync(elsewhere, { recursive: true, force: true });
+      }
     }
   });
 
