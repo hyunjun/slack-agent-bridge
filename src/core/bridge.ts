@@ -24,7 +24,8 @@
  *    When the claim cannot be written, `handle` rejects and nothing has happened.
  * 4. A message that is older than `LATE_MS` when it arrives is not carried out, whatever it is:
  *    the owner went without a receipt for longer than the receipt promises and may have sent it
- *    again. Its thread is told that it came late and was not carried out.
+ *    again. Its thread is told that it came late and was not carried out. Its age is counted
+ *    from the time it was sent: see "The time a message was sent".
  *    Otherwise act on the intent:
  *    - `new_task`: the agent is the directive's, else the default; the project is the
  *      directive's. Without one it is the default project where the machine has no other, and
@@ -68,6 +69,28 @@
  *    that has replies is likely to arrive as an edit that replaces its text.) An edit or a
  *    deletion of the message of a task that still waits for its project ends that wait: see
  *    "In the thread of a waiting task".
+ *
+ * ## The time a message was sent
+ *
+ * Step 4 counts the age of a message from the time it was sent to the time of this machine's
+ * clock when the message arrives. When it was sent, its `sentAt` says, in milliseconds since
+ * the epoch: the adapter of a chat service whose message id is not a time sets it. A message
+ * without a `sentAt` is read by its timestamp, a decimal number of seconds since the epoch.
+ * Where a `sentAt` is there, it alone counts, whatever the timestamp reads as.
+ *
+ * A `sentAt` that is no finite number is no time, and neither is a timestamp that is no decimal
+ * number or no finite one. A message whose time is no time cannot show that it is fresh, and
+ * counts as late. One whose time lies ahead of the clock is not late.
+ *
+ * The `sentAt` is read after step 2 and before the claim. A new message that is dropped before
+ * that (in step 1 or step 2, or because it is not shaped as a message) is dropped whatever its
+ * `sentAt` is. A message whose `sentAt` cannot be read (reading it throws) is not claimed:
+ * nothing is stored for it, nothing is said, and the log says so.
+ *
+ * Nothing else asks for that time. It is neither stored nor handed on, and an edit or a
+ * deletion (step 5) is never late. An edit or a deletion of a message the owner wrote leads to
+ * nothing but a line in the log when one of its fields cannot be read, and `sentAt` is such a
+ * field.
  *
  * ## A task that waits for its project
  *
@@ -744,14 +767,17 @@ export function createBridge(deps: BridgeDeps): Bridge {
       log('info', 'bridge: a message is not for this bot', { ...place, reason: intent.reason });
       return;
     }
+    // Read after routing and before the claim: a message this bot does not act on is not asked
+    // for it, and a message whose `sentAt` cannot be read stores nothing.
+    const sentAt: unknown = message.sentAt;
     if (!claim(`message:${message.ref.channel}:${message.ref.ts}`)) {
       log('info', 'bridge: a message was delivered again', place);
       return;
     }
     rememberOwnerConversation(message);
     const now = deps.clock.now();
-    const age = ageOf(message.ref.ts, now);
-    // A timestamp that is no time cannot show that the message is fresh, so it counts as late.
+    const age = ageOf(message.ref.ts, sentAt, now);
+    // A time that is no time cannot show that the message is fresh, so the message counts as late.
     if (age === undefined || age > LATE_MS) {
       say(intent.thread, cardMessage(notices.arrivedLate()));
       log('warn', 'bridge: a message came late and was not carried out', { ...place, intent: intent.kind });
@@ -1793,11 +1819,25 @@ function sameThread(a: ThreadRef, b: ThreadRef): boolean {
   return a.channel === b.channel && a.threadTs === b.threadTs;
 }
 
-/** How old a message is at `now`, by its own timestamp; undefined when that is no time. */
-function ageOf(ts: string, now: number): number | undefined {
-  if (!CHAT_TIME.test(ts)) return undefined;
-  const age = now - Number(ts) * 1000;
+/**
+ * How old a message is at `now`, by the time it was sent; undefined when that is no time. The
+ * time is `sentAt`, in milliseconds since the epoch, where the message has one: one that is no
+ * finite number is no time, whatever the timestamp reads as. A message without one is read by
+ * its own timestamp `ts`, as seconds since the epoch.
+ */
+function ageOf(ts: string, sentAt: unknown, now: number): number | undefined {
+  const sent = sentAt === undefined ? timeOf(ts) : sentAt;
+  if (typeof sent !== 'number') return undefined;
+  const age = now - sent;
   return Number.isFinite(age) ? age : undefined;
+}
+
+/**
+ * What a chat timestamp reads as, in milliseconds since the epoch; undefined when it is no
+ * decimal number. A number that is too large reads as one that is not finite, which is no time.
+ */
+function timeOf(ts: string): number | undefined {
+  return CHAT_TIME.test(ts) ? Number(ts) * 1000 : undefined;
 }
 
 // ----------------------------------------------------------------------------- text

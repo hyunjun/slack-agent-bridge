@@ -38,6 +38,15 @@ export type InboundMessage = {
   ref: MessageRef;
   /** Set when the message is a reply inside a thread. */
   threadTs?: string;
+  /**
+   * When the message was sent, in milliseconds since the epoch. The adapter of a chat service
+   * whose message id is not a time sets it on every new message; an edit or a deletion is not
+   * asked for it. Where it is absent, the timestamp of the message (`ref.ts`) is read as that
+   * time, in seconds since the epoch, whatever the chat service means by it. What is there and
+   * is no finite number names no time. Only the rule about late messages reads it (`LATE_MS`
+   * in `bridge.ts`); it is neither stored nor handed on.
+   */
+  sentAt?: number;
   surface: 'dm' | 'channel';
   teamId: string;
   /** Absent for some system messages; authorization fails closed when it is. */
