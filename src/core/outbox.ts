@@ -153,6 +153,7 @@ import type {
   PostTarget,
   Store,
 } from '../ports.ts';
+import { slackProfile } from './profile.ts';
 import type { Card, MessageRef, Outgoing } from './types.ts';
 
 export type OutboxOptions = {
@@ -187,11 +188,13 @@ export type OutboxOptions = {
   reactWithinMs: number;
 };
 
+/**
+ * The options of an outbox that is handed none. Its first four are the pace of Slack's chat
+ * profile; an outbox for another chat service is handed the pace of its chat profile as options
+ * (`createRuntime`). The others say how failures are met and are the same for every service.
+ */
 export const DEFAULT_OUTBOX_OPTIONS: OutboxOptions = {
-  postIntervalMs: 1000,
-  activityIntervalMs: 3000,
-  activityPerSessionMs: 2000,
-  activityPerMinute: 30,
+  ...slackProfile.pace,
   retryMinMs: 1000,
   retryMaxMs: 30_000,
   unauthorizedRetryMs: 300_000,

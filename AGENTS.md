@@ -33,3 +33,8 @@ machine. One daemon and one Slack app per machine; there is no central server.
    the child-process environment, protected paths, approvals and text sent to chat. Decision tables
    live with the module in `test/unit/`; invariants that need the real agent binaries live in
    `test/security/`.
+7. **The core knows no chat service.** Sizes, markup, the rule that makes an agent's text harmless and
+   the shape of a mention come from the chat profile (`src/core/profile.ts`), which the daemon names
+   once, in `startApp`. A new consumer of the renderer gets a link in
+   `test/unit/profile-wiring.test.ts` and a name in `test/unit/profile-guard.test.ts`; a change to a
+   builder passes `test/unit/profile-conformance.test.ts` under every chat profile.

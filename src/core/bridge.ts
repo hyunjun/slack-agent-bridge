@@ -352,9 +352,11 @@
  *
  * ## Texts
  *
- * This module builds no card and no Markdown itself: every notice comes from `render.ts`, and
- * text typed by the owner or read from the configuration goes into a notice only as an argument
- * of such a function.
+ * This module builds no card and no Markdown itself: every notice comes from a builder of the
+ * renderer it is handed (`BridgeDeps.renderer`, the builders of `renderer.ts` for the chat
+ * profile this machine posts under), and text typed by the owner or read from the configuration
+ * goes into a notice only as an argument of such a builder. A bridge that is handed no renderer
+ * answers with the renderer of Slack's chat profile.
  *
  * ## The receipt
  *
@@ -377,21 +379,8 @@ import { authorize } from './authz.ts';
 import type { Command, Task, UnknownCommand } from './directives.ts';
 import { AVAILABLE_COMMANDS } from './directives.ts';
 import type { Delivery, Outbox } from './outbox.ts';
-import type { ChoiceOutcome, ProjectsView, StatusView } from './render.ts';
-import {
-  ACTIONS,
-  approvalResolved,
-  cardMessage,
-  helpText,
-  notices,
-  noUsableProjectText,
-  projectChoiceCard,
-  projectChoiceEnded,
-  projectsText,
-  statusText,
-  versionText,
-  withMention,
-} from './render.ts';
+import type { ChoiceOutcome, ProjectsView, Renderer, StatusView } from './renderer.ts';
+import { ACTIONS, cardMessage, rendererOr } from './renderer.ts';
 import type { Intent, RouterContext } from './router.ts';
 import { route } from './router.ts';
 import type { OwnerInput, Sessions } from './sessions.ts';
@@ -475,6 +464,11 @@ export type BridgeDeps = {
   approvalTtlMs: number;
   /** Shown by `!status`. */
   maxRunningTurns?: number;
+  /**
+   * The builders of the chat profile this machine posts under: everything the bridge says comes
+   * from them. Absent means the renderer of Slack's chat profile.
+   */
+  renderer?: Renderer;
 };
 
 export interface Bridge {
@@ -636,6 +630,19 @@ const ID_SHAPED = /^[\w.:-]{1,80}$/;
  * - A log line names things (ids, kinds, reasons) and never quotes a message or a button value.
  */
 export function createBridge(deps: BridgeDeps): Bridge {
+  const {
+    approvalResolved,
+    helpText,
+    notices,
+    noUsableProjectText,
+    projectChoiceCard,
+    projectChoiceEnded,
+    projectsText,
+    statusText,
+    versionText,
+    withMention,
+  } = rendererOr(deps.renderer);
+
   let closed = false;
 
   /** What cancels the timer of every task that waits for its project, by the id of its record. */
@@ -1889,7 +1896,7 @@ function offerOf(actionId: string): number | undefined {
   return PLACE.test(place) ? Number(place) : undefined;
 }
 
-/** A text of `render.ts` as a message. */
+/** A text of the renderer as a message. */
 function markdown(text: string): Outgoing {
   return { kind: 'markdown', text };
 }

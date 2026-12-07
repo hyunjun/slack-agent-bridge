@@ -1,0 +1,263 @@
+/**
+ * The chat profile: everything the core says or assumes about how a chat service writes text and
+ * how much of it fits into one message.
+ *
+ * One value of the type `ChatProfile` holds it: the sizes of a message, a card and a file name,
+ * the functions that write markup, the rule that makes text of an agent harmless, the shape and
+ * the writing of a mention, the pace of the outbox, and what an agent is told about how chat
+ * shows its answers. The renderer (`renderer.ts`), the judges of `cards.ts`, `safeAnswer`
+ * (`answer.ts`), the outbox and the instructions of an agent work with the chat profile they are
+ * handed, so a second chat service is added by writing a second chat profile and an adapter.
+ *
+ * `slackProfile` is Slack's, and this module is the one place of the core where a size, a sign
+ * or a sentence of Slack is written. `types.ts`, `cards.ts`, `chunk.ts`, `answer.ts`,
+ * `outbox.ts`, `instructions.ts` and `render.ts` keep the names they had before there was a chat
+ * profile, bound to its members. The daemon names the chat profile once, where it is wired
+ * (`startApp`), and every other module gets it from what it is handed.
+ *
+ * "Chat profile", never "profile" alone: that word already means the isolated configuration an
+ * agent runs in.
+ *
+ * This module imports `markdown-safety.ts` and nothing else. The modules that keep Slack's names
+ * read their values from here when they are loaded, so a value imported from one of them would
+ * be read before it exists.
+ *
+ * Pure: no I/O, no state.
+ */
+
+import { neutralizeMarkdown } from './markdown-safety.ts';
+
+/** What fits into one card. Sizes are counted the way `String.length` counts: in UTF-16 code units. */
+export type CardLimits = {
+  /** Characters of the fallback. Slack 300. */
+  readonly fallbackLength: number;
+  /** Characters of the header, before the adapter escapes it. Slack 150. */
+  readonly headerLength: number;
+  /** Lines of one card. The header is not one of them. Slack 40. */
+  readonly lines: number;
+  /** Characters of one line, as it is sent. Slack 3000. */
+  readonly lineLength: number;
+  /** Characters of `code`. Slack 12,000. */
+  readonly codeLength: number;
+  /** Buttons of one card. Slack 25: what one actions block holds. */
+  readonly buttons: number;
+  /** Characters of a button's `actionId`. Slack 255. */
+  readonly actionIdLength: number;
+  /** Characters of a button's `value`. Slack 2000. */
+  readonly buttonValueLength: number;
+  /**
+   * Characters of the parts of the dialog a button can ask before its click is delivered: its
+   * title, its text, and each of its two buttons. A service that asks no such question has no
+   * room for one: all three are 0, and a card of that chat profile carries no dialog. Slack 100,
+   * 300 and 30.
+   */
+  readonly confirmTitleLength: number;
+  readonly confirmTextLength: number;
+  readonly confirmButtonLength: number;
+  /**
+   * Characters of header, lines and code together. Slack 16,000: the limits of the parts are the
+   * ones Slack documents; how large a whole message may be was not measured, so this stays well
+   * below what the parts would add up to.
+   */
+  readonly totalLength: number;
+};
+
+/** What one message and one shared file may hold. The three judges of `cards.ts` read all of it. */
+export type ChatLimits = {
+  /** Longest Markdown text of one message. Slack 12,000. Longer answers are split by `chunk.ts`. */
+  readonly markdownLength: number;
+  /**
+   * What fits into one card. A card inside these limits fits into one chat message however the
+   * adapter lays it out; the renderer keeps to them, and the fake chat of the tests refuses a
+   * card that does not.
+   */
+  readonly card: CardLimits;
+  /**
+   * Whether preformatted text (`Card.code`) shows a run of three backticks as written. Where it
+   * does not, the run ends the preformatted text and what stands behind it is read as markup, so
+   * no such run may reach `code`: the renderer keeps it out, and `cardProblem` refuses a card
+   * whose code holds one. Slack true.
+   */
+  readonly fenceInCode: boolean;
+  /** Longest name of a file that is shared as text. Slack 255. */
+  readonly fileNameLength: number;
+};
+
+/** How a card line, a fallback and a header are written. */
+export type LineMarkup = {
+  /** `inner` in bold; `inner` is a piece of a line that is written already. Slack: one asterisk on each side. */
+  bold(inner: string): string;
+  /**
+   * Untrusted text, on one line and clipped already, as text that does nothing wherever it
+   * stands in a line or a fallback. It never writes a text shorter than it writes the beginning
+   * of that text. Slack: `&`, `<` and `>` as entities.
+   */
+  inert(text: string): string;
+  /**
+   * Untrusted text, on one line, clipped and not empty, as inline code that does nothing.
+   * Slack: a backtick shown as U+02CB, the three entities, a backtick on each side.
+   */
+  code(text: string): string;
+  /**
+   * A written line that was cut to its size and ends in `…`, without what the cut left half of.
+   * Never longer than `line`; it still ends in `…`; applied twice it gives what it gives once.
+   * After it, what `inert` and `code` wrote in front of the cut is as harmless as it was. Slack:
+   * an `&` with up to four letters in front of the `…` is removed, since every `&` of a written
+   * line starts an entity.
+   */
+  afterCut(line: string): string;
+  /**
+   * Text of the configuration for a place the adapter shows as plain text (`Card.header`):
+   * `text`, which is one line, without the signs that adapter cannot show as they are there.
+   * Applied twice it gives what it gives once. Slack: `&`, `<`, `>`, `*`, `_`, `~` and the
+   * backtick are removed, because the adapter sets the header in bold inside one section.
+   */
+  plain(text: string): string;
+};
+
+/**
+ * How untrusted text is written into a Markdown message. The message itself is standard Markdown
+ * by the contract of the chat port, so its bold, its lists and the code spans around fixed words
+ * are written by the renderer.
+ */
+export type MarkdownMarkup = {
+  /**
+   * Untrusted text, on one line and clipped already, as prose that does nothing. Slack: a
+   * backslash in front of Markdown punctuation, then `&`, `<` and `>` as entities.
+   */
+  inert(text: string): string;
+  /**
+   * Untrusted text, on one line, clipped and not empty, as a code span. Slack: a backtick shown
+   * as U+02CB and a backtick on each side, nothing escaped, because Slack reads no token and
+   * decodes no entity inside a code span.
+   */
+  code(text: string): string;
+};
+
+/** Everything the core needs to know of one chat service to write for it. See the top of this file. */
+export type ChatProfile = {
+  readonly limits: ChatLimits;
+
+  /**
+   * An answer as messages: the longest piece, and the number of pieces above which the answer
+   * goes out as a file. Slack 11,500 and 3.
+   */
+  readonly answer: { readonly chunkLength: number; readonly maxChunks: number };
+
+  readonly card: LineMarkup;
+  readonly markdown: MarkdownMarkup;
+
+  /**
+   * Makes Markdown an agent wrote harmless. Applied twice it gives what it gives once; it never
+   * throws; a value that is no text gives an empty text; and what it leaves of a text that stands
+   * behind `mention.write(id)` and a blank line is what it leaves of that text alone. Slack:
+   * `neutralizeMarkdown`.
+   */
+  neutralize(text: string): string;
+
+  readonly mention: {
+    /** Whether a value is shaped like a user id of the service. Slack: `U` or `W`, then 1 to 39 capital letters and digits. */
+    isUserId(id: string): boolean;
+    /** The token that mentions the user with this id. Slack: `<@`, the id, `>`. */
+    write(id: string): string;
+    /** Characters of the longest mention. Every card keeps that much and a space free. Slack 43. */
+    readonly longest: number;
+    /**
+     * Characters kept free in the first Markdown message of an answer for the mention and the
+     * blank line behind it: at least `longest` + 2. Slack 64.
+     */
+    readonly room: number;
+  };
+
+  /** The pace of the outbox, as `OutboxOptions` names its four members. Slack 1000, 3000, 2000 and 30. */
+  readonly pace: {
+    readonly postIntervalMs: number;
+    readonly activityIntervalMs: number;
+    readonly activityPerSessionMs: number;
+    readonly activityPerMinute: number;
+  };
+
+  /**
+   * What an agent is told about how chat shows what it writes: one rule of the chat rules
+   * (`instructions.ts`), on one line, without the mark of a list item.
+   */
+  readonly formattingRule: string;
+};
+
+/** How Slack's mrkdwn wants the three characters it reads as markup control written. */
+const ENTITIES: Readonly<Record<string, string>> = { '&': '&amp;', '<': '&lt;', '>': '&gt;' };
+
+function escapeMarkup(text: string): string {
+  return text.replace(/[&<>]/g, (char) => ENTITIES[char] ?? char);
+}
+
+/**
+ * What a Slack user id looks like: `U` or `W`, then capital letters and digits, 40 characters at
+ * most. With `<@` and `>` around it that is the longest mention, 43 characters.
+ */
+const USER_ID = /^[UW][A-Z0-9]{1,39}$/;
+
+/** Slack's chat profile: the one place where a Slack size, sign or sentence of the core is written. */
+export const slackProfile = {
+  limits: {
+    markdownLength: 12_000,
+    card: {
+      fallbackLength: 300,
+      headerLength: 150,
+      lines: 40,
+      lineLength: 3000,
+      codeLength: 12_000,
+      buttons: 25,
+      actionIdLength: 255,
+      buttonValueLength: 2000,
+      confirmTitleLength: 100,
+      confirmTextLength: 300,
+      confirmButtonLength: 30,
+      totalLength: 16_000,
+    },
+    fenceInCode: true,
+    fileNameLength: 255,
+  },
+
+  answer: { chunkLength: 11_500, maxChunks: 3 },
+
+  card: {
+    bold: (inner: string): string => `*${inner}*`,
+    inert: escapeMarkup,
+    code: (text: string): string => `\`${escapeMarkup(text.replaceAll('`', 'ˋ'))}\``,
+    afterCut: (line: string): string => line.replace(/&[a-z]{0,4}…$/, '…'),
+    plain: (text: string): string => text.replace(/[&<>*_~`]/g, ''),
+  },
+
+  markdown: {
+    // Measured on the real service (docs/probes.md): the entities are what keeps a mention, a
+    // channel-wide notification and a link with a label from acting inside Markdown text, and a
+    // backslash does not. Markdown punctuation is escaped as well, parentheses included, so that
+    // a link cannot hide its target whether or not the service honours the escapes.
+    inert: (text: string): string => escapeMarkup(text.replace(/[\\`*_[\]()~|]/g, '\\$&')),
+    code: (text: string): string => `\`${text.replaceAll('`', 'ˋ')}\``,
+  },
+
+  neutralize: neutralizeMarkdown,
+
+  mention: {
+    isUserId: (id: string): boolean => typeof id === 'string' && USER_ID.test(id),
+    write: (id: string): string => `<@${id}>`,
+    longest: 43,
+    room: 64,
+  },
+
+  pace: { postIntervalMs: 1000, activityIntervalMs: 3000, activityPerSessionMs: 2000, activityPerMinute: 30 },
+
+  formattingRule:
+    'Use standard Markdown: headings, lists, tables and fenced code blocks. Mentions of people and channels do not work from your text, and a link is shown with its address.',
+} as const satisfies ChatProfile;
+
+/**
+ * The chat profile a caller works with: the one it names, or Slack's where it names none. Every
+ * caller that was written before there was a chat profile names none; the wiring of the daemon
+ * always names one (`startApp`).
+ */
+export function profileOr(profile: ChatProfile | undefined): ChatProfile {
+  return profile ?? slackProfile;
+}

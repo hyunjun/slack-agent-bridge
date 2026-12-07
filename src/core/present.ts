@@ -2,42 +2,26 @@
  * Turns what a session wants to say into what is sent to chat.
  *
  * `session.ts` names a message (`Saying`) and this module builds it: every card and every text
- * comes from a function of `render.ts`, and an agent's answer goes through `safeAnswer`. Nothing
- * else in the core builds a `Card` or a Markdown text for a session, so this file and `render.ts`
- * are the two places to read when the question is what can reach chat.
+ * comes from a builder of the renderer (`renderer.ts`), and an agent's answer goes through
+ * `safeAnswer`. Nothing else in the core builds a `Card` or a Markdown text for a session, so
+ * this file and `renderer.ts` are the two places to read when the question is what can reach
+ * chat.
+ *
+ * The renderer is the one in the context (`PresentContext.renderer`), which writes for the chat
+ * profile the session posts under, and an answer is made safe with that chat profile. A context
+ * that names no renderer gets the renderer of Slack's chat profile.
  *
  * Text that is not the bridge's own (an agent's answer, a driver's error message, a request's
- * summary and detail, a path, the owner's own words) reaches a message only through `render.ts`,
- * which makes it inert, or as a `safeAnswer` piece.
+ * summary and detail, a path, the owner's own words) reaches a message only through the
+ * renderer, which makes it inert, or as a `safeAnswer` piece.
  *
  * Pure: no I/O, no state.
  */
 
 import { safeAnswer } from './answer.ts';
 import type { OpenApproval } from './approvals.ts';
-import type { ActivityView, EndedReason, FinishedView, SessionView } from './render.ts';
-import {
-  activityCard,
-  answerAsFile,
-  answerCutNote,
-  approvalCard,
-  approvalResolved,
-  cancelledBeforeStart,
-  cardMessage,
-  controlCard,
-  diedCard,
-  endedActivity,
-  errorCard,
-  finishedActivity,
-  mentionPrefix,
-  notices,
-  openFailedCard,
-  plainTextCard,
-  restartCard,
-  stoppedCard,
-  unpostableCard,
-  withMention,
-} from './render.ts';
+import type { ActivityView, EndedReason, FinishedView, Renderer, SessionView } from './renderer.ts';
+import { cardMessage, rendererOr } from './renderer.ts';
 import type { PostSlot, Saying, SessionEffect, SessionLimits, SessionState, Stage } from './session.ts';
 import { elapsedMs } from './turn.ts';
 import type { Card, MessageRef, Mode, Outgoing } from './types.ts';
@@ -53,6 +37,11 @@ export type PresentContext = {
   limits: SessionLimits;
   /** False on a machine without a working sandbox: no button offers automatic mode. */
   autoAvailable: boolean;
+  /**
+   * The builders of the chat profile the session posts under. Absent means the renderer of
+   * Slack's chat profile.
+   */
+  renderer?: Renderer;
 };
 
 /** One thing for the outbox to do, in the session's thread. */
@@ -122,8 +111,9 @@ export function isChatEffect(effect: SessionEffect): effect is ChatEffect {
  *   - `approval`: `approvalCard` for that open approval. A detail too long for the card becomes
  *     the `attachment` of the post, so the buttons never stand under a text the owner cannot read
  *     whole. No alternatives: a card that cannot be posted is not replaced by less.
- *   - `answer`: `safeAnswer(text)`. Chunks: one post each, with the alternatives
- *     `[plainTextCard(chunk), unpostableCard(sessionId)]`. A file: first a post of the summary,
+ *   - `answer`: `safeAnswer(text)` with the chat profile of the renderer. Chunks: one post each,
+ *     with the alternatives `[plainTextCard(chunk), unpostableCard(sessionId)]`. A file: first a
+ *     post of the summary,
  *     with the alternatives `[plainTextCard(summary), answerAsFile()]`, or of `answerAsFile()`
  *     without alternatives when there is no summary; then an `upload` of the file, whose
  *     fallback is `unpostableCard(sessionId)` and nothing else. The post says that the file is
@@ -134,7 +124,7 @@ export function isChatEffect(effect: SessionEffect): effect is ChatEffect {
  *   - `stopped`: `stoppedCard` with the reason, the number of messages of the owner that stay
  *     behind (`undelivered`) and what the stop took with it: the waiting messages of the owner
  *     it dropped (`dropped`) and the messages the agent may not have read (`unread`). Nothing
- *     for the reason `thread_gone`, which `render.ts` has no words for: such a thread is told
+ *     for the reason `thread_gone`, which the renderer has no words for: such a thread is told
  *     nothing.
  *   - `cancelled_before_start`: `cancelledBeforeStart`, with the number of other waiting
  *     messages that went with the task (`dropped`).
@@ -151,7 +141,7 @@ export function isChatEffect(effect: SessionEffect): effect is ChatEffect {
  *     owner that the stop took back (`count`).
  *   - `project_gone`: `notices.projectGone`, with the alias the record names its project by
  *     and the number of waiting messages of the owner that were dropped (`dropped`).
- *   - every other `Saying`: the card of the same name in `render.ts`.
+ *   - every other `Saying`: the card of the same name of the renderer.
  * - `redraw_control`: a durable update of the control card at `record.controlTs`; nothing when
  *   the record does not know the place. The session redraws the card in the answer of `reduce`
  *   that holds the record with its mode, and no run that finds that record draws the card again
@@ -172,10 +162,12 @@ export function isChatEffect(effect: SessionEffect): effect is ChatEffect {
  * Guarantees:
  * - Never throws; an effect it cannot present (an approval that is not open any more, a place
  *   that is not known) gives no outbound at all.
- * - Every `Outgoing` it returns passes `outgoingProblem`, whatever the state and the effect hold.
- * - A Markdown text it returns is left unchanged by `neutralizeMarkdown` when the mention of the
- *   owner in front of it, if any, is replaced by a plain word; no card line or fallback holds a
- *   `<` that is not part of an entity, except the line that is the mention of the owner.
+ * - Every `Outgoing` it returns passes `outgoingProblem` with the limits of the chat profile of
+ *   its renderer, whatever the state and the effect hold.
+ * - A Markdown text it returns is left unchanged by the neutraliser of that chat profile when
+ *   the mention of the owner in front of it, if any, is taken off; no card line or fallback
+ *   holds what the chat service acts on (on Slack, a `<` that is not part of an entity), except
+ *   the line that is the mention of the owner.
  * - Only the configured owner is ever mentioned.
  */
 export function present(effect: ChatEffect, state: SessionState, ctx: PresentContext): Outbound[] {
@@ -186,11 +178,11 @@ export function present(effect: ChatEffect, state: SessionState, ctx: PresentCon
       case 'redraw_control':
         return controlRedrawn(state, ctx);
       case 'approval_outcome':
-        return outcomeShown(effect);
+        return outcomeShown(effect, rendererOf(ctx));
       case 'activity':
         return activityShown(state, ctx);
       case 'activity_done':
-        return [{ op: 'activity_done', card: lastActivity(effect) }];
+        return [{ op: 'activity_done', card: lastActivity(effect, rendererOf(ctx)) }];
       default:
         return [];
     }
@@ -211,10 +203,18 @@ export function restartNotice(
   ctx: PresentContext,
   what: { cut: boolean; undelivered: number },
 ): Outbound[] {
-  const card = restartCard(sessionIdOf(state), what);
+  const card = rendererOf(ctx).restartCard(sessionIdOf(state), what);
   // Durable, as `sessions.ts` queues it: it is all the thread hears of a turn that was cut, so it
   // has to arrive even when the bridge restarts once more before it is posted.
   return [{ op: 'post', message: cardMessage(mentioning(card, ctx)), alternatives: [], durable: true }];
+}
+
+/**
+ * The builders of a context: those of the chat profile the session posts under, or those of
+ * Slack's chat profile where the context names none or is no context at all.
+ */
+function rendererOf(ctx: PresentContext): Renderer {
+  return rendererOr(ctx?.renderer);
 }
 
 /** The id of the session, or an empty one when the state holds no record to read it from. */
@@ -232,8 +232,12 @@ function sessionIdOf(state: SessionState): string {
  * With the numbers of the turn it is the last state of a turn that was interrupted, whatever
  * outcome the numbers come with: a turn that was cut never reads as completed. Without them it
  * says that the restart of the bridge cut the turn.
+ *
+ * @param renderer The builders of the chat profile the session posts under; those of Slack's
+ *   chat profile when none is named.
  */
-export function interruptedActivity(finished?: FinishedView): Card {
+export function interruptedActivity(finished?: FinishedView, renderer?: Renderer): Card {
+  const { endedActivity, finishedActivity } = rendererOr(renderer);
   if (typeof finished !== 'object' || finished === null) return endedActivity('interrupted');
   return finishedActivity({ ...finished, outcome: 'interrupted' });
 }
@@ -246,7 +250,7 @@ export function interruptedActivity(finished?: FinishedView): Card {
  */
 function ownerMention(ctx: PresentContext): string | undefined {
   try {
-    return mentionPrefix(ctx.ownerUserId);
+    return rendererOf(ctx).mentionPrefix(ctx.ownerUserId);
   } catch {
     return undefined;
   }
@@ -255,7 +259,7 @@ function ownerMention(ctx: PresentContext): string | undefined {
 /** `card` with the mention of the owner as its first line; `card` as it is when the owner cannot be mentioned. */
 function mentioning(card: Card, ctx: PresentContext): Card {
   try {
-    return withMention(card, ctx.ownerUserId);
+    return rendererOf(ctx).withMention(card, ctx.ownerUserId);
   } catch {
     return card;
   }
@@ -295,7 +299,7 @@ function cardPost(card: Card, effect: Say, ctx: PresentContext): Post {
 
 /**
  * The card of a saying that is one card. Undefined when there is nothing to show: a reminder of
- * an approval that is not open any more, a stop whose thread is gone (`render.ts` has no words
+ * an approval that is not open any more, a stop whose thread is gone (the renderer has no words
  * for it: such a thread is told nothing), and a kind this version does not know.
  */
 function cardOf(
@@ -304,6 +308,8 @@ function cardOf(
   ctx: PresentContext,
 ): Card | undefined {
   const sessionId = state.record.id;
+  const { cancelledBeforeStart, controlCard, diedCard, errorCard, notices, openFailedCard, stoppedCard } =
+    rendererOf(ctx);
   switch (what.kind) {
     case 'control':
       return controlCard(sessionView(state, ctx));
@@ -420,7 +426,7 @@ function approvalAsked(
   const open = openApproval(state, approvalId);
   if (open === undefined) return [];
   const { record } = state;
-  const { card, attachment } = approvalCard(open.request, {
+  const { card, attachment } = rendererOf(ctx).approvalCard(open.request, {
     agent: record.agent,
     sessionId: record.id,
     approvalId: open.record.id,
@@ -438,12 +444,15 @@ function approvalAsked(
  * The line that says how an approval ended, in place of its card, at every place that is known.
  * Durable at each of them: a run that finds an approval decided replaces no card for it.
  */
-function outcomeShown(effect: Extract<ChatEffect, { type: 'approval_outcome' }>): Outbound[] {
+function outcomeShown(
+  effect: Extract<ChatEffect, { type: 'approval_outcome' }>,
+  renderer: Renderer,
+): Outbound[] {
   const outbounds: Outbound[] = [];
   for (const ref of Array.isArray(effect.refs) ? effect.refs : []) {
     const place = placeOf(ref);
     if (place === undefined) continue;
-    const card = approvalResolved(effect.state, effect.summary, effect.rule);
+    const card = renderer.approvalResolved(effect.state, effect.summary, effect.rule);
     outbounds.push({ op: 'update', ref: place, message: cardMessage(card), durable: true });
   }
   return outbounds;
@@ -461,7 +470,7 @@ function placeOf(ref: Partial<MessageRef> | undefined): MessageRef | undefined {
 
 /**
  * Whether a count says that there is at least one: a finite number that rounds to one or more,
- * which is how `render.ts` reads a count.
+ * which is how the renderer reads a count.
  */
 function countsSome(value: number): boolean {
   return Number.isFinite(value) && Math.round(value) >= 1;
@@ -472,7 +481,7 @@ function countsSome(value: number): boolean {
  * owner, when the effect asks for one, and the slot, when the effect has one; what stands in for
  * it carries the mention as well.
  *
- * @param text Text that is safe as it stands: a piece of `safeAnswer`, or a note of `render.ts`.
+ * @param text Text that is safe as it stands: a piece of `safeAnswer`, or a note of the renderer.
  *   The mention goes in front of it afterwards, and a blank line between the two keeps the text
  *   read as it is read alone (see `present`).
  * @param stands What to try in its place, in order, when the chat service refuses it: a card, or
@@ -507,11 +516,12 @@ function markdownPost(
  *
  * The card that shows a chunk as plain text gets the chunk as it would have been posted, which is
  * the text `safeAnswer` made inert for Markdown. Where the agent wrote a chat token outside code,
- * the card therefore shows the entity it was rewritten to (`&lt;!here&gt;`), and a link as
- * `label (url)`. There is no other text of one chunk to show: the split is made on the text that
- * was made inert, and what the agent wrote cannot be told from it again. Decoding the entities
- * would also change the ones the agent wrote itself, in code too, where chat shows them as written.
- * The same holds for the summary of a file, which is cut from the text that was made inert.
+ * the card therefore shows what the neutraliser rewrote it to (on Slack the entity,
+ * `&lt;!here&gt;`, and a link as `label (url)`). There is no other text of one chunk to show: the
+ * split is made on the text that was made inert, and what the agent wrote cannot be told from it
+ * again. Undoing the rewriting would also change what the agent wrote that way itself, in code
+ * too, where chat shows it as written. The same holds for the summary of a file, which is cut
+ * from the text that was made inert.
  *
  * The post that goes with a file stands in front of the file: it is posted before it is known
  * whether the file can be shared, and nothing takes it back when the file cannot. It therefore
@@ -528,7 +538,9 @@ function answerSaid(
   state: SessionState,
   ctx: PresentContext,
 ): Outbound[] {
-  const answer = safeAnswer(what.text);
+  const renderer = rendererOf(ctx);
+  const { answerAsFile, answerCutNote, notices, plainTextCard, unpostableCard } = renderer;
+  const answer = safeAnswer(what.text, {}, renderer.profile);
   if (answer.kind === 'empty') return [cardPost(notices.noAnswer(), effect, ctx)];
   const sessionId = state.record.id;
   const outbounds: Outbound[] = [];
@@ -563,7 +575,7 @@ function answerSaid(
 function controlRedrawn(state: SessionState, ctx: PresentContext): Outbound[] {
   const place = placeOf({ channel: state.record.thread.channel, ts: state.record.controlTs });
   if (place === undefined) return [];
-  const message = cardMessage(controlCard(sessionView(state, ctx)));
+  const message = cardMessage(rendererOf(ctx).controlCard(sessionView(state, ctx)));
   return [{ op: 'update', ref: place, message, durable: true }];
 }
 
@@ -604,7 +616,7 @@ function activityShown(state: SessionState, ctx: PresentContext): Outbound[] {
     ...(turn?.note === undefined ? {} : { note: turn.note }),
     ...(state.queuePosition === undefined ? {} : { queuedPosition: state.queuePosition }),
   };
-  return [{ op: 'activity', card: activityCard(view) }];
+  return [{ op: 'activity', card: rendererOf(ctx).activityCard(view) }];
 }
 
 /**
@@ -612,10 +624,10 @@ function activityShown(state: SessionState, ctx: PresentContext): Outbound[] {
  * ended. An effect that holds neither still ends the message, with a card that reads as unknown:
  * a message left as it is would go on showing a task in progress, with a stop button.
  */
-function lastActivity(effect: Extract<ChatEffect, { type: 'activity_done' }>): Card {
+function lastActivity(effect: Extract<ChatEffect, { type: 'activity_done' }>, renderer: Renderer): Card {
   const { finished, ended } = effect;
-  if (typeof finished === 'object' && finished !== null) return finishedActivity(finished);
-  return endedActivity(ended as EndedReason);
+  if (typeof finished === 'object' && finished !== null) return renderer.finishedActivity(finished);
+  return renderer.endedActivity(ended as EndedReason);
 }
 
 export type { Saying };

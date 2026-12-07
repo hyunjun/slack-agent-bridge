@@ -20,7 +20,7 @@
  */
 
 import type { PolicyRule } from './policy.ts';
-import { ACTIONS } from './render.ts';
+import { ACTIONS } from './renderer.ts';
 import type {
   ApprovalChoice,
   ApprovalRecord,

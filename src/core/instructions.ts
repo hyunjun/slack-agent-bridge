@@ -17,8 +17,14 @@
  * policy would refuse the request. Where commands see covered names, it is told why `git add`
  * of everything fails and to add files by name.
  *
+ * One of the chat rules says how chat shows what the agent writes. It is the rule of the chat
+ * profile the session posts under (`ChatProfile.formattingRule`), which the caller hands in;
+ * a caller that names none gets that of Slack's chat profile.
+ *
  * Pure: no I/O, no state.
  */
+
+import { slackProfile } from './profile.ts';
 
 /** One instruction file of a project, already read. */
 export type InstructionFile = {
@@ -32,15 +38,16 @@ export const PROJECT_INSTRUCTIONS_LIMIT = 32_000;
 
 const CUT_NOTE = '[The rest of this file was left out because the project instructions are too long.]';
 
-/** The chat rules of every session, down to the files a command cannot change and the way to change one. */
-const RULES = `# Working through a chat thread
+/** The chat rules of every session in front of the rule about how chat shows what the agent writes. */
+const RULES_BEFORE_FORMATTING = `# Working through a chat thread
 
 You are working for one person who talks to you through a chat thread, often from a phone. What you write is posted into that thread as Markdown.
 
 - Answer in the language the person writes in.
-- Lead with the result and keep it short. The person is not looking at a terminal: do not paste long command output or whole files. Quote the few lines that matter and name the file they come from.
-- Use standard Markdown: headings, lists, tables and fenced code blocks. Mentions of people and channels do not work from your text, and a link is shown with its address.
-- The person cannot open files on this machine from the chat. Refer to a file by its path and put what they need to see into your answer.
+- Lead with the result and keep it short. The person is not looking at a terminal: do not paste long command output or whole files. Quote the few lines that matter and name the file they come from.`;
+
+/** The chat rules of every session behind that rule, down to the files a command cannot change and the way to change one. */
+const RULES_AFTER_FORMATTING = `- The person cannot open files on this machine from the chat. Refer to a file by its path and put what they need to see into your answer.
 - Text you write before a tool call is shown only as a passing status line. Everything the person should keep belongs in your last message of the turn.
 - You cannot show dialogs or menus. When you need a decision, ask in plain text and end your turn; the reply arrives as the next message.
 - Edits and commands can need the person's approval, which they give or refuse in the thread. Messages about that come from the bridge, the program between you and the chat, and call the person the owner. A request can be refused by the owner, by the bridge's own rules, or because nobody decided in time; the message says which and why. Follow it, and do not try the same thing another way.
@@ -74,11 +81,20 @@ const ADD_FILES_BY_NAME =
 const NO_HOST_LIST =
   '- Do not pass allowed_domains with a command: such a call is refused. When a command reaches for a network host that is not allowed, the owner is asked about that host.';
 
-/** The chat rules for a machine of one kind: one line each, in a fixed order. */
-function chatRules(commandsLeaveSandbox: boolean, commandsSeeCoveredNames: boolean): string {
+/**
+ * The chat rules for a machine of one kind and a chat service with one rule about formatting:
+ * one line each, in a fixed order.
+ */
+function chatRules(
+  formattingRule: string,
+  commandsLeaveSandbox: boolean,
+  commandsSeeCoveredNames: boolean,
+): string {
   const ending = commandsLeaveSandbox ? ASK_TO_LEAVE_THE_SANDBOX : TELL_THE_OWNER;
   return [
-    RULES,
+    RULES_BEFORE_FORMATTING,
+    `- ${formattingRule}`,
+    RULES_AFTER_FORMATTING,
     `${GIT_AND_CLOSED_FILES} ${ending}`,
     ...(commandsSeeCoveredNames ? [ADD_FILES_BY_NAME] : []),
     NO_HOST_LIST,
@@ -139,6 +155,8 @@ function projectSection(files: readonly InstructionFile[]): string | undefined {
  *   What a command can do there is taken as the policy takes it: a command leaves the sandbox
  *   unless `commandsLeaveSandbox` says otherwise, and anything but `true` or nothing says
  *   otherwise; commands see covered names only where `commandsSeeCoveredNames` is `true`.
+ * - The rule about how chat shows what the agent writes is `formattingRule`, as one item of the
+ *   list; where that is absent, no text or blank, it is the rule of Slack's chat profile.
  * - Project files follow in the order given, each under its name; files without content are left
  *   out, and with no content at all there is no project section.
  * - At most `PROJECT_INSTRUCTIONS_LIMIT` characters of file content are passed on. A file that
@@ -160,10 +178,23 @@ export function agentInstructions(options: {
    * sandbox covers with entries of its own. Absent means it does not.
    */
   commandsSeeCoveredNames?: boolean;
+  /**
+   * What the agent is told about how chat shows what it writes: the rule of the chat profile
+   * the session posts under (`ChatProfile.formattingRule`), one line without the mark of a list
+   * item. Absent means the rule of Slack's chat profile.
+   */
+  formattingRule?: string;
 }): string {
   const machine = oneLine(typeof options?.machine === 'string' ? options.machine : '', 60) || 'unnamed';
   const leave = options?.commandsLeaveSandbox;
-  const rules = chatRules(leave === undefined || leave === true, options?.commandsSeeCoveredNames === true);
+  const given = options?.formattingRule;
+  const formattingRule =
+    typeof given === 'string' && given.trim() !== '' ? given : slackProfile.formattingRule;
+  const rules = chatRules(
+    formattingRule,
+    leave === undefined || leave === true,
+    options?.commandsSeeCoveredNames === true,
+  );
   const sections = [rules, `This machine is called "${machine.replaceAll('"', "'")}".`];
   const project = projectSection(Array.isArray(options?.projectFiles) ? options.projectFiles : []);
   if (project !== undefined) sections.push(project);

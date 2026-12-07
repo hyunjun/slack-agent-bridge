@@ -90,7 +90,7 @@
  *
  * The runner has no words of its own for the owner. Where it is the runner that refuses an open
  * or gives one up (`OpenRefusal`), the reason in `open_failed` is the line `agentFailures.open`
- * of `render.ts` has for it. A reason that `deps.launch` threw is passed on as it is, cut to
+ * of `renderer.ts` has for it. A reason that `deps.launch` threw is passed on as it is, cut to
  * what a message can show: a launch throws a sentence for the owner. A driver throws words for
  * a log, which can name a path of the machine, and the text of what it threw never reaches the
  * session. An `open` that the driver refused answers `open_failed` with the line that says the
@@ -100,7 +100,11 @@
  * error; that line and `agentFailures.wrongModel` are the messages of the `fatal` events the
  * runner makes up. What an agent reports in an event of its own (the message of a `fatal`
  * event, the error of a turn) is passed on with the event. The log names the reason or the
- * kind of the error and never holds a line of `render.ts`.
+ * kind of the error and never holds a line of `renderer.ts`. What the runner itself says in
+ * chat (that the store fails, the line of an approval a restart cancelled, the card of an
+ * activity a restart cut) it builds with the renderer it is handed (`SessionsDeps.renderer`),
+ * which is also the one `present` gets in its context; a runner that is handed none says it
+ * with the renderer of Slack's chat profile.
  *
  * ## Permission requests
  *
@@ -203,8 +207,8 @@ import type { Delivery, Outbox, PostOptions, UpdateOptions } from './outbox.ts';
 import type { Decision } from './policy.ts';
 import type { ChatEffect, Outbound, PresentContext } from './present.ts';
 import { interruptedActivity, present, restartNotice } from './present.ts';
-import type { OpenRefusal } from './render.ts';
-import { agentFailures, approvalResolved, cardMessage, notices } from './render.ts';
+import type { OpenRefusal, Renderer } from './renderer.ts';
+import { agentFailures, cardMessage, rendererOr } from './renderer.ts';
 import type {
   PostSlot,
   Reduced,
@@ -336,6 +340,11 @@ export type SessionsDeps = {
    * `present.ts`); tests of the runner put small scripted ones here.
    */
   rules?: SessionRules;
+  /**
+   * The builders of the chat profile this machine posts under, for the presentation and for
+   * what the runner says itself. Absent means the renderer of Slack's chat profile.
+   */
+  renderer?: Renderer;
 };
 
 /** What the runner runs: the rules of a session and how what it says becomes messages. */
@@ -783,6 +792,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
     restartNotice: deps.rules?.restartNotice ?? restartNotice,
     interruptedActivity: deps.rules?.interruptedActivity ?? interruptedActivity,
   };
+  const renderer = rendererOr(deps.renderer);
 
   /** The sessions in memory, by id. */
   const sessions = new Map<string, Sess>();
@@ -843,6 +853,8 @@ export function createSessions(deps: SessionsDeps): Sessions {
       autoAvailable,
     };
     if (deps.home !== undefined) context.home = deps.home;
+    // A runner that was handed no renderer names none: the presentation then takes Slack's.
+    if (deps.renderer !== undefined) context.renderer = deps.renderer;
     return context;
   }
 
@@ -1209,7 +1221,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
     storeDown = true;
     send(sess, {
       op: 'post',
-      message: cardMessage(notices.storeFailing()),
+      message: cardMessage(renderer.notices.storeFailing()),
       alternatives: [],
       durable: false,
     });
@@ -2293,7 +2305,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
   function replaceOpenActivity(sess: Sess, ref: MessageRef): void {
     let message: Outgoing;
     try {
-      message = cardMessage(rules.interruptedActivity());
+      message = cardMessage(rules.interruptedActivity(undefined, renderer));
     } catch (error) {
       note('error', 'an effect could not be presented', {
         sessionId: sess.id,
@@ -2332,7 +2344,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
 
   /** What replaces the card of an approval that a restart cancelled. */
   function decidedCard(approval: ApprovalRecord): Outgoing {
-    return cardMessage(approvalResolved('cancelled', approval.summary));
+    return cardMessage(renderer.approvalResolved('cancelled', approval.summary));
   }
 
   /**

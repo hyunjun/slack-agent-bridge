@@ -27,8 +27,8 @@
  * changes nothing returns the turn it was given.
  */
 
-import type { ActivityStep, FinishedView } from './render.ts';
-import { ACTIVITY_STEPS_SHOWN } from './render.ts';
+import type { ActivityStep, FinishedView } from './renderer.ts';
+import { ACTIVITY_STEPS_SHOWN } from './renderer.ts';
 import type { TurnOutcome } from './types.ts';
 
 /** Longest note shown on the activity message, in characters. */
@@ -116,7 +116,7 @@ const BLOCK_GAP = '\n\n';
 const NOT_BLANK = /\S/;
 
 /**
- * Characters that render as nothing, the same ones `render.ts` removes from a line: controls,
+ * Characters that render as nothing, the same ones `renderer.ts` removes from a line: controls,
  * format characters (bidirectional overrides, zero-width characters, tags) and the Hangul fillers.
  */
 const INVISIBLE = /[\p{Cc}\p{Cf}\u115f\u1160\u3164\uffa0]/gu;

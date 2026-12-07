@@ -4,7 +4,9 @@
  *
  * This file decides nothing about what a session does. It reads what the machine's owner
  * configured, builds every port from it, hands them to `createRuntime` (`runtime.ts`), which
- * puts the core together, and starts and stops everything in the right order:
+ * puts the core together, and starts and stops everything in the right order. With the ports it
+ * hands over the chat profile of the chat service they speak to, Slack's (`slackProfile`): this
+ * is the one place where the wiring of the daemon names a chat profile.
  *
  * start: the log is opened first, and a log that cannot be written ends the start with nothing
  * else done. What the previous run left is settled before the first event is taken; events that
@@ -45,6 +47,7 @@ import { randomIds, systemClock } from './adapters/system.ts';
 import { bridgePaths, type Config, loadSecrets, readConfigFile, secretValues } from './config.ts';
 import type { Bridge } from './core/bridge.ts';
 import { canonicalize, inPlace, isProtected } from './core/paths.ts';
+import { slackProfile } from './core/profile.ts';
 import type { AgentKind, Inbound } from './core/types.ts';
 import { type Health, type HealthState, healthFile, removeHealth, writeHealth } from './health.ts';
 import type { AgentDriver } from './ports.ts';
@@ -235,6 +238,7 @@ export async function startApp(options: AppOptions): Promise<App> {
       logger,
       drivers,
       processes: createProcessPort(),
+      profile: slackProfile,
       ...(awake === undefined ? {} : { awake }),
       ...(options.overrides?.agentEnvironment === undefined
         ? {}

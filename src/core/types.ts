@@ -1,6 +1,12 @@
 /**
  * Shared vocabulary of the bridge. Pure data: no I/O, no SDK types.
+ *
+ * How much of it fits into one chat message, and how its text is written, is said by a chat
+ * profile (`profile.ts`). `MARKDOWN_LIMIT` and `CARD_LIMITS` are the two sizes of Slack's under
+ * the names they had before there was one.
  */
+
+import { slackProfile } from './profile.ts';
 
 export type AgentKind = 'claude' | 'codex';
 
@@ -130,12 +136,16 @@ export type Button = {
   confirm?: { title: string; text: string; confirm: string; deny: string };
 };
 
-/** A structured message with optional buttons. Rendered with chat blocks, not Markdown. */
+/**
+ * A structured message with optional buttons. The adapter lays it out with what its chat service
+ * has for that, not as Markdown. What a card may hold is said by the chat profile
+ * (`ChatLimits.card`).
+ */
 export type Card = {
   /**
    * What notifications and clients that cannot show the card display. Required. Chat markup that
-   * the renderer has already escaped, sent as it is: text from an agent, a file or a typed
-   * message must not reach it unescaped.
+   * the renderer has already made inert as the chat profile writes it (`ChatProfile.card`), sent
+   * as it is: text from an agent, a file or a typed message must not reach it in any other way.
    */
   fallback: string;
   /** Plain text. The adapter escapes it and shows it in bold. */
@@ -147,8 +157,9 @@ export type Card = {
   lines: string[];
   /**
    * Raw preformatted detail such as a command or a diff. The renderer never cuts it silently:
-   * where it shows only a part, the code says so. The adapter shows it as preformatted rich text,
-   * so nothing inside it can act as markup.
+   * where it shows only a part, the code says so. The adapter shows it preformatted, so nothing
+   * inside it can act as markup; where the chat service ends preformatted text at a run of three
+   * backticks (`ChatLimits.fenceInCode` is false), the renderer lets no such run reach it.
    */
   code?: string;
   buttons?: Button[];
@@ -156,51 +167,28 @@ export type Card = {
 
 export type Outgoing =
   /**
-   * Standard Markdown, at most `MARKDOWN_LIMIT` characters. The chat service acts on what it
-   * finds in it (mentions, channel-wide notifications, links with hidden targets), so whoever
-   * builds the message has passed text written by an agent through `neutralizeMarkdown` first
-   * and added a mention of the owner, if any, afterwards, with a blank line between the two
-   * (`present.ts` says why). The adapter sends it as it is, except
-   * that it replaces what is not well-formed Unicode (half of a surrogate pair on its own).
+   * Standard Markdown, at most as long as the chat profile says (`ChatLimits.markdownLength`).
+   * The chat service acts on what it finds in it (mentions, channel-wide notifications, links
+   * with hidden targets), so whoever builds the message has passed text written by an agent
+   * through the neutraliser of the chat profile first (`ChatProfile.neutralize`) and added a
+   * mention of the owner, if any, afterwards, with a blank line between the two (`present.ts`
+   * says why). The adapter sends it as it is, except that it replaces what is not well-formed
+   * Unicode (half of a surrogate pair on its own).
    */
   { kind: 'markdown'; text: string } | { kind: 'card'; card: Card };
 
-/** Longest Markdown text one chat message accepts. Longer answers are split by `core/chunk.ts`. */
-export const MARKDOWN_LIMIT = 12_000;
+/**
+ * Longest Markdown text one Slack message accepts: `limits.markdownLength` of Slack's chat
+ * profile. Longer answers are split by `core/chunk.ts`.
+ */
+export const MARKDOWN_LIMIT = slackProfile.limits.markdownLength;
 
 /**
- * What fits into one card. A card inside these limits fits into one chat message however the
- * adapter lays it out; the renderer keeps to them, and the fake chat refuses a card that does not.
- * Sizes are counted the way `String.length` counts: in UTF-16 code units.
+ * What fits into one card on Slack: `limits.card` of Slack's chat profile, and the same object.
+ * `CardLimits` (`profile.ts`) says what each size counts. A card inside these limits fits into
+ * one Slack message however the adapter lays it out.
  */
-export const CARD_LIMITS = {
-  /** Characters of the fallback. */
-  fallbackLength: 300,
-  /** Characters of the header, before the adapter escapes it. */
-  headerLength: 150,
-  /** Lines of one card. The header is not one of them. */
-  lines: 40,
-  /** Characters of one line, as it is sent. */
-  lineLength: 3000,
-  /** Characters of `code`. */
-  codeLength: 12_000,
-  /** Buttons of one card: what one actions block of the chat service holds. */
-  buttons: 25,
-  /** Characters of a button's `actionId`. */
-  actionIdLength: 255,
-  /** Characters of a button's `value`. */
-  buttonValueLength: 2000,
-  /** Characters of the parts of a confirmation dialog. */
-  confirmTitleLength: 100,
-  confirmTextLength: 300,
-  confirmButtonLength: 30,
-  /**
-   * Characters of header, lines and code together. The limits of the parts are the chat service's
-   * documented ones; how large a whole message may be was not measured, so this stays well below
-   * what the parts would add up to.
-   */
-  totalLength: 16_000,
-} as const;
+export const CARD_LIMITS = slackProfile.limits.card;
 
 // ----------------------------------------------------------------------------- permissions
 

@@ -8,7 +8,7 @@
  * always give the same result, so every pair of stage and input can be tested as a table.
  *
  * This module decides WHAT happens. It builds no chat message: an effect names what to say
- * (`say`, `activity`, ...) and `present.ts` turns it into messages with `render.ts`. The turn in
+ * (`say`, `activity`, ...) and `present.ts` turns it into messages with `renderer.ts`. The turn in
  * progress is kept by `turn.ts`, the approval records and decisions by `approvals.ts`.
  *
  * ## Stages
@@ -500,7 +500,7 @@
 import type { DenyReason, OpenApproval } from './approvals.ts';
 import { approvalSubject, decide, denyMessage, newApproval, offeredChoices, resolved } from './approvals.ts';
 import type { Decision, PolicyRule } from './policy.ts';
-import type { FinishedView } from './render.ts';
+import type { FinishedView } from './renderer.ts';
 import type { TurnResult, TurnState } from './turn.ts';
 import {
   addAway,
@@ -2003,7 +2003,7 @@ function onOpened(d: Draft): void {
         // Nobody asked just now: the task was queued, and the owner may long have looked away.
         sayCap(d, true);
         closeForCap(d);
-        // Not `interrupted`: `render.ts` words that as a turn cut by a restart of the bridge.
+        // Not `interrupted`: `renderer.ts` words that as a turn cut by a restart of the bridge.
         finishActivity(d, { ended: 'cancelled' });
         return;
       }

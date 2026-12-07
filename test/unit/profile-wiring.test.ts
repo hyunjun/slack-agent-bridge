@@ -1,0 +1,551 @@
+/**
+ * A runtime that is handed a chat profile hands it on to everything behind it. Every dependency
+ * that carries the chat profile is optional, and one that is left out means Slack's: a wiring
+ * that forgets a link builds, runs and writes for Slack, and no import shows it. So each link
+ * has a test here that names it, with a runtime of the toy chat profile over a fake chat of
+ * the toy, and holds what arrives to what the renderer of the toy builds. Slack's in its place
+ * fails the test of that link.
+ *
+ * Who may take up Slack's without being handed anything is held by
+ * `test/unit/profile-guard.test.ts`.
+ */
+
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, afterEach, describe, it } from 'node:test';
+
+import type { BaseEnv } from '../../src/adapters/env.ts';
+import { createPathIo } from '../../src/adapters/path-io.ts';
+import type { SlackIdentity } from '../../src/adapters/slack.ts';
+import { type Config, parseConfig } from '../../src/config.ts';
+import { OWNER_DM_KEY } from '../../src/core/bridge.ts';
+import { AVAILABLE_COMMANDS } from '../../src/core/directives.ts';
+import { type ChatProfile, slackProfile } from '../../src/core/profile.ts';
+import { ACTIONS, cardMessage, createRenderer } from '../../src/core/renderer.ts';
+import type {
+  Card,
+  InboundAction,
+  InboundMessage,
+  Outgoing,
+  SessionRecord,
+  ThreadRef,
+} from '../../src/core/types.ts';
+import type { Logger } from '../../src/ports.ts';
+import { createRuntime, type Runtime } from '../../src/runtime.ts';
+import { ManualClock, settle } from '../fakes/clock.ts';
+import { FakeChat } from '../fakes/fake-chat.ts';
+import { FakeDriver, oneApproval, permissionRequest, plainAnswer } from '../fakes/fake-driver.ts';
+import { FakeProcesses } from '../fakes/fake-system.ts';
+import { CounterIds } from '../fakes/ids.ts';
+import { MemoryStore } from '../fakes/memory-store.ts';
+import { TOY_OWNER, toyProfile, toySafety } from '../fakes/toy-profile.ts';
+
+// ----------------------------------------------------------------------------- who and where
+
+const TEAM = 'T0000000001';
+const BOT = 'U0000000002';
+const APP = 'A0000000001';
+const DM = 'D0000000001';
+const MACHINE = 'wiring-machine';
+const VERSION = '1.2.3-wiring';
+const FENCE = '`'.repeat(3);
+
+/** Who the connection says the app is. */
+const IDENTITY: SlackIdentity = { teamId: TEAM, appId: APP, botUserId: BOT };
+
+/** No test here waits for anything but the event loop. */
+const QUICK = { timeout: 30_000 };
+
+/** The builders of the toy: what every message of a runtime of the toy has to equal. */
+const toy = createRenderer(toyProfile);
+const MENTION = toyProfile.mention.write(TOY_OWNER);
+
+/** One machine with a runtime of the toy chat profile, and a stand-in for every port. */
+type World = {
+  home: string;
+  clock: ManualClock;
+  chat: FakeChat;
+  store: MemoryStore;
+  driver: FakeDriver;
+  processes: FakeProcesses;
+  warnings: string[];
+  runtime: Runtime;
+  /** A direct message the owner writes at top level, as the adapter hands it over. */
+  dm(text: string): InboundMessage;
+};
+
+const homes: string[] = [];
+const removed: string[] = [];
+const worlds: World[] = [];
+
+afterEach(() => {
+  try {
+    for (const world of worlds) {
+      world.chat.assertClean();
+      world.driver.assertClean();
+      world.processes.assertClean();
+      assert.deepEqual(world.warnings, [], 'the runtime logged a warning or an error');
+    }
+  } finally {
+    worlds.length = 0;
+    for (const home of homes.splice(0)) {
+      rmSync(home, { recursive: true, force: true });
+      removed.push(home);
+    }
+  }
+});
+
+after(() => {
+  assert.deepEqual(
+    removed.filter((home) => existsSync(home)),
+    [],
+    'a bridge wrote into its home after its test was over',
+  );
+});
+
+type WorldOptions = {
+  /** What the previous run left: called with the store, the chat and the home before the runtime is made. */
+  left?: (store: MemoryStore, chat: FakeChat, home: string) => void | Promise<void>;
+  /** The chat profile of the runtime and of its fake chat; the toy's unless another is named. */
+  profile?: ChatProfile;
+};
+
+/**
+ * A runtime of the toy chat profile. The configuration takes a Slack id for its owner, so the
+ * owner of the toy is put into a copy of it once it is read.
+ */
+async function build(options: WorldOptions = {}): Promise<World> {
+  const profile = options.profile ?? toyProfile;
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-profile-wiring-')));
+  homes.push(home);
+  mkdirSync(join(home, 'work', 'scratch'), { recursive: true });
+  mkdirSync(join(home, 'tmp'));
+  const read: Config = parseConfig(
+    {
+      machine: { name: MACHINE },
+      slack: { teamId: TEAM, ownerUserId: 'U0000000001' },
+      defaults: { agent: 'claude', project: 'scratch' },
+      projects: { scratch: { path: '~/work/scratch' } },
+      agents: { claude: { model: 'wiring-model', effort: 'medium', region: 'us-east-1' } },
+      limits: {},
+    },
+    { home },
+  );
+  const config: Config = { ...read, slack: { ...read.slack, ownerUserId: TOY_OWNER } };
+  const clock = new ManualClock();
+  const chat = new FakeChat(clock, TOY_OWNER, profile, toySafety);
+  const store = new MemoryStore(clock);
+  await options.left?.(store, chat, home);
+  const driver = new FakeDriver();
+  const processes = new FakeProcesses();
+  const warnings: string[] = [];
+  const logger: Logger = {
+    info: () => {},
+    warn: (message) => warnings.push(message),
+    error: (message) => warnings.push(message),
+  };
+  const base: BaseEnv = { path: '/usr/bin:/bin', home, tmpdir: join(home, 'tmp') };
+  const runtime = createRuntime({
+    config,
+    home,
+    version: VERSION,
+    totalMemoryBytes: 8 * 2 ** 30,
+    base,
+    // Assembled at run time: no token-shaped literal in this file.
+    agentSecrets: { AWS_BEARER_TOKEN_BEDROCK: ['a', 'credential', 'of', 'a', 'test'].join('-') },
+    sandbox: { ok: true },
+    io: createPathIo({ home }),
+    chat,
+    store,
+    clock,
+    ids: new CounterIds(),
+    logger,
+    drivers: { claude: driver },
+    processes,
+    profile,
+  });
+  const world: World = {
+    home,
+    clock,
+    chat,
+    store,
+    driver,
+    processes,
+    warnings,
+    runtime,
+    dm(text) {
+      const ref = chat.userMessage({ channel: DM }, text);
+      return {
+        kind: 'message',
+        ref,
+        surface: 'dm',
+        teamId: TEAM,
+        userId: TOY_OWNER,
+        text,
+        mentions: [],
+        hasFiles: false,
+      };
+    },
+  };
+  worlds.push(world);
+  return world;
+}
+
+/** Let everything that is in flight come to rest, without moving the clock. */
+async function rest(world: World): Promise<void> {
+  await settle();
+  let quiet = false;
+  void world.runtime.sessions.settled().then(() => {
+    quiet = true;
+  });
+  for (let turns = 0; turns < 20 && !quiet; turns += 1) await settle();
+}
+
+/** Move the clock in steps of 50 ms until nothing the bridge queued for chat is left. */
+async function delivered(world: World): Promise<void> {
+  await rest(world);
+  let drained = false;
+  void world.runtime.outbox.drained().then(() => {
+    drained = true;
+  });
+  await settle();
+  for (let waited = 0; !drained; waited += 50) {
+    assert.ok(waited < 120_000, 'the outbox did not come to its end in two minutes');
+    await world.clock.advanceAndSettle(50);
+    await rest(world);
+  }
+}
+
+/** The thread a top-level message starts. */
+function threadOf(message: InboundMessage): ThreadRef {
+  return { channel: message.ref.channel, threadTs: message.ref.ts };
+}
+
+/** What the bridge said in the thread a message starts, as the chat shows it now, oldest first. */
+function said(world: World, message: InboundMessage): Outgoing[] {
+  return world.chat.thread(threadOf(message)).map((each) => each.content);
+}
+
+function cards(world: World, message: InboundMessage): Card[] {
+  return said(world, message).flatMap((content) => (content.kind === 'card' ? [content.card] : []));
+}
+
+function texts(world: World, message: InboundMessage): string[] {
+  return said(world, message).flatMap((content) => (content.kind === 'markdown' ? [content.text] : []));
+}
+
+function card(of: Card): Outgoing {
+  return { kind: 'card', card: of };
+}
+
+/** A reply of the owner in the thread a message started, as the adapter hands it over. */
+function chatReply(world: World, root: InboundMessage, text: string): InboundMessage {
+  const ref = world.chat.userMessage({ channel: root.ref.channel }, text);
+  return {
+    kind: 'message',
+    ref,
+    threadTs: root.ref.ts,
+    surface: 'dm',
+    teamId: TEAM,
+    userId: TOY_OWNER,
+    text,
+    mentions: [],
+    hasFiles: false,
+  };
+}
+
+// ----------------------------------------------------------------------------- the links
+
+describe('a runtime that is handed the toy chat profile', QUICK, () => {
+  it('1. hands its renderer to the bridge: a command is answered as the toy writes it', async () => {
+    const world = await build();
+    const bridge = world.runtime.open(IDENTITY);
+
+    const mode = world.dm('!mode');
+    await bridge.handle(mode);
+    await delivered(world);
+    assert.deepEqual(said(world, mode), [card(toy.notices.needsThread('!mode'))]);
+
+    const help = world.dm('!help');
+    await bridge.handle(help);
+    await delivered(world);
+    const expected = toy.helpText({ machine: MACHINE, agents: ['claude'], commands: AVAILABLE_COMMANDS });
+    assert.deepEqual(said(world, help), [{ kind: 'markdown', text: expected }]);
+    assert.notEqual(
+      expected,
+      createRenderer(slackProfile).helpText({
+        machine: MACHINE,
+        agents: ['claude'],
+        commands: AVAILABLE_COMMANDS,
+      }),
+      'the two chat profiles write the help text differently, so this test can tell them apart',
+    );
+  });
+
+  it("2. hands its renderer to the session runner and to the presentation: the header of a task and its answer are the toy's", async () => {
+    const world = await build();
+    const answer = 'word '.repeat(260).trim();
+    assert.ok(answer.length > 1200 && answer.length < 1300);
+    world.driver.script(plainAnswer(answer));
+    const bridge = world.runtime.open(IDENTITY);
+    const task = world.dm('scratch: please look at the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+
+    const record = world.runtime.sessions.find(threadOf(task));
+    assert.ok(record !== undefined, 'the thread holds no session');
+    assert.deepEqual(
+      cards(world, task)[0],
+      toy.controlCard({
+        sessionId: record.id,
+        agent: 'claude',
+        machine: MACHINE,
+        cwd: join(world.home, 'work', 'scratch'),
+        project: 'scratch',
+        home: world.home,
+        mode: 'ask',
+        autoAvailable: true,
+      }),
+      'the header of the task',
+    );
+
+    // The answer is too long for two messages of 500 characters: it is attached, behind a summary.
+    assert.deepEqual(
+      world.chat.uploads().map((call) => call.file),
+      [{ name: 'answer.md', content: answer }],
+    );
+    const posted = texts(world, task);
+    assert.equal(posted.length, 1, 'the summary of the file');
+    for (const text of posted) {
+      const piece = text.startsWith(`${MENTION}\n\n`) ? text.slice(MENTION.length + 2) : text;
+      assert.ok(text.length <= toyProfile.limits.markdownLength, `a message of ${text.length} characters`);
+      assert.equal(toyProfile.neutralize(piece), piece);
+    }
+    assert.ok(posted[0]?.includes('answer.md'));
+  });
+
+  it('3. hands the limits of the toy to the presentation of an approval: a detail with a fence arrives as a file, and no button asks a question', async () => {
+    const world = await build();
+    const detail = `notes.txt\n${FENCE}\n+one more line`;
+    const request = permissionRequest({
+      summary: 'Write the notes of the project',
+      detail,
+      paths: [join(world.home, 'work', 'scratch', 'notes.txt')],
+    });
+    world.driver.script(oneApproval(request));
+    const bridge = world.runtime.open(IDENTITY);
+    const task = world.dm('scratch: please add a line to the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+
+    const [approval] = world.store.listApprovals();
+    assert.ok(approval?.message !== undefined, 'the approval has no card');
+    const asked = world.chat.content(approval.message);
+    assert.ok(asked.kind === 'card');
+    assert.equal(asked.card.header, '승인 필요');
+    assert.equal(asked.card.lines[0], MENTION, 'the card mentions the owner as the toy writes a mention');
+    assert.ok(!asked.card.code?.includes(FENCE), 'no fence reaches the code of the card');
+    assert.ok(asked.card.code?.startsWith('notes.txt\n…'));
+    assert.deepEqual(
+      (asked.card.buttons ?? []).map((button) => [button.actionId, button.confirm]),
+      [
+        [ACTIONS.approve, undefined],
+        [ACTIONS.deny, undefined],
+      ],
+    );
+    assert.deepEqual(
+      world.chat.uploads().map((call) => call.file),
+      [{ name: 'approval-edit.txt', content: detail }],
+    );
+
+    // The owner approves, and the line that takes the place of the card is the toy's as well.
+    const click: InboundAction = {
+      kind: 'action',
+      teamId: TEAM,
+      userId: TOY_OWNER,
+      appId: APP,
+      on: approval.message,
+      threadTs: task.ref.ts,
+      actionId: ACTIONS.approve,
+      value: approval.id,
+      actionTs: '1700000100.000001',
+    };
+    await bridge.handle(click);
+    await delivered(world);
+    assert.deepEqual(
+      world.chat.content(approval.message),
+      card(toy.approvalResolved('approved', 'Write the notes of the project')),
+    );
+  });
+
+  it('4. writes its own word, that the bridge is up, with its renderer and the mention of the toy', async () => {
+    const world = await build({ left: (store) => store.setValue(OWNER_DM_KEY, DM) });
+    world.runtime.open(IDENTITY);
+    await delivered(world);
+    assert.deepEqual(
+      world.chat.topLevel(DM).map((message) => message.content),
+      [card(toy.withMention(toy.notices.started(MACHINE, VERSION), TOY_OWNER))],
+    );
+  });
+
+  it('5. hands its pace to the outbox: two messages into one conversation leave 250 ms apart', async () => {
+    const world = await build();
+    const bridge = world.runtime.open(IDENTITY);
+    const first = world.dm('!version');
+    const second = world.dm('!mode');
+    await bridge.handle(first);
+    await bridge.handle(second);
+    await delivered(world);
+    const posts = world.chat.calls('post');
+    assert.equal(posts.length, 2);
+    const [early, late] = posts.map((call) => call.at);
+    assert.equal((late ?? 0) - (early ?? 0), toyProfile.pace.postIntervalMs);
+    assert.notEqual(toyProfile.pace.postIntervalMs, slackProfile.pace.postIntervalMs);
+  });
+
+  it('6. hands its formatting rule to what an agent is opened with', async () => {
+    const world = await build();
+    world.driver.script(plainAnswer('Done.'));
+    const bridge = world.runtime.open(IDENTITY);
+    const task = world.dm('scratch: please look at the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+    const [spec] = world.driver.opened;
+    assert.ok(spec !== undefined, 'no agent was opened');
+    assert.ok(spec.instructions.includes(`\n- ${toyProfile.formattingRule}\n`));
+    assert.ok(!spec.instructions.includes(slackProfile.formattingRule));
+    assert.deepEqual(texts(world, task), ['Done.']);
+  });
+
+  it('7. has the runner say what a restart did with the renderer it was handed: the notice, the activity that was cut and the approval that was cancelled', async () => {
+    let thread: ThreadRef = { channel: DM, threadTs: '' };
+    let activity = { channel: DM, ts: '' };
+    let asked = { channel: DM, ts: '' };
+    const summary = 'Write <notes> for @here';
+    const world = await build({
+      left: async (store, chat, home) => {
+        thread = { channel: DM, threadTs: chat.userMessage({ channel: DM }, 'a task of the run before').ts };
+        // What the run before showed: a turn in progress, and a request that waited for the owner.
+        const running = toy.activityCard({
+          sessionId: 's-left',
+          mode: 'ask',
+          phase: 'running',
+          steps: [],
+          elapsedMs: 0,
+        });
+        activity = await chat.post(thread, cardMessage(running));
+        asked = await chat.post(thread, cardMessage(toy.notices.approvalReminder(summary, 0)));
+        const left: SessionRecord = {
+          id: 's-left',
+          thread,
+          agent: 'claude',
+          project: 'scratch',
+          cwd: join(home, 'work', 'scratch'),
+          mode: 'ask',
+          phase: 'waiting_approval',
+          agentSessionId: 'claude-session-9',
+          title: 'a task of the run before',
+          waiting: [],
+          activityTs: activity.ts,
+          turnOpen: true,
+          createdAt: 0,
+          activeAt: 0,
+          processGroups: [],
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+        };
+        store.putSession(left);
+        store.putApproval({
+          id: 'apr-left',
+          sessionId: 's-left',
+          requestId: 'req-1',
+          subjectHash: 'digest-of-the-request',
+          summary,
+          offers: ['approve', 'deny'],
+          message: asked,
+          state: 'pending',
+          createdAt: 0,
+        });
+      },
+    });
+    await world.runtime.recover();
+    world.runtime.open(IDENTITY);
+    await delivered(world);
+
+    assert.deepEqual(
+      world.chat.content(activity),
+      card(toy.endedActivity('interrupted')),
+      'the activity that was cut',
+    );
+    assert.deepEqual(
+      world.chat.content(asked),
+      card(toy.approvalResolved('cancelled', summary)),
+      'the approval that was cancelled',
+    );
+    assert.deepEqual(
+      world.chat.thread(thread).at(-1)?.content,
+      card(toy.withMention(toy.restartCard('s-left', { cut: true, undelivered: 0 }), TOY_OWNER)),
+      'the notice of the restart',
+    );
+    assert.deepEqual(world.driver.opened, [], 'no agent is started by a recovery');
+  });
+
+  it('8. has the runner say that the store fails with the renderer it was handed: under narrow lines the notice is cut', async () => {
+    // The notice holds no name and no bold, so only its size tells one chat profile from another.
+    const narrow: ChatProfile = {
+      ...toyProfile,
+      limits: { ...toyProfile.limits, card: { ...toyProfile.limits.card, lineLength: 40 } },
+    };
+    const expected = createRenderer(narrow).notices.storeFailing();
+    assert.notDeepEqual(expected, toy.notices.storeFailing(), 'the narrow lines cut the notice');
+    const world = await build({ profile: narrow });
+    world.driver.script(plainAnswer('Done.'));
+    const bridge = world.runtime.open(IDENTITY);
+    const task = world.dm('scratch: please look at the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+
+    world.store.failNext('putSession');
+    const reply = chatReply(world, task, 'and once more, please');
+    await bridge.handle(reply);
+    await delivered(world);
+    assert.ok(
+      cards(world, task).some((each) => JSON.stringify(each) === JSON.stringify(expected)),
+      'the thread was not told that the store fails, as the renderer of the runtime words it',
+    );
+    assert.deepEqual(world.warnings, ['the store could not be written']);
+    world.warnings.length = 0;
+  });
+
+  it('9. sends nothing in all of this that the fake chat of the toy refuses or records', async () => {
+    const world = await build({ left: (store) => store.setValue(OWNER_DM_KEY, DM) });
+    world.driver.script(plainAnswer('See @here and <@U0000000003>: [label](target)'));
+    const bridge = world.runtime.open(IDENTITY);
+    for (const text of [
+      '!help',
+      '!status',
+      '!projects',
+      '!version',
+      '!mode',
+      '!nonsense',
+      'scratch: a task',
+    ]) {
+      await bridge.handle(world.dm(text));
+    }
+    await delivered(world);
+    const refused = world.chat.calls().filter((call) => call.error !== undefined);
+    assert.deepEqual(refused, [], 'a call was refused');
+    assert.ok(world.chat.calls('post').length >= 8);
+    world.chat.assertClean();
+    const answers = world.chat
+      .calls('post')
+      .flatMap((call) => (call.message.kind === 'markdown' ? [call.message.text] : []));
+    assert.ok(
+      answers.includes('See (at)here and <(at)U0000000003>: [label] (target)'),
+      'the answer of the agent',
+    );
+  });
+});

@@ -28,11 +28,19 @@
  * - A table continued in the next chunk does not get its header row repeated.
  */
 
-/** Default chunk size: below `MARKDOWN_LIMIT` with room for what the chat adapter adds. */
-export const DEFAULT_CHUNK_LIMIT = 11_500;
+import { slackProfile } from './profile.ts';
 
-/** An answer that needs more chunks than this is sent as a file instead. */
-export const DEFAULT_MAX_CHUNKS = 3;
+/**
+ * Default chunk size: that of Slack's chat profile (`answer.chunkLength`), below what one Slack
+ * message holds with room for what the chat adapter adds.
+ */
+export const DEFAULT_CHUNK_LIMIT = slackProfile.answer.chunkLength;
+
+/**
+ * An answer that needs more chunks than this is sent as a file instead. The default is that of
+ * Slack's chat profile (`answer.maxChunks`).
+ */
+export const DEFAULT_MAX_CHUNKS = slackProfile.answer.maxChunks;
 
 /** Smallest limit `chunkMarkdown` accepts; below it a re-opened code block has no room for content. */
 export const MIN_CHUNK_LIMIT = 16;
@@ -132,8 +140,8 @@ export type AnswerPlan =
 /**
  * Split Markdown into chunks of at most `limit` UTF-16 code units.
  *
- * The caller passes text that has already been through `neutralizeMarkdown`
- * (`core/markdown-safety.ts`): neutralising makes text longer, so it has to come before the split.
+ * The caller passes text that has already been through the neutraliser of its chat profile
+ * (`ChatProfile.neutralize`): neutralising makes text longer, so it has to come before the split.
  *
  * Guarantees:
  * - Every chunk is at most `limit` long and holds some non-blank text of the original; the chunks
@@ -187,10 +195,11 @@ export function chunkSpans(text: string, limit: number = DEFAULT_CHUNK_LIMIT): C
 
 /**
  * Decide how an answer is delivered: as chat messages, or as a file when it would take more than
- * `maxChunks` (default 3) messages of `limit` (default 11,500) code units.
+ * `maxChunks` messages of `limit` code units. A caller that names neither gets the sizes of
+ * Slack's chat profile: 3 messages of 11,500.
  *
- * The caller passes text that has already been through `neutralizeMarkdown`
- * (`core/markdown-safety.ts`), so the chunks and the summary are counted and cut as they will be
+ * The caller passes text that has already been through the neutraliser of its chat profile
+ * (`ChatProfile.neutralize`), so the chunks and the summary are counted and cut as they will be
  * posted. The file therefore holds the neutralised text too.
  *
  * Guarantees:

@@ -6,6 +6,12 @@
  * the agent drivers) and hands them here; the scenario tests hand in stand-ins. Everything
  * between the ports is the same code in both, so what the scenarios show holds for the daemon.
  *
+ * The runtime writes for one chat profile (`core/profile.ts`), which `startApp` names; a caller
+ * that names none gets Slack's. It is read here once and handed on from here: its renderer to
+ * the session runner and the bridge, its pace to the outbox, and what it has an agent told
+ * about formatting to what an agent is opened with. Nothing behind the runtime names a chat
+ * profile of its own.
+ *
  * The life of a runtime, in order:
  *
  * 1. `createRuntime(parts)` builds it. Nothing is read, sent or started yet.
@@ -66,7 +72,8 @@ import { type Config, defaultMaxRunningTurns } from './config.ts';
 import { type Bridge, createBridge, OWNER_DM_KEY, type Projects } from './core/bridge.ts';
 import { createOutbox, type Outbox } from './core/outbox.ts';
 import type { PathIo } from './core/paths.ts';
-import { cardMessage, notices, withMention } from './core/render.ts';
+import { type ChatProfile, profileOr } from './core/profile.ts';
+import { cardMessage, createRenderer } from './core/renderer.ts';
 import { createSessions, type Launch, type Sessions, type SessionsDeps } from './core/sessions.ts';
 import type { AgentKind, SessionRecord } from './core/types.ts';
 import type { AgentDriver, AwakePort, ChatPort, Clock, IdGen, Logger, ProcessPort, Store } from './ports.ts';
@@ -79,10 +86,11 @@ import type { AgentDriver, AwakePort, ChatPort, Clock, IdGen, Logger, ProcessPor
 export const SHUTDOWN_AGENTS_MS = 40_000;
 
 /**
- * How long messages that are still waiting get to leave when the bridge shuts down. One message
- * a second goes into a conversation, and a session whose turn was cut says up to three things
- * (the last state of its activity message, that it was stopped, its control card), so this is
- * room for the sessions of a machine that runs four turns at once.
+ * How long messages that are still waiting get to leave when the bridge shuts down. It is sized
+ * for the pace of Slack's chat profile: one message a second goes into a conversation, and a
+ * session whose turn was cut says up to three things (the last state of its activity message,
+ * that it was stopped, its control card), so this is room for the sessions of a machine that
+ * runs four turns at once.
  */
 export const SHUTDOWN_SEND_MS = 15_000;
 
@@ -136,6 +144,11 @@ export type RuntimeParts = {
   agentEnvironment?: typeof agentEnvironment;
   /** Wraps the outbox before anything uses it; tests watch what is on its way. */
   wrapOutbox?: (outbox: Outbox) => Outbox;
+  /**
+   * The chat profile of the chat service behind `chat`: how the runtime writes for it, how much
+   * fits into one of its messages, and how fast it may be sent to. Absent means Slack's.
+   */
+  profile?: ChatProfile;
 };
 
 export type Runtime = {
@@ -225,7 +238,19 @@ export function createRuntime(parts: RuntimeParts): Runtime {
     if (!sandbox.ok) throw new LaunchError(NO_SANDBOX);
   };
 
-  const launchDeps: LaunchDeps = { config, env: { home }, io, base, agentSecrets, logger };
+  // The one place the runtime reads its chat profile: everything below is handed what it needs of it.
+  const profile = profileOr(parts.profile);
+  const renderer = createRenderer(profile);
+
+  const launchDeps: LaunchDeps = {
+    config,
+    env: { home },
+    io,
+    base,
+    agentSecrets,
+    logger,
+    formattingRule: profile.formattingRule,
+  };
   const configured = createProjects(launchDeps);
   const projects: Projects = {
     ...configured,
@@ -264,7 +289,7 @@ export function createRuntime(parts: RuntimeParts): Runtime {
 
   // Nothing is said with tokens the connection has not vouched for: see step 3 of the header.
   const gate = held(parts.chat);
-  const made = createOutbox({ chat: gate.chat, store, clock, ids, logger });
+  const made = createOutbox({ chat: gate.chat, store, clock, ids, logger, options: profile.pace });
   const outbox = parts.wrapOutbox === undefined ? made : parts.wrapOutbox(made);
   const sessions = createSessions({
     drivers,
@@ -283,6 +308,7 @@ export function createRuntime(parts: RuntimeParts): Runtime {
     launch,
     judge: createJudge(io),
     digest: sha256,
+    renderer,
   });
 
   let bridge: Bridge | undefined;
@@ -303,7 +329,10 @@ export function createRuntime(parts: RuntimeParts): Runtime {
       const last = Number(store.getValue(ANNOUNCED_KEY));
       if (Number.isFinite(last) && now - last >= 0 && now - last < ANNOUNCE_EVERY_MS) return;
       store.setValue(ANNOUNCED_KEY, String(now));
-      const card = withMention(notices.started(config.machine.name, version), config.slack.ownerUserId);
+      const card = renderer.withMention(
+        renderer.notices.started(config.machine.name, version),
+        config.slack.ownerUserId,
+      );
       void outbox.post({ channel }, cardMessage(card));
     } catch {
       logger.warn('the owner could not be told that the bridge is up');
@@ -351,6 +380,7 @@ export function createRuntime(parts: RuntimeParts): Runtime {
         // A task waits for the owner to choose its project as long as a request waits for an answer.
         approvalTtlMs: limits.approvalTtlMs,
         maxRunningTurns: limits.maxRunningTurns,
+        renderer,
       });
       // A runtime that was stopped tells nobody that it is up: the word could not leave.
       if (gate.isOpen()) announce();

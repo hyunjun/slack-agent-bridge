@@ -9,10 +9,11 @@
  *
  * - `rejected`: the place is not the id of a conversation (a user id, a name), the message does
  *   not fit into one chat message, or the file cannot be shared as one. The place is judged
- *   first; `outgoingProblem` and `fileProblem` of `core/cards.ts` judge the rest, as they do for
- *   the chat adapter, and the problem they name is the text of the error. Such a call is never
- *   sent, so it uses no rate budget. A reaction that is not an emoji name is `rejected` as well,
- *   but by the service: that call was sent and uses rate budget.
+ *   first; `outgoingProblem` and `fileProblem` of `core/cards.ts` judge the rest with the limits
+ *   of the chat profile the fake was made for, as they do for the chat adapter, and the problem
+ *   they name is the text of the error. Such a call is never sent, so it uses no rate budget. A
+ *   reaction that is not an emoji name is `rejected` as well, but by the service: that call was
+ *   sent and uses rate budget.
  * - `gone`: the place the call names is not there. That is a thread whose first message does not
  *   exist or was deleted, a message that does not exist or was deleted and, for an update, a
  *   message the bridge did not post. A place that went away (`deleteMessage`) stays away.
@@ -58,12 +59,29 @@
  *
  * Two posts into one thread that overlap are not judged; `overlaps()` lists them for the tests
  * that care.
+ *
+ * ## The chat profile
+ *
+ * A fake is made for one chat profile (`core/profile.ts`), Slack's unless another is handed in.
+ * It holds what it is sent to the limits of that chat profile, and its owner has a user id of
+ * that chat profile's shape. The standing rules (a) to (c) are worded above as they hold on
+ * Slack, and `slackSafety` is their judge. What a message must not hold on another chat service
+ * is for the judge of its chat profile to say, in the same three matters: Markdown that is not
+ * inert, a card line or a fallback that acts, a mention of anybody but the owner. A fake for
+ * another chat profile is handed that judge, and cannot be made without one: a fake without
+ * rules would pass what it should refuse. Rule (d) and the rule about one request in flight hold
+ * under every chat profile.
+ *
+ * The shape of a place, the names of reactions and the timestamps of messages are Slack's under
+ * every chat profile: the core reads none of them.
  */
 
 import assert from 'node:assert/strict';
 
 import { fileProblem, outgoingProblem } from '../../src/core/cards.ts';
 import { neutralizeMarkdown } from '../../src/core/markdown-safety.ts';
+import type { ChatLimits, ChatProfile } from '../../src/core/profile.ts';
+import { slackProfile } from '../../src/core/profile.ts';
 import type { Button, MessageRef, Outgoing, ThreadRef } from '../../src/core/types.ts';
 import { ChatError, type ChatPort, type Clock, type PostTarget } from '../../src/ports.ts';
 
@@ -87,8 +105,14 @@ const CHANNEL_ID = /^[CDG][A-Z0-9]+$/;
 /** An emoji name as in `eyes` or `+1`, optionally with a skin tone. An emoji character is not a name. */
 const EMOJI_NAME = /^[a-z0-9_+-]+(::skin-tone-[2-6])?$/;
 
-/** What a chat user id looks like: the shape `render.ts` accepts for a mention. */
-const USER_ID = /^[UW][A-Z0-9]{1,39}$/;
+/**
+ * The judge of a chat profile: what breaks the standing rules (a) to (c) in a message that fits,
+ * one sentence for each finding; nothing when the message is safe to post.
+ *
+ * @param message A message that `outgoingProblem` accepts with the limits of the chat profile.
+ * @param owner The user id of the owner, the one user the bridge may mention.
+ */
+export type SafetyJudge = (message: Outgoing, owner: string) => string[];
 
 type CallCommon = {
   /** Position among all calls to this fake, starting at 1. */
@@ -210,15 +234,15 @@ function notThere(reason: string): never {
   throw new ChatError('gone', reason);
 }
 
-/** Throws `ChatError('rejected')` with the problem `outgoingProblem` finds in `message`, if it finds one. */
-function checkOutgoing(message: Outgoing): void {
-  const problem = outgoingProblem(message);
+/** Throws `ChatError('rejected')` with the problem `outgoingProblem` finds in `message`, if it finds one under `limits`. */
+function checkOutgoing(message: Outgoing, limits: ChatLimits): void {
+  const problem = outgoingProblem(message, limits);
   if (problem !== undefined) refuse(problem);
 }
 
-/** Throws `ChatError('rejected')` with the problem `fileProblem` finds in `file`, if it finds one. */
-function checkFile(file: ChatFile): void {
-  const problem = fileProblem(file);
+/** Throws `ChatError('rejected')` with the problem `fileProblem` finds in `file`, if it finds one under `limits`. */
+function checkFile(file: ChatFile, limits: ChatLimits): void {
+  const problem = fileProblem(file, limits);
   if (problem !== undefined) refuse(problem);
 }
 
@@ -361,6 +385,9 @@ function safetyProblems(message: Outgoing, owner: string): string[] {
   return problems;
 }
 
+/** The judge of Slack's chat profile: the standing rules (a) to (c) as the top of this file words them. */
+export const slackSafety: SafetyJudge = safetyProblems;
+
 // ----------------------------------------------------------------------------- helpers
 
 function deepFreeze<T>(value: T): T {
@@ -422,12 +449,16 @@ export class FakeChat implements ChatPort {
    */
   readonly ownerUserId: string;
 
+  /** The chat profile whose limits and whose shape of a user id the fake holds the bridge to. */
+  readonly profile: ChatProfile;
+
   /**
    * What broke a standing rule, oldest first: one entry for each finding, with the call it was
    * found in. A clean run leaves this empty.
    */
   readonly problems: string[] = [];
 
+  readonly #safety: SafetyJudge;
   readonly #clock: Clock;
   readonly #calls: ChatCall[] = [];
   readonly #messages = new Map<string, Stored>();
@@ -442,14 +473,25 @@ export class FakeChat implements ChatPort {
   /**
    * @param clock Source of call times, message timestamps and the rate-limit window.
    * @param ownerUserId The user id of the owner, such as `U0000000001`. Throws when it is not
-   *   shaped like a user id.
+   *   shaped like a user id of the chat profile.
+   * @param profile The chat profile the bridge under test writes for; Slack's when none is named.
+   * @param safety The judge of that chat profile. Slack's chat profile has `slackSafety` when
+   *   none is named; for any other chat profile a judge has to be named, and the constructor
+   *   throws when none is.
    */
-  constructor(clock: Clock, ownerUserId: string) {
-    if (typeof ownerUserId !== 'string' || !USER_ID.test(ownerUserId)) {
+  constructor(clock: Clock, ownerUserId: string, profile: ChatProfile = slackProfile, safety?: SafetyJudge) {
+    if (typeof ownerUserId !== 'string' || !profile.mention.isUserId(ownerUserId)) {
       throw new TypeError('FakeChat: ownerUserId must be a chat user id such as U0000000001');
+    }
+    if (safety === undefined && profile !== slackProfile) {
+      throw new TypeError(
+        "FakeChat: a chat profile other than Slack's needs the judge of its standing rules",
+      );
     }
     this.#clock = clock;
     this.ownerUserId = ownerUserId;
+    this.profile = profile;
+    this.#safety = safety ?? slackSafety;
   }
 
   // --------------------------------------------------------------------------- ChatPort
@@ -471,7 +513,7 @@ export class FakeChat implements ChatPort {
     return this.#finish(call, {
       content: () => {
         checkPlace(to.channel);
-        checkOutgoing(message);
+        checkOutgoing(message, this.profile.limits);
       },
       service: () => {
         this.#checkTarget(to);
@@ -511,7 +553,7 @@ export class FakeChat implements ChatPort {
     return this.#finish(call, {
       content: () => {
         checkPlace(ref.channel);
-        checkOutgoing(message);
+        checkOutgoing(message, this.profile.limits);
       },
       service: () => {
         const stored = this.#find(ref);
@@ -560,7 +602,7 @@ export class FakeChat implements ChatPort {
     return this.#finish(call, {
       content: () => {
         checkPlace(to.channel);
-        checkFile(file);
+        checkFile(file, this.profile.limits);
       },
       service: () => this.#checkTarget(to),
     });
@@ -778,8 +820,8 @@ export class FakeChat implements ChatPort {
   /** Hold a message that is on its way to chat against the standing rules (a) to (d). */
   #judge(call: PostCall | UpdateCall): void {
     // A message that does not fit is never sent, and what it holds may not even be text.
-    if (outgoingProblem(call.message) !== undefined) return;
-    for (const problem of safetyProblems(call.message, this.ownerUserId)) this.#report(call, problem);
+    if (outgoingProblem(call.message, this.profile.limits) !== undefined) return;
+    for (const problem of this.#safety(call.message, this.ownerUserId)) this.#report(call, problem);
     if (call.method === 'update' && call.message.kind === 'markdown' && this.#showsCard(call.ref)) {
       this.#report(
         call,

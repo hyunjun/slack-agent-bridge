@@ -59,6 +59,11 @@ export type LaunchDeps = {
   isDirectory?: (path: string) => boolean;
   /** The operating system the agents of this machine run on; that of this process by default. */
   platform?: NodeJS.Platform;
+  /**
+   * What an agent is told about how chat shows what it writes: the rule of the chat profile this
+   * machine posts under (`ChatProfile.formattingRule`). Absent means the rule of Slack's.
+   */
+  formattingRule?: string;
 };
 
 /**
@@ -274,7 +279,9 @@ export function agentEnvironment(
  *   opened either.
  * - The instructions are the chat rules, followed by the project's instruction files when the
  *   project allows them. The chat rules are those of the operating system the agent runs on:
- *   they say what its commands can do there (`commandSandboxOn`).
+ *   they say what its commands can do there (`commandSandboxOn`). The rule about how chat shows
+ *   what the agent writes is `deps.formattingRule`, and that of Slack's chat profile where the
+ *   caller names none.
  * - The environment is `agentEnvironment` for the session's agent. What that throws over the
  *   content of `agent.env` is thrown on as it is: an error that names variables, in English, and
  *   is no `LaunchError`. It is not a sentence for the owner; `createRuntime` puts one in its
@@ -309,6 +316,7 @@ export function createLaunch(deps: LaunchDeps): (record: SessionRecord) => Launc
         machine: config.machine.name,
         projectFiles,
         ...commandSandboxOn(deps.platform ?? process.platform),
+        ...(deps.formattingRule === undefined ? {} : { formattingRule: deps.formattingRule }),
       }),
       env: agentEnvironment(deps.base, record.agent, settings.region, deps.agentSecrets),
     };
