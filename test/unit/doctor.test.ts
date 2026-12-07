@@ -775,6 +775,7 @@ describe('the secrets.agent check', () => {
     const rows: readonly (readonly [extra: string, names: readonly string[]])[] = [
       [`SLACK_BOT_TOKEN=${BOT_TOKEN}`, ['SLACK_BOT_TOKEN']],
       [`SLACK_SIGNING_SECRET=${BOT_TOKEN}`, ['SLACK_SIGNING_SECRET']],
+      [`DISCORD_BOT_TOKEN=${BOT_TOKEN}`, ['DISCORD_BOT_TOKEN']],
       [`GH_TOKEN=${BOT_TOKEN}`, ['GH_TOKEN']],
       [`SSH_AUTH_SOCK=/tmp/agent.sock`, ['SSH_AUTH_SOCK']],
       [`ANTHROPIC_API_KEY=${BEDROCK_KEY}x`, ['ANTHROPIC_API_KEY']],

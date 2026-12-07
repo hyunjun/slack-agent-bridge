@@ -744,6 +744,7 @@ describe('baseEnvOf', { timeout: 30_000 }, () => {
     for (const name of [
       'SLACK_BOT_TOKEN',
       'SLACK_APP_TOKEN',
+      'DISCORD_BOT_TOKEN',
       'AWS_ACCESS_KEY_ID',
       'AWS_SECRET_ACCESS_KEY',
       'AWS_SESSION_TOKEN',

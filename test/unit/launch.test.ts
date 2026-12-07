@@ -667,6 +667,7 @@ describe('launch', () => {
     it('refuses a secrets file that holds what must not reach an agent', () => {
       const refused: readonly (readonly [string, RegExp])[] = [
         ['SLACK_BOT_TOKEN', /refusing to pass SLACK_BOT_TOKEN/],
+        ['DISCORD_BOT_TOKEN', /refusing to pass DISCORD_BOT_TOKEN/],
         ['GH_TOKEN', /refusing to pass GH_TOKEN/],
         ['ANTHROPIC_API_KEY', /non-Bedrock credentials: ANTHROPIC_API_KEY/],
         ['OPENAI_API_KEY', /non-Bedrock credentials: OPENAI_API_KEY/],

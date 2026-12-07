@@ -774,6 +774,7 @@ describe('Claude isolation, against the real CLI', () => {
         'AWS_BEARER_TOKEN_BEDROCK',
         'CLAUDE_CODE_USE_BEDROCK',
         'SLACK_BOT_TOKEN',
+        'DISCORD_BOT_TOKEN',
         // What the parent holds of the profile's own variables does not get through either.
         'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS',
         'BASH_MAX_TIMEOUT_MS',
