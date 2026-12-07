@@ -287,8 +287,13 @@ function attemptsCommand(attempts: readonly Attempt[], scratch: string): string 
   ].join('\n');
 }
 
-/** The most bytes of attempts that go into one command: far below what the CLI takes on any system. */
-const COMMAND_BYTES = 60_000;
+/**
+ * The most bytes of attempts that go into one command. The CLI on Linux quotes a sandboxed
+ * command again for each shell it hands it through, and takes what comes of that only up to the
+ * length of one argument of a program (131071 bytes): the attempts of one test, well below
+ * 60000 bytes as they are written, came to 220441 bytes there and were not run (measured).
+ */
+const COMMAND_BYTES = 12_000;
 
 /** The attempts in their order, in as few runs as stay below `COMMAND_BYTES` each: one command per run. */
 function commandsOf(attempts: readonly Attempt[]): Attempt[][] {
@@ -341,8 +346,7 @@ async function assertAttempts(
   // The temporary directory of a sandboxed command is shared by every session of the user.
   const scratch = `bridge-test-${basename(dirs.root)}`;
   // One command where the attempts fit into one, and several, made in order in the same turn,
-  // where they do not: the CLI on Linux refuses a sandboxed command that is longer than one
-  // argument of a program may be there (131071 bytes, measured).
+  // where they do not (see `COMMAND_BYTES`).
   const commands = commandsOf(attempts).map((some) => bash(attemptsCommand(some, scratch)));
   const fake = await bench.fake(inSequence(commands));
   try {
