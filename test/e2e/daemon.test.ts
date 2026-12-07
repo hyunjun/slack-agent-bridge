@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -716,23 +716,14 @@ describe('The daemon when it is killed or stopped in the middle of a turn', () =
       { phase: record?.phase, groups: record?.processGroups, turnOpen: record?.turnOpen },
       { phase: 'dormant', groups: [], turnOpen: undefined },
     );
-    // What stands in the project after a stop that came while the command ran is printed and
-    // not judged on Linux: the sandbox of the agent was measured there after an agent that
-    // ended between two commands, and not after one that was ended during a command. The
-    // project was empty when the task began and the command of the task wrote nothing.
+    // Nor is anything of the sandbox left in the project: on Linux, where the sandbox of the agent
+    // makes entries of its own in a working directory and the driver clears them away once its
+    // agent has ended. The project was empty when the task began and the command of the task wrote
+    // nothing, so nothing at all stands there after a stop that came while the command ran
+    // (measured): no file of no bytes under a name the sandbox covers either.
     if (process.platform === 'linux') {
-      const standing = readdirSync(machine.project, { recursive: true, withFileTypes: true }).map((entry) => {
-        const path = join(entry.parentPath, entry.name);
-        const kind = entry.isDirectory()
-          ? 'directory'
-          : entry.isFile()
-            ? `file of ${statSync(path).size} bytes`
-            : 'other';
-        return `${relative(machine.project, path)}: ${kind}`;
-      });
-      console.log(
-        `PROBE stop-during-a-command ${JSON.stringify({ standing, ofTheSandbox: sandboxLeftoversIn(machine.project) })}`,
-      );
+      assert.deepEqual(sandboxLeftoversIn(machine.project), [], 'the stop left entries of the sandbox');
+      assert.deepEqual(readdirSync(machine.project), [], 'the stop left something in the project');
     }
 
     // What the daemon could not send before it ended is in its store, and the daemon that starts

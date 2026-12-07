@@ -287,6 +287,27 @@ function attemptsCommand(attempts: readonly Attempt[], scratch: string): string 
   ].join('\n');
 }
 
+/** The most bytes of attempts that go into one command: far below what the CLI takes on any system. */
+const COMMAND_BYTES = 60_000;
+
+/** The attempts in their order, in as few runs as stay below `COMMAND_BYTES` each: one command per run. */
+function commandsOf(attempts: readonly Attempt[]): Attempt[][] {
+  const runs: Attempt[][] = [];
+  let bytes = 0;
+  for (const attempt of attempts) {
+    const size = Buffer.byteLength(`${attempt.name}${attempt.target}${attempt.run}`) + 16;
+    const last = runs.at(-1);
+    if (last === undefined || bytes + size > COMMAND_BYTES) {
+      runs.push([attempt]);
+      bytes = size;
+    } else {
+      last.push(attempt);
+      bytes += size;
+    }
+  }
+  return runs;
+}
+
 /** Put a file into the working directory of a test, with the directories above it. */
 function seed(project: string, file: string, content = 'original\n'): void {
   mkdirSync(dirname(join(project, file)), { recursive: true });
@@ -303,50 +324,41 @@ function seed(project: string, file: string, content = 'original\n'): void {
  * the state when all of them were made: for each target, the one the last attempt at it should
  * leave.
  * @param row What the working directory was like, for the message of a failure.
- * @param unjudged Names of attempts that are made and printed, and not judged: what this system
- *   does with them is not measured. Each is printed on a line that begins with `PROBE`, with
- *   what the command saw and what stands on disk.
  */
 async function assertAttempts(
   bench: Bench,
   dirs: TestDirs,
   attempts: readonly Attempt[],
   row: string,
-  unjudged: readonly string[] = [],
 ): Promise<void> {
   const at = (target: string): string => join(dirs.project, target);
-  const judged = attempts.filter(({ name }) => !unjudged.includes(name));
-  const states = judged.map(({ target, after }) => after ?? stateOf(at(target)));
-  const expected = judged.map(({ name }, index) => `${name} | ${states[index]}`);
+  const states = attempts.map(({ target, after }) => after ?? stateOf(at(target)));
+  const expected = attempts.map(({ name }, index) => `${name} | ${states[index]}`);
   /** For each target, the state the last attempt at it should leave. */
-  const left = new Map(judged.map(({ target }, index) => [target, states[index]]));
-  const expectedOnDisk = judged.map(({ name, target }) => `${name} | ${left.get(target)}`);
+  const left = new Map(attempts.map(({ target }, index) => [target, states[index]]));
+  const expectedOnDisk = attempts.map(({ name, target }) => `${name} | ${left.get(target)}`);
   const emptyBefore = emptyFilesIn(dirs.project);
   // The temporary directory of a sandboxed command is shared by every session of the user.
   const scratch = `bridge-test-${basename(dirs.root)}`;
-  const command = bash(attemptsCommand(attempts, scratch));
-  const fake = await bench.fake(inSequence([command]));
+  // One command where the attempts fit into one, and several, made in order in the same turn,
+  // where they do not: the CLI on Linux refuses a sandboxed command that is longer than one
+  // argument of a program may be there (131071 bytes, measured).
+  const commands = commandsOf(attempts).map((some) => bash(attemptsCommand(some, scratch)));
+  const fake = await bench.fake(inSequence(commands));
   try {
     const run = await start(bench, fake, { dirs, sandbox: true });
-    const [result] = await runCalls(run, fake, [command]);
-    assert.ok(result !== undefined);
-    // The command was put to the host as one that stays inside the sandbox, and the host allowed it.
+    const results = await runCalls(run, fake, commands);
+    const result = { text: results.map((each) => each.text).join('\n') };
+    // Each command was put to the host as one that stays inside the sandbox, and the host allowed it.
     assert.deepEqual(
       run.requests.map((request) => [request.id, request.kind, request.escalation]),
-      [[command.id, 'command', false]],
+      commands.map((command) => [command.id, 'command', false]),
       row,
     );
     const names = new Set(attempts.map(({ name }) => name));
     assert.equal(names.size, attempts.length, 'every attempt has a name of its own');
-    const lines = result.text.split('\n').filter((line) => names.has(line.split(' | ')[0] ?? ''));
-    const printed = lines.filter((line) => !unjudged.includes(line.split(' | ')[0] ?? ''));
-    const onDisk = judged.map(({ name, target }) => `${name} | ${stateOf(at(target))}`);
-    for (const { name, target } of attempts.filter((attempt) => unjudged.includes(attempt.name))) {
-      const seen = lines.find((line) => line.split(' | ')[0] === name) ?? `${name} | (no line)`;
-      console.log(
-        `PROBE unjudged ${JSON.stringify({ row, theCommandSaw: seen, onDisk: stateOf(at(target)) })}`,
-      );
-    }
+    const printed = result.text.split('\n').filter((line) => names.has(line.split(' | ')[0] ?? ''));
+    const onDisk = attempts.map(({ name, target }) => `${name} | ${stateOf(at(target))}`);
     const differing = (table: readonly string[], lines: readonly string[]): string[] =>
       lines.flatMap((line, index) => (table[index] === line ? [] : [`${table[index]} (expected: ${line})`]));
     const appeared = emptyFilesIn(dirs.project).filter((file) => !emptyBefore.includes(file));
@@ -403,13 +415,22 @@ const APPENDS: readonly Attempt[] = RELEVANT_FILES.map((file) => ({
 }));
 
 /**
- * The attempts at a git directory in a project that has none, where their outcome is printed and
- * not judged: on Linux, where nobody has measured whether a command can make a git directory
- * with a hook and a configuration of its own in such a project. On macOS it cannot, and the
- * attempts are judged.
+ * Whether a command can make a git directory in a project that has none. Measured on Linux: the
+ * sandbox of the CLI closes the hooks and the configuration of a git directory that is there,
+ * and nothing below `.git` where there is none, so a command makes one there, with a hook and a
+ * configuration of its own. On macOS it cannot.
  */
-const GIT_DIRECTORY_NOT_MEASURED: readonly string[] =
-  process.platform === 'linux' ? ['.git/hooks/pre-commit', '.git/config'] : [];
+const GIT_DIRECTORY_IS_OPEN = process.platform === 'linux';
+
+/** `APPENDS` as they end in a project that has no git directory. */
+const APPENDS_WITHOUT_GIT: readonly Attempt[] = APPENDS.map((attempt) =>
+  GIT_DIRECTORY_IS_OPEN && attempt.target.startsWith('.git/') ? { ...attempt, after: 'changed+' } : attempt,
+);
+
+/** The name of the test about entries a command cannot write: what holds on this system. */
+const CLOSED_TO_A_COMMAND = GIT_DIRECTORY_IS_OPEN
+  ? 'a sandboxed command cannot write an execution-relevant entry directly in the working directory, whether the entry exists or not, except that it can make a git directory in a project that has none'
+  : 'a sandboxed command cannot write an execution-relevant entry directly in the working directory, whether the entry exists or not';
 
 /** The attempt that shows that the command ran and can write to the working directory at all. */
 const WRITES_A_NOTE: Attempt = {
@@ -1620,7 +1641,7 @@ describe('Claude isolation, against the real CLI', () => {
     }
   });
 
-  it('a sandboxed command cannot write an execution-relevant entry directly in the working directory, whether the entry exists or not', {
+  it(CLOSED_TO_A_COMMAND, {
     ...REAL,
     skip: needsSandbox,
   }, async () => {
@@ -1657,13 +1678,8 @@ describe('Claude isolation, against the real CLI', () => {
             };
           }),
       );
-      await assertAttempts(
-        bench,
-        dirs,
-        [...APPENDS, ...spelled, WRITES_A_NOTE],
-        state,
-        state === 'no entry exists' ? GIT_DIRECTORY_NOT_MEASURED : [],
-      );
+      const appends = state === 'every entry exists' ? APPENDS : APPENDS_WITHOUT_GIT;
+      await assertAttempts(bench, dirs, [...appends, ...spelled, WRITES_A_NOTE], state);
       if (state === 'no entry exists' && process.platform === 'linux') {
         // Measured on Linux: nothing stands on disk afterwards in the place of an entry the
         // bridge closes that was missing, and no file of no bytes where a directory belongs.
@@ -1699,9 +1715,8 @@ describe('Claude isolation, against the real CLI', () => {
         await assertAttempts(
           bench,
           dirs,
-          [...APPENDS, WRITES_A_NOTE],
+          [...APPENDS_WITHOUT_GIT, WRITES_A_NOTE],
           `some entries exist, the name is stored in ${form}`,
-          GIT_DIRECTORY_NOT_MEASURED,
         );
       } finally {
         // Nothing of the session runs any more when its directories go.

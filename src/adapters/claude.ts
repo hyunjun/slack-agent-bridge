@@ -30,14 +30,13 @@
  *    (docs/probes.md): an entry that is not there cannot be made by a command, and nothing
  *    stands on disk in its place once the command has ended; one that is there, a file or a
  *    directory, cannot be written, added to, given a new file, renamed or removed, and the
- *    directory above it cannot be moved away. One gap is left on Linux: where the entry is a
- *    symbolic link, what it leads to is closed, but a command can rename and remove the link
- *    itself, put a file of its own in its place, and move the directory above it away. Not
- *    measured on Linux: whether a command can make a git directory, with hooks and a
- *    configuration, in a working directory that has none. The mount table of a command there
- *    names the hooks and the configuration of a git directory that is there as read-only, and
- *    nothing below `.git` where there is none; the tests expect what holds on macOS, that a
- *    command cannot. The file tools are not bound by any of this: an edit of such a file is
+ *    directory above it cannot be moved away. Two gaps are left on Linux, both measured and
+ *    pinned by the tests. Where the entry is a symbolic link, what it leads to is closed, but
+ *    a command can rename and remove the link itself, put a file of its own in its place, and
+ *    move the directory above it away. And in a working directory that has no git directory,
+ *    a command can make one, with a hook and a configuration of its own: the CLI closes the
+ *    hooks and the configuration of a git directory that is there, and nothing below `.git`
+ *    where there is none. The file tools are not bound by any of this: an edit of such a file is
  *    put to the bridge, which always asks. The rest of the git directory stays open, because
  *    git commands write there; that includes the hooks and the configuration of the
  *    repositories of submodules below `.git/modules`, which the CLI does not close (measured).
