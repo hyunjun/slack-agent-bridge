@@ -197,8 +197,8 @@ Slack에서 별칭 없이 DM을 보내면 프로젝트를 고르는 카드가 �
 
 비밀값은 `slack.env`(Slack 토큰)와 `agent.env`(Bedrock 키)에 따로 둡니다([agent.example.env](agent.example.env)
 참고). 두 파일은 본인만 읽을 수 있어야 하며(`chmod 600`), 그렇지 않으면 브리지가 시작을 거부합니다.
-`agent.env`에 Slack 토큰이나 `GH_TOKEN`, `ANTHROPIC_API_KEY` 같은 다른 자격증명이 들어 있으면 에이전트를 시작하지
-않습니다.
+`agent.env`에 채팅 서비스의 토큰(`SLACK_`나 `DISCORD_`로 시작하는 이름)이나 `GH_TOKEN`, `ANTHROPIC_API_KEY` 같은 다른
+자격증명이 들어 있으면 에이전트를 시작하지 않습니다.
 
 ## 운영
 

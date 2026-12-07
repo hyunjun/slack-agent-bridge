@@ -9,6 +9,7 @@ describe('buildChildEnv', () => {
   const poisoned = [
     'AWS_BEARER_TOKEN_BEDROCK',
     'SLACK_BOT_TOKEN',
+    'DISCORD_BOT_TOKEN',
     'CLAUDE_CODE_USE_BEDROCK',
     'BRIDGE_TEST_POISON',
   ];
@@ -59,6 +60,11 @@ describe('buildChildEnv', () => {
     for (const key of [
       'SLACK_BOT_TOKEN',
       'SLACK_APP_TOKEN',
+      'DISCORD_BOT_TOKEN',
+      'DISCORD_WEBHOOK_URL',
+      'DISCORD_APPLICATION_ID',
+      'DISCORD_TOKEN',
+      'DISCORD_CLIENT_SECRET',
       'GH_TOKEN',
       'GITHUB_TOKEN',
       'NPM_TOKEN',

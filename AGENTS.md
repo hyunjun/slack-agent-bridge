@@ -19,9 +19,12 @@ machine. One daemon and one Slack app per machine; there is no central server.
 2. **Tests are hermetic.** They never call real Slack or a real model. A child process gets an
    environment built from an allowlist, never a copy of the parent environment. The one call of a
    real model is `doctor --live`, and it runs only when a person asks for it.
-3. **This repository is public.** Never commit tokens, real Slack IDs, real names, hostnames,
-   home-directory paths or recorded payloads. Fixtures use synthetic IDs such as `U0000000001`.
-   `npm run check:personal` catches some of this; it does not replace care.
+3. **This repository is public.** Never commit tokens, webhook addresses, real Slack or Discord IDs,
+   real names, hostnames, home-directory paths or recorded payloads. Fixtures use synthetic IDs such
+   as `U0000000001` (Slack) and `100000000000000001` (Discord: eight zeros in a row). A token-shaped
+   text is never written out: a test assembles it from parts, a document writes `<token>`. The scan
+   takes every stand-alone number of 17 to 20 digits for a Discord ID, so such a number is written as
+   an expression. `npm run check:personal` catches some of this; it does not replace care.
 4. **TypeScript runs through Node's type stripping.** No enums, namespaces or parameter properties.
    Import with explicit `.ts` extensions and use `import type` for types.
 5. **Core code does no I/O.** `src/core/` imports no SDK; everything external sits behind an interface

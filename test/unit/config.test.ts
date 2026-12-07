@@ -643,7 +643,7 @@ describe('parseConfig: rejected input', () => {
     }
 
     // "12: 30" and "http: //..." are ordinary text; an alias of that name would turn them into directives.
-    for (const alias of ['0', '7', '12', '007', '2024', '12345678901234567890']) {
+    for (const alias of ['0', '7', '12', '007', '2024', '10000000000000000001']) {
       it(`rejects the all-digit alias ${alias}`, () => {
         assertRejected(withProject({ path: '~/work' }, alias), `projects.${alias}`, /only of digits/);
       });

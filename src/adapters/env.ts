@@ -1,9 +1,12 @@
 /**
  * Environment for agent child processes.
  *
- * The parent environment is never copied. It can hold Slack tokens, live credentials and session
- * variables, and anything an agent process receives is one shell command away from the model.
- * Every variable a child gets is named here or passed explicitly by the caller.
+ * The parent environment is never copied. It can hold Slack and Discord tokens, live credentials
+ * and session variables, and anything an agent process receives is one shell command away from the
+ * model. Every variable a child gets is named here or passed explicitly by the caller.
+ *
+ * No caller can pass a variable whose name starts with SLACK_ or DISCORD_, nor GH_TOKEN,
+ * GITHUB_TOKEN, NPM_TOKEN or SSH_AUTH_SOCK: the builder throws an error that names the variable.
  */
 
 export type BaseEnv = {
@@ -18,6 +21,7 @@ export type BaseEnv = {
 /** Variables that must not reach an agent process under any name the caller might pass. */
 const NEVER_PASS: readonly RegExp[] = [
   /^SLACK_/,
+  /^DISCORD_/,
   /^GH_TOKEN$/,
   /^GITHUB_TOKEN$/,
   /^NPM_TOKEN$/,
