@@ -14,7 +14,9 @@
  * that opens sessions of any `AgentDriver`, collects their events and proves at teardown that no
  * process is left. It knows the ports only, never a concrete driver. At teardown the bench also
  * clears away what processes of the Claude CLI that ended early have left in the scratch
- * directory they share (`removeAbandonedProbes`).
+ * directory they share (`removeAbandonedProbes`). And it names what the sandbox of the Claude
+ * CLI leaves in a working directory on Linux (`SANDBOX_LEFTOVERS`): the one list by which a test
+ * tells what a session left behind there.
  */
 
 import assert from 'node:assert/strict';
@@ -30,6 +32,7 @@ import {
   rmdirSync,
   rmSync,
   unlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -639,6 +642,61 @@ export function removeAbandonedProbes(
     }
   }
   return removed;
+}
+
+/**
+ * What the command sandbox of the Claude CLI leaves in a working directory on Linux when its
+ * process ends, by path (measured for Claude Code 2.1.336, docs/probes.md): in the git directory
+ * of a repository, from the start of the process, five empty directories and a file of no
+ * bytes; and once a command has run, `.claude` with an empty `.cc-writes` in it. Nothing else
+ * counts as left behind by the sandbox: no other name, and no file of no bytes elsewhere. A
+ * driver removes what its session found missing when the session has ended, so what a test
+ * finds of these afterwards is what was there before.
+ */
+export const SANDBOX_LEFTOVERS: readonly string[] = [
+  '.claude',
+  '.claude/.cc-writes',
+  '.git/NOTES_MERGE_WORKTREE',
+  '.git/branches',
+  '.git/config.worktree',
+  '.git/glab-cli',
+  '.git/remotes',
+  '.git/worktrees',
+];
+
+/** The one of `SANDBOX_LEFTOVERS` that is a file; the others are directories. */
+const LEFTOVER_FILE = '.git/config.worktree';
+
+/**
+ * Which of `SANDBOX_LEFTOVERS` stand in a directory at this moment, each with what it is: `/`
+ * behind a directory, `@` behind a link, and behind a file the bytes it holds.
+ */
+export function sandboxLeftoversIn(directory: string): string[] {
+  return SANDBOX_LEFTOVERS.flatMap((path) => {
+    try {
+      const stat = lstatSync(join(directory, path));
+      if (stat.isDirectory()) return [`${path}/`];
+      return [stat.isSymbolicLink() ? `${path}@` : `${path} (${stat.size})`];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/**
+ * Do in a directory what the sandbox does there on Linux, for a test that plays the process
+ * itself: make each of `SANDBOX_LEFTOVERS` that is missing, the ones of the git directory only
+ * where a git directory is there.
+ */
+export function makeSandboxLeftovers(directory: string): void {
+  const isDirectory = (path: string): boolean => existsSync(path) && lstatSync(path).isDirectory();
+  for (const path of SANDBOX_LEFTOVERS) {
+    const place = join(directory, path);
+    if (existsSync(place)) continue;
+    if (path.startsWith('.git/') && !isDirectory(join(directory, '.git'))) continue;
+    if (path === LEFTOVER_FILE) writeFileSync(place, '');
+    else mkdirSync(place, { recursive: true });
+  }
 }
 
 /** Fixed search path for agent processes in tests: system directories only. */

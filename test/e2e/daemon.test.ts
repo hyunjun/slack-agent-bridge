@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -27,6 +27,7 @@ import {
   processTable,
   type SeenToolResult,
   sandboxedNoOpRuns,
+  sandboxLeftoversIn,
   say,
   skipUnless,
   uniqueSleep,
@@ -715,6 +716,24 @@ describe('The daemon when it is killed or stopped in the middle of a turn', () =
       { phase: record?.phase, groups: record?.processGroups, turnOpen: record?.turnOpen },
       { phase: 'dormant', groups: [], turnOpen: undefined },
     );
+    // What stands in the project after a stop that came while the command ran is printed and
+    // not judged on Linux: the sandbox of the agent was measured there after an agent that
+    // ended between two commands, and not after one that was ended during a command. The
+    // project was empty when the task began and the command of the task wrote nothing.
+    if (process.platform === 'linux') {
+      const standing = readdirSync(machine.project, { recursive: true, withFileTypes: true }).map((entry) => {
+        const path = join(entry.parentPath, entry.name);
+        const kind = entry.isDirectory()
+          ? 'directory'
+          : entry.isFile()
+            ? `file of ${statSync(path).size} bytes`
+            : 'other';
+        return `${relative(machine.project, path)}: ${kind}`;
+      });
+      console.log(
+        `PROBE stop-during-a-command ${JSON.stringify({ standing, ofTheSandbox: sandboxLeftoversIn(machine.project) })}`,
+      );
+    }
 
     // What the daemon could not send before it ended is in its store, and the daemon that starts
     // next sends it. That daemon answers a command typed into the thread behind everything it has

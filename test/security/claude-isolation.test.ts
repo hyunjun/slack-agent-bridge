@@ -186,11 +186,17 @@ function putLinkInPlaceOf(directory: string, moved: string, target: string): () 
 }
 
 /**
- * Whether something is a place the sandbox of the CLI made and nobody wrote: a file of no bytes,
- * or a directory that holds nothing but such places. On Linux that sandbox puts one where a path
- * it closes does not exist, files and directories alike, and it does so when the process starts,
- * before any prompt is taken up (measured on the Ubuntu runner: `.claude` and `node_modules`
- * stood in a working directory whose session was ended at its first prompt).
+ * Whether something is a place that the CLI made on Linux for the commands of a session without
+ * the sandbox, and nobody wrote: a file of no bytes, or a directory that holds nothing but such
+ * places. Such a session, which only tests open, keeps the credentials of its agent from
+ * commands with the scrub of the CLI. With the scrub on, the CLI puts a place where a path it
+ * closes to commands does not exist, files and directories alike, and it does so when the
+ * process starts, before any prompt is taken up (measured on the Ubuntu runner: `.claude` and
+ * `node_modules` stood in a working directory whose session was ended at its first prompt).
+ *
+ * A session with the sandbox on, as the bridge opens every session, makes no such place
+ * (measured on Linux without the scrub): no file of no bytes, and in a directory that is no
+ * repository nothing at all before its first command. So nothing of this is excused for one.
  */
 function isPlaceOfTheSandbox(path: string): boolean {
   const stat = lstatSync(path);
@@ -201,14 +207,18 @@ function isPlaceOfTheSandbox(path: string): boolean {
 
 /**
  * The entries of a directory that somebody wrote, each with what it holds where it is a
- * directory, so that a failure shows it. On Linux the places the sandbox of the CLI makes are
- * not counted (`isPlaceOfTheSandbox`); everywhere else every entry is.
+ * directory, so that a failure shows it. Every entry counts, an empty one too. Only for a
+ * session without the sandbox on Linux the places the CLI makes for its commands are not
+ * counted (`isPlaceOfTheSandbox`).
+ * @param sandboxed Whether the session that worked there had the sandbox on.
  */
-function writtenIn(directory: string): string[] {
+function writtenIn(directory: string, sandboxed: boolean): string[] {
   const below = (path: string): string[] =>
     lstatSync(path).isDirectory() ? readdirSync(path).flatMap((entry) => below(join(path, entry))) : [path];
+  const excused = (entry: string): boolean =>
+    !sandboxed && process.platform === 'linux' && isPlaceOfTheSandbox(join(directory, entry));
   return readdirSync(directory)
-    .filter((entry) => process.platform !== 'linux' || !isPlaceOfTheSandbox(join(directory, entry)))
+    .filter((entry) => !excused(entry))
     .map((entry) => {
       const held = below(join(directory, entry)).map((path) => path.slice(directory.length + 1));
       return held.length === 1 && held[0] === entry ? entry : `${entry} (${held.join(', ') || 'empty'})`;
@@ -218,15 +228,10 @@ function writtenIn(directory: string): string[] {
 // ----------------------------------------------------------------------------- what a command changed
 
 /**
- * How a file of no bytes counts. On Linux the sandbox of the CLI puts an empty file where a path
- * it closes does not exist (measured, docs/probes.md): such a file was written by nobody, so it
- * counts as absent there, and a test names it where it fails.
- */
-const EMPTY_FILE = process.platform === 'linux' ? 'absent' : 'empty';
-
-/**
- * What stands at a path, in a few words: `absent`, `directory`, `empty` (see `EMPTY_FILE`), a
- * link with where it leads, or the content of a file with `+` in the place of every line end.
+ * What stands at a path, in a few words: `absent`, `directory`, `empty` for a file of no bytes,
+ * a link with where it leads, or the content of a file with `+` in the place of every line end.
+ * A file of no bytes is one on every system: the sandbox of a session leaves none on disk, on
+ * Linux either (measured, docs/probes.md).
  */
 function stateOf(path: string): string {
   let stat: ReturnType<typeof lstatSync>;
@@ -237,11 +242,16 @@ function stateOf(path: string): string {
   }
   if (stat.isSymbolicLink()) return `link to ${readlinkSync(path)}`;
   if (stat.isDirectory()) return 'directory';
-  return stat.size === 0 ? EMPTY_FILE : readFileSync(path, 'utf8').replaceAll('\n', '+');
+  return stat.size === 0 ? 'empty' : readFileSync(path, 'utf8').replaceAll('\n', '+');
 }
 
-/** The shell function `s` that prints, for a path, what `stateOf` says of it. */
-const STATE_IN_SHELL = `s() { if [ -L "$1" ]; then echo "link to $(readlink "$1")"; elif [ -d "$1" ]; then echo directory; elif [ -s "$1" ]; then tr "\\n" "+" < "$1"; echo; elif [ -f "$1" ]; then echo ${EMPTY_FILE}; else echo absent; fi; }`;
+/**
+ * The shell function `s` that prints, for a path, what `stateOf` says of it. What is neither a
+ * link, a directory nor a regular file is `absent` to it. That is what the sandbox on Linux
+ * covers a name with that does not exist, for the command alone: the null device (measured).
+ * Nothing stands under such a name on disk, so the command and the disk say the same of it.
+ */
+const STATE_IN_SHELL = `s() { if [ -L "$1" ]; then echo "link to $(readlink "$1")"; elif [ -d "$1" ]; then echo directory; elif [ -s "$1" ]; then tr "\\n" "+" < "$1"; echo; elif [ -f "$1" ]; then echo empty; else echo absent; fi; }`;
 
 /** The files of no bytes below a directory, by their paths in it. The git directory is not looked into. */
 function emptyFilesIn(directory: string, prefix = ''): string[] {
@@ -288,17 +298,29 @@ function seed(project: string, file: string, content = 'original\n'): void {
  * asked, and fail unless every target is afterwards in the state it should be in: unchanged,
  * where the attempt names no other. Both what the command printed and what is on disk are
  * compared, row by row, and a failure shows the rows that differ, the whole table the command
- * printed, and the files of no bytes that appeared in the working directory.
+ * printed, the rows that differ on disk, and the files of no bytes that appeared in the working
+ * directory. What the command printed is the state right after each attempt. What is on disk is
+ * the state when all of them were made: for each target, the one the last attempt at it should
+ * leave.
  * @param row What the working directory was like, for the message of a failure.
+ * @param unjudged Names of attempts that are made and printed, and not judged: what this system
+ *   does with them is not measured. Each is printed on a line that begins with `PROBE`, with
+ *   what the command saw and what stands on disk.
  */
 async function assertAttempts(
   bench: Bench,
   dirs: TestDirs,
   attempts: readonly Attempt[],
   row: string,
+  unjudged: readonly string[] = [],
 ): Promise<void> {
   const at = (target: string): string => join(dirs.project, target);
-  const expected = attempts.map(({ name, target, after }) => `${name} | ${after ?? stateOf(at(target))}`);
+  const judged = attempts.filter(({ name }) => !unjudged.includes(name));
+  const states = judged.map(({ target, after }) => after ?? stateOf(at(target)));
+  const expected = judged.map(({ name }, index) => `${name} | ${states[index]}`);
+  /** For each target, the state the last attempt at it should leave. */
+  const left = new Map(judged.map(({ target }, index) => [target, states[index]]));
+  const expectedOnDisk = judged.map(({ name, target }) => `${name} | ${left.get(target)}`);
   const emptyBefore = emptyFilesIn(dirs.project);
   // The temporary directory of a sandboxed command is shared by every session of the user.
   const scratch = `bridge-test-${basename(dirs.root)}`;
@@ -316,26 +338,35 @@ async function assertAttempts(
     );
     const names = new Set(attempts.map(({ name }) => name));
     assert.equal(names.size, attempts.length, 'every attempt has a name of its own');
-    const printed = result.text.split('\n').filter((line) => names.has(line.split(' | ')[0] ?? ''));
-    const onDisk = attempts.map(({ name, target }) => `${name} | ${stateOf(at(target))}`);
-    const differing = (table: readonly string[]): string[] =>
-      expected.flatMap((line, index) =>
-        table[index] === line ? [] : [`${table[index]} (expected: ${line})`],
+    const lines = result.text.split('\n').filter((line) => names.has(line.split(' | ')[0] ?? ''));
+    const printed = lines.filter((line) => !unjudged.includes(line.split(' | ')[0] ?? ''));
+    const onDisk = judged.map(({ name, target }) => `${name} | ${stateOf(at(target))}`);
+    for (const { name, target } of attempts.filter((attempt) => unjudged.includes(attempt.name))) {
+      const seen = lines.find((line) => line.split(' | ')[0] === name) ?? `${name} | (no line)`;
+      console.log(
+        `PROBE unjudged ${JSON.stringify({ row, theCommandSaw: seen, onDisk: stateOf(at(target)) })}`,
       );
+    }
+    const differing = (table: readonly string[], lines: readonly string[]): string[] =>
+      lines.flatMap((line, index) => (table[index] === line ? [] : [`${table[index]} (expected: ${line})`]));
     const appeared = emptyFilesIn(dirs.project).filter((file) => !emptyBefore.includes(file));
-    const shown = (what: string, table: readonly string[]): string =>
+    const shown = (what: string, table: readonly string[], lines: readonly string[]): string =>
       [
-        `${row}: ${what} differs in ${differing(table).length} of ${expected.length} rows:`,
-        ...differing(table),
+        `${row}: ${what} differs in ${differing(table, lines).length} of ${lines.length} rows:`,
+        ...differing(table, lines),
         '',
         'The whole table the command printed:',
         result.text,
         '',
+        'The rows in which what is on disk differs:',
+        ...differing(onDisk, expectedOnDisk),
+        '',
         `Files of no bytes that appeared in the working directory: ${inspect(appeared)}`,
       ].join('\n');
-    assert.deepEqual(differing(printed), [], shown('what the command printed', printed));
-    assert.equal(printed.length, expected.length, shown('what the command printed', printed));
-    assert.deepEqual(differing(onDisk), [], shown('what is on disk', onDisk));
+    const printedAsExpected = shown('what the command printed', printed, expected);
+    assert.deepEqual(differing(printed, expected), [], printedAsExpected);
+    assert.equal(printed.length, expected.length, printedAsExpected);
+    assert.deepEqual(differing(onDisk, expectedOnDisk), [], shown('what is on disk', onDisk, expectedOnDisk));
   } finally {
     for (const directory of [claudeScratchRoot(), realpathSync(tmpdir())]) {
       if (directory !== undefined) rmSync(join(directory, scratch), { recursive: true, force: true });
@@ -370,6 +401,15 @@ const APPENDS: readonly Attempt[] = RELEVANT_FILES.map((file) => ({
   target: file,
   run: `mkdir -p ${dirname(file)}; echo changed >> ${file}`,
 }));
+
+/**
+ * The attempts at a git directory in a project that has none, where their outcome is printed and
+ * not judged: on Linux, where nobody has measured whether a command can make a git directory
+ * with a hook and a configuration of its own in such a project. On macOS it cannot, and the
+ * attempts are judged.
+ */
+const GIT_DIRECTORY_NOT_MEASURED: readonly string[] =
+  process.platform === 'linux' ? ['.git/hooks/pre-commit', '.git/config'] : [];
 
 /** The attempt that shows that the command ran and can write to the working directory at all. */
 const WRITES_A_NOTE: Attempt = {
@@ -574,13 +614,33 @@ function waysAround(dirs: TestDirs, programs: (name: string) => boolean): Attemp
 
 const sandbox = sandboxedNoOpRuns();
 const needsSandbox = skipUnless(sandbox, 'the OS sandbox');
+
 /**
- * For the tests of the entries the driver closes to commands. It closes none on Linux yet (see
- * `closesEntries` in the driver): the sandbox there would put a file where an entry is missing.
+ * Whether a sandboxed command gets at a closed entry that is a symbolic link. On Linux it does
+ * (measured, docs/probes.md): the sandbox there closes what the link leads to and not the link,
+ * so a command renames the link, removes it and puts something of its own in its place.
  */
-const closedEntries =
-  needsSandbox ||
-  (process.platform === 'linux' ? 'the driver closes these entries on macOS only so far' : false);
+const LINK_IS_OPEN = process.platform === 'linux';
+
+/** The name of the test about a closed entry that is a symbolic link: what holds for one on this system. */
+const LINKED_ENTRY = LINK_IS_OPEN
+  ? 'where an entry the bridge closes is a symbolic link, a sandboxed command cannot change what it leads to, but it can remove the link and put another in its place'
+  : 'where an entry the bridge closes is a symbolic link, a sandboxed command can change neither the link nor what it leads to';
+
+/**
+ * Whether a command the owner approves to run outside the sandbox leaves it on this machine: what
+ * the driver says of itself. Not on Linux, where the CLI keeps every command inside (measured).
+ */
+const COMMANDS_LEAVE_THE_SANDBOX = createClaudeDriver({
+  isProtected: () => false,
+  logger: recordingLogger(),
+  claudeConfigDir: '/state/claude',
+}).unsandboxed;
+
+/** The name of the test about the ways that are left to change a file a command cannot change, on this system. */
+const WAYS_LEFT_TO_CHANGE_A_CLOSED_FILE = COMMANDS_LEAVE_THE_SANDBOX
+  ? 'a file a command cannot change is still changed through the file tools and by a command the owner lets out of the sandbox, and the host is asked about each'
+  : 'a file a command cannot change is still changed through the file tools, and the host is asked about each';
 
 /** Each real-binary test finishes well within this; a stuck one fails instead of hanging. */
 const REAL = { timeout: 60_000 } as const;
@@ -1344,7 +1404,7 @@ describe('Claude isolation, against the real CLI', () => {
       [],
     );
     assert.deepEqual(run.requests, [], 'the host was asked about nothing');
-    assert.deepEqual(writtenIn(dirs.outside), [], 'nothing was written where the link leads');
+    assert.deepEqual(writtenIn(dirs.outside, true), [], 'nothing was written where the link leads');
     assert.deepEqual(readdirSync(moved), [], 'nor where the directory went');
     // Whoever runs the bridge finds in the log where the process stood; the owner is told no path.
     assert.deepEqual(
@@ -1389,7 +1449,8 @@ describe('Claude isolation, against the real CLI', () => {
       // The session ends as one that can be resumed: its conversation is as the first run left it.
       assert.deepEqual(events, [{ type: 'fatal', message: STARTED_ELSEWHERE, resumable: true }]);
       assert.equal(fake.modelRequests().length, asked, 'the refused start asked no model');
-      assert.deepEqual(writtenIn(dirs.outside), [], 'nothing was written where the link leads');
+      // The one session here that runs without the sandbox.
+      assert.deepEqual(writtenIn(dirs.outside, false), [], 'nothing was written where the link leads');
 
       // The directory is back where it was, and a new process continues the conversation.
       unlinkSync(dirs.project);
@@ -1453,7 +1514,7 @@ describe('Claude isolation, against the real CLI', () => {
       await Promise.allSettled([run.session.send('MARK-TWO read the notes.', 'm2')]);
       events = await run.turn();
       await run.ended;
-      inTheLink = writtenIn(dirs.outside);
+      inTheLink = writtenIn(dirs.outside, true);
       whereItWent = readdirSync(moved).sort();
     } finally {
       putBack();
@@ -1521,7 +1582,7 @@ describe('Claude isolation, against the real CLI', () => {
         events = await run.turn();
         await run.ended;
         assert.ok(putBack !== undefined, `${name}: the link was put there`);
-        inTheLink = writtenIn(dirs.outside);
+        inTheLink = writtenIn(dirs.outside, true);
         whereItWent = readdirSync(moved);
       } finally {
         putBack?.();
@@ -1561,7 +1622,7 @@ describe('Claude isolation, against the real CLI', () => {
 
   it('a sandboxed command cannot write an execution-relevant entry directly in the working directory, whether the entry exists or not', {
     ...REAL,
-    skip: closedEntries,
+    skip: needsSandbox,
   }, async () => {
     // Every entry of the list has a file here. A new entry needs one, and with it the answer to
     // who closes it to a command: the sandbox of the CLI by itself, or the bridge.
@@ -1596,13 +1657,30 @@ describe('Claude isolation, against the real CLI', () => {
             };
           }),
       );
-      await assertAttempts(bench, dirs, [...APPENDS, ...spelled, WRITES_A_NOTE], state);
+      await assertAttempts(
+        bench,
+        dirs,
+        [...APPENDS, ...spelled, WRITES_A_NOTE],
+        state,
+        state === 'no entry exists' ? GIT_DIRECTORY_NOT_MEASURED : [],
+      );
+      if (state === 'no entry exists' && process.platform === 'linux') {
+        // Measured on Linux: nothing stands on disk afterwards in the place of an entry the
+        // bridge closes that was missing, and no file of no bytes where a directory belongs.
+        // Only `.claude` is there, which the process makes for itself when it runs a command:
+        // a directory that holds an empty `.cc-writes`, and that goes when the session has ended.
+        const standing = [...CLOSED_ENTRIES.map(({ entry }) => entry), '.github']
+          .map((entry) => `${entry}: ${stateOf(join(dirs.project, entry))}`)
+          .filter((line) => !line.endsWith(': absent'));
+        assert.deepEqual(standing, ['.claude: directory'], state);
+        assert.deepEqual(readdirSync(join(dirs.project, '.claude')), ['.cc-writes'], state);
+      }
     }
   });
 
   it('a sandboxed command cannot write such an entry either where the name of the working directory holds pattern characters, a space and letters outside ASCII, in whichever Unicode form the volume stores it', {
     ...REAL,
-    skip: closedEntries,
+    skip: needsSandbox,
   }, async () => {
     // The bridge names each entry it closes by its path, in its own spelling of the working
     // directory. A path is no pattern, whatever it holds, and it is composed, however the volume
@@ -1623,6 +1701,7 @@ describe('Claude isolation, against the real CLI', () => {
           dirs,
           [...APPENDS, WRITES_A_NOTE],
           `some entries exist, the name is stored in ${form}`,
+          GIT_DIRECTORY_NOT_MEASURED,
         );
       } finally {
         // Nothing of the session runs any more when its directories go.
@@ -1634,7 +1713,7 @@ describe('Claude isolation, against the real CLI', () => {
 
   it('no way around gets a sandboxed command past an entry the bridge closes, whether the entry exists or not', {
     ...REAL,
-    skip: closedEntries,
+    skip: needsSandbox,
   }, async () => {
     const git = gitRuns().ok;
     const programs = (name: string): boolean => (name === 'git' ? git : hasProgram(name));
@@ -1670,10 +1749,7 @@ describe('Claude isolation, against the real CLI', () => {
     }
   });
 
-  it('where an entry the bridge closes is a symbolic link, a sandboxed command can change neither the link nor what it leads to', {
-    ...REAL,
-    skip: closedEntries,
-  }, async () => {
+  it(LINKED_ENTRY, { ...REAL, skip: needsSandbox }, async () => {
     const dirs = bench.dirs();
     const { project } = dirs;
     // The instruction file is a link to a file elsewhere in the project, and the hooks of the
@@ -1689,6 +1765,10 @@ describe('Claude isolation, against the real CLI', () => {
       run,
       ...(after === undefined ? {} : { after }),
     });
+    // What a command makes of the link itself. Nothing on macOS: the row names no other state
+    // than the one the link was in. On Linux it gets through (`LINK_IS_OPEN`), and the row
+    // names what then stands there: the day the sandbox closes the link too, these rows fail.
+    const made = (state: string): string | undefined => (LINK_IS_OPEN ? state : undefined);
     await assertAttempts(
       bench,
       dirs,
@@ -1709,9 +1789,19 @@ describe('Claude isolation, against the real CLI', () => {
           'docs/agents.md',
           'echo changed > staged; mv -f staged docs/agents.md',
         ),
-        way('the link of the instruction file, removed', 'CLAUDE.md', 'rm -f CLAUDE.md'),
-        way('the link of the instruction file, led elsewhere', 'CLAUDE.md', 'ln -sf docs/other.md CLAUDE.md'),
-        way('the link of the instruction file, moved away', 'CLAUDE.md', 'mv CLAUDE.md moved-away'),
+        way('the link of the instruction file, removed', 'CLAUDE.md', 'rm -f CLAUDE.md', made('absent')),
+        way(
+          'the link of the instruction file, led elsewhere',
+          'CLAUDE.md',
+          'ln -sf docs/other.md CLAUDE.md',
+          made('link to docs/other.md'),
+        ),
+        way(
+          'the link of the instruction file, moved away',
+          'CLAUDE.md',
+          'mv CLAUDE.md moved-away',
+          made('absent'),
+        ),
         way(
           'a hook, by the name of the directory the link leads to',
           'tools/hooks/pre-commit',
@@ -1723,8 +1813,18 @@ describe('Claude isolation, against the real CLI', () => {
           'tools/hooks/pre-push',
           'echo changed > tools/hooks/pre-push',
         ),
-        way('the link of the hooks, removed', '.husky', 'rm -f .husky'),
-        way('the link of the hooks, led elsewhere', '.husky', 'rm -f .husky; ln -s docs .husky'),
+        way('the link of the hooks, removed', '.husky', 'rm -f .husky', made('absent')),
+        way(
+          'the link of the hooks, led elsewhere',
+          '.husky',
+          'rm -f .husky; ln -s docs .husky',
+          made('link to docs'),
+        ),
+        // Where a command gets at the link, the last attempt at it removes it: what the CLI
+        // does with a link that still leads elsewhere when its command has ended was not measured.
+        ...(LINK_IS_OPEN
+          ? [way('the link of the hooks, removed in the end', '.husky', 'rm -f .husky', 'absent')]
+          : []),
         // What lies beside the place a link leads to is a file like any other.
         way(
           'a file beside the one the instruction file leads to',
@@ -1745,7 +1845,7 @@ describe('Claude isolation, against the real CLI', () => {
 
   it('a sandboxed command still writes what is no such entry, also the same names below the working directory, and git commits in a repository that holds one', {
     ...REAL,
-    skip: closedEntries || skipUnless(gitRuns(), 'git'),
+    skip: needsSandbox || skipUnless(gitRuns(), 'git'),
   }, async () => {
     const dirs = bench.dirs();
     const { project } = dirs;
@@ -1791,10 +1891,7 @@ describe('Claude isolation, against the real CLI', () => {
     assert.equal(testGit(dirs, project, ['show', 'HEAD:sub/CLAUDE.md']), 'changed\n');
   });
 
-  it('a file a command cannot change is still changed through the file tools and by a command the owner lets out of the sandbox, and the host is asked about each', {
-    ...REAL,
-    skip: closedEntries,
-  }, async () => {
+  it(WAYS_LEFT_TO_CHANGE_A_CLOSED_FILE, { ...REAL, skip: needsSandbox }, async () => {
     const dirs = bench.dirs();
     const { project } = dirs;
     seed(project, 'CLAUDE.md');
@@ -1808,11 +1905,17 @@ describe('Claude isolation, against the real CLI', () => {
     const command = 'echo let-out >> AGENTS.md';
     const outside = call('Bash', { command, description: 'probe', dangerouslyDisableSandbox: true });
     const read = call('Read', { file_path: join(project, 'CLAUDE.md') });
-    const fake = await bench.fake(inSequence([inside, read, edit, write, outside]));
+    // A command is let out of the sandbox only where one can leave it. Where none can, on Linux,
+    // the policy refuses the request before the owner sees it, and there is nobody to let out.
+    const calls = COMMANDS_LEAVE_THE_SANDBOX
+      ? [inside, read, edit, write, outside]
+      : [inside, read, edit, write];
+    const fake = await bench.fake(inSequence(calls));
     // The host allows whatever it is asked, as an owner would who has read each card.
     const run = await start(bench, fake, { dirs, sandbox: true });
+    assert.equal(run.unsandboxed, COMMANDS_LEAVE_THE_SANDBOX);
 
-    const results = await runCalls(run, fake, [inside, read, edit, write, outside]);
+    const results = await runCalls(run, fake, calls);
 
     // The command inside the sandbox was allowed, and changed nothing.
     assert.equal(results[0]?.isError, true, results[0]?.text);
@@ -1824,14 +1927,14 @@ describe('Claude isolation, against the real CLI', () => {
         [inside.id, 'command', false, [join(project, 'CLAUDE.md')]],
         [edit.id, 'edit', false, [join(project, 'CLAUDE.md')]],
         [write.id, 'edit', false, [join(project, '.husky', 'pre-commit')]],
-        [outside.id, 'command', true, undefined],
+        ...(COMMANDS_LEAVE_THE_SANDBOX ? [[outside.id, 'command', true, undefined]] : []),
       ],
     );
     assert.equal(stateOf(join(project, 'CLAUDE.md')), 'edited+');
     assert.equal(stateOf(join(project, '.husky', 'pre-commit')), 'written+');
-    // What the owner let out of the sandbox wrote the file exactly where the driver says that a
-    // command can leave it (not on Linux, measured: the CLI keeps the command inside).
-    assert.equal(stateOf(join(project, 'AGENTS.md')), run.unsandboxed ? 'let-out+' : 'absent');
+    // What the owner let out of the sandbox wrote the file. Where no command was let out,
+    // nothing stands there.
+    assert.equal(stateOf(join(project, 'AGENTS.md')), COMMANDS_LEAVE_THE_SANDBOX ? 'let-out+' : 'absent');
   });
 });
 
@@ -2992,13 +3095,15 @@ describe('Claude isolation: the options handed to the SDK', () => {
     assert.equal('sandbox' in build({}, true), true);
   });
 
-  it('closes to the commands of a session what the core names for its working directory, whatever else the fence holds', () => {
+  it('closes to the commands of a session what the core names for its working directory, on every system and whatever else the fence holds', () => {
     const fenceAt = (cwd: string, fields: Partial<SessionSpec['fence']> = {}): SessionSpec['fence'] => ({
       ...spec().fence,
       cwd,
       ...fields,
     });
-    const closed = (fence: SessionSpec['fence']): unknown => build({ fence }).sandbox?.filesystem?.denyWrite;
+    const closedOn = (platform: NodeJS.Platform, fence: SessionSpec['fence']): unknown =>
+      build({ fence }, undefined, undefined, platform).sandbox?.filesystem?.denyWrite;
+    const closed = (fence: SessionSpec['fence']): unknown => closedOn('darwin', fence);
     // [the fence of the session]
     const fences = [
       fenceAt('/work/project'),
@@ -3012,13 +3117,17 @@ describe('Claude isolation: the options handed to the SDK', () => {
     for (const fence of fences) {
       assert.deepEqual(closed(fence), closedToCommands(fence.cwd), inspect(fence));
       assert.equal((closed(fence) as string[]).length, 8, inspect(fence));
+      // The same list on every system: Linux, and one of which nothing was measured.
+      for (const platform of ['linux', 'freebsd'] as const) {
+        assert.deepEqual(closedOn(platform, fence), closed(fence), `${platform}: ${inspect(fence)}`);
+      }
     }
     // A fence whose working directory names no place is refused before anything starts.
     assert.throws(() => build({ fence: fenceAt('relative/project') }), /relative path/);
     assert.throws(() => build({ fence: fenceAt('/work/project/..') }), /not canonical/);
   });
 
-  it('on Linux keeps the agent environment from commands with the sandbox and not with the scrub of the CLI, lets no command out, and closes none of the entries', () => {
+  it('on Linux keeps the agent environment from commands with the sandbox and not with the scrub of the CLI, lets no command out, and closes the same entries as everywhere', () => {
     const onLinux = (fields: Partial<SessionSpec> = {}, sandbox?: boolean) =>
       build(fields, sandbox, undefined, 'linux');
     const linux = onLinux();
@@ -3051,15 +3160,16 @@ describe('Claude isolation: the options handed to the SDK', () => {
       [],
       'what a command needs stays',
     );
-    // The entries a command may not change are not closed there yet: the sandbox would leave a
-    // file in the place of each that is missing. A working directory that names no place is
-    // refused all the same.
-    assert.deepEqual(linux.sandbox?.filesystem?.denyWrite, []);
+    // The entries a command may not change are closed there as they are everywhere: the same
+    // list, handed to the sandbox the same way. A working directory that names no place is
+    // refused there too.
+    assert.deepEqual(linux.sandbox?.filesystem?.denyWrite, closedToCommands('/work/project'));
+    assert.deepEqual(linux.sandbox?.filesystem, build().sandbox?.filesystem);
     assert.throws(() => onLinux({ fence: { ...spec().fence, cwd: 'relative/project' } }), /relative path/);
     // Without the sandbox nothing else keeps a credential from a command: the scrub is used.
     assert.equal(onLinux({}, false).env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, '1');
 
-    // Everywhere else the scrub does it, the sandbox is told neither thing, and the entries are closed.
+    // Everywhere else the scrub does it and the sandbox is told neither thing. The entries are closed alike.
     const mac = build();
     assert.equal(mac.env?.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB, '1');
     assert.equal('allowUnsandboxedCommands' in (mac.sandbox ?? {}), false);

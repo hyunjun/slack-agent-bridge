@@ -8,6 +8,15 @@
  * session takes over, and they are instructions only: what the agent may do is still decided by
  * the policy and the owner.
  *
+ * The chat rules say what is true on the machine of the session, and the caller says which
+ * machine that is: whether a command the owner approves to run outside the sandbox leaves it
+ * there, and whether a command finds names in its working directory that the sandbox covers.
+ * Where a command can leave the sandbox, the agent is told to ask for that when a git command
+ * has to rewrite a file that is closed to commands. Where none can, it is told that the owner
+ * has to run such a command, and nothing tells it to ask for a run outside the sandbox: the
+ * policy would refuse the request. Where commands see covered names, it is told why `git add`
+ * of everything fails and to add files by name.
+ *
  * Pure: no I/O, no state.
  */
 
@@ -23,7 +32,8 @@ export const PROJECT_INSTRUCTIONS_LIMIT = 32_000;
 
 const CUT_NOTE = '[The rest of this file was left out because the project instructions are too long.]';
 
-const CHAT_RULES = `# Working through a chat thread
+/** The chat rules of every session, down to the files a command cannot change and the way to change one. */
+const RULES = `# Working through a chat thread
 
 You are working for one person who talks to you through a chat thread, often from a phone. What you write is posted into that thread as Markdown.
 
@@ -36,9 +46,44 @@ You are working for one person who talks to you through a chat thread, often fro
 - Edits and commands can need the person's approval, which they give or refuse in the thread. Messages about that come from the bridge, the program between you and the chat, and call the person the owner. A request can be refused by the owner, by the bridge's own rules, or because nobody decided in time; the message says which and why. Follow it, and do not try the same thing another way.
 - A message that arrives while you are working comes from the same person and belongs to the same task.
 - Commands run to their end inside your turn; none can be left running in the background, and nothing looks after a process you detach with "&" or nohup. A command that takes longer than its time limit is stopped, so give a long build or test run the time it needs when you start it.
-- A command cannot change the files directly in the working directory that run code later or steer later sessions (CLAUDE.md, CLAUDE.local.md, AGENTS.md, .envrc, .mcp.json, git hooks and the git configuration, and everything in .claude, .codex, .husky, .github/workflows and .vscode), so change such a file with the edit tool, which asks the owner.
-- A git command that has to change one of these files (a checkout of another branch, a pull, a merge, a rebase, a stash that is applied) leaves that file as it was but still changes other files, so the working tree then differs from what git reports: check the state of the working tree after such a command, and when such a file has to change with a git command, ask to run that command outside the sandbox from the start.
-- Do not pass allowed_domains with a command: such a call is refused. When a command reaches for a network host that is not allowed, the owner is asked about that host.`;
+- A command cannot change the files directly in the working directory that run code later or steer later sessions (CLAUDE.md, CLAUDE.local.md, AGENTS.md, .envrc, .mcp.json, git hooks and the git configuration, and everything in .claude, .codex, .husky, .github/workflows and .vscode), so change such a file with the edit tool, which asks the owner.`;
+
+/**
+ * What a git command does that has to change one of these files, on every machine, up to what
+ * the agent does when the file has to change with it. One of the two endings follows.
+ */
+const GIT_AND_CLOSED_FILES =
+  '- A git command that has to change one of these files (a checkout of another branch, a pull, a merge, a rebase, a stash that is applied) leaves that file as it was but still changes other files, so the working tree then differs from what git reports: check the state of the working tree after such a command, and when such a file has to change with a git command,';
+
+/** The ending where a command the owner approves leaves the sandbox: that command is asked for. */
+const ASK_TO_LEAVE_THE_SANDBOX = 'ask to run that command outside the sandbox from the start.';
+
+/** The ending where no command leaves the sandbox: nothing the agent can ask for changes such a file. */
+const TELL_THE_OWNER =
+  'tell the owner, who has to run that command themselves, because no command of yours can change such a file on this machine.';
+
+/**
+ * What is said where the sandbox covers names that do not exist in the working directory with
+ * entries of its own, which a command then finds there (measured for Claude Code on Linux: a
+ * command cannot read them, and git lists them as untracked and refuses to add them).
+ */
+const ADD_FILES_BY_NAME =
+  '- "git add -A" and "git add ." fail in a command on this machine: the sandbox covers a few names that do not exist in the working directory with entries that cannot be read and that git cannot add (git status lists them as untracked), so add files by name.';
+
+/** The chat rule that closes the list on every machine. */
+const NO_HOST_LIST =
+  '- Do not pass allowed_domains with a command: such a call is refused. When a command reaches for a network host that is not allowed, the owner is asked about that host.';
+
+/** The chat rules for a machine of one kind: one line each, in a fixed order. */
+function chatRules(commandsLeaveSandbox: boolean, commandsSeeCoveredNames: boolean): string {
+  const ending = commandsLeaveSandbox ? ASK_TO_LEAVE_THE_SANDBOX : TELL_THE_OWNER;
+  return [
+    RULES,
+    `${GIT_AND_CLOSED_FILES} ${ending}`,
+    ...(commandsSeeCoveredNames ? [ADD_FILES_BY_NAME] : []),
+    NO_HOST_LIST,
+  ].join('\n');
+}
 
 /** A name reduced to what can stand in one line of a prompt: no line breaks, no control characters. */
 function oneLine(text: string, max: number): string {
@@ -90,6 +135,10 @@ function projectSection(files: readonly InstructionFile[]): string | undefined {
  *
  * Guarantees:
  * - Always starts with the chat rules and names the machine on one line of its own.
+ * - The chat rules are the ones of the machine the options describe (see the top of this file).
+ *   What a command can do there is taken as the policy takes it: a command leaves the sandbox
+ *   unless `commandsLeaveSandbox` says otherwise, and anything but `true` or nothing says
+ *   otherwise; commands see covered names only where `commandsSeeCoveredNames` is `true`.
  * - Project files follow in the order given, each under its name; files without content are left
  *   out, and with no content at all there is no project section.
  * - At most `PROJECT_INSTRUCTIONS_LIMIT` characters of file content are passed on. A file that
@@ -101,9 +150,21 @@ function projectSection(files: readonly InstructionFile[]): string | undefined {
 export function agentInstructions(options: {
   machine: string;
   projectFiles?: readonly InstructionFile[];
+  /**
+   * Whether a command the owner approves to run outside the sandbox leaves it on this machine
+   * (`AgentDriver.unsandboxed`). Absent means it does.
+   */
+  commandsLeaveSandbox?: boolean;
+  /**
+   * Whether a command finds names in its working directory that do not exist and that the
+   * sandbox covers with entries of its own. Absent means it does not.
+   */
+  commandsSeeCoveredNames?: boolean;
 }): string {
   const machine = oneLine(typeof options?.machine === 'string' ? options.machine : '', 60) || 'unnamed';
-  const sections = [CHAT_RULES, `This machine is called "${machine.replaceAll('"', "'")}".`];
+  const leave = options?.commandsLeaveSandbox;
+  const rules = chatRules(leave === undefined || leave === true, options?.commandsSeeCoveredNames === true);
+  const sections = [rules, `This machine is called "${machine.replaceAll('"', "'")}".`];
   const project = projectSection(Array.isArray(options?.projectFiles) ? options.projectFiles : []);
   if (project !== undefined) sections.push(project);
   return sections.join('\n\n');

@@ -69,8 +69,10 @@ import {
   FakeAnthropic,
   type FakeToolUse,
   fail,
+  gitRuns,
   inSequence,
   type LogEntry,
+  makeSandboxLeftovers,
   makeTestDirs,
   type OpenOptions,
   PROBE_ABANDONED_MS,
@@ -80,7 +82,9 @@ import {
   recordingLogger,
   removeAbandonedProbes,
   removeTestDirs,
+  SANDBOX_LEFTOVERS,
   sandboxedNoOpRuns,
+  sandboxLeftoversIn,
   say,
   skipUnless,
   strayProcesses,
@@ -89,6 +93,7 @@ import {
   type TestDecide,
   type TestDirs,
   testBaseEnv,
+  testGit,
   uniqueSleep,
   withUsage,
 } from '../fakes/fake-anthropic.ts';
@@ -264,6 +269,16 @@ const SHELL = { ...REAL, skip: skipUnless(commandsRun(), 'running a command thro
 const REACHING = {
   ...REAL,
   skip: needsSandbox || (existsSync('/usr/bin/curl') ? false : 'needs /usr/bin/curl'),
+} as const;
+/**
+ * For a test of what the sandbox leaves in a working directory and of what the driver removes of
+ * it when a session has ended: measured on Linux, and the driver removes it there alone.
+ */
+const LEFTOVERS = {
+  ...REAL,
+  skip:
+    needsSandbox ||
+    (process.platform === 'linux' ? false : 'the driver clears a working directory on Linux only'),
 } as const;
 
 describe('Claude driver against the real CLI and a fake model', () => {
@@ -1045,6 +1060,123 @@ describe('Claude driver against the real CLI and a fake model', () => {
       [],
     );
     await assertEnded(run.session);
+  });
+
+  it(
+    'on Linux leaves nothing of the sandbox in a working directory once the session there has ended, by a close or by the death of its process',
+    LEFTOVERS,
+    async () => {
+      for (const ending of ['close()', 'the death of the process'] as const) {
+        const dirs = bench.dirs();
+        writeFileSync(join(dirs.project, 'notes.txt'), 'kept\n');
+        const write = call('Bash', { command: 'echo written > by-command.txt', description: 'write' });
+        const fake = await bench.fake(inSequence([write]));
+        // With the sandbox on, as the daemon opens every session.
+        const run = await start(bench, fake, { dirs, sandbox: true });
+
+        await run.session.send('Run the command.', 'm1');
+        const events = await run.turn();
+        assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' }, ending);
+        fake.assertReceivedModelRequest();
+        // Measured: for its first command the process makes these two, and it leaves them there.
+        assert.deepEqual(sandboxLeftoversIn(dirs.project), ['.claude/', '.claude/.cc-writes/'], ending);
+
+        if (ending === 'close()') {
+          await run.session.close();
+        } else {
+          const pid = run.spawned[0]?.pid;
+          assert.ok(pid !== undefined);
+          process.kill(pid, 'SIGKILL');
+          assert.equal((await run.turn()).at(-1)?.type, 'fatal', ending);
+        }
+        await run.ended;
+
+        // The project holds what it held and what the command wrote, and nothing else.
+        assert.deepEqual(sandboxLeftoversIn(dirs.project), [], ending);
+        assert.deepEqual(readdirSync(dirs.project).sort(), ['by-command.txt', 'notes.txt'], ending);
+        assert.deepEqual(
+          run.log.filter((entry) => entry.message.includes('could not remove')),
+          [],
+          ending,
+        );
+      }
+    },
+  );
+
+  it('on Linux leaves in the git directory of a repository what was there before the session, and nothing of the sandbox', {
+    ...LEFTOVERS,
+    skip: LEFTOVERS.skip || skipUnless(gitRuns(), 'git'),
+  }, async () => {
+    // What the sandbox makes in a git directory as the process starts (measured): `branches`
+    // where git has not made it, and the others in every repository.
+    const inTheGitDirectory = [
+      '.git/NOTES_MERGE_WORKTREE/',
+      '.git/branches/',
+      '.git/config.worktree (0)',
+      '.git/glab-cli/',
+      '.git/remotes/',
+      '.git/worktrees/',
+    ];
+    // [the session, whether it runs a command, what is put into the repository before it]
+    const rows: [string, boolean, (project: string) => void][] = [
+      ['a session that ran a command', true, () => {}],
+      ['a session that ran no command', false, () => {}],
+      [
+        'a session in a repository that held some of these entries before',
+        true,
+        (project) => {
+          mkdirSync(join(project, '.claude', '.cc-writes'), { recursive: true });
+          mkdirSync(join(project, '.git', 'remotes'), { recursive: true });
+          writeFileSync(join(project, '.git', 'config.worktree'), '');
+        },
+      ],
+    ];
+    for (const [name, runsCommand, prepare] of rows) {
+      const dirs = bench.dirs();
+      writeFileSync(join(dirs.project, 'README.md'), 'read me\n');
+      testGit(dirs, dirs.project, ['init', '-q']);
+      testGit(dirs, dirs.project, ['add', '-A']);
+      testGit(dirs, dirs.project, ['commit', '-q', '-m', 'first']);
+      prepare(dirs.project);
+      const before = sandboxLeftoversIn(dirs.project);
+      const held = readdirSync(dirs.project).sort();
+      const write = call('Bash', { command: 'echo written > by-command.txt', description: 'write' });
+      const fake = await bench.fake(runsCommand ? inSequence([write]) : () => say('ok'));
+      const run = await start(bench, fake, { dirs, sandbox: true });
+
+      await run.session.send('Go on.', 'm1');
+      const events = await run.turn();
+      assert.deepEqual(events.at(-1), { type: 'turn_end', outcome: 'completed' }, name);
+      fake.assertReceivedModelRequest();
+      // While the session is open, the entries of the git directory are there, and `.claude`
+      // with its `.cc-writes` once a command has run.
+      const ofClaude = ['.claude/', '.claude/.cc-writes/'];
+      assert.deepEqual(
+        sandboxLeftoversIn(dirs.project),
+        [
+          ...(runsCommand ? ofClaude : before.filter((entry) => ofClaude.includes(entry))),
+          ...inTheGitDirectory,
+        ],
+        name,
+      );
+
+      await run.session.close();
+      await run.ended;
+
+      // What stood there before the session stands there, and nothing else of the sandbox.
+      assert.deepEqual(sandboxLeftoversIn(dirs.project), before, name);
+      assert.deepEqual(
+        readdirSync(dirs.project).sort(),
+        [...held, ...(runsCommand ? ['by-command.txt'] : [])].sort(),
+        name,
+      );
+      // Git finds the repository as the session left it: clean, but for what the command wrote.
+      assert.equal(
+        testGit(dirs, dirs.project, ['status', '--porcelain']),
+        runsCommand ? '?? by-command.txt\n' : '',
+        name,
+      );
+    }
   });
 
   it(
@@ -2245,13 +2377,20 @@ describe('Claude driver: process groups', () => {
  * process reports and sees what the driver hands over. No process is started, unless the test
  * asks for `standIn`: then the driver starts, the way it starts the CLI for the SDK, a process
  * that does nothing but sleep, so that the session has a process group of its own to track, or
- * the program `command` names in its place, in the directory `startsIn` names. Where starting
- * that process throws, the stand-in keeps what was thrown to itself, as an SDK does that catches
- * it: the messages of the process then fail with words of its own. With `lingers` the process
- * ignores a close: it does not exit, and its messages never end.
+ * the program `command` names in its place, with the arguments `args` and in the directory
+ * `startsIn` names. Where starting that process throws, the stand-in keeps what was thrown to
+ * itself, as an SDK does that catches it: the messages of the process then fail with words of
+ * its own. With `lingers` the process ignores a close: it does not exit, and its messages never
+ * end.
  */
 function scriptedClaude(
-  play: { standIn?: boolean; lingers?: boolean; command?: string; startsIn?: string } = {},
+  play: {
+    standIn?: boolean;
+    lingers?: boolean;
+    command?: string;
+    args?: readonly string[];
+    startsIn?: string;
+  } = {},
 ) {
   const reports: SDKMessage[] = [];
   const handed: SDKUserMessage[] = [];
@@ -2295,7 +2434,7 @@ function scriptedClaude(
       try {
         standIn = params.options.spawnClaudeCodeProcess?.({
           command: play.command ?? '/bin/sleep',
-          args: ['600'],
+          args: [...(play.args ?? ['600'])],
           ...(play.startsIn === undefined ? {} : { cwd: play.startsIn }),
           env: { PATH: '/usr/bin:/bin' },
           signal: new AbortController().signal,
@@ -2464,12 +2603,18 @@ describe('Claude driver: the session, with a scripted process', () => {
     inPlace?: ((fence: Fence) => boolean) | 'on disk';
     /** The program the driver starts in place of the one that only sleeps. */
     command?: string;
+    /** The arguments that program is started with; those of the one that only sleeps when absent. */
+    args?: readonly string[];
     /** The directory the driver starts that program in; where the test runs when absent. */
     startsIn?: string;
     /** What starting the process throws, in place of a process the test plays. */
     startFails?: Error;
     /** Additions to the environment of the agent process. */
     env?: Record<string, string>;
+    /** The system the driver takes itself to run on; the one of this test when absent. */
+    platform?: NodeJS.Platform;
+    /** What the process does at the moment it is started, before it says anything. */
+    atStart?: () => void;
   };
   const opened: AgentSession[] = [];
   afterEach(async () => {
@@ -2495,6 +2640,7 @@ describe('Claude driver: the session, with a scripted process', () => {
         startQuery: claude.startQuery,
         readProcessTable: scripted.readProcessTable ?? (async () => []),
         ...(scripted.now === undefined ? {} : { now: scripted.now }),
+        ...(scripted.platform === undefined ? {} : { platform: scripted.platform }),
       },
     );
     return { driver, log: logger.entries };
@@ -2506,12 +2652,16 @@ describe('Claude driver: the session, with a scripted process', () => {
       standIn: scripted.standIn === true,
       lingers: scripted.lingers === true,
       ...(scripted.command === undefined ? {} : { command: scripted.command }),
+      ...(scripted.args === undefined ? {} : { args: scripted.args }),
       ...(scripted.startsIn === undefined ? {} : { startsIn: scripted.startsIn }),
     });
-    const { startFails } = scripted;
+    const { startFails, atStart } = scripted;
     const starting: ClaudeRuntime['startQuery'] =
       startFails === undefined
-        ? claude.startQuery
+        ? (params) => {
+            atStart?.();
+            return claude.startQuery(params);
+          }
         : () => {
             throw startFails;
           };
@@ -3320,6 +3470,393 @@ describe('Claude driver: the session, with a scripted process', () => {
       await run.ended;
 
       assert.deepEqual(types(run.events), name === 'close()' ? [] : ['fatal'], name);
+    }
+  });
+
+  /**
+   * The directories of a session whose process a test plays, with a project that is a
+   * repository as far as the driver looks at one, and holds a file of its own.
+   */
+  function scriptedProject(): TestDirs {
+    const dirs = makeTestDirs('bridge-scripted-');
+    mkdirSync(join(dirs.project, '.git'));
+    writeFileSync(join(dirs.project, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    writeFileSync(join(dirs.project, 'notes.txt'), 'kept\n');
+    return dirs;
+  }
+
+  /** Every entry below a directory, by its path in it. */
+  const everythingIn = (directory: string): string[] =>
+    readdirSync(directory, { recursive: true, encoding: 'utf8' }).sort();
+
+  /** What `makeSandboxLeftovers` makes in a repository that holds none of it, as `sandboxLeftoversIn` names it. */
+  const MADE_BY_THE_SANDBOX: readonly string[] = [
+    '.claude/',
+    '.claude/.cc-writes/',
+    '.git/NOTES_MERGE_WORKTREE/',
+    '.git/branches/',
+    '.git/config.worktree (0)',
+    '.git/glab-cli/',
+    '.git/remotes/',
+    '.git/worktrees/',
+  ];
+
+  it(
+    'on Linux removes what the sandbox of its process left in the working directory by the time its events have ended, however the process ended, and leaves what stood there before the process',
+    FIXTURE,
+    async () => {
+      type Run = Awaited<ReturnType<typeof open>>;
+      // [how the session ends, what it is opened with for that, what ends it]
+      const endings: [string, Scripted, (run: Run) => unknown][] = [
+        ['close()', {}, (run) => run.session.close()],
+        [
+          'the death of the process',
+          {},
+          (run) => run.claude.die(new Error('Claude Code process terminated by signal SIGKILL')),
+        ],
+        ['messages of the process that end', {}, (run) => run.claude.end()],
+        [
+          'a process that says it stands elsewhere, and is killed for it',
+          {},
+          (run) => run.claude.prompt('/work/elsewhere'),
+        ],
+        [
+          'a close that has to kill the process',
+          { standIn: true, lingers: true, exitGraceMs: 20, readProcessTable: async () => processTable() },
+          (run) => run.session.close(),
+        ],
+      ];
+      for (const [name, scripted, end] of endings) {
+        const dirs = scriptedProject();
+        // One entry of the sandbox's list stood there before: an older git makes this one itself.
+        mkdirSync(join(dirs.project, '.git', 'branches'));
+        const before = everythingIn(dirs.project);
+        // At the moment it is started, the process makes what the sandbox makes on Linux. Only
+        // a note that was taken before that moment tells it from what the project held.
+        const run = await open({
+          ...scripted,
+          platform: 'linux',
+          cwd: dirs.project,
+          atStart: () => makeSandboxLeftovers(dirs.project),
+        });
+        try {
+          assert.deepEqual(sandboxLeftoversIn(dirs.project), MADE_BY_THE_SANDBOX, name);
+
+          await end(run);
+          await run.ended;
+
+          assert.deepEqual(sandboxLeftoversIn(dirs.project), ['.git/branches/'], name);
+          assert.deepEqual(everythingIn(dirs.project), before, name);
+          assert.deepEqual(
+            run.log.filter((entry) => entry.level === 'warn' && entry.message.includes('sandbox')),
+            [],
+            name,
+          );
+        } finally {
+          // Whatever became of the session: the process and its messages end with the test.
+          run.claude.standIn()?.kill('SIGKILL');
+          run.claude.die(new Error('the test is over'));
+          removeTestDirs(dirs);
+        }
+      }
+    },
+  );
+
+  it(
+    'on Linux removes what the sandbox left only when the process is gone: what a process makes again and again for as long as it lives is not there afterwards',
+    FIXTURE,
+    async () => {
+      const dirs = scriptedProject();
+      // A process that makes an entry of the sandbox's list over and over until it is killed,
+      // and ignores a close: an entry that was removed while it still ran would be back.
+      const run = await open({
+        platform: 'linux',
+        cwd: dirs.project,
+        standIn: true,
+        command: '/bin/sh',
+        args: ['-c', 'while :; do mkdir -p .claude/.cc-writes; done'],
+        startsIn: dirs.project,
+        lingers: true,
+        exitGraceMs: 20,
+        readProcessTable: async () => processTable(),
+      });
+      try {
+        await eventually(
+          () => existsSync(join(dirs.project, '.claude', '.cc-writes')),
+          'the process to make the entry',
+        );
+
+        await run.session.close();
+        await run.ended;
+
+        assert.deepEqual(sandboxLeftoversIn(dirs.project), []);
+        // Nothing makes it any more: it is still gone a moment later.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        assert.deepEqual(sandboxLeftoversIn(dirs.project), []);
+      } finally {
+        // Whatever became of the session: the process and its messages end with the test.
+        run.claude.standIn()?.kill('SIGKILL');
+        run.claude.die(new Error('the test is over'));
+        removeTestDirs(dirs);
+      }
+    },
+  );
+
+  it(
+    'on Linux, where several sessions of one driver run in one working directory, removes nothing before the last of them has ended, and goes by what was missing when the first of them started',
+    FIXTURE,
+    async () => {
+      const dirs = scriptedProject();
+      try {
+        const before = everythingIn(dirs.project);
+        const played = [scriptedClaude(), scriptedClaude(), scriptedClaude()];
+        let started = 0;
+        const startQuery: ClaudeRuntime['startQuery'] = (params) => {
+          const claude = played[started];
+          started += 1;
+          assert.ok(claude !== undefined, 'a process for every session');
+          // Each process makes what the sandbox makes, as far as it is not there yet.
+          makeSandboxLeftovers(dirs.project);
+          return claude.startQuery(params);
+        };
+        const { driver, log } = scriptedDriver({ ...scriptedClaude(), startQuery }, { platform: 'linux' });
+        const host = { decide: async (): Promise<PermissionDecision> => ({ allow: true }) };
+        /** Open a session of the driver in the project. Resolves with it, and with the end of its events. */
+        const openHere = async (sessionId: string): Promise<[AgentSession, Promise<void>]> => {
+          const session = await driver.open(
+            { ...SPEC, sessionId, fence: { ...SPEC.fence, cwd: dirs.project } },
+            host,
+          );
+          opened.push(session);
+          const events: AgentEvent[] = [];
+          const ended = (async () => {
+            for await (const event of session.events) events.push(event);
+          })();
+          return [session, ended];
+        };
+
+        const [first, firstEnded] = await openHere('session-0001');
+        // The second one starts where the sandbox of the first has made its entries.
+        const [second, secondEnded] = await openHere('session-0002');
+        assert.deepEqual(sandboxLeftoversIn(dirs.project), MADE_BY_THE_SANDBOX);
+
+        await first.close();
+        await firstEnded;
+        assert.deepEqual(
+          sandboxLeftoversIn(dirs.project),
+          MADE_BY_THE_SANDBOX,
+          'nothing goes while a session runs there',
+        );
+
+        await second.close();
+        await secondEnded;
+        assert.deepEqual(
+          everythingIn(dirs.project),
+          before,
+          'what was missing before the first is gone after the last',
+        );
+
+        // A session that starts when none runs there any more notes anew: what somebody has
+        // made in the meantime is the project's own.
+        mkdirSync(join(dirs.project, '.claude'));
+        const [third, thirdEnded] = await openHere('session-0003');
+        assert.deepEqual(sandboxLeftoversIn(dirs.project), MADE_BY_THE_SANDBOX);
+        await third.close();
+        await thirdEnded;
+        assert.deepEqual(sandboxLeftoversIn(dirs.project), ['.claude/']);
+        assert.deepEqual(
+          log.filter((entry) => entry.level !== 'info'),
+          [],
+        );
+      } finally {
+        removeTestDirs(dirs);
+      }
+    },
+  );
+
+  it(
+    'on Linux counts no session in a working directory whose process was never started: neither one whose spec was refused nor one whose start failed keeps the next one from clearing up',
+    FIXTURE,
+    async () => {
+      const dirs = scriptedProject();
+      try {
+        const before = everythingIn(dirs.project);
+        const claude = scriptedClaude();
+        let starts = 0;
+        const startQuery: ClaudeRuntime['startQuery'] = (params) => {
+          starts += 1;
+          if (starts === 1) throw new Error('spawn ENOENT');
+          makeSandboxLeftovers(dirs.project);
+          return claude.startQuery(params);
+        };
+        const { driver, log } = scriptedDriver({ ...claude, startQuery }, { platform: 'linux' });
+        const host = { decide: async (): Promise<PermissionDecision> => ({ allow: true }) };
+        const spec: SessionSpec = { ...SPEC, fence: { ...SPEC.fence, cwd: dirs.project } };
+        /** The events of a session, once they have ended. */
+        const eventsOf = async (session: AgentSession): Promise<AgentEvent[]> => {
+          const events: AgentEvent[] = [];
+          for await (const event of session.events) events.push(event);
+          return events;
+        };
+
+        // A spec that cannot be run is refused before a process is started for it.
+        await assert.rejects(driver.open({ ...spec, effort: 'ludicrous' }, host), /unsupported effort/);
+        assert.equal(starts, 0);
+        // A process that cannot be started ends its session, and nothing was made for it.
+        const unstarted = await driver.open(spec, host);
+        opened.push(unstarted);
+        assert.deepEqual(await eventsOf(unstarted), [
+          { type: 'fatal', message: NOT_STARTED, resumable: false },
+        ]);
+        assert.deepEqual(everythingIn(dirs.project), before);
+
+        // The session that follows is the only one there: what its sandbox made goes with it.
+        const session = await driver.open({ ...spec, sessionId: 'session-0002' }, host);
+        opened.push(session);
+        assert.deepEqual(sandboxLeftoversIn(dirs.project), MADE_BY_THE_SANDBOX);
+        const ended = eventsOf(session);
+        await session.close();
+        assert.deepEqual(await ended, []);
+        assert.deepEqual(everythingIn(dirs.project), before);
+        assert.deepEqual(
+          log.filter((entry) => entry.level === 'warn'),
+          [],
+        );
+      } finally {
+        removeTestDirs(dirs);
+      }
+    },
+  );
+
+  it(
+    'on Linux removes nothing from a working directory that is no longer in its place when the process has ended',
+    FIXTURE,
+    async () => {
+      // The judgement the driver is handed says so. It is asked once, about the fence of the session.
+      const told = scriptedProject();
+      try {
+        let kept = true;
+        const fences: Fence[] = [];
+        const run = await open({
+          platform: 'linux',
+          cwd: told.project,
+          atStart: () => makeSandboxLeftovers(told.project),
+          inPlace: (fence) => {
+            fences.push(fence);
+            return kept;
+          },
+        });
+        kept = false;
+        await run.session.close();
+        await run.ended;
+        assert.deepEqual(sandboxLeftoversIn(told.project), MADE_BY_THE_SANDBOX);
+        assert.deepEqual(fences, [{ ...SPEC.fence, cwd: told.project }]);
+      } finally {
+        removeTestDirs(told);
+      }
+
+      // The driver judges by itself, over the file system of this machine.
+      for (const displaced of [true, false]) {
+        const row = displaced ? 'a link stands where the directory was' : 'the directory is where it was';
+        const dirs = scriptedProject();
+        try {
+          const run = await open({
+            platform: 'linux',
+            cwd: dirs.project,
+            inPlace: 'on disk',
+            atStart: () => makeSandboxLeftovers(dirs.project),
+          });
+          const moved = join(dirs.root, 'project-moved');
+          // Where the link leads, a repository holds entries like the ones of the sandbox.
+          mkdirSync(join(dirs.outside, '.git'));
+          makeSandboxLeftovers(dirs.outside);
+          if (displaced) {
+            renameSync(dirs.project, moved);
+            symlinkSync(dirs.outside, dirs.project);
+          }
+
+          await run.session.close();
+          await run.ended;
+
+          assert.deepEqual(
+            sandboxLeftoversIn(displaced ? moved : dirs.project),
+            displaced ? MADE_BY_THE_SANDBOX : [],
+            `${row}: what the sandbox made`,
+          );
+          assert.deepEqual(sandboxLeftoversIn(dirs.outside), MADE_BY_THE_SANDBOX, `${row}: outside`);
+        } finally {
+          removeTestDirs(dirs);
+        }
+      }
+    },
+  );
+
+  it(
+    'on macOS, and on every system but Linux, leaves the working directory as the process left it, and asks nobody whether it is in its place',
+    FIXTURE,
+    async () => {
+      for (const platform of ['darwin', 'freebsd'] as const) {
+        const dirs = scriptedProject();
+        try {
+          let asked = 0;
+          const run = await open({
+            platform,
+            cwd: dirs.project,
+            atStart: () => makeSandboxLeftovers(dirs.project),
+            inPlace: () => {
+              asked += 1;
+              return true;
+            },
+          });
+          await run.session.close();
+          await run.ended;
+
+          assert.deepEqual(sandboxLeftoversIn(dirs.project), MADE_BY_THE_SANDBOX, platform);
+          assert.equal(asked, 0, platform);
+        } finally {
+          removeTestDirs(dirs);
+        }
+      }
+    },
+  );
+
+  it('on Linux ends the events of a session also where it cannot remove what the sandbox left, and says so in one line of the log that names no path', {
+    ...FIXTURE,
+    skip: process.getuid?.() === 0 ? 'the superuser removes whatever the modes say' : false,
+  }, async () => {
+    const dirs = scriptedProject();
+    try {
+      const run = await open({
+        platform: 'linux',
+        cwd: dirs.project,
+        atStart: () => makeSandboxLeftovers(dirs.project),
+      });
+      // Nothing can be removed from the git directory.
+      chmodSync(join(dirs.project, '.git'), 0o500);
+
+      await run.session.close();
+      await run.ended;
+
+      assert.deepEqual(
+        sandboxLeftoversIn(dirs.project),
+        MADE_BY_THE_SANDBOX.filter((entry) => entry.startsWith('.git/')),
+      );
+      assert.deepEqual(
+        run.log.filter((entry) => entry.level !== 'info'),
+        [
+          {
+            level: 'warn',
+            message: 'claude driver could not remove what the sandbox left in a working directory',
+            fields: { entries: 6, errors: ['EACCES'] },
+          },
+        ],
+      );
+      assert.equal(JSON.stringify(run.log).includes(dirs.root), false);
+      await assertEnded(run.session);
+    } finally {
+      // Opened again, so that the directories can be removed.
+      chmodSync(join(dirs.project, '.git'), 0o700);
+      removeTestDirs(dirs);
     }
   });
 
@@ -4804,6 +5341,57 @@ describe('The directories of a real-binary test', () => {
       assert.deepEqual(readdirSync(place), [basename(young)]);
     } finally {
       rmSync(place, { recursive: true, force: true });
+    }
+  });
+
+  it('names what the sandbox leaves in a working directory on Linux, entry by entry, and nothing else that stands there', () => {
+    const dirs = makeTestDirs();
+    try {
+      const { project } = dirs;
+      const all = [
+        '.claude/',
+        '.claude/.cc-writes/',
+        '.git/NOTES_MERGE_WORKTREE/',
+        '.git/branches/',
+        '.git/config.worktree (0)',
+        '.git/glab-cli/',
+        '.git/remotes/',
+        '.git/worktrees/',
+      ];
+      assert.equal(SANDBOX_LEFTOVERS.length, all.length);
+      assert.deepEqual(sandboxLeftoversIn(project), []);
+      // In a project that is no repository the sandbox makes two of them, in a repository all.
+      makeSandboxLeftovers(project);
+      assert.deepEqual(sandboxLeftoversIn(project), ['.claude/', '.claude/.cc-writes/']);
+      mkdirSync(join(project, '.git'));
+      makeSandboxLeftovers(project);
+      assert.deepEqual(sandboxLeftoversIn(project), all);
+
+      // Nothing else counts as left by the sandbox, however empty it is: a file of no bytes at
+      // the top of a project or in its git directory, an empty directory under another name.
+      for (const file of ['package.json', '.env', '.mcp.json', '.git/config.lock', 'config.worktree']) {
+        writeFileSync(join(project, file), '');
+      }
+      for (const directory of ['node_modules', '.codex', '.git/hooks', '.git/objects/info/commit-graphs']) {
+        mkdirSync(join(project, directory), { recursive: true });
+      }
+      assert.deepEqual(sandboxLeftoversIn(project), all);
+
+      // An entry that somebody uses is named with what it is, and is not made again.
+      writeFileSync(join(project, '.git', 'config.worktree'), '[core]\n');
+      rmSync(join(project, '.git', 'remotes'), { recursive: true });
+      symlinkSync(dirs.outside, join(project, '.git', 'remotes'));
+      makeSandboxLeftovers(project);
+      assert.deepEqual(
+        sandboxLeftoversIn(project),
+        all.map((entry) => {
+          if (entry === '.git/config.worktree (0)') return '.git/config.worktree (7)';
+          return entry === '.git/remotes/' ? '.git/remotes@' : entry;
+        }),
+      );
+      assert.deepEqual(readdirSync(dirs.outside), []);
+    } finally {
+      removeTestDirs(dirs);
     }
   });
 

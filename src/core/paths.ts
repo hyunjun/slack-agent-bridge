@@ -79,7 +79,10 @@ const CLOSED_TO_COMMANDS: readonly (readonly string[])[] = [
  * `cwd`: every entry of `CLOSED_TO_COMMANDS` directly in `cwd`, a directory with everything below
  * it. A command can then neither write, make, move nor remove one of them, whatever the mode;
  * changing one takes the edit tool (`edit-execution-path`) or a command that the owner approves to
- * run outside the sandbox, and both ask the owner.
+ * run outside the sandbox, and both ask the owner. Where no command leaves the sandbox (Claude
+ * Code on Linux) the edit tool is the only way. And there one thing is left to a command
+ * (measured): an entry that is a symbolic link it can rename, remove and replace by a file of
+ * its own, while what the link leads to stays closed.
  *
  * Only directly in `cwd`, not at every depth. What takes effect for the sessions of the bridge is
  * the root: the bridge reads the instruction file of `cwd`, and a repository host reads the

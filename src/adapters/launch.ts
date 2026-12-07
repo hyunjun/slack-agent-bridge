@@ -57,7 +57,25 @@ export type LaunchDeps = {
   logger: Logger;
   /** Whether a path is an existing directory; the file system by default. */
   isDirectory?: (path: string) => boolean;
+  /** The operating system the agents of this machine run on; that of this process by default. */
+  platform?: NodeJS.Platform;
 };
+
+/**
+ * What the instructions of an agent have to be told about its command sandbox on an operating
+ * system. On Linux no command leaves the sandbox, whatever the owner approves (the Claude driver
+ * says the same of itself, `AgentDriver.unsandboxed`, and the policy refuses such a request),
+ * and a command finds names in its working directory that do not exist: the sandbox covers
+ * them with entries of its own (both measured for Claude Code, docs/probes.md). Everywhere else
+ * an approved command leaves the sandbox, and a command sees no such names.
+ */
+function commandSandboxOn(platform: NodeJS.Platform): {
+  commandsLeaveSandbox: boolean;
+  commandsSeeCoveredNames: boolean;
+} {
+  const linux = platform === 'linux';
+  return { commandsLeaveSandbox: !linux, commandsSeeCoveredNames: linux };
+}
 
 function isDirectoryOnDisk(path: string): boolean {
   try {
@@ -255,7 +273,8 @@ export function agentEnvironment(
  *   whose path goes through a link, or that lies in a protected path or around one, cannot be
  *   opened either.
  * - The instructions are the chat rules, followed by the project's instruction files when the
- *   project allows them.
+ *   project allows them. The chat rules are those of the operating system the agent runs on:
+ *   they say what its commands can do there (`commandSandboxOn`).
  * - The environment is `agentEnvironment` for the session's agent. What that throws over the
  *   content of `agent.env` is thrown on as it is: an error that names variables, in English, and
  *   is no `LaunchError`. It is not a sentence for the owner; `createRuntime` puts one in its
@@ -286,7 +305,11 @@ export function createLaunch(deps: LaunchDeps): (record: SessionRecord) => Launc
     const launch: Launch = {
       fence,
       model: settings.model,
-      instructions: agentInstructions({ machine: config.machine.name, projectFiles }),
+      instructions: agentInstructions({
+        machine: config.machine.name,
+        projectFiles,
+        ...commandSandboxOn(deps.platform ?? process.platform),
+      }),
       env: agentEnvironment(deps.base, record.agent, settings.region, deps.agentSecrets),
     };
     if (settings.effort !== undefined) launch.effort = settings.effort;

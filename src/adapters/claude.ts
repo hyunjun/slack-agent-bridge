@@ -19,19 +19,28 @@
  *    and of `.claude` its settings, commands, agents, skills and hooks). What it leaves open
  *    (measured: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.envrc`, `.husky`, `.codex`,
  *    `.github/workflows`, and the rest of `.claude`, such as its rules) the driver closes with
- *    `sandbox.filesystem.denyWrite`: the paths `closedToCommands` of core/paths.ts names for the
- *    working directory of the fence, each one place and no pattern. Measured for such an entry,
- *    whether it exists or not: a command cannot write it, remove it, move it away, move or link
- *    another file into its place, or move a directory above it away; it holds under every
- *    spelling that the volume takes for the same name (another case, and letters the volume
- *    folds to the same); where the entry is a symbolic link, the place it leads to is closed as
- *    well; and a directory above an entry that does not exist yet cannot be made by a command
- *    (`.github`). All of that is macOS: on Linux the driver closes none of these entries
- *    yet (`closesEntries`), and a command there can change what the CLI leaves open. The file
- *    tools are not bound by it: an edit of such a file is put to the
- *    bridge, which always asks. The rest of the git directory stays open, because git commands
- *    write there; that includes the hooks and the configuration of the repositories of
- *    submodules below `.git/modules`, which the CLI does not close (measured).
+ *    `sandbox.filesystem.denyWrite`, on every system: the paths `closedToCommands` of
+ *    core/paths.ts names for the working directory of the fence, each one place and no
+ *    pattern. Measured on macOS for such an entry, whether it exists or not: a command cannot
+ *    write it, remove it, move it away, move or link another file into its place, or move a
+ *    directory above it away; it holds under every spelling that the volume takes for the same
+ *    name (another case, and letters the volume folds to the same); where the entry is a
+ *    symbolic link, the place it leads to is closed as well; and a directory above an entry
+ *    that does not exist yet cannot be made by a command (`.github`). Measured on Linux
+ *    (docs/probes.md): an entry that is not there cannot be made by a command, and nothing
+ *    stands on disk in its place once the command has ended; one that is there, a file or a
+ *    directory, cannot be written, added to, given a new file, renamed or removed, and the
+ *    directory above it cannot be moved away. One gap is left on Linux: where the entry is a
+ *    symbolic link, what it leads to is closed, but a command can rename and remove the link
+ *    itself, put a file of its own in its place, and move the directory above it away. Not
+ *    measured on Linux: whether a command can make a git directory, with hooks and a
+ *    configuration, in a working directory that has none. The mount table of a command there
+ *    names the hooks and the configuration of a git directory that is there as read-only, and
+ *    nothing below `.git` where there is none; the tests expect what holds on macOS, that a
+ *    command cannot. The file tools are not bound by any of this: an edit of such a file is
+ *    put to the bridge, which always asks. The rest of the git directory stays open, because
+ *    git commands write there; that includes the hooks and the configuration of the
+ *    repositories of submodules below `.git/modules`, which the CLI does not close (measured).
  *  - Chat text is delivered verbatim: the CLI neither expands "@path" nor runs "/commands".
  *  - The init message of every turn is checked against the profile; a deviation ends the session.
  *  - A session whose process does not start in its working directory is ended before the
@@ -119,6 +128,16 @@
  *    turn says `more`.
  *  - On Linux no command leaves the sandbox, approved or not. The driver says so (`unsandboxed`),
  *    so that the owner is not asked for something that cannot happen.
+ *  - On Linux the driver clears away what the sandbox of the CLI leaves in a working directory.
+ *    So that its sandbox has something to mount over, the process makes a few empty entries in
+ *    the directory it works in, in `.claude` and in the git directory, and leaves them there
+ *    when it ends, however it ends (measured). Before the driver starts a process it notes
+ *    which of them are not there, and once the process has ended it removes those that are
+ *    empty still, as the last thing before the events of the session end
+ *    (adapters/sandbox-leftovers.ts). Sessions of one driver that run in one working directory
+ *    at a time go by the note of the first of them, and nothing is removed before the last has
+ *    ended. Nothing is removed from a working directory that is no longer in its place
+ *    (`inPlace`), and nothing of this runs on any other system.
  */
 
 import { type ChildProcess, type ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process';
@@ -145,6 +164,7 @@ import { canonicalize, closedToCommands, inPlace } from '../core/paths.ts';
 import type { AgentEvent, ErrorClass, Fence, PermissionRequest } from '../core/types.ts';
 import type { AgentDriver, AgentSession, DriverHost, Logger, SessionSpec } from '../ports.ts';
 import { createPathIo } from './path-io.ts';
+import { createSandboxLeftovers, type SandboxLeftovers } from './sandbox-leftovers.ts';
 
 // ----------------------------------------------------------------------------- public surface
 
@@ -294,10 +314,13 @@ export function createClaudeDriver(
   runtime: Partial<ClaudeRuntime> = {},
 ): AgentDriver {
   commandTimeoutsOf(deps.commandTimeoutMs);
+  const platform = runtime.platform ?? process.platform;
+  // One for all sessions of the driver: those that run in one working directory are counted together.
+  const leftovers = createSandboxLeftovers({ platform, logger: deps.logger });
   return {
     agent: 'claude',
-    unsandboxed: commandsCanLeaveSandbox(runtime.platform ?? process.platform),
-    open: async (spec, host) => openSession(deps, spec, host, runtime),
+    unsandboxed: commandsCanLeaveSandbox(platform),
+    open: async (spec, host) => openSession(deps, spec, host, runtime, leftovers),
   };
 }
 
@@ -432,17 +455,6 @@ export function buildDenyRules(fence: Pick<Fence, 'protectedPaths' | 'secretName
 }
 
 /**
- * Whether the driver closes the entries of `closedToCommands` to the commands of a session. Not
- * on Linux: the sandbox of the CLI there puts an empty file where a path it closes does not
- * exist (measured for other paths, docs/probes.md). For these entries that would leave files
- * named `.claude`, `.husky` or `.github` in a project, where directories belong, and an empty
- * `CLAUDE.md` in front of an `AGENTS.md`; what else it does with them was not measured.
- */
-function closesEntries(platform: NodeJS.Platform): boolean {
-  return platform !== 'linux';
-}
-
-/**
  * Whether the credentials of the agent are kept from its commands by the scrub of the CLI
  * (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`). Everywhere but on Linux with the sandbox on. Measured
  * there (docs/probes.md): the scrub runs every command in a frame of its own that leaves /home,
@@ -478,8 +490,6 @@ function buildSandbox(
   platform: NodeJS.Platform,
   env: Readonly<Record<string, string>>,
 ): NonNullable<Options['sandbox']> {
-  // Asked on every platform: a working directory that names no place is refused everywhere.
-  const closed = closedToCommands(fence.cwd);
   return {
     enabled: true,
     autoAllowBashIfSandboxed: false,
@@ -492,8 +502,11 @@ function buildSandbox(
     filesystem: {
       allowWrite: [...fence.allowWrite],
       // What runs code later or steers later sessions directly in the working directory, as far
-      // as the sandbox of the CLI leaves it open to a command (see the top of this file).
-      denyWrite: closesEntries(platform) ? closed : [],
+      // as the sandbox of the CLI leaves it open to a command (see the top of this file): the
+      // same list on every system. On Linux it leaves one gap (measured): of an entry that is a
+      // symbolic link the sandbox there closes what the link leads to and not the link, so a
+      // command can rename the link, remove it and put a file of its own in its place.
+      denyWrite: closedToCommands(fence.cwd),
       denyRead: [...fence.protectedPaths],
     },
     network: { allowedDomains: [...fence.allowedDomains] },
@@ -1960,6 +1973,7 @@ function openSession(
   spec: SessionSpec,
   host: DriverHost,
   runtime: Partial<ClaudeRuntime>,
+  leftovers: SandboxLeftovers,
 ): AgentSession {
   const { logger } = deps;
   /** Where the shell of the process stands. Gate 1 moves it; both gates resolve paths from it. */
@@ -2090,6 +2104,10 @@ function openSession(
   };
   // A spec that cannot be run is refused here, before anything is started.
   const options = buildClaudeOptions(deps, spec, gates, spawnProcess, runtime.platform ?? process.platform);
+  // Noted before the process is started: on Linux its sandbox makes entries of its own in the
+  // working directory from its first moment (measured), and only what is missing now can be
+  // taken for one of them when the process has ended.
+  const processEnded = leftovers.enter(spec.fence.cwd);
   let stream: ClaudeQuery;
   try {
     stream = (runtime.startQuery ?? query)({ prompt: inbox.stream, options });
@@ -2144,6 +2162,9 @@ function openSession(
           kinds: Object.fromEntries(normalizer.ignored),
         });
       }
+      // The process and what it started are gone: what its sandbox left in the working directory
+      // goes now (on Linux), unless the directory is no longer the place the session was opened for.
+      processEnded(() => stillInPlace(spec.fence));
       events.end();
     })();
     return closing;

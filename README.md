@@ -234,13 +234,14 @@ DM에도 시작 알림이 옵니다(10분에 한 번까지, 그 머신의 봇에
   - 편집 도구는 어느 깊이에 있든 다음을 고칠 때 어떤 모드에서도 묻습니다: `.git` 안의 파일, `.claude`, `.codex`,
     `.husky`, `.github/workflows`, `.mcp.json`, `.envrc`, `.vscode/tasks.json`, `CLAUDE.md`, `CLAUDE.local.md`,
     `AGENTS.md`.
-  - 샌드박스 안의 명령은 macOS에서 다음을 고칠 수 없습니다: 작업 디렉터리 최상위의 `.claude`, `.codex`, `.husky`,
+  - 샌드박스 안의 명령은 다음을 고칠 수 없습니다: 작업 디렉터리 최상위의 `.claude`, `.codex`, `.husky`,
     `.github/workflows`, `.envrc`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, 그리고 Claude Code가 스스로 막는
     `.git/hooks`, `.git/config`, `.gitmodules`, `.mcp.json`, `.vscode`, `.idea`와 셸 설정 파일.
   - 자동 모드의 명령이 고칠 수 있는 것: 하위 디렉터리에 있는 `CLAUDE.md` 같은 이름(위에서 브리지가 최상위만 막는
     것들), `CLAUDE.md`가 `@경로`로 끌어오는 파일, 서브모듈 저장소의 훅과 설정(`.git/modules` 아래), git 훅
     디렉터리를 `core.hooksPath`로 `.git/hooks`·`.husky` 밖에 둔 저장소의 그 디렉터리, `allowWrite` 디렉터리 안의
-    같은 이름 파일. Linux에서는 브리지가 막는 이름들도 아직 막지 않습니다([docs/linux.md](docs/linux.md)).
+    같은 이름 파일. Linux에서는 여기에 더해, 막는 항목이 심볼릭 링크일 때 그 링크 자체를 명령이 바꿔 놓을 수
+    있습니다([docs/linux.md](docs/linux.md)).
 - 위 파일들을 바꿔야 하는 git 명령(다른 브랜치로 체크아웃, pull, merge, rebase, stash 적용)은 샌드박스 안에서는 그
   파일만 그대로 둔 채 다른 파일을 바꿉니다. 체크아웃은 그대로 끝까지 가고, 나머지는 중간에 실패합니다. 같은 명령을
   샌드박스 밖에서 다시 실행해도 마저 끝나지 않으므로, 그런 명령은 처음부터 샌드박스 밖 실행으로 승인해야 합니다.

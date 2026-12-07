@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 
+import { createClaudeDriver } from '../../src/adapters/claude.ts';
 import type { BaseEnv } from '../../src/adapters/env.ts';
 import {
   agentEnvironment,
@@ -23,6 +24,7 @@ import {
 } from '../../src/adapters/launch.ts';
 import { createPathIo } from '../../src/adapters/path-io.ts';
 import { parseConfig } from '../../src/config.ts';
+import { agentInstructions } from '../../src/core/instructions.ts';
 import type { PathIo } from '../../src/core/paths.ts';
 import { inPlace } from '../../src/core/paths.ts';
 import type { PermissionRequest, SessionRecord } from '../../src/core/types.ts';
@@ -713,6 +715,51 @@ describe('launch', () => {
       const without = launch(record({ project: 'plain', cwd: join(home, 'plain') })).instructions;
       assert.equal(without.includes('NEVER-APPENDED'), false);
       assert.equal(without.includes('# Instructions of this project'), false);
+    });
+
+    it('tells the agent what the commands of the operating system it runs on can do', () => {
+      const { home, deps } = machine();
+      const session = record({ project: 'scratch', cwd: join(home, 'scratch') });
+      const instructionsOn = (platform?: NodeJS.Platform): string =>
+        createLaunch(platform === undefined ? deps : { ...deps, platform })(session).instructions;
+      // [the operating system, whether it is the one on which no command leaves the sandbox
+      // and commands see names that the sandbox covers]
+      const systems: [NodeJS.Platform, boolean][] = [
+        ['darwin', false],
+        ['linux', true],
+        // Where nothing was measured the agent is told what it is told on macOS.
+        ['freebsd', false],
+      ];
+      for (const [platform, linux] of systems) {
+        const text = instructionsOn(platform);
+        assert.equal(
+          text,
+          agentInstructions({
+            machine: 'mbp',
+            commandsLeaveSandbox: !linux,
+            commandsSeeCoveredNames: linux,
+          }),
+          platform,
+        );
+        // The agent is told to ask for a run outside the sandbox exactly where one can be had:
+        // where the driver of the agent says that an approved command leaves the sandbox.
+        const driver = createClaudeDriver(
+          { isProtected: () => false, logger: quiet, claudeConfigDir: join(home, 'claude-config') },
+          { platform },
+        );
+        assert.equal(driver.unsandboxed, !linux, platform);
+        assert.equal(
+          text.includes('ask to run that command outside the sandbox'),
+          driver.unsandboxed,
+          platform,
+        );
+        assert.equal(text.includes('outside the sandbox'), driver.unsandboxed, platform);
+        assert.equal(text.includes('the owner, who has to run that command themselves'), linux, platform);
+        assert.equal(text.includes('"git add -A" and "git add ." fail in a command'), linux, platform);
+      }
+      assert.notEqual(instructionsOn('linux'), instructionsOn('darwin'));
+      // The operating system of this process decides when nothing else is said.
+      assert.equal(instructionsOn(), instructionsOn(process.platform));
     });
 
     it('does not append an instruction file that is a secret of the project', () => {
