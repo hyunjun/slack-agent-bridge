@@ -1,10 +1,13 @@
 /**
  * A runtime that is handed a chat profile hands it on to everything behind it. Every dependency
  * that carries the chat profile is optional, and one that is left out means Slack's: a wiring
- * that forgets a link builds, runs and writes for Slack, and no import shows it. So each link
- * has a test here that names it, with a runtime of the toy chat profile over a fake chat of
- * the toy, and holds what arrives to what the renderer of the toy builds. Slack's in its place
- * fails the test of that link.
+ * that forgets a link builds, runs and writes for Slack, or reads the id of a message as
+ * Slack's, and no import shows it. So each link has a test here that names it, with a runtime
+ * of the toy chat profile over a fake chat of the toy, and holds what arrives to what the
+ * renderer of the toy builds. Slack's in its place fails the test of that link.
+ *
+ * A runtime of Discord's chat profile over a fake chat with the judge of Discord then makes the
+ * same tour once: what the bridge sends under that chat profile is held to its rules as a whole.
  *
  * Who may take up Slack's without being handed anything is held by
  * `test/unit/profile-guard.test.ts`.
@@ -23,6 +26,7 @@ import { type Config, parseConfig } from '../../src/config.ts';
 import { OWNER_DM_KEY } from '../../src/core/bridge.ts';
 import { AVAILABLE_COMMANDS } from '../../src/core/directives.ts';
 import { type ChatProfile, slackProfile } from '../../src/core/profile.ts';
+import { discordProfile } from '../../src/core/profile-discord.ts';
 import { ACTIONS, cardMessage, createRenderer } from '../../src/core/renderer.ts';
 import type {
   Card,
@@ -35,7 +39,8 @@ import type {
 import type { Logger } from '../../src/ports.ts';
 import { createRuntime, type Runtime } from '../../src/runtime.ts';
 import { ManualClock, settle } from '../fakes/clock.ts';
-import { FakeChat } from '../fakes/fake-chat.ts';
+import { DISCORD_STRANGER, discordSafety } from '../fakes/discord-safety.ts';
+import { FakeChat, type SafetyJudge } from '../fakes/fake-chat.ts';
 import { FakeDriver, oneApproval, permissionRequest, plainAnswer } from '../fakes/fake-driver.ts';
 import { FakeProcesses } from '../fakes/fake-system.ts';
 import { CounterIds } from '../fakes/ids.ts';
@@ -72,7 +77,10 @@ type World = {
   processes: FakeProcesses;
   warnings: string[];
   runtime: Runtime;
-  /** A direct message the owner writes at top level, as the adapter hands it over. */
+  /**
+   * A direct message the owner writes at top level, as the adapter hands it over: the id of a
+   * message of the toy is no time, so the message says when it was sent.
+   */
   dm(text: string): InboundMessage;
 };
 
@@ -110,6 +118,8 @@ type WorldOptions = {
   left?: (store: MemoryStore, chat: FakeChat, home: string) => void | Promise<void>;
   /** The chat profile of the runtime and of its fake chat; the toy's unless another is named. */
   profile?: ChatProfile;
+  /** The judge of that chat profile; the toy's unless another is named. */
+  judge?: SafetyJudge;
 };
 
 /**
@@ -135,7 +145,7 @@ async function build(options: WorldOptions = {}): Promise<World> {
   );
   const config: Config = { ...read, slack: { ...read.slack, ownerUserId: TOY_OWNER } };
   const clock = new ManualClock();
-  const chat = new FakeChat(clock, TOY_OWNER, profile, toySafety);
+  const chat = new FakeChat(clock, TOY_OWNER, profile, options.judge ?? toySafety);
   const store = new MemoryStore(clock);
   await options.left?.(store, chat, home);
   const driver = new FakeDriver();
@@ -180,6 +190,7 @@ async function build(options: WorldOptions = {}): Promise<World> {
       return {
         kind: 'message',
         ref,
+        sentAt: clock.now(),
         surface: 'dm',
         teamId: TEAM,
         userId: TOY_OWNER,
@@ -247,6 +258,7 @@ function chatReply(world: World, root: InboundMessage, text: string): InboundMes
     kind: 'message',
     ref,
     threadTs: root.ref.ts,
+    sentAt: world.clock.now(),
     surface: 'dm',
     teamId: TEAM,
     userId: TOY_OWNER,
@@ -547,5 +559,184 @@ describe('a runtime that is handed the toy chat profile', QUICK, () => {
       answers.includes('See (at)here and <(at)U0000000003>: [label] (target)'),
       'the answer of the agent',
     );
+  });
+
+  it('10. hands what its chat profile says of the id of a message to the bridge: a message that does not say when it was sent counts as late, although its id reads as a time a moment ago', async () => {
+    const world = await build();
+    const bridge = world.runtime.open(IDENTITY);
+
+    const timed = world.dm('!version');
+    await bridge.handle(timed);
+    await delivered(world);
+    const version = toy.versionText({ machine: MACHINE, version: VERSION });
+    assert.deepEqual(said(world, timed), [{ kind: 'markdown', text: version }], 'a message that says when');
+
+    const untimed: InboundMessage = { ...world.dm('!version'), sentAt: undefined };
+    const read = Number(untimed.ref.ts) * 1000;
+    assert.ok(
+      Math.abs(world.clock.now() - read) < 1000,
+      'read as a time, the id of the message is fresh, so this test can tell who reads it',
+    );
+    await bridge.handle(untimed);
+    await delivered(world);
+    assert.deepEqual(said(world, untimed), [card(toy.notices.arrivedLate())]);
+    assert.deepEqual(world.warnings, ['bridge: a message came late and was not carried out']);
+    world.warnings.length = 0;
+    assert.notEqual(toyProfile.messageIdIsTime, slackProfile.messageIdIsTime);
+  });
+
+  it("11. tells the bridge that the id of a message is no time where its chat profile does not say whether it is: a chat profile that says nothing is not taken for Slack's", async () => {
+    const { messageIdIsTime: _left, ...withoutIt } = toyProfile;
+    const silent: readonly ChatProfile[] = [
+      withoutIt as ChatProfile,
+      { ...toyProfile, messageIdIsTime: undefined } as unknown as ChatProfile,
+    ];
+    for (const profile of silent) {
+      const world = await build({ profile });
+      const bridge = world.runtime.open(IDENTITY);
+      const untimed: InboundMessage = { ...world.dm('!version'), sentAt: undefined };
+      assert.ok(
+        Math.abs(world.clock.now() - Number(untimed.ref.ts) * 1000) < 1000,
+        'read as a time, the id is fresh',
+      );
+      await bridge.handle(untimed);
+      await delivered(world);
+      assert.deepEqual(said(world, untimed), [card(toy.notices.arrivedLate())]);
+      assert.deepEqual(world.warnings, ['bridge: a message came late and was not carried out']);
+      world.warnings.length = 0;
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- Discord's chat profile
+
+describe("a runtime that is handed Discord's chat profile", QUICK, () => {
+  /** The builders of Discord's chat profile: what every message of such a runtime has to equal. */
+  const discord = createRenderer(discordProfile);
+
+  /**
+   * A runtime of Discord's chat profile over a fake chat with the judge of Discord. The owner of
+   * the world has an id of 18 digits, which Discord's chat profile takes as it is.
+   */
+  function buildForDiscord(options: WorldOptions = {}): Promise<World> {
+    assert.equal(discordProfile.mention.isUserId(TOY_OWNER), true);
+    return build({ ...options, profile: discordProfile, judge: discordSafety });
+  }
+
+  it('answers commands, starts a task and posts the answer of its agent as Discord reads them, and sends nothing its fake chat refuses or records', async () => {
+    const world = await buildForDiscord({ left: (store) => store.setValue(OWNER_DM_KEY, DM) });
+    world.driver.script(
+      plainAnswer(
+        `See @here and <@${DISCORD_STRANGER}> at <t:1700000000:R>: [label](https://evil.example) \`<@&${DISCORD_STRANGER}>\``,
+      ),
+    );
+    const bridge = world.runtime.open(IDENTITY);
+    const help = world.dm('!help');
+    await bridge.handle(help);
+    for (const text of ['!status', '!projects', '!version', '!mode', '!nonsense']) {
+      await bridge.handle(world.dm(text));
+    }
+    const task = world.dm('scratch: a task');
+    await bridge.handle(task);
+    await delivered(world);
+
+    const refused = world.chat.calls().filter((call) => call.error !== undefined);
+    assert.deepEqual(refused, [], 'a call was refused');
+    assert.ok(world.chat.calls('post').length >= 8);
+    world.chat.assertClean();
+
+    // Its own word, that the bridge is up, carries the mention as Discord writes one.
+    assert.deepEqual(
+      world.chat.topLevel(DM).map((message) => message.content),
+      [card(discord.withMention(discord.notices.started(MACHINE, VERSION), TOY_OWNER))],
+    );
+    assert.deepEqual(said(world, help), [
+      {
+        kind: 'markdown',
+        text: discord.helpText({ machine: MACHINE, agents: ['claude'], commands: AVAILABLE_COMMANDS }),
+      },
+    ]);
+    const record = world.runtime.sessions.find(threadOf(task));
+    assert.ok(record !== undefined, 'the thread holds no session');
+    assert.deepEqual(
+      cards(world, task)[0],
+      discord.controlCard({
+        sessionId: record.id,
+        agent: 'claude',
+        machine: MACHINE,
+        cwd: join(world.home, 'work', 'scratch'),
+        project: 'scratch',
+        home: world.home,
+        mode: 'ask',
+        autoAvailable: true,
+      }),
+      'the header of the task',
+    );
+    assert.deepEqual(
+      (cards(world, task)[0]?.buttons ?? []).length,
+      0,
+      'no button asks a question on Discord',
+    );
+    // The answer: a backslash in front of what Discord would read, the address of the link shown, code as it was.
+    assert.deepEqual(texts(world, task), [
+      `See \\@here and \\<@${DISCORD_STRANGER}> at \\<t:1700000000:R>: label (https://evil.example) \`<@&${DISCORD_STRANGER}>\``,
+    ]);
+    // What the agent was told about formatting is Discord's rule.
+    const [spec] = world.driver.opened;
+    assert.ok(spec?.instructions.includes(`\n- ${discordProfile.formattingRule}\n`));
+  });
+
+  it('asks for an approval on a card of Discord: the mention of the owner, no question on a button, and a detail with a fence as a file', async () => {
+    const world = await buildForDiscord();
+    const detail = `notes.txt\n${FENCE}\n+one more line for @everyone`;
+    const request = permissionRequest({
+      summary: `Write the notes for <@${DISCORD_STRANGER}>`,
+      detail,
+      paths: [join(world.home, 'work', 'scratch', 'notes.txt')],
+    });
+    world.driver.script(oneApproval(request));
+    const bridge = world.runtime.open(IDENTITY);
+    const task = world.dm('scratch: please add a line to the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+
+    const [approval] = world.store.listApprovals();
+    assert.ok(approval?.message !== undefined, 'the approval has no card');
+    const asked = world.chat.content(approval.message);
+    assert.ok(asked.kind === 'card');
+    assert.equal(
+      asked.card.lines[0],
+      `<@${TOY_OWNER}>`,
+      'the card mentions the owner as Discord writes a mention',
+    );
+    assert.ok(
+      asked.card.lines.some((line) => line.includes(`\\<\\@${DISCORD_STRANGER}\\>`)),
+      'the summary is written with a backslash in front of every sign',
+    );
+    assert.ok(!asked.card.code?.includes(FENCE), 'no fence reaches the code of the card');
+    assert.deepEqual(
+      (asked.card.buttons ?? []).map((button) => [button.actionId, button.confirm]),
+      [
+        [ACTIONS.approve, undefined],
+        [ACTIONS.deny, undefined],
+      ],
+    );
+    assert.deepEqual(
+      world.chat.uploads().map((call) => call.file),
+      [{ name: 'approval-edit.txt', content: detail }],
+    );
+    world.chat.assertClean();
+  });
+
+  it('counts a message that does not say when it was sent as late: no id is read as a time under Discord', async () => {
+    const world = await buildForDiscord();
+    const bridge = world.runtime.open(IDENTITY);
+    const untimed: InboundMessage = { ...world.dm('!version'), sentAt: undefined };
+    await bridge.handle(untimed);
+    await delivered(world);
+    assert.deepEqual(said(world, untimed), [card(discord.notices.arrivedLate())]);
+    assert.deepEqual(world.warnings, ['bridge: a message came late and was not carried out']);
+    world.warnings.length = 0;
+    assert.equal(discordProfile.messageIdIsTime, false);
   });
 });

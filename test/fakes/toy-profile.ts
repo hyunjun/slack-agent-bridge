@@ -23,6 +23,8 @@
  *   click is delivered.
  * - A message, a card, a line, a file name and an answer hold far less than on Slack, and the
  *   outbox may send faster.
+ * - The id of a message is no time, whatever it looks like: a message says when it was sent
+ *   (`InboundMessage.sentAt`), and one that does not say counts as late.
  *
  * ## The writers
  *
@@ -154,6 +156,8 @@ export const toyProfile: ChatProfile = {
 
   formattingRule:
     'Write short paragraphs and plain lists. Tables are not drawn, and a name with an at sign in front of it reaches nobody.',
+
+  messageIdIsTime: false,
 };
 
 /** The ids `text` mentions, read as the toy service reads all of it. */

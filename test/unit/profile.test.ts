@@ -73,6 +73,10 @@ describe("Slack's chat profile: the sizes", () => {
       'Use standard Markdown: headings, lists, tables and fenced code blocks. Mentions of people and channels do not work from your text, and a link is shown with its address.',
     );
   });
+
+  it('says that the id of a message is the time it was sent', () => {
+    assert.equal(slackProfile.messageIdIsTime, true);
+  });
 });
 
 describe("Slack's chat profile: a card line", () => {

@@ -1,0 +1,4381 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { inspect, isDeepStrictEqual } from 'node:util';
+
+import { findMessage } from '../../src/adapters/discord-place.ts';
+import type { ChannelStanding, Known, Outcome } from '../../src/adapters/discord-text.ts';
+import {
+  CUSTOM_ID_LENGTH,
+  mentionsOf,
+  NOT_A_USER,
+  packCustomId,
+  readChannel,
+  readDispatch,
+  typedText,
+  unpackCustomId,
+} from '../../src/adapters/discord-text.ts';
+import type { OwnerIdentity } from '../../src/core/authz.ts';
+import { authorize } from '../../src/core/authz.ts';
+import { discordProfile } from '../../src/core/profile-discord.ts';
+import { ACTIONS } from '../../src/core/renderer.ts';
+import type { Intent, RouterContext } from '../../src/core/router.ts';
+import { route } from '../../src/core/router.ts';
+import type { Inbound, InboundMessage, ThreadRef } from '../../src/core/types.ts';
+import type { ChannelPayload, Json, MessagePayload, Person } from '../fakes/fake-discord.ts';
+import {
+  BUTTON_STYLE,
+  CHANNEL_TYPE,
+  COMPONENT_TYPE,
+  DiscordWorld,
+  discordTime,
+  FIRST_MADE_ID,
+  IDS,
+  INTERACTION_TYPE,
+  MESSAGE_TYPE,
+} from '../fakes/fake-discord.ts';
+
+// Nothing here was recorded from Discord. The events are the ones the stand-in's model sends for
+// what a person or the bot does in its one server (test/fakes/fake-discord-world.ts), with
+// synthetic ids; what the model does not play (a sticker, a forwarded message, a deletion of
+// several messages, a list of threads) is put together here from the documented shape.
+
+/** The moment the clock of every model here stands at. */
+const NOW = 1_800_000_000_000;
+
+/** Who may drive the bridge: the owner, in the one server, through the bot's application. */
+const OWNER: OwnerIdentity = { teamId: IDS.guild, ownerUserId: IDS.owner, appId: IDS.application };
+
+/** A synthetic id that the model never makes: it counts up from far below these. */
+const far = (n: number): string => String(FIRST_MADE_ID + 900_000n + BigInt(n));
+
+const ANOTHER_GUILD = far(1);
+const ANOTHER_APPLICATION = far(2);
+const A_STICKER = far(3);
+const UNKNOWN_CHANNEL = far(4);
+
+// ----------------------------------------------------------------------------- the adapter around the conversion
+
+/** One model of the server, and beside it what an adapter learns and remembers. */
+type Bench = {
+  world: DiscordWorld;
+  known: Known;
+  /** What the adapter has learned of channels that are not the machine channel. */
+  channels: Map<string, ChannelStanding>;
+  /** The authors of the messages it handed on, by the name of the message. */
+  authors: Map<string, string>;
+  /** Convert one dispatch and do what its requests ask, as the adapter will. */
+  take(name: string, data: unknown): Outcome[];
+  /** Do something in the model and convert every dispatch Discord sends for it, in order. */
+  during(act: () => void): Outcome[];
+  /** Look a channel up, as GET /channels/{id} answers, and take what the answer says, as the adapter will. */
+  lookUp(channelId: string): Outcome;
+};
+
+function bench(): Bench {
+  const world = new DiscordWorld({ now: () => NOW });
+  const channels = new Map<string, ChannelStanding>();
+  const authors = new Map<string, string>();
+  const known: Known = {
+    guildId: IDS.guild,
+    channelId: IDS.channel,
+    botUserId: IDS.bot,
+    standingOf: (channelId) => channels.get(channelId),
+    authorOf: (ref) => authors.get(ref.ts),
+  };
+  const follow = (outcome: Outcome): void => {
+    if (outcome.kind === 'channel') channels.set(outcome.channelId, outcome.standing);
+    else if (outcome.kind === 'forget') channels.delete(outcome.channelId);
+    else if (outcome.kind === 'remember') authors.set(outcome.ref.ts, outcome.userId);
+  };
+  const take = (name: string, data: unknown): Outcome[] => {
+    const outcomes = readDispatch(name, data, known);
+    for (const outcome of outcomes) follow(outcome);
+    return outcomes;
+  };
+  const lookUp = (channelId: string): Outcome => {
+    const outcome = readChannel(world.channelWithMember(world.channelOrRefuse(channelId)), known);
+    follow(outcome);
+    return outcome;
+  };
+  const during = (act: () => void): Outcome[] => {
+    const from = world.emitted.length;
+    act();
+    return world.emitted.slice(from).flatMap((event) => take(event.t, event.d));
+  };
+  return { world, known, channels, authors, take, during, lookUp };
+}
+
+/** The bot posts a message, and Discord sends it back: the MESSAGE_CREATE of that message. */
+function botPost(b: Bench, channelId: string, body: Json): MessagePayload {
+  const message = b.world.createMessage(channelId, b.world.bot, body);
+  const event = b.world.emitted.findLast(
+    (candidate) => candidate.t === 'MESSAGE_CREATE' && candidate.d.id === message.id,
+  );
+  assert.ok(event !== undefined);
+  return event.d as MessagePayload;
+}
+
+/** A card of the bot with one button for each custom_id. */
+function card(b: Bench, channelId: string, customIds: readonly string[]): MessagePayload {
+  return botPost(b, channelId, {
+    content: '**승인이 필요합니다**',
+    components: [
+      {
+        type: COMPONENT_TYPE.ACTION_ROW,
+        components: customIds.map((customId, index) => ({
+          type: COMPONENT_TYPE.BUTTON,
+          style: BUTTON_STYLE.PRIMARY,
+          label: `button ${index + 1}`,
+          custom_id: customId,
+        })),
+      },
+    ],
+  });
+}
+
+/**
+ * The bot starts the thread of a message at the top of the machine channel, as the adapter does
+ * before its first post into it, and the adapter hears what Discord sends for that.
+ * @returns The id of the thread, which is the id of the message.
+ */
+function startThread(b: Bench, message: { id: string }): string {
+  b.during(() => {
+    b.world.startThreadFromMessage(IDS.channel, message.id, b.world.bot, { name: 'task' });
+  });
+  return message.id;
+}
+
+/** A task of the owner: a message at the top of the machine channel, and its thread. */
+function task(b: Bench, text = 'run the tests'): { first: MessagePayload; thread: string } {
+  const first = b.world.owner.post(IDS.channel, text);
+  b.take('MESSAGE_CREATE', first);
+  return { first, thread: startThread(b, first) };
+}
+
+// ----------------------------------------------------------------------------- what becomes of an event
+
+/** The message an event was handed on as, when it was handed on as one. */
+function messageIn(outcomes: readonly Outcome[]): InboundMessage | undefined {
+  for (const outcome of outcomes) if (outcome.kind === 'message') return outcome.message;
+  return undefined;
+}
+
+function isChange(inbound: Inbound): boolean {
+  return (
+    inbound.kind === 'message' &&
+    (inbound.subtype === 'message_changed' || inbound.subtype === 'message_deleted')
+  );
+}
+
+/**
+ * What the bridge does with an event that was handed on: it is allowed, it is allowed as the edit
+ * or the deletion of a message the owner wrote (`bridge.ts`, step 5), or it is refused.
+ */
+function judged(inbound: Inbound): string {
+  const verdict = authorize(inbound, OWNER);
+  if (verdict.ok) return 'allowed';
+  if (verdict.reason === 'subtype' && inbound.kind === 'message' && isChange(inbound)) {
+    const { subtype, ...asWritten } = inbound;
+    if (authorize(asWritten, OWNER).ok) return `allowed as ${subtype}`;
+  }
+  return `refused: ${verdict.reason}`;
+}
+
+/** One outcome in a word or two. */
+function verdictOf(outcome: Outcome): string {
+  switch (outcome.kind) {
+    case 'message':
+      return judged(outcome.message);
+    case 'click':
+      return judged(outcome.action);
+    case 'nothing':
+      return outcome.field === undefined
+        ? `nothing: ${outcome.reason}`
+        : `nothing: ${outcome.reason} ${outcome.field}`;
+    case 'channel':
+      return outcome.standing;
+    default:
+      return outcome.kind;
+  }
+}
+
+const verdicts = (outcomes: readonly Outcome[]): string[] => outcomes.map(verdictOf);
+
+/** How the core routes a message for the bot of this machine. */
+function routed(message: InboundMessage, owns: (thread: ThreadRef) => boolean = () => false): Intent {
+  const ctx: RouterContext = {
+    selfUserId: IDS.bot,
+    ownsThread: owns,
+    boundProject: () => undefined,
+    aliases: ['scratch'],
+  };
+  return route(message, ctx);
+}
+
+const ownsEvery = (): boolean => true;
+
+/** A small deterministic generator (mulberry32), so a failure can be reproduced from its seed. */
+function random(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+  };
+}
+
+// ----------------------------------------------------------------------------- who wrote it
+
+describe('a new message at the top of the machine channel', () => {
+  it('of the owner is handed on as a direct message in the server, with the time it was sent, and remembered', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    const outcomes = b.take('MESSAGE_CREATE', sent);
+    const ref = { channel: IDS.channel, ts: sent.id };
+    assert.deepEqual(outcomes, [
+      {
+        kind: 'message',
+        message: {
+          kind: 'message',
+          ref,
+          surface: 'dm',
+          teamId: IDS.guild,
+          userId: IDS.owner,
+          text: 'run the tests',
+          mentions: [],
+          hasFiles: false,
+          sentAt: NOW,
+        },
+      },
+      { kind: 'remember', ref, userId: IDS.owner },
+    ]);
+    assert.deepEqual(verdicts(outcomes), ['allowed', 'remember']);
+  });
+
+  it('starts a task in the thread that has the id of the message, as a direct message does', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    const message = messageIn(b.take('MESSAGE_CREATE', sent));
+    assert.ok(message !== undefined);
+    const intent = routed(message);
+    assert.equal(intent.kind, 'new_task');
+    assert.deepEqual(intent.kind === 'new_task' && intent.thread, {
+      channel: IDS.channel,
+      threadTs: sent.id,
+    });
+    assert.equal(intent.kind === 'new_task' && intent.task.prompt, 'run the tests');
+    // A command at the top needs no mention either.
+    const command = messageIn(b.take('MESSAGE_CREATE', b.world.owner.post(IDS.channel, '!status')));
+    assert.equal(command !== undefined && routed(command).kind, 'command');
+  });
+
+  type Writer = {
+    who: string;
+    send(b: Bench): unknown;
+    becomes: string[];
+    userId: string;
+    botId?: string;
+  };
+
+  const anOwnerPost = (b: Bench): MessagePayload => b.world.owner.post(IDS.channel, 'run the tests');
+
+  const writers: Writer[] = [
+    {
+      who: 'a stranger',
+      send: (b) => b.world.stranger.post(IDS.channel, 'run the tests'),
+      becomes: ['refused: not_owner', 'remember'],
+      userId: IDS.stranger,
+    },
+    {
+      who: 'this bot itself',
+      send: (b) => botPost(b, IDS.channel, { content: '작업을 시작합니다' }),
+      becomes: ['refused: bot'],
+      userId: IDS.bot,
+      botId: IDS.bot,
+    },
+    {
+      who: 'this bot itself, in a message that does not mark its author as a bot',
+      send: (b) => {
+        const echo = botPost(b, IDS.channel, { content: '작업을 시작합니다' });
+        return { ...echo, author: { ...echo.author, bot: undefined } };
+      },
+      becomes: ['refused: bot'],
+      userId: IDS.bot,
+      botId: IDS.bot,
+    },
+    {
+      who: 'another bot',
+      send: (b) => b.world.otherBot.post(IDS.channel, 'run the tests'),
+      becomes: ['refused: bot'],
+      userId: IDS.otherBot,
+      botId: IDS.otherBot,
+    },
+    {
+      who: 'a webhook',
+      send: (b) => b.world.webhook.post(IDS.channel, 'deployed'),
+      becomes: ['refused: bot'],
+      userId: IDS.webhook,
+      botId: IDS.webhook,
+    },
+    {
+      who: 'a webhook whose author is not marked as a bot',
+      send: (b) => ({ ...anOwnerPost(b), webhook_id: IDS.webhook }),
+      becomes: ['refused: bot'],
+      userId: IDS.owner,
+      botId: IDS.webhook,
+    },
+    {
+      who: 'an application whose author is not marked as a bot',
+      send: (b) => ({ ...anOwnerPost(b), application_id: ANOTHER_APPLICATION }),
+      becomes: ['refused: bot'],
+      userId: IDS.owner,
+      botId: ANOTHER_APPLICATION,
+    },
+    {
+      who: 'a webhook of an application: the webhook names it',
+      send: (b) => ({ ...anOwnerPost(b), webhook_id: IDS.webhook, application_id: ANOTHER_APPLICATION }),
+      becomes: ['refused: bot'],
+      userId: IDS.owner,
+      botId: IDS.webhook,
+    },
+    {
+      who: 'a bot through its application: the bot names it',
+      send: (b) => ({ ...b.world.otherBot.post(IDS.channel, 'pong'), application_id: IDS.otherApplication }),
+      becomes: ['refused: bot'],
+      userId: IDS.otherBot,
+      botId: IDS.otherBot,
+    },
+    {
+      who: 'an author who is marked as no bot',
+      send: (b) => {
+        const sent = anOwnerPost(b);
+        return { ...sent, author: { ...sent.author, bot: false } };
+      },
+      becomes: ['allowed', 'remember'],
+      userId: IDS.owner,
+    },
+  ];
+
+  for (const { who, send, becomes, userId, botId } of writers) {
+    it(`of ${who} is handed on and ${becomes[0]}`, () => {
+      const b = bench();
+      const outcomes = b.take('MESSAGE_CREATE', send(b));
+      assert.deepEqual(verdicts(outcomes), becomes);
+      const message = messageIn(outcomes);
+      assert.equal(message?.userId, userId);
+      assert.equal(message?.botId, botId);
+      assert.equal(Object.hasOwn(message ?? {}, 'botId'), botId !== undefined);
+      // Only what a person wrote is remembered for the day it is deleted.
+      assert.equal(b.authors.size, botId === undefined ? 1 : 0);
+    });
+  }
+
+  it('of the bot that answers a click names the bot, though the message names its application as well', () => {
+    const b = bench();
+    const clicked = b.world.owner.click(
+      card(b, IDS.channel, ['approval.approve|apr_1']),
+      'approval.approve|apr_1',
+    );
+    const outcomes = b.during(() => {
+      b.world.interactionCallback(clicked.id, clicked.token, { type: 4, data: { content: '확인했습니다' } });
+    });
+    const message = messageIn(outcomes);
+    assert.equal(message?.botId, IDS.bot);
+    assert.deepEqual(verdicts(outcomes), ['refused: bot']);
+  });
+});
+
+// ----------------------------------------------------------------------------- what kind of message
+
+describe('the type of a message', () => {
+  /**
+   * documented: resources/message (Message Types): every type of the table but 0 and 19, and
+   * four numbers the table does not hold.
+   */
+  const OTHER_TYPES = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32,
+    36, 37, 38, 39, 44, 46, 13, 30, 47, 1000,
+  ];
+
+  it('makes every message of the owner that is neither plain nor a reply one with a subtype, which authorization refuses', () => {
+    const b = bench();
+    const seen = OTHER_TYPES.map((type) => {
+      const outcomes = b.take(
+        'MESSAGE_CREATE',
+        b.world.owner.system(IDS.channel, type, { content: 'named' }),
+      );
+      const message = messageIn(outcomes);
+      // Without its subtype the same event is a message of the owner: the subtype is the barrier.
+      const withoutSubtype = message === undefined ? undefined : judged({ ...message, subtype: undefined });
+      return [type, message?.subtype, verdicts(outcomes), withoutSubtype];
+    });
+    assert.deepEqual(
+      seen,
+      OTHER_TYPES.map((type) => [type, `type_${type}`, ['refused: subtype'], 'allowed']),
+    );
+    assert.equal(b.authors.size, 0, 'a message nobody typed was remembered');
+  });
+
+  it('keeps the name the owner gives a thread from being read as a prompt', () => {
+    // documented: topics/threads (New Message Types): the content of THREAD_CREATED is the name
+    // of the thread, and its author is whoever started the thread.
+    const b = bench();
+    const first = b.world.owner.post(IDS.channel, 'run the tests');
+    const outcomes = b.during(() => {
+      b.world.owner.startThread(first, 'delete everything');
+    });
+    const notice = outcomes.find(
+      (outcome) => outcome.kind === 'message' && outcome.message.text === 'delete everything',
+    );
+    assert.ok(notice?.kind === 'message');
+    assert.equal(notice.message.subtype, `type_${MESSAGE_TYPE.THREAD_CREATED}`);
+    assert.equal(notice.message.userId, IDS.owner);
+    assert.equal(judged(notice.message), 'refused: subtype');
+  });
+
+  it('keeps the new name of a thread from being read as a reply in it', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const outcomes = b.during(() => {
+      b.world.owner.renameThread(thread, 'another name');
+    });
+    const renamed = outcomes.find((outcome) => outcome.kind === 'message');
+    assert.ok(renamed?.kind === 'message');
+    assert.equal(renamed.message.subtype, `type_${MESSAGE_TYPE.CHANNEL_NAME_CHANGE}`);
+    assert.equal(renamed.message.threadTs, thread);
+    assert.equal(judged(renamed.message), 'refused: subtype');
+  });
+
+  it('takes a reply for a new message of a person: at the top it starts a task', () => {
+    const b = bench();
+    const answer = botPost(b, IDS.channel, { content: '끝났습니다' });
+    const reply = b.world.owner.reply(answer, 'now run the linter');
+    assert.equal(reply.type, MESSAGE_TYPE.REPLY);
+    const outcomes = b.take('MESSAGE_CREATE', reply);
+    assert.deepEqual(verdicts(outcomes), ['allowed', 'remember']);
+    const message = messageIn(outcomes);
+    assert.ok(message !== undefined);
+    assert.equal(message.subtype, undefined);
+    // The reply mentions the bot it answers without a token in its text: it addresses nobody.
+    assert.deepEqual(
+      reply.mentions.map((user) => user.id),
+      [IDS.bot],
+    );
+    assert.deepEqual(message.mentions, []);
+    assert.equal(routed(message).kind, 'new_task');
+  });
+});
+
+// ----------------------------------------------------------------------------- where it stands
+
+describe('where a message stands', () => {
+  it('in a thread below the machine channel it is named by its thread and its id, and belongs to the task of that thread', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const reply = b.world.owner.post(thread, 'and the linter');
+    const outcomes = b.take('MESSAGE_CREATE', reply);
+    const ref = { channel: IDS.channel, ts: `${thread}:${reply.id}` };
+    assert.deepEqual(outcomes, [
+      {
+        kind: 'message',
+        message: {
+          kind: 'message',
+          ref,
+          threadTs: thread,
+          surface: 'dm',
+          teamId: IDS.guild,
+          userId: IDS.owner,
+          text: 'and the linter',
+          mentions: [],
+          hasFiles: false,
+          sentAt: NOW,
+        },
+      },
+      { kind: 'remember', ref, userId: IDS.owner },
+    ]);
+    const message = messageIn(outcomes);
+    assert.ok(message !== undefined);
+    // The thread is the one the first message of the task started.
+    const taskThread = { channel: IDS.channel, threadTs: thread };
+    const intent = routed(message, (owned) => isDeepStrictEqual(owned, taskThread));
+    assert.deepEqual(intent, {
+      kind: 'follow_up',
+      thread: taskThread,
+      text: 'and the linter',
+      attachmentsIgnored: false,
+    });
+    // The name leads back to the message of Discord.
+    assert.deepEqual(findMessage(IDS.channel, message.ref), {
+      channelId: thread,
+      messageId: reply.id,
+      threadId: thread,
+    });
+  });
+
+  it('in a thread that holds no task it gets the notice a reply gets in a direct message without a session', () => {
+    const b = bench();
+    let made: ChannelPayload | undefined;
+    b.during(() => {
+      made = b.world.owner.startThreadWithoutMessage(IDS.channel, 'notes');
+    });
+    assert.ok(made !== undefined);
+    const message = messageIn(b.take('MESSAGE_CREATE', b.world.owner.post(made.id, 'hello?')));
+    assert.ok(message !== undefined);
+    assert.equal(message.threadTs, made.id);
+    assert.deepEqual(routed(message), {
+      kind: 'notice',
+      thread: { channel: IDS.channel, threadTs: made.id },
+      notice: 'no_session',
+    });
+  });
+
+  it('in a private thread below the machine channel it is handed on like one in a public thread', () => {
+    const b = bench();
+    let made: ChannelPayload | undefined;
+    b.during(() => {
+      made = b.world.owner.startThreadWithoutMessage(IDS.channel, 'notes', { private: true });
+    });
+    assert.equal(made?.type, CHANNEL_TYPE.PRIVATE_THREAD);
+    const outcomes = b.take('MESSAGE_CREATE', b.world.owner.post(made?.id ?? '', 'hello?'));
+    assert.deepEqual(verdicts(outcomes), ['allowed', 'remember']);
+  });
+
+  type Elsewhere = { where: string; send(b: Bench): unknown; becomes: string };
+
+  const elsewhere: Elsewhere[] = [
+    {
+      where: 'in another channel of the server',
+      send: (b) => {
+        b.lookUp(IDS.otherChannel);
+        return b.world.owner.post(IDS.otherChannel, 'run the tests');
+      },
+      becomes: 'nothing: other_channel',
+    },
+    {
+      where: 'in a thread of another channel',
+      send: (b) => {
+        const first = b.world.owner.post(IDS.otherChannel, 'for the other machine');
+        let thread = '';
+        b.during(() => {
+          thread = b.world.owner.startThread(first, 'task').id;
+        });
+        return b.world.owner.post(thread, 'run the tests');
+      },
+      becomes: 'nothing: other_channel',
+    },
+    {
+      where: 'in a post of a forum',
+      send: (b) => {
+        let first: MessagePayload | undefined;
+        b.during(() => {
+          first = b.world.owner.startPost(IDS.forum, 'a task', 'run the tests').message;
+        });
+        return first;
+      },
+      becomes: 'nothing: other_channel',
+    },
+    {
+      where: 'in a direct message to the bot',
+      send: (b) => b.world.owner.dm('run the tests'),
+      becomes: 'nothing: no_guild',
+    },
+    {
+      where: 'in the machine channel of another server',
+      send: (b) => ({ ...b.world.owner.post(IDS.channel, 'run the tests'), guild_id: ANOTHER_GUILD }),
+      becomes: 'nothing: other_guild',
+    },
+    {
+      where: 'in a direct message that names the machine channel as its channel',
+      send: (b) => ({ ...b.world.owner.post(IDS.channel, 'run the tests'), guild_id: undefined }),
+      becomes: 'nothing: no_guild',
+    },
+  ];
+
+  for (const { where, send, becomes } of elsewhere) {
+    it(`${where} it is not handed on (${becomes})`, () => {
+      const b = bench();
+      const sent = send(b);
+      // The message is one the owner wrote: where it stands is all that keeps it out.
+      assert.equal((sent as MessagePayload).author.id, IDS.owner);
+      assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', sent)), [becomes]);
+      assert.equal(b.authors.size, 0);
+    });
+  }
+
+  it('in a channel the adapter has not learned about it asks for a lookup, and is handed on once the channel is known for a thread of the machine', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const reply = b.world.owner.post(thread, 'and the linter');
+    // The adapter starts again and has heard nothing of the thread yet.
+    b.channels.clear();
+    assert.deepEqual(b.take('MESSAGE_CREATE', reply), [{ kind: 'lookup', channelId: thread }]);
+    assert.equal(b.authors.has(`${thread}:${reply.id}`), false);
+    // GET /channels/{id} answers with the thread, and the adapter hands the event in again.
+    assert.deepEqual(b.lookUp(thread), { kind: 'channel', channelId: thread, standing: 'thread' });
+    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', reply)), ['allowed', 'remember']);
+  });
+
+  it('in a channel the adapter has not learned about it is dropped once the channel is known for something else', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.otherChannel, 'for the other machine');
+    assert.deepEqual(b.take('MESSAGE_CREATE', sent), [{ kind: 'lookup', channelId: IDS.otherChannel }]);
+    assert.deepEqual(b.lookUp(IDS.otherChannel), {
+      kind: 'channel',
+      channelId: IDS.otherChannel,
+      standing: 'elsewhere',
+    });
+    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', sent)), ['nothing: other_channel']);
+  });
+
+  it('asks for no lookup for a message it would not hand on anyway', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.otherChannel, 'for the other machine');
+    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', { ...sent, content: 7 })), [
+      'nothing: unreadable content',
+    ]);
+    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', { ...sent, guild_id: ANOTHER_GUILD })), [
+      'nothing: other_guild',
+    ]);
+    assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', b.world.amend(sent, { pinned: true }))), [
+      'nothing: not_an_edit',
+    ]);
+  });
+
+  it('is nothing for where it stands, whatever else of it cannot be read', () => {
+    const b = bench();
+    b.lookUp(IDS.otherChannel);
+    const sent = b.world.owner.post(IDS.otherChannel, 'for the other machine');
+    const broken = { author: null, type: 'x', content: 7, attachments: null, timestamp: 0, webhook_id: {} };
+    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', { ...sent, ...broken })), ['nothing: other_channel']);
+    assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', { ...sent, ...broken, edited_timestamp: 7 })), [
+      'nothing: other_channel',
+    ]);
+    assert.deepEqual(verdicts(b.take('MESSAGE_DELETE', { ...sent, id: null })), ['nothing: other_channel']);
+    const abroad = { ...sent, ...broken, channel_id: null, id: null, guild_id: ANOTHER_GUILD };
+    for (const name of ['MESSAGE_CREATE', 'MESSAGE_UPDATE', 'MESSAGE_DELETE', 'MESSAGE_DELETE_BULK']) {
+      assert.deepEqual(verdicts(b.take(name, abroad)), ['nothing: other_guild'], name);
+      assert.deepEqual(
+        verdicts(b.take(name, { ...abroad, guild_id: undefined })),
+        ['nothing: no_guild'],
+        name,
+      );
+    }
+  });
+
+  it('takes for something else whatever the adapter says of a channel that is neither a thread of the machine nor nothing', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.otherChannel, 'for the other machine');
+    const says = (standing: unknown): Known => ({
+      ...b.known,
+      standingOf: () => standing as ChannelStanding,
+    });
+    for (const standing of ['elsewhere', 'top', 'machine', '', null, true, 1, {}]) {
+      assert.deepEqual(verdicts(readDispatch('MESSAGE_CREATE', sent, says(standing))), [
+        'nothing: other_channel',
+      ]);
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- what it holds
+
+describe('what a message holds', () => {
+  it('arrives as it was typed: nothing is decoded and nothing is escaped', () => {
+    const b = bench();
+    const typed = [
+      'if (a < b && c > d) { return "&amp;" + `x`; }',
+      '<https://example.com/a?x=1&y=2> and [a label](https://example.com)',
+      '**bold** _italic_ ~~gone~~ ||hidden|| # no heading',
+      '```ts\nconst m = new Map<string, Array<number>>();\n```',
+      '빌드가 왜 실패하는지 확인해 줘 \u{1f680}',
+      '  two spaces in front, and a tab\tinside  ',
+    ].join('\n');
+    const message = messageIn(b.take('MESSAGE_CREATE', b.world.owner.post(IDS.channel, typed)));
+    assert.equal(message?.text, typed);
+  });
+
+  it('carries the time Discord says it was sent, in milliseconds, whatever its id holds', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    const at = (timestamp: string): number | undefined =>
+      messageIn(readDispatch('MESSAGE_CREATE', { ...sent, timestamp }, b.known))?.sentAt;
+    // documented: resources/message (Example Message): six digits after the point, and an offset.
+    assert.equal(sent.timestamp, discordTime(NOW));
+    assert.equal(at(sent.timestamp), NOW);
+    assert.equal(at('2017-07-11T17:27:07.299000+00:00'), Date.UTC(2017, 6, 11, 17, 27, 7, 299));
+    assert.equal(at('2017-07-11T17:27:07.299999+00:00'), Date.UTC(2017, 6, 11, 17, 27, 7, 299));
+    assert.equal(at('2017-07-11T17:27:07+00:00'), Date.UTC(2017, 6, 11, 17, 27, 7));
+    assert.equal(at('2017-07-11T17:27:07Z'), Date.UTC(2017, 6, 11, 17, 27, 7));
+    assert.equal(at('2017-07-11T17:27:07.5Z'), Date.UTC(2017, 6, 11, 17, 27, 7, 500));
+    assert.equal(at('2017-07-12T02:27:07.299000+09:00'), Date.UTC(2017, 6, 11, 17, 27, 7, 299));
+    assert.equal(at('2017-07-11T12:57:07.299000-04:30'), Date.UTC(2017, 6, 11, 17, 27, 7, 299));
+    assert.equal(at('2024-02-29T23:59:59.999000+00:00'), Date.UTC(2024, 1, 29, 23, 59, 59, 999));
+    // The largest offset a time of day has, on either side.
+    assert.equal(at('2017-07-12T17:26:07+23:59'), Date.UTC(2017, 6, 11, 17, 27, 7));
+    assert.equal(at('2017-07-10T17:28:07-23:59'), Date.UTC(2017, 6, 11, 17, 27, 7));
+  });
+
+  it('is not handed on when the time it was sent cannot be read', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    const times: unknown[] = [
+      undefined,
+      null,
+      '',
+      NOW,
+      String(NOW),
+      '2017-07-11',
+      '2017-07-11 17:27:07',
+      '2017-07-11T17:27:07',
+      '2017-07-11T17:27Z',
+      'July 11, 2017',
+      '2017-13-11T17:27:07Z',
+      '2017-02-30T17:27:07Z',
+      '2023-02-29T17:27:07Z',
+      '2017-07-11T24:00:00Z',
+      '2017-07-11T17:60:07Z',
+      '2017-07-11T17:27:60Z',
+      '2017-07-11T17:27:07+24:00',
+      '2017-07-11T17:27:07+00:60',
+      '2017-07-11T17:27:07+0000',
+      '2017-07-11t17:27:07z',
+      '2017-07-11t17:27:07Z',
+      '2017-07-11T17:27:07z',
+      '2017-07-11 17:27:07Z',
+      '2017-07-11T17:27:07 Z',
+      '+002017-07-11T17:27:07Z',
+      '17-07-11T17:27:07Z',
+      '217-07-11T17:27:07Z',
+      '2017-07-11T17:27:07.Z',
+      '2017-07-11T17:27:07.1234567890Z',
+      ' 2017-07-11T17:27:07Z',
+      '2017-07-11T17:27:07Z\n',
+      { time: discordTime(NOW) },
+      [discordTime(NOW)],
+    ];
+    const handed = times.filter(
+      (timestamp) => messageIn(readDispatch('MESSAGE_CREATE', { ...sent, timestamp }, b.known)) !== undefined,
+    );
+    assert.deepEqual(handed, []);
+    // Each is nothing because of the time, and says so.
+    const said = new Set(
+      times.flatMap((timestamp) => verdicts(readDispatch('MESSAGE_CREATE', { ...sent, timestamp }, b.known))),
+    );
+    assert.deepEqual([...said], ['nothing: unreadable timestamp']);
+  });
+
+  it('says that it holds files when it holds an attachment beside its text, and the task is told that they were not read', () => {
+    const b = bench();
+    const sent = b.world.owner.postFile(IDS.channel, { name: 'notes.txt', data: 'x' }, 'read this');
+    const message = messageIn(b.take('MESSAGE_CREATE', sent));
+    assert.equal(message?.hasFiles, true);
+    assert.equal(message?.text, 'read this');
+    const intent = message === undefined ? undefined : routed(message);
+    assert.equal(intent?.kind === 'new_task' && intent.attachmentsIgnored, true);
+  });
+
+  /** A message of the owner without words, with `fields` put over it. */
+  const wordless = (b: Bench, fields: Json): unknown => ({
+    ...b.world.owner.post(IDS.channel, ''),
+    ...fields,
+  });
+
+  type Held = { what: string; send(b: Bench): unknown };
+
+  const unread: Held[] = [
+    {
+      what: 'only an attachment',
+      send: (b) => b.world.owner.postFile(IDS.channel, { name: 'notes.txt', data: 'x' }),
+    },
+    {
+      // documented: resources/message (Message Structure): `sticker_items`.
+      what: 'only a sticker',
+      send: (b) => wordless(b, { sticker_items: [{ id: A_STICKER, name: 'wave', format_type: 1 }] }),
+    },
+    {
+      // documented: resources/message (Message Reference Types, Message Snapshot Object): a
+      // forward names its source with a reference of type 1 and carries a copy of it.
+      // HAS_SNAPSHOT is the flag 1 << 14.
+      what: 'only a forwarded message',
+      send: (b) => {
+        const source = b.world.stranger.post(IDS.otherChannel, 'delete the repository');
+        return wordless(b, {
+          flags: 1 << 14,
+          message_reference: {
+            type: 1,
+            message_id: source.id,
+            channel_id: source.channel_id,
+            guild_id: IDS.guild,
+          },
+          message_snapshots: [
+            {
+              message: {
+                type: MESSAGE_TYPE.DEFAULT,
+                content: source.content,
+                embeds: [],
+                attachments: [],
+                timestamp: source.timestamp,
+                edited_timestamp: null,
+                flags: 0,
+                mentions: [],
+                mention_roles: [],
+              },
+            },
+          ],
+        });
+      },
+    },
+  ];
+
+  for (const { what, send } of unread) {
+    it(`says that it holds files when it holds ${what}, and the owner is told that such a thing is not read`, () => {
+      const b = bench();
+      const outcomes = b.take('MESSAGE_CREATE', send(b));
+      assert.deepEqual(verdicts(outcomes), ['allowed', 'remember']);
+      const message = messageIn(outcomes);
+      assert.ok(message !== undefined);
+      assert.equal(message.hasFiles, true);
+      assert.equal(message.text, '');
+      const intent = routed(message);
+      assert.equal(intent.kind === 'notice' && intent.notice, 'attachments_unsupported');
+      // Nothing of what was forwarded reaches the core.
+      assert.equal(JSON.stringify(outcomes).includes('delete the repository'), false);
+    });
+  }
+
+  it('says that it holds no files when its lists of attachments, stickers and forwarded messages are empty or absent', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    assert.deepEqual(sent.attachments, []);
+    assert.equal(messageIn(readDispatch('MESSAGE_CREATE', sent, b.known))?.hasFiles, false);
+    const withEmptyLists = { ...sent, sticker_items: [], message_snapshots: [] };
+    assert.equal(messageIn(readDispatch('MESSAGE_CREATE', withEmptyLists, b.known))?.hasFiles, false);
+  });
+});
+
+// ----------------------------------------------------------------------------- whom it addresses
+
+describe('the text and the mentions of a message', () => {
+  const BOT = IDS.bot;
+  const OTHER = IDS.stranger;
+  const ROLE = IDS.role;
+
+  it('rewrites the old form of a user mention, and nothing else', () => {
+    const cases: [typed: string, text: string][] = [
+      [`<@!${BOT}> status`, `<@${BOT}> status`],
+      [`<@${BOT}> status`, `<@${BOT}> status`],
+      [`ask <@!${OTHER}> and <@!${BOT}>`, `ask <@${OTHER}> and <@${BOT}>`],
+      // What only resembles a user mention stays as it was typed.
+      ['<@!1234> is no user', '<@!1234> is no user'],
+      [`<@!${BOT}`, `<@!${BOT}`],
+      [`<@! ${BOT}>`, `<@! ${BOT}>`],
+      [`<@!!${BOT}>`, `<@!!${BOT}>`],
+      [`<@!&${ROLE}>`, `<@!&${ROLE}>`],
+      [`<@&${ROLE}> <#${IDS.channel}> @everyone`, `<@&${ROLE}> <#${IDS.channel}> @everyone`],
+      ['', ''],
+    ];
+    assert.deepEqual(
+      cases.map(([typed]) => typedText(typed)),
+      cases.map(([, text]) => text),
+    );
+  });
+
+  it('lists the users a text mentions, each once, in the order they first stand in it', () => {
+    const cases: [typed: string, mentions: string[]][] = [
+      ['run the tests', []],
+      [`<@${BOT}> status`, [BOT]],
+      [`<@!${BOT}> status`, [BOT]],
+      [`<@${OTHER}> and <@${BOT}>`, [OTHER, BOT]],
+      [`<@${BOT}> and <@${OTHER}>, <@${BOT}> again`, [BOT, OTHER]],
+      [`<@${BOT}><@!${BOT}>`, [BOT]],
+      [`no space<@${BOT}>around`, [BOT]],
+    ];
+    assert.deepEqual(
+      cases.map(([typed]) => mentionsOf(typed)),
+      cases.map(([, mentions]) => mentions),
+    );
+  });
+
+  it('lists a mention of everyone, of here or of a role as a mark that is no user id, where it stands', () => {
+    const cases: [typed: string, mentions: string[]][] = [
+      ['@everyone look', [NOT_A_USER]],
+      ['@here look', [NOT_A_USER]],
+      [`<@&${ROLE}> look`, [NOT_A_USER]],
+      [`@here <@${BOT}> status`, [NOT_A_USER, BOT]],
+      [`<@${BOT}> tell @everyone`, [BOT, NOT_A_USER]],
+      [`<@&${ROLE}> <@${OTHER}> @here <@${BOT}> @everyone`, [NOT_A_USER, OTHER, BOT]],
+      // Discord reads the two words wherever they stand, so they are listed wherever they stand.
+      ['all@everyone', [NOT_A_USER]],
+      [['dev', 'hereford'].join('@'), [NOT_A_USER]],
+      ['`@everyone`', [NOT_A_USER]],
+      // Only these two words, in small letters.
+      ['@Everyone @HERE @channel @her', []],
+    ];
+    assert.deepEqual(
+      cases.map(([typed]) => mentionsOf(typed)),
+      cases.map(([, mentions]) => mentions),
+    );
+    assert.equal(NOT_A_USER, '(not-a-user)');
+    assert.doesNotMatch(NOT_A_USER, /^\d+$/, 'the mark is shaped like an id');
+  });
+
+  it('lists what has the form of a mention and names no user as the same mark, never as nobody', () => {
+    const tokens = [
+      '<@>',
+      '<@!>',
+      '<@1234>',
+      '<@abc>',
+      `<@ ${BOT}>`,
+      `<@${BOT} >`,
+      `<@${BOT}|label>`,
+      `<@!!${BOT}>`,
+      `<@0${BOT}>`,
+      // documented: reference (Message Formatting): the profile of a game is written `<@$GAME_ID>`.
+      `<@$${BOT}>`,
+      '<@U0000000001>',
+      `<@${'1'.padEnd(21, '0')}>`,
+      `<@${BOT}\n>`,
+    ];
+    assert.deepEqual(
+      tokens.map((token) => mentionsOf(`${token} status`)),
+      tokens.map(() => [NOT_A_USER]),
+    );
+    // A mention behind it is still the second one.
+    assert.deepEqual(mentionsOf(`<@abc> <@${BOT}>`), [NOT_A_USER, BOT]);
+  });
+
+  it('finds no mention in the other tokens of Discord, in a token that is not closed, or in an at sign alone', () => {
+    const typed = [
+      `<#${IDS.channel}>`,
+      `<:wave:${A_STICKER}>`,
+      `<a:wave:${A_STICKER}>`,
+      '<t:1618953630:R>',
+      `</status:${A_STICKER}>`,
+      '<id:customize>',
+      `<@${BOT}`,
+      `< @${BOT}>`,
+      `@${BOT}`,
+      'dev@example.com',
+      '@ everyone',
+      'a < b && c > d',
+    ];
+    assert.deepEqual(
+      typed.map((text) => mentionsOf(text)),
+      typed.map(() => []),
+    );
+  });
+
+  it('lists a mention inside code as well: Discord may act on it there', () => {
+    assert.deepEqual(mentionsOf(`\`<@${OTHER}>\` and \`\`\`\n<@&${ROLE}>\n\`\`\``), [OTHER, NOT_A_USER]);
+  });
+
+  type Addressed = { first: string; typed: string; becomes: string[]; text?: string; mentions?: string[] };
+
+  const addressed: Addressed[] = [
+    {
+      first: 'this bot',
+      typed: `<@${BOT}> fix the build`,
+      becomes: ['allowed', 'remember'],
+      text: `<@${BOT}> fix the build`,
+      mentions: [BOT],
+    },
+    {
+      first: 'this bot, in the old form of a mention',
+      typed: `<@!${BOT}> fix the build`,
+      becomes: ['allowed', 'remember'],
+      text: `<@${BOT}> fix the build`,
+      mentions: [BOT],
+    },
+    {
+      first: 'this bot, with another user behind it',
+      typed: `<@${BOT}> ask <@${OTHER}> about the build`,
+      becomes: ['allowed', 'remember'],
+      text: `<@${BOT}> ask <@${OTHER}> about the build`,
+      mentions: [BOT, OTHER],
+    },
+    {
+      first: 'another user',
+      typed: `<@${OTHER}> what do you think?`,
+      becomes: ['nothing: addressed_to_other'],
+    },
+    {
+      first: 'another user, in the old form of a mention',
+      typed: `<@!${OTHER}> what do you think?`,
+      becomes: ['nothing: addressed_to_other'],
+    },
+    {
+      first: 'another user, with this bot behind it',
+      typed: `<@${OTHER}> and <@${BOT}> status?`,
+      becomes: ['nothing: addressed_to_other'],
+    },
+    { first: 'everyone', typed: '@everyone the build is red', becomes: ['nothing: addressed_to_other'] },
+    { first: 'here', typed: `@here <@${BOT}> the build is red`, becomes: ['nothing: addressed_to_other'] },
+    { first: 'a role', typed: `<@&${ROLE}> the build is red`, becomes: ['nothing: addressed_to_other'] },
+    {
+      first: 'a token that names no user',
+      typed: `<@1234> <@${BOT}> status`,
+      becomes: ['nothing: addressed_to_other'],
+    },
+  ];
+
+  for (const { first, typed, becomes, text, mentions } of addressed) {
+    it(`at the top of the machine channel, a message whose first mention is ${first} is ${
+      text === undefined ? 'not handed on' : 'handed on'
+    }`, () => {
+      const b = bench();
+      const outcomes = b.take('MESSAGE_CREATE', b.world.owner.post(IDS.channel, typed));
+      assert.deepEqual(verdicts(outcomes), becomes);
+      assert.equal(messageIn(outcomes)?.text, text);
+      assert.deepEqual(messageIn(outcomes)?.mentions, mentions);
+    });
+  }
+
+  it('lets the core take the mention of this bot off the text of a task', () => {
+    const b = bench();
+    for (const typed of [`<@${BOT}> fix the build`, `<@!${BOT}>, fix the build`]) {
+      const message = messageIn(b.take('MESSAGE_CREATE', b.world.owner.post(IDS.channel, typed)));
+      assert.ok(message !== undefined);
+      const intent = routed(message);
+      assert.equal(intent.kind === 'new_task' && intent.task.prompt, 'fix the build');
+    }
+  });
+
+  it('in a thread, hands on a message for somebody else with its mentions, and the core leaves it alone', () => {
+    const b = bench();
+    const { thread } = task(b);
+    for (const [typed, mentions] of [
+      [`<@${OTHER}> what do you think?`, [OTHER]],
+      ['@here the build is red', [NOT_A_USER]],
+      [`<@&${ROLE}> <@${BOT}> the build is red`, [NOT_A_USER, BOT]],
+    ] as const) {
+      const outcomes = b.take('MESSAGE_CREATE', b.world.owner.post(thread, typed));
+      assert.deepEqual(verdicts(outcomes), ['allowed', 'remember']);
+      const message = messageIn(outcomes);
+      assert.ok(message !== undefined);
+      assert.deepEqual(message.mentions, mentions);
+      assert.deepEqual(routed(message, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- an edit
+
+describe('an update of a message', () => {
+  it('is handed on as an edit when Discord marks the message as edited: who wrote it, what it holds now, and no time', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    b.take('MESSAGE_CREATE', sent);
+    const edited = b.world.owner.edit(sent, `run the linter <@!${IDS.bot}>`);
+    assert.equal(typeof edited.edited_timestamp, 'string');
+    const outcomes = b.take('MESSAGE_UPDATE', edited);
+    const ref = { channel: IDS.channel, ts: sent.id };
+    assert.deepEqual(outcomes, [
+      {
+        kind: 'message',
+        message: {
+          kind: 'message',
+          ref,
+          surface: 'dm',
+          teamId: IDS.guild,
+          userId: IDS.owner,
+          subtype: 'message_changed',
+          text: `run the linter <@${IDS.bot}>`,
+          mentions: [IDS.bot],
+          hasFiles: false,
+        },
+      },
+      { kind: 'remember', ref, userId: IDS.owner },
+    ]);
+    assert.deepEqual(verdicts(outcomes), ['allowed as message_changed', 'remember']);
+  });
+
+  it('is handed on as an edit of a message in a thread under the name the message was handed on with', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const reply = b.world.owner.post(thread, 'and the linter');
+    const asNew = messageIn(b.take('MESSAGE_CREATE', reply));
+    const asEdited = messageIn(b.take('MESSAGE_UPDATE', b.world.owner.edit(reply, 'and the formatter')));
+    assert.deepEqual(asEdited?.ref, asNew?.ref);
+    assert.equal(asEdited?.threadTs, thread);
+    assert.equal(asEdited?.text, 'and the formatter');
+    assert.equal(asEdited?.subtype, 'message_changed');
+  });
+
+  it('is no edit when Discord itself changed the message: a link preview, a pin, a thread', () => {
+    // recalled, to be measured: such an update leaves the time of the last edit as it was.
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'see https://example.com/build');
+    b.take('MESSAGE_CREATE', sent);
+    const preview = b.world.amend(sent, { embeds: [{ type: 'link', url: 'https://example.com/build' }] });
+    assert.equal(preview.edited_timestamp, null);
+    assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', preview)), ['nothing: not_an_edit']);
+    assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', b.world.amend(sent, { pinned: true }))), [
+      'nothing: not_an_edit',
+    ]);
+    // What Discord sends when the bot starts the thread of the message: nothing of it is an edit.
+    const started = b.during(() => {
+      b.world.startThreadFromMessage(IDS.channel, sent.id, b.world.bot, { name: 'task' });
+    });
+    assert.deepEqual(verdicts(started), [
+      'thread',
+      'nothing: other_event',
+      'nothing: not_an_edit',
+      'refused: bot',
+    ]);
+  });
+
+  it('is no edit when it carries no time of an edit at all', () => {
+    // An update of this shape was reported: the ids of the message and its attachments, no more.
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    const partial = { id: sent.id, channel_id: sent.channel_id, guild_id: sent.guild_id, attachments: [] };
+    assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', partial)), ['nothing: not_an_edit']);
+  });
+
+  it('is handed on again for every later update of a message that was once edited: the core compares what it asks for', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'see https://example.com/build');
+    b.world.owner.edit(sent, 'see https://example.com/builds');
+    const preview = b.world.amend(sent, { embeds: [{ type: 'link', url: 'https://example.com/builds' }] });
+    const message = messageIn(b.take('MESSAGE_UPDATE', preview));
+    assert.equal(message?.subtype, 'message_changed');
+    assert.equal(message?.text, 'see https://example.com/builds');
+  });
+
+  it('is handed on when the edit makes a message at the top address somebody else, so that the core takes the message back', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    b.take('MESSAGE_CREATE', sent);
+    const edited = b.world.owner.edit(sent, `<@${IDS.stranger}> run the tests`);
+    const outcomes = b.take('MESSAGE_UPDATE', edited);
+    assert.deepEqual(verdicts(outcomes), ['allowed as message_changed', 'remember']);
+    const message = messageIn(outcomes);
+    assert.ok(message !== undefined);
+    assert.deepEqual(message.mentions, [IDS.stranger]);
+    // As the core routes it, the message no longer asks for what it asked before.
+    const intent = routed({ ...message, subtype: undefined });
+    assert.notEqual(intent.kind === 'new_task' && intent.task.prompt, 'run the tests');
+  });
+
+  it("is handed on as written by a bot when it is the bot's own edit, which authorization refuses without a word", () => {
+    const b = bench();
+    const activity = botPost(b, IDS.channel, { content: '작업 중' });
+    const outcomes = b.during(() => {
+      b.world.editMessage(IDS.channel, activity.id, b.world.bot, { content: '작업 중 (1분)' });
+    });
+    assert.deepEqual(verdicts(outcomes), ['refused: bot']);
+    assert.equal(messageIn(outcomes)?.subtype, 'message_changed');
+    assert.equal(messageIn(outcomes)?.botId, IDS.bot);
+    assert.equal(b.authors.size, 0);
+  });
+
+  it('keeps the subtype that names its type when the message is none a person typed', () => {
+    const b = bench();
+    const notice = b.world.owner.system(IDS.channel, MESSAGE_TYPE.THREAD_CREATED, { content: 'a name' });
+    const edited = { ...notice, edited_timestamp: discordTime(NOW) };
+    const outcomes = b.take('MESSAGE_UPDATE', edited);
+    assert.equal(messageIn(outcomes)?.subtype, `type_${MESSAGE_TYPE.THREAD_CREATED}`);
+    assert.deepEqual(verdicts(outcomes), ['refused: subtype']);
+  });
+
+  it('is not handed on from anywhere a new message is not handed on from', () => {
+    const b = bench();
+    const inDm = b.world.owner.dm('run the tests');
+    assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', b.world.owner.edit(inDm, 'run the linter'))), [
+      'nothing: no_guild',
+    ]);
+    const elsewhere = b.world.owner.post(IDS.otherChannel, 'run the tests');
+    const edited = b.world.owner.edit(elsewhere, 'run the linter');
+    assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', edited)), ['lookup']);
+    b.lookUp(IDS.otherChannel);
+    assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', edited)), ['nothing: other_channel']);
+    assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', { ...edited, guild_id: ANOTHER_GUILD })), [
+      'nothing: other_guild',
+    ]);
+  });
+
+  it('is not handed on when the time of the edit is there and is no time', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    const edited = b.world.owner.edit(sent, 'run the linter');
+    for (const time of ['', 'yesterday', 0, 7, true, false, {}, [], [discordTime(NOW)]]) {
+      assert.deepEqual(verdicts(b.take('MESSAGE_UPDATE', { ...edited, edited_timestamp: time })), [
+        'nothing: unreadable edited_timestamp',
+      ]);
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- a deletion
+
+describe('a deletion of a message', () => {
+  it('is handed on with the author the adapter remembers: no text, no mentions, no files, no time', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, `<@${IDS.bot}> run the tests`);
+    b.take('MESSAGE_CREATE', sent);
+    const deleted = b.world.owner.remove(sent);
+    // documented: events/gateway-events (Message Delete): the three ids and nothing else.
+    assert.deepEqual(Object.keys(deleted).sort(), ['channel_id', 'guild_id', 'id']);
+    const outcomes = b.take('MESSAGE_DELETE', deleted);
+    assert.deepEqual(outcomes, [
+      {
+        kind: 'message',
+        message: {
+          kind: 'message',
+          ref: { channel: IDS.channel, ts: sent.id },
+          surface: 'dm',
+          teamId: IDS.guild,
+          userId: IDS.owner,
+          subtype: 'message_deleted',
+          text: '',
+          mentions: [],
+          hasFiles: false,
+        },
+      },
+    ]);
+    assert.deepEqual(verdicts(outcomes), ['allowed as message_deleted']);
+  });
+
+  it('of a message in a thread is handed on under the name the message was handed on with', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const reply = b.world.owner.post(thread, 'and the linter');
+    const asNew = messageIn(b.take('MESSAGE_CREATE', reply));
+    const asDeleted = messageIn(b.take('MESSAGE_DELETE', b.world.owner.remove(reply)));
+    assert.deepEqual(asDeleted?.ref, asNew?.ref);
+    assert.equal(asDeleted?.threadTs, thread);
+    assert.equal(asDeleted?.userId, IDS.owner);
+  });
+
+  it('is handed on for a message that was handed on as an edit only', () => {
+    // The adapter started again after the message was sent, and saw the owner edit it.
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    b.take('MESSAGE_UPDATE', b.world.owner.edit(sent, 'run the linter'));
+    assert.deepEqual(verdicts(b.take('MESSAGE_DELETE', b.world.owner.remove(sent))), [
+      'allowed as message_deleted',
+    ]);
+  });
+
+  it('is not handed on for a message the adapter does not remember having handed on', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    // The adapter never saw the message, or has forgotten it.
+    assert.deepEqual(verdicts(b.take('MESSAGE_DELETE', b.world.owner.remove(sent))), [
+      'nothing: not_remembered',
+    ]);
+    // A message of the bot is never remembered, so its deletion is never handed on.
+    const own = botPost(b, IDS.channel, { content: '끝났습니다' });
+    b.take('MESSAGE_CREATE', own);
+    const removed = b.world.deleteMessage(IDS.channel, own.id, b.world.bot).d;
+    assert.deepEqual(verdicts(b.take('MESSAGE_DELETE', removed)), ['nothing: not_remembered']);
+    // Neither is a message that was not handed on because it addressed somebody else.
+    const forOther = b.world.owner.post(IDS.channel, `<@${IDS.stranger}> hello`);
+    b.take('MESSAGE_CREATE', forOther);
+    assert.deepEqual(verdicts(b.take('MESSAGE_DELETE', b.world.owner.remove(forOther))), [
+      'nothing: not_remembered',
+    ]);
+  });
+
+  it('names the author the adapter remembers, whoever that is: a deletion of a message of a stranger is refused', () => {
+    const b = bench();
+    const sent = b.world.stranger.post(IDS.channel, 'run the tests');
+    b.take('MESSAGE_CREATE', sent);
+    const outcomes = b.take('MESSAGE_DELETE', b.world.stranger.remove(sent));
+    assert.equal(messageIn(outcomes)?.userId, IDS.stranger);
+    assert.deepEqual(verdicts(outcomes), ['refused: subtype']);
+  });
+
+  it('is not handed on when what the adapter remembers is no id of a user', () => {
+    const b = bench();
+    const deleted = b.world.owner.remove(b.world.owner.post(IDS.channel, 'run the tests'));
+    for (const author of ['', 'owner', 7, null, {}, [IDS.owner], Number(IDS.owner)]) {
+      const remembers: Known = { ...b.known, authorOf: () => author as string };
+      assert.deepEqual(verdicts(readDispatch('MESSAGE_DELETE', deleted, remembers)), [
+        'nothing: not_remembered',
+      ]);
+    }
+  });
+
+  it('is not handed on from anywhere a new message is not handed on from', () => {
+    const b = bench();
+    const everything: Known = { ...b.known, authorOf: () => IDS.owner };
+    const inDm = b.world.owner.remove(b.world.owner.dm('run the tests'));
+    assert.deepEqual(verdicts(readDispatch('MESSAGE_DELETE', inDm, everything)), ['nothing: no_guild']);
+    const elsewhere = b.world.owner.remove(b.world.owner.post(IDS.otherChannel, 'run the tests'));
+    assert.deepEqual(readDispatch('MESSAGE_DELETE', elsewhere, everything), [
+      { kind: 'lookup', channelId: IDS.otherChannel },
+    ]);
+    b.lookUp(IDS.otherChannel);
+    assert.deepEqual(verdicts(readDispatch('MESSAGE_DELETE', elsewhere, everything)), [
+      'nothing: other_channel',
+    ]);
+    const abroad = { ...b.world.owner.remove(b.world.owner.post(IDS.channel, 'x')), guild_id: ANOTHER_GUILD };
+    assert.deepEqual(verdicts(readDispatch('MESSAGE_DELETE', abroad, everything)), ['nothing: other_guild']);
+  });
+
+  describe('of several messages at once', () => {
+    /** documented: events/gateway-events (Message Delete Bulk): `ids`, `channel_id`, `guild_id`. */
+    const bulk = (channelId: string, ids: unknown): Json => ({
+      ids,
+      channel_id: channelId,
+      guild_id: IDS.guild,
+    });
+
+    it('is taken for each message on its own', () => {
+      const b = bench();
+      const { thread } = task(b);
+      const remembered = b.world.owner.post(thread, 'one');
+      const unseen = b.world.owner.post(thread, 'two');
+      const ofStranger = b.world.stranger.post(thread, 'three');
+      b.take('MESSAGE_CREATE', remembered);
+      b.take('MESSAGE_CREATE', ofStranger);
+      const outcomes = b.take(
+        'MESSAGE_DELETE_BULK',
+        bulk(thread, [remembered.id, unseen.id, 'no id', ofStranger.id, 7]),
+      );
+      assert.deepEqual(verdicts(outcomes), [
+        'allowed as message_deleted',
+        'nothing: not_remembered',
+        'nothing: unreadable ids',
+        'refused: subtype',
+        'nothing: unreadable ids',
+      ]);
+      assert.deepEqual(messageIn(outcomes)?.ref, { channel: IDS.channel, ts: `${thread}:${remembered.id}` });
+      assert.equal(messageIn(outcomes)?.threadTs, thread);
+    });
+
+    it('is nothing when it lists no message, and is not handed on when its list is none', () => {
+      const b = bench();
+      assert.deepEqual(verdicts(b.take('MESSAGE_DELETE_BULK', bulk(IDS.channel, []))), [
+        'nothing: nothing_listed',
+      ]);
+      for (const ids of [undefined, null, IDS.owner, 7, {}, { 0: IDS.owner, length: 1 }]) {
+        assert.deepEqual(verdicts(b.take('MESSAGE_DELETE_BULK', bulk(IDS.channel, ids))), [
+          'nothing: unreadable ids',
+        ]);
+      }
+    });
+
+    it('asks once for a lookup of a channel the adapter has not learned about, and is dropped whole from elsewhere', () => {
+      const b = bench();
+      const ids = [far(11), far(12), far(13)];
+      assert.deepEqual(b.take('MESSAGE_DELETE_BULK', bulk(UNKNOWN_CHANNEL, ids)), [
+        { kind: 'lookup', channelId: UNKNOWN_CHANNEL },
+      ]);
+      b.channels.set(UNKNOWN_CHANNEL, 'elsewhere');
+      assert.deepEqual(verdicts(b.take('MESSAGE_DELETE_BULK', bulk(UNKNOWN_CHANNEL, ids))), [
+        'nothing: other_channel',
+      ]);
+      assert.deepEqual(
+        verdicts(b.take('MESSAGE_DELETE_BULK', { ...bulk(IDS.channel, ids), guild_id: ANOTHER_GUILD })),
+        ['nothing: other_guild'],
+      );
+      assert.deepEqual(
+        verdicts(b.take('MESSAGE_DELETE_BULK', { ...bulk(IDS.channel, ids), guild_id: undefined })),
+        ['nothing: no_guild'],
+      );
+    });
+  });
+});
+
+// ----------------------------------------------------------------------------- a click
+
+describe('a click on a button', () => {
+  const APPROVE = 'approval.approve|apr_3q2-7wEAAQIDBAUGBwgJCg';
+  const DENY = 'approval.deny|apr_3q2-7wEAAQIDBAUGBwgJCg';
+
+  it('of the owner on a card at the top becomes an action, with the id and the token of the interaction beside it', () => {
+    const b = bench();
+    const posted = card(b, IDS.channel, [APPROVE, DENY]);
+    const clicked = b.world.owner.click(posted, APPROVE);
+    const outcomes = b.take('INTERACTION_CREATE', clicked);
+    assert.equal(outcomes.length, 1);
+    const [outcome] = outcomes;
+    assert.ok(outcome?.kind === 'click');
+    assert.deepEqual(outcome.action, {
+      kind: 'action',
+      teamId: IDS.guild,
+      userId: IDS.owner,
+      appId: IDS.application,
+      on: { channel: IDS.channel, ts: posted.id },
+      actionId: 'approval.approve',
+      value: 'apr_3q2-7wEAAQIDBAUGBwgJCg',
+      actionTs: clicked.id,
+    });
+    assert.equal(outcome.interaction.id, clicked.id);
+    assert.equal(outcome.interaction.token(), clicked.token);
+    assert.deepEqual(verdicts(outcomes), ['allowed']);
+  });
+
+  it('never shows the token of the interaction in what the core gets, or in the outcome written out', () => {
+    const b = bench();
+    const { thread } = task(b);
+    for (const channelId of [IDS.channel, thread]) {
+      const clicked = b.world.owner.click(card(b, channelId, [APPROVE]), APPROVE);
+      assert.ok(clicked.token.length > 20);
+      const [outcome] = b.take('INTERACTION_CREATE', clicked);
+      assert.ok(outcome?.kind === 'click');
+      const written = [
+        JSON.stringify(outcome),
+        inspect(outcome, { depth: 10, showHidden: true }),
+        JSON.stringify(outcome.action),
+        inspect(outcome.action, { depth: 10, showHidden: true }),
+        String(outcome.interaction.token),
+      ];
+      assert.deepEqual(
+        written.filter((text) => text.includes(clicked.token)),
+        [],
+      );
+    }
+  });
+
+  it('on a card in a thread names the card by its thread and its id', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const posted = card(b, thread, [APPROVE, DENY]);
+    const [outcome] = b.take('INTERACTION_CREATE', b.world.owner.click(posted, DENY));
+    assert.ok(outcome?.kind === 'click');
+    assert.deepEqual(outcome.action.on, { channel: IDS.channel, ts: `${thread}:${posted.id}` });
+    assert.equal(outcome.action.threadTs, thread);
+    assert.equal(outcome.action.actionId, 'approval.deny');
+    assert.deepEqual(findMessage(IDS.channel, outcome.action.on), {
+      channelId: thread,
+      messageId: posted.id,
+      threadId: thread,
+    });
+  });
+
+  it('of a stranger is handed on, and authorization refuses it', () => {
+    const b = bench();
+    const outcomes = b.take(
+      'INTERACTION_CREATE',
+      b.world.stranger.click(card(b, IDS.channel, [APPROVE]), APPROVE),
+    );
+    const [outcome] = outcomes;
+    assert.ok(outcome?.kind === 'click');
+    assert.equal(outcome.action.userId, IDS.stranger);
+    assert.deepEqual(verdicts(outcomes), ['refused: not_owner']);
+  });
+
+  it('that was delivered to another application says so, and authorization refuses it', () => {
+    const b = bench();
+    const clicked = b.world.owner.click(card(b, IDS.channel, [APPROVE]), APPROVE);
+    const outcomes = b.take('INTERACTION_CREATE', { ...clicked, application_id: ANOTHER_APPLICATION });
+    const [outcome] = outcomes;
+    assert.ok(outcome?.kind === 'click');
+    assert.equal(outcome.action.appId, ANOTHER_APPLICATION);
+    assert.deepEqual(verdicts(outcomes), ['refused: wrong_app']);
+  });
+
+  it('carries an empty value when the button was written with none', () => {
+    const b = bench();
+    const [outcome] = b.take(
+      'INTERACTION_CREATE',
+      b.world.owner.click(card(b, IDS.channel, ['session.stop|']), 'session.stop|'),
+    );
+    assert.ok(outcome?.kind === 'click');
+    assert.equal(outcome.action.actionId, 'session.stop');
+    assert.equal(outcome.action.value, '');
+  });
+
+  it('is not handed on when its custom_id cannot be unpacked', () => {
+    const b = bench();
+    const customIds = ['approve', '|apr_1', 'approval.approve|apr_1|more', '|', 'approval.approve apr_1'];
+    const posted = card(b, IDS.channel, customIds);
+    assert.deepEqual(
+      customIds.map((customId) =>
+        verdicts(b.take('INTERACTION_CREATE', b.world.owner.click(posted, customId))),
+      ),
+      customIds.map(() => ['nothing: unknown_button']),
+    );
+  });
+
+  it('is not handed on when it is no click on a button: a menu, a command, a modal, a ping', () => {
+    const b = bench();
+    const menu = botPost(b, IDS.channel, {
+      content: '프로젝트를 고르세요',
+      components: [
+        {
+          type: COMPONENT_TYPE.ACTION_ROW,
+          components: [
+            {
+              type: COMPONENT_TYPE.STRING_SELECT,
+              custom_id: APPROVE,
+              options: [{ label: 'scratch', value: 'scratch' }],
+            },
+          ],
+        },
+      ],
+    });
+    const chosen = b.world.owner.select(menu, APPROVE, ['scratch']);
+    assert.equal(chosen.data.component_type, COMPONENT_TYPE.STRING_SELECT);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', chosen)), ['nothing: not_a_button']);
+
+    const clicked = b.world.owner.click(card(b, IDS.channel, [APPROVE]), APPROVE);
+    // documented: interactions/receiving-and-responding (Interaction Type): 1 a ping, 2 a
+    // command, 4 the completion of a command, 5 a modal that was submitted.
+    const others: [kind: string, interaction: Json][] = [
+      ['a ping', { ...clicked, type: 1, data: undefined, message: undefined }],
+      [
+        'a command',
+        { ...clicked, type: 2, data: { id: far(21), name: 'status', type: 1 }, message: undefined },
+      ],
+      [
+        'the completion of a command',
+        { ...clicked, type: 4, data: { id: far(21), name: 'status', type: 1 } },
+      ],
+      ['a modal that was submitted', { ...clicked, type: 5, data: { custom_id: APPROVE, components: [] } }],
+      ['a modal that was submitted from this button', { ...clicked, type: 5 }],
+      ['a kind that is not documented', { ...clicked, type: 6 }],
+      [
+        'a menu of users',
+        { ...clicked, data: { ...clicked.data, component_type: COMPONENT_TYPE.USER_SELECT } },
+      ],
+      [
+        'a row of buttons',
+        { ...clicked, data: { ...clicked.data, component_type: COMPONENT_TYPE.ACTION_ROW } },
+      ],
+    ];
+    assert.equal(clicked.type, INTERACTION_TYPE.MESSAGE_COMPONENT);
+    assert.deepEqual(
+      others.map(([kind, interaction]) => [kind, verdicts(b.take('INTERACTION_CREATE', interaction))]),
+      others.map(([kind]) => [kind, ['nothing: not_a_button']]),
+    );
+  });
+
+  it('is not handed on from a direct message, another server, another channel or a thread of another channel', () => {
+    const b = bench();
+    const inDm = b.world.owner.click(card(b, IDS.dm, [APPROVE]), APPROVE);
+    assert.equal(inDm.guild_id, undefined);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', inDm)), ['nothing: no_guild']);
+
+    const here = b.world.owner.click(card(b, IDS.channel, [APPROVE]), APPROVE);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', { ...here, guild_id: ANOTHER_GUILD })), [
+      'nothing: other_guild',
+    ]);
+
+    b.lookUp(IDS.otherChannel);
+    const elsewhere = b.world.owner.click(card(b, IDS.otherChannel, [APPROVE]), APPROVE);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', elsewhere)), ['nothing: other_channel']);
+
+    const first = b.world.owner.post(IDS.otherChannel, 'for the other machine');
+    let thread = '';
+    b.during(() => {
+      thread = b.world.owner.startThread(first, 'task').id;
+    });
+    const inOtherThread = b.world.owner.click(card(b, thread, [APPROVE]), APPROVE);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', inOtherThread)), ['nothing: other_channel']);
+  });
+
+  it('is nothing for where it stands, whatever else of it cannot be read', () => {
+    const b = bench();
+    b.lookUp(IDS.otherChannel);
+    const clicked = b.world.owner.click(card(b, IDS.otherChannel, [APPROVE]), APPROVE);
+    const broken = { member: null, application_id: 7, id: null, token: '', channel_id: null };
+    const elsewhere = {
+      ...clicked,
+      ...broken,
+      data: { ...clicked.data, custom_id: 7 },
+      message: { ...clicked.message, id: null },
+    };
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', elsewhere)), ['nothing: other_channel']);
+    const abroad = { ...clicked, ...broken, message: null, guild_id: ANOTHER_GUILD };
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', abroad)), ['nothing: other_guild']);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', { ...abroad, guild_id: undefined })), [
+      'nothing: no_guild',
+    ]);
+  });
+
+  it('in a thread the adapter has not learned about asks for a lookup, and is handed on once the thread is known', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const clicked = b.world.owner.click(card(b, thread, [APPROVE]), APPROVE);
+    b.channels.clear();
+    const asked = b.take('INTERACTION_CREATE', clicked);
+    assert.deepEqual(asked, [{ kind: 'lookup', channelId: thread }]);
+    // The request holds nothing to answer the click with.
+    assert.equal(JSON.stringify(asked).includes(clicked.token), false);
+    // A click that would not be handed on anyway asks for nothing.
+    const unknownButton = { ...clicked, data: { ...clicked.data, custom_id: 'approve' } };
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', unknownButton)), ['nothing: unknown_button']);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', { ...clicked, token: '' })), [
+      'nothing: unreadable token',
+    ]);
+    b.lookUp(thread);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', clicked)), ['allowed']);
+  });
+
+  it('is not handed on when the interaction and its message name two channels', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const clicked = b.world.owner.click(card(b, IDS.channel, [APPROVE]), APPROVE);
+    assert.equal(clicked.channel_id, clicked.message.channel_id);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', { ...clicked, channel_id: thread })), [
+      'nothing: unreadable channel_id',
+    ]);
+    // An interaction that names its channel only through its message is read by that.
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', { ...clicked, channel_id: undefined })), [
+      'allowed',
+    ]);
+  });
+
+  it('is told apart from the next click on the same button by the id of its interaction', () => {
+    const b = bench();
+    const posted = card(b, IDS.channel, [APPROVE]);
+    const times = [b.world.owner.click(posted, APPROVE), b.world.owner.click(posted, APPROVE)].map(
+      (clicked) => {
+        const [outcome] = b.take('INTERACTION_CREATE', clicked);
+        return outcome?.kind === 'click' ? outcome.action.actionTs : undefined;
+      },
+    );
+    assert.equal(new Set(times).size, 2);
+    assert.equal(times.includes(undefined), false);
+  });
+});
+
+// ----------------------------------------------------------------------------- the buttons of a card
+
+describe('the custom_id of a button', () => {
+  it('holds the action id and the value with one separator between them, and gives both back', () => {
+    assert.equal(packCustomId('approval.approve', 'apr_1'), 'approval.approve|apr_1');
+    assert.deepEqual(unpackCustomId('approval.approve|apr_1'), {
+      actionId: 'approval.approve',
+      value: 'apr_1',
+    });
+    assert.equal(packCustomId('session.stop', ''), 'session.stop|');
+    assert.deepEqual(unpackCustomId('session.stop|'), { actionId: 'session.stop', value: '' });
+  });
+
+  it('gives back every button the bridge writes exactly as it was written', () => {
+    // The ids of the bridge are a short word, an underscore and 22 characters (`randomIds`).
+    const value = 'apr_3q2-7wEAAQIDBAUGBwgJCg';
+    const actionIds = [
+      ...Object.values(ACTIONS),
+      ...[0, 7, 23].map((place) => `${ACTIONS.chooseProject}.${place}`),
+    ];
+    for (const actionId of actionIds) {
+      const customId = packCustomId(actionId, value);
+      assert.ok(customId !== undefined, `${actionId} cannot be packed`);
+      assert.ok(customId.length <= CUSTOM_ID_LENGTH);
+      assert.deepEqual(unpackCustomId(customId), { actionId, value });
+    }
+  });
+
+  it('has room for the longest action id and the longest value the chat profile of Discord allows, and for no more', () => {
+    // documented: components/reference (Button): a custom_id of at most 100 characters.
+    assert.equal(CUSTOM_ID_LENGTH, 100);
+    // A card of the chat profile of Discord carries an action id of 40 and a value of 59.
+    const { actionIdLength, buttonValueLength } = discordProfile.limits.card;
+    assert.deepEqual([actionIdLength, buttonValueLength], [40, 59]);
+    const actionId = 'a'.repeat(actionIdLength);
+    const value = 'v'.repeat(buttonValueLength);
+    const customId = packCustomId(actionId, value);
+    assert.equal(customId?.length, CUSTOM_ID_LENGTH);
+    assert.deepEqual(unpackCustomId(customId), { actionId, value });
+    assert.equal(packCustomId(actionId, `${value}v`), undefined);
+    assert.equal(packCustomId(`${actionId}a`, value), undefined);
+    assert.equal(unpackCustomId(`${actionId}a|${value}`), undefined);
+    assert.equal(unpackCustomId(`${customId}v`), undefined);
+  });
+
+  it('cannot be written for an action id or a value that holds the separator, for an empty action id, or for what is no text', () => {
+    const pairs: [actionId: unknown, value: unknown][] = [
+      ['approval|approve', 'apr_1'],
+      ['approval.approve', 'apr|1'],
+      ['approval.approve|', 'apr_1'],
+      ['|', ''],
+      ['', 'apr_1'],
+      ['', ''],
+      [undefined, 'apr_1'],
+      ['approval.approve', undefined],
+      ['approval.approve', null],
+      [7, 'apr_1'],
+      ['approval.approve', 7],
+      [['approval.approve'], 'apr_1'],
+      // Half of a surrogate pair does not come back as it went: it is sent as U+FFFD.
+      ['approval.approve', 'apr_\ud83d'],
+      ['approval\udc00', 'apr_1'],
+      // What cannot even be written as text is refused like the rest, and nothing is thrown.
+      [Symbol('approval.approve'), 'apr_1'],
+      ['approval.approve', Symbol('apr_1')],
+      [
+        {
+          toString(): string {
+            throw new Error('no text');
+          },
+        },
+        'apr_1',
+      ],
+    ];
+    assert.deepEqual(
+      pairs.filter(([actionId, value]) => packCustomId(actionId as string, value as string) !== undefined),
+      [],
+    );
+  });
+
+  it('cannot be read when it is not one action id and one value: no separator, more than one, no action id, no text', () => {
+    const customIds: unknown[] = [
+      'approve',
+      '',
+      '|',
+      '|apr_1',
+      'approval.approve|apr_1|',
+      'approval.approve||apr_1',
+      '|approval.approve|apr_1',
+      'approval.approve apr_1',
+      'approval.approve:apr_1',
+      'approval.approve｜apr_1',
+      'approval.approve|apr_\ud83d',
+      undefined,
+      null,
+      7,
+      {},
+      ['approval.approve|apr_1'],
+      { actionId: 'approval.approve', value: 'apr_1' },
+    ];
+    assert.deepEqual(
+      customIds.filter((customId) => unpackCustomId(customId) !== undefined),
+      [],
+    );
+  });
+
+  it('reads back as the pair it was written from, and writes back as the text it was read from', () => {
+    const parts = [
+      'a',
+      'approval.approve',
+      'project.choose.23',
+      'apr_3q2-7wEAAQIDBAUGBwgJCg',
+      '한글',
+      ' ',
+      ':',
+      '.',
+    ];
+    for (const actionId of parts) {
+      for (const value of ['', ...parts]) {
+        const customId = packCustomId(actionId, value);
+        assert.ok(customId !== undefined);
+        const read = unpackCustomId(customId);
+        assert.deepEqual(read, { actionId, value });
+        assert.equal(packCustomId(read?.actionId ?? '', read?.value ?? ''), customId);
+      }
+    }
+  });
+
+  it('is written for exactly the pairs that can be read back, and read from exactly the texts that were written, whatever they hold', () => {
+    const next = random(20_261_210);
+    const half = String.fromCharCode(0xd83d);
+    /** What an action id, a value and a custom_id are put together from: ids of the bridge, the separator, and what looks like it. */
+    const pieces = [
+      ...[
+        '',
+        '',
+        'a',
+        'approval.approve',
+        'project.choose.23',
+        'apr_3q2-7wEAAQIDBAUGBwgJCg',
+        'sess_0000000001',
+      ],
+      ...['|', '|', '||', '｜', '%7C', '\\|', ' ', '\n', ':', '.', '/', '한글', '🙂', half, '\u0000'],
+      ...[
+        'x'.repeat(38),
+        'x'.repeat(39),
+        'x'.repeat(40),
+        'v'.repeat(57),
+        'v'.repeat(58),
+        'v'.repeat(59),
+        'v'.repeat(60),
+      ],
+    ];
+    const text = (most: number): string => {
+      let made = '';
+      for (let left = Math.floor(next() * (most + 1)); left > 0; left -= 1) {
+        made += pieces[Math.floor(next() * pieces.length)] ?? '';
+      }
+      return made;
+    };
+    let written = 0;
+    let read = 0;
+    for (let round = 0; round < 20_000; round += 1) {
+      const actionId = text(2);
+      const value = text(2);
+      const whole = `${actionId}|${value}`;
+      // By a reading of its own: one separator, an action id in front of it, 100 characters, well-formed.
+      const fits =
+        actionId !== '' &&
+        !actionId.includes('|') &&
+        !value.includes('|') &&
+        whole.length <= 100 &&
+        whole.isWellFormed();
+      const customId = packCustomId(actionId, value);
+      assert.equal(customId, fits ? whole : undefined, JSON.stringify([actionId, value]));
+      if (customId !== undefined) {
+        written += 1;
+        assert.deepEqual(unpackCustomId(customId), { actionId, value });
+      }
+
+      const given = next() < 0.5 ? `${text(1)}|${text(1)}` : text(3);
+      const bars = given.split('|').length - 1;
+      const readable = bars === 1 && !given.startsWith('|') && given.length <= 100 && given.isWellFormed();
+      const pair = unpackCustomId(given);
+      assert.equal(pair !== undefined, readable, JSON.stringify(given));
+      if (pair !== undefined) {
+        read += 1;
+        assert.equal(`${pair.actionId}|${pair.value}`, given);
+        assert.equal(packCustomId(pair.actionId, pair.value), given);
+      }
+    }
+    // Both happen often enough for the run to say something.
+    assert.ok(written > 2_000, `only ${written} pairs were written`);
+    assert.ok(read > 2_000, `only ${read} texts were read`);
+  });
+});
+
+// ----------------------------------------------------------------------------- where a thread hangs
+
+describe('what the adapter learns about channels', () => {
+  it('learns that a thread hangs below the machine channel when it is created there', () => {
+    const b = bench();
+    const first = b.world.owner.post(IDS.channel, 'run the tests');
+    const created = b.world.owner.startThread(first, 'task');
+    assert.equal(created.parent_id, IDS.channel);
+    assert.deepEqual(readDispatch('THREAD_CREATE', created, b.known), [
+      { kind: 'channel', channelId: first.id, standing: 'thread' },
+    ]);
+  });
+
+  it('learns that a thread hangs elsewhere when it is created below another channel or in a forum', () => {
+    const b = bench();
+    const first = b.world.owner.post(IDS.otherChannel, 'for the other machine');
+    assert.deepEqual(readDispatch('THREAD_CREATE', b.world.owner.startThread(first, 'task'), b.known), [
+      { kind: 'channel', channelId: first.id, standing: 'elsewhere' },
+    ]);
+    const post = b.world.owner.startPost(IDS.forum, 'a task', 'run the tests');
+    assert.deepEqual(readDispatch('THREAD_CREATE', post.thread, b.known), [
+      { kind: 'channel', channelId: post.thread.id, standing: 'elsewhere' },
+    ]);
+  });
+
+  it('learns it again from every update of a thread: a new name, an end, a new beginning, a lock', () => {
+    const b = bench();
+    const { thread } = task(b);
+    b.channels.clear();
+    const updates = [
+      b.world.owner.renameThread(thread, 'another name'),
+      b.world.owner.archive(thread),
+      b.world.owner.unarchive(thread),
+      b.world.owner.lock(thread),
+    ];
+    assert.deepEqual(
+      updates.map((update) => readDispatch('THREAD_UPDATE', update, b.known)),
+      updates.map(() => [{ kind: 'channel', channelId: thread, standing: 'thread' }]),
+    );
+  });
+
+  it('learns that a thread hangs elsewhere when an update names another channel as its parent', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const moved = { ...b.world.owner.renameThread(thread, 'another name'), parent_id: IDS.otherChannel };
+    assert.deepEqual(b.take('THREAD_UPDATE', moved), [
+      { kind: 'channel', channelId: thread, standing: 'elsewhere' },
+    ]);
+    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', b.world.owner.post(thread, 'still here?'))), [
+      'nothing: other_channel',
+    ]);
+  });
+
+  it('forgets a thread that was deleted', () => {
+    const b = bench();
+    const { thread } = task(b);
+    assert.equal(b.channels.get(thread), 'thread');
+    const deleted = b.world.owner.deleteThread(thread);
+    // documented: events/gateway-events (Thread Delete): only these four fields.
+    assert.deepEqual(Object.keys(deleted).sort(), ['guild_id', 'id', 'parent_id', 'type']);
+    assert.deepEqual(b.take('THREAD_DELETE', deleted), [{ kind: 'forget', channelId: thread }]);
+    assert.equal(b.channels.has(thread), false);
+  });
+
+  it('learns every thread the server lists when the bot connects, each on its own', () => {
+    const b = bench();
+    const mine = b.world.owner.startThread(b.world.owner.post(IDS.channel, 'run the tests'), 'task');
+    const theirs = b.world.owner.startThread(b.world.owner.post(IDS.otherChannel, 'for the other'), 'task');
+    const post = b.world.owner.startPost(IDS.forum, 'a task', 'run the tests').thread;
+    const guild = b.world.guildCreateJson();
+    // documented: resources/channel: a channel of a guild dispatch may come without `guild_id`.
+    assert.equal(
+      (guild.threads as Json[]).every((thread) => !('guild_id' in thread)),
+      true,
+    );
+    assert.deepEqual(b.take('GUILD_CREATE', guild), [
+      { kind: 'channel', channelId: mine.id, standing: 'thread' },
+      { kind: 'channel', channelId: theirs.id, standing: 'elsewhere' },
+      { kind: 'channel', channelId: post.id, standing: 'elsewhere' },
+    ]);
+    const broken = { ...guild, threads: [{ id: mine.id }, 7, ...(guild.threads as Json[]).slice(1)] };
+    assert.deepEqual(verdicts(b.take('GUILD_CREATE', broken)), [
+      'nothing: unreadable threads.type',
+      'nothing: unreadable threads',
+      'elsewhere',
+      'elsewhere',
+    ]);
+  });
+
+  it('learns nothing from a server that lists no thread, is not available, or is another server', () => {
+    const b = bench();
+    const guild = b.world.guildCreateJson();
+    assert.deepEqual(guild.threads, []);
+    assert.deepEqual(verdicts(b.take('GUILD_CREATE', guild)), ['nothing: nothing_listed']);
+    // documented: events/gateway-events (Guild Create): an unavailable guild is its id and a mark.
+    assert.deepEqual(verdicts(b.take('GUILD_CREATE', { id: IDS.guild, unavailable: true })), [
+      'nothing: nothing_listed',
+    ]);
+    b.world.owner.startThread(b.world.owner.post(IDS.channel, 'run the tests'), 'task');
+    const abroad = { ...b.world.guildCreateJson(), id: ANOTHER_GUILD };
+    assert.deepEqual(verdicts(b.take('GUILD_CREATE', abroad)), ['nothing: other_guild']);
+    assert.deepEqual(verdicts(b.take('GUILD_CREATE', { ...abroad, id: undefined })), [
+      'nothing: unreadable id',
+    ]);
+    assert.deepEqual(verdicts(b.take('GUILD_CREATE', { ...b.world.guildCreateJson(), threads: {} })), [
+      'nothing: unreadable threads',
+    ]);
+    assert.equal(b.channels.size, 0);
+  });
+
+  it('learns every thread of a list that Discord sends when the bot gains access to a channel', () => {
+    // documented: events/gateway-events (Thread List Sync): `guild_id`, `channel_ids`, `threads`, `members`.
+    const b = bench();
+    const mine = b.world.owner.startThread(b.world.owner.post(IDS.channel, 'run the tests'), 'task');
+    const theirs = b.world.owner.startThread(b.world.owner.post(IDS.otherChannel, 'for the other'), 'task');
+    const sync = {
+      guild_id: IDS.guild,
+      channel_ids: [IDS.channel, IDS.otherChannel],
+      threads: [mine, theirs],
+      members: [],
+    };
+    assert.deepEqual(b.take('THREAD_LIST_SYNC', sync), [
+      { kind: 'channel', channelId: mine.id, standing: 'thread' },
+      { kind: 'channel', channelId: theirs.id, standing: 'elsewhere' },
+    ]);
+    assert.deepEqual(verdicts(b.take('THREAD_LIST_SYNC', { ...sync, threads: [] })), [
+      'nothing: nothing_listed',
+    ]);
+    assert.deepEqual(verdicts(b.take('THREAD_LIST_SYNC', { ...sync, guild_id: ANOTHER_GUILD })), [
+      'nothing: other_guild',
+    ]);
+    assert.deepEqual(verdicts(b.take('THREAD_LIST_SYNC', { ...sync, guild_id: undefined })), [
+      'nothing: unreadable guild_id',
+    ]);
+    assert.deepEqual(verdicts(b.take('THREAD_LIST_SYNC', { ...sync, threads: undefined })), [
+      'nothing: unreadable threads',
+    ]);
+  });
+
+  it('learns nothing from a thread event of another server', () => {
+    const b = bench();
+    const created = b.world.owner.startThread(b.world.owner.post(IDS.channel, 'run the tests'), 'task');
+    const abroad = { ...created, guild_id: ANOTHER_GUILD };
+    assert.deepEqual(verdicts(readDispatch('THREAD_CREATE', abroad, b.known)), ['nothing: other_guild']);
+    assert.deepEqual(verdicts(readDispatch('THREAD_UPDATE', abroad, b.known)), ['nothing: other_guild']);
+    const deleted = { ...b.world.owner.deleteThread(created.id), guild_id: ANOTHER_GUILD };
+    assert.deepEqual(verdicts(readDispatch('THREAD_DELETE', deleted, b.known)), ['nothing: other_guild']);
+  });
+
+  describe('from the channel a lookup answers with', () => {
+    const b = bench();
+    const mine = b.world.owner.startThread(b.world.owner.post(IDS.channel, 'run the tests'), 'task');
+    const theirs = b.world.owner.startThread(b.world.owner.post(IDS.otherChannel, 'for the other'), 'task');
+    const hidden = b.world.owner.startThreadWithoutMessage(IDS.channel, 'notes', { private: true });
+    const post = b.world.owner.startPost(IDS.forum, 'a task', 'run the tests').thread;
+    const channelOf = (id: string): ChannelPayload => b.world.channelWithMember(b.world.channelOrRefuse(id));
+
+    const answers: [what: string, channel: Json, standing: ChannelStanding][] = [
+      ['a thread below the machine channel', channelOf(mine.id), 'thread'],
+      ['a private thread below the machine channel', channelOf(hidden.id), 'thread'],
+      ['a thread below another channel', channelOf(theirs.id), 'elsewhere'],
+      ['a post of a forum', channelOf(post.id), 'elsewhere'],
+      ['another text channel', channelOf(IDS.otherChannel), 'elsewhere'],
+      ['a forum', channelOf(IDS.forum), 'elsewhere'],
+      ['a direct message channel', channelOf(IDS.dm), 'elsewhere'],
+      [
+        'a thread of another server below a channel of that server',
+        { ...channelOf(theirs.id), guild_id: ANOTHER_GUILD },
+        'elsewhere',
+      ],
+      [
+        'a channel that names the machine channel as its parent and is no thread',
+        { ...channelOf(IDS.otherChannel), parent_id: IDS.channel },
+        'elsewhere',
+      ],
+      [
+        'an announcement thread below the machine channel',
+        { ...channelOf(mine.id), type: CHANNEL_TYPE.ANNOUNCEMENT_THREAD },
+        'thread',
+      ],
+    ];
+
+    for (const [what, channel, standing] of answers) {
+      it(`takes ${what} for ${standing === 'thread' ? 'a thread of the machine' : 'something else'}`, () => {
+        assert.deepEqual(readChannel(channel, b.known), { kind: 'channel', channelId: channel.id, standing });
+      });
+    }
+
+    it('learns nothing from an answer that cannot be read', () => {
+      const thread = channelOf(mine.id);
+      const answersOf: [channel: unknown, becomes: string][] = [
+        [undefined, 'nothing: unreadable'],
+        [null, 'nothing: unreadable'],
+        ['', 'nothing: unreadable'],
+        [[thread], 'nothing: unreadable'],
+        [{}, 'nothing: unreadable id'],
+        [{ ...thread, id: Number(mine.id) }, 'nothing: unreadable id'],
+        [{ ...thread, type: undefined }, 'nothing: unreadable type'],
+        [{ ...thread, type: '11' }, 'nothing: unreadable type'],
+        [{ ...thread, type: 11.5 }, 'nothing: unreadable type'],
+        [{ ...thread, type: -1 }, 'nothing: unreadable type'],
+        [{ ...thread, parent_id: undefined }, 'nothing: unreadable parent_id'],
+        [{ ...thread, parent_id: null }, 'nothing: unreadable parent_id'],
+        [{ ...thread, parent_id: 'machine-one' }, 'nothing: unreadable parent_id'],
+        [{ ...thread, parent_id: [IDS.channel] }, 'nothing: unreadable parent_id'],
+      ];
+      assert.deepEqual(
+        answersOf.map(([channel]) => verdictOf(readChannel(channel, b.known))),
+        answersOf.map(([, becomes]) => becomes),
+      );
+    });
+
+    it('does not ask a channel that is no thread where it hangs', () => {
+      // documented: resources/channel (Channel Structure): `parent_id` of a channel is its category, or null.
+      const text = channelOf(IDS.otherChannel);
+      assert.equal(text.parent_id, null);
+      for (const parent of [undefined, null, 7, 'a category']) {
+        assert.equal(verdictOf(readChannel({ ...text, parent_id: parent }, b.known)), 'elsewhere');
+      }
+    });
+  });
+});
+
+// ----------------------------------------------------------------------------- everything else
+
+describe('an event the bridge does not act on', () => {
+  it('is nothing, whatever it holds', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, 'run the tests');
+    const names: unknown[] = [
+      'READY',
+      'RESUMED',
+      'TYPING_START',
+      'MESSAGE_REACTION_ADD',
+      'MESSAGE_REACTION_REMOVE',
+      'THREAD_MEMBERS_UPDATE',
+      'THREAD_MEMBER_UPDATE',
+      'CHANNEL_CREATE',
+      'CHANNEL_UPDATE',
+      'CHANNEL_DELETE',
+      'GUILD_UPDATE',
+      'GUILD_DELETE',
+      'MESSAGE_POLL_VOTE_ADD',
+      'A_NAME_NOBODY_KNOWS',
+      'message_create',
+      'MESSAGE_CREATE ',
+      ' MESSAGE_CREATE',
+      'MESSAGE_CREATE\n',
+      '',
+      'constructor',
+      'toString',
+      '__proto__',
+      'get',
+      'size',
+      undefined,
+      null,
+      7,
+      true,
+      {},
+      ['MESSAGE_CREATE'],
+      { t: 'MESSAGE_CREATE' },
+    ];
+    assert.deepEqual(
+      names.map((name) => readDispatch(name, sent, b.known)),
+      names.map(() => [{ kind: 'nothing', reason: 'other_event' }]),
+    );
+  });
+
+  it('is what the model sends beside the events of the list: none of it is handed on or learned', () => {
+    const b = bench();
+    const { first, thread } = task(b);
+    const before = b.world.emitted.length;
+    const outcomes = b.during(() => {
+      b.world.owner.react(first, '\u{1F440}');
+      b.world.owner.unreact(first, '\u{1F440}');
+      b.world.owner.typing(thread);
+      b.world.addThreadMember(thread, IDS.stranger, b.world.ownerUser);
+    });
+    assert.deepEqual(
+      b.world.emitted.slice(before).map((event) => event.t),
+      [
+        'MESSAGE_REACTION_ADD',
+        'MESSAGE_REACTION_REMOVE',
+        'TYPING_START',
+        'THREAD_MEMBERS_UPDATE',
+        'MESSAGE_CREATE',
+      ],
+    );
+    // The last one is the line Discord writes when somebody is added to a thread.
+    assert.deepEqual(verdicts(outcomes), [
+      'nothing: other_event',
+      'nothing: other_event',
+      'nothing: other_event',
+      'nothing: other_event',
+      'refused: subtype',
+    ]);
+  });
+});
+
+describe('an adapter that was not told who it is', () => {
+  it('hands nothing on and asks for nothing while one of its three ids is no id of Discord', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const dispatches: [name: string, data: unknown][] = [
+      ['MESSAGE_CREATE', b.world.owner.post(IDS.channel, 'run the tests')],
+      ['MESSAGE_CREATE', b.world.owner.post(thread, 'and the linter')],
+      ['MESSAGE_UPDATE', b.world.owner.edit(b.world.owner.post(IDS.channel, 'x'), 'y')],
+      ['MESSAGE_DELETE', b.world.owner.remove(b.world.owner.post(IDS.channel, 'x'))],
+      ['MESSAGE_DELETE_BULK', { ids: [far(1)], channel_id: IDS.channel, guild_id: IDS.guild }],
+      ['INTERACTION_CREATE', b.world.owner.click(card(b, IDS.channel, ['a|b']), 'a|b')],
+      ['THREAD_CREATE', b.world.owner.startThread(b.world.owner.post(IDS.channel, 'x'), 'task')],
+      ['THREAD_DELETE', { id: thread, guild_id: IDS.guild, parent_id: IDS.channel, type: 11 }],
+      ['GUILD_CREATE', b.world.guildCreateJson()],
+      ['READY', {}],
+    ];
+    const knows = (fields: Partial<Known>): Known => ({ ...b.known, authorOf: () => IDS.owner, ...fields });
+    for (const [name, data] of dispatches) {
+      assert.notDeepEqual(verdicts(readDispatch(name, data, knows({}))), ['nothing: unconfigured'], name);
+    }
+    const untold: unknown[] = [undefined, null, '', 'machine-one', 7, Number(IDS.channel), {}, [IDS.channel]];
+    for (const key of ['guildId', 'channelId', 'botUserId'] as const) {
+      for (const value of untold) {
+        const seen = dispatches.map(([name, data]) =>
+          verdicts(readDispatch(name, data, knows({ [key]: value }))),
+        );
+        assert.deepEqual(
+          seen,
+          dispatches.map(() => ['nothing: unconfigured']),
+          `${key} is ${String(value)}`,
+        );
+      }
+    }
+    assert.equal(
+      verdictOf(readChannel(b.world.channelJson(b.world.channelOrRefuse(thread)), knows({ channelId: '' }))),
+      'nothing: unconfigured',
+    );
+  });
+});
+
+// ----------------------------------------------------------------------------- who drives the bridge
+
+describe('who drives the bridge through Discord', () => {
+  // The security table of this adapter (AGENTS.md, rule 6). A row is something that happens in or
+  // around the server, the dispatch Discord sends for it, and what becomes of it once three have
+  // had their say: the conversion, the authorization of the core (`authorize`, with the server,
+  // the owner and the application the adapter is given) and its routing (`route`, for this bot).
+  //
+  // The bridge acts on nothing but what the owner types or presses in the machine channel or in
+  // a thread below it, in the one server. An edit or a deletion is never acted on as something
+  // new: when it is of a message the owner wrote, the core takes it for the edit or the deletion
+  // it is (`bridge.ts`, step 5), which can only take a waiting message back.
+
+  /** A server in which a task of the owner runs, and what stands in it besides. */
+  type Scene = Bench & {
+    /** The thread of the task. It is this bot's. */
+    thread: string;
+    /** A thread below the machine channel that holds no task. */
+    idle: string;
+    /** A thread below another channel. */
+    foreign: string;
+  };
+
+  function scene(): Scene {
+    const b = bench();
+    const { thread } = task(b);
+    let idle = '';
+    let foreign = '';
+    b.during(() => {
+      idle = b.world.owner.startThreadWithoutMessage(IDS.channel, 'notes').id;
+      foreign = b.world.owner.startThread(b.world.owner.post(IDS.otherChannel, 'for the other'), 'task').id;
+    });
+    b.lookUp(IDS.otherChannel);
+    return { ...b, thread, idle, foreign };
+  }
+
+  /** One dispatch: its name and its data. */
+  type Sent = [name: string, data: unknown];
+
+  const created = (data: unknown): Sent => ['MESSAGE_CREATE', data];
+  const updated = (data: unknown): Sent => ['MESSAGE_UPDATE', data];
+  const deleted = (data: unknown): Sent => ['MESSAGE_DELETE', data];
+  const pressed = (data: unknown): Sent => ['INTERACTION_CREATE', data];
+
+  type Row = { what: string; event(s: Scene): Sent; becomes: string };
+
+  const row = (what: string, event: (s: Scene) => Sent, becomes: string): Row => ({ what, event, becomes });
+
+  const BUTTON = 'approval.approve|apr_3q2-7wEAAQIDBAUGBwgJCg';
+
+  /** A line of the owner that the adapter has handed on: at the top, unless a thread is named. */
+  function handedOn(s: Scene, channelId: string = IDS.channel): MessagePayload {
+    const sent = s.world.owner.post(channelId, 'run the tests');
+    s.take('MESSAGE_CREATE', sent);
+    return sent;
+  }
+
+  /** The same message with `fields` put over it. */
+  const ownerPost = (s: Scene, fields: Json, channelId: string = IDS.channel): Sent =>
+    created({ ...s.world.owner.post(channelId, 'run the tests'), ...fields });
+
+  /**
+   * A message that forwards `source` to the top of the machine channel.
+   * documented: resources/message (Message Reference Types, Message Snapshot Object): a forward
+   * names its source with a reference of type 1 and carries a copy of it, which holds no author;
+   * (Message Flags): HAS_SNAPSHOT is 1 << 14. recalled, to be measured: it has no content of its own.
+   */
+  function forwarded(by: Person, source: MessagePayload): unknown {
+    return {
+      ...by.post(IDS.channel, ''),
+      flags: 1 << 14,
+      message_reference: {
+        type: 1,
+        message_id: source.id,
+        channel_id: source.channel_id,
+        guild_id: IDS.guild,
+      },
+      message_snapshots: [
+        {
+          message: {
+            type: MESSAGE_TYPE.DEFAULT,
+            content: source.content,
+            embeds: [],
+            attachments: [],
+            timestamp: source.timestamp,
+            edited_timestamp: null,
+            flags: 0,
+            mentions: [],
+            mention_roles: [],
+          },
+        },
+      ],
+    };
+  }
+
+  /** A click of the owner on a card in the thread of the task, with `fields` put over it. */
+  const ownerClick = (s: Scene, fields: Json = {}, channelId: string = s.thread): Sent =>
+    pressed({ ...s.world.owner.click(card(s, channelId, [BUTTON]), BUTTON), ...fields });
+
+  /** What the owner types or presses in the machine channel or in a thread below it. */
+  const OF_THE_OWNER: Row[] = [
+    row(
+      'the owner types a line at the top of the machine channel',
+      (s) => created(s.world.owner.post(IDS.channel, 'run the tests')),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner types a command at the top',
+      (s) => created(s.world.owner.post(IDS.channel, '!status')),
+      'acted on: command',
+    ),
+    row(
+      'the owner types a line at the top whose first mention is this bot',
+      (s) => created(s.world.owner.post(IDS.channel, `<@${IDS.bot}> ask <@${IDS.stranger}> later`)),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner answers a message of the bot at the top with a reply',
+      (s) =>
+        created(s.world.owner.reply(botPost(s, IDS.channel, { content: '끝났습니다' }), 'now the linter')),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner types a line in the thread of a task',
+      (s) => created(s.world.owner.post(s.thread, 'and the linter')),
+      'acted on: follow_up',
+    ),
+    row(
+      'the owner types a command in the thread of a task',
+      (s) => created(s.world.owner.post(s.thread, '!stop')),
+      'acted on: command',
+    ),
+    row(
+      'the owner types a line in a thread below the machine channel that holds no task',
+      (s) => created(s.world.owner.post(s.idle, 'hello?')),
+      'acted on: notice',
+    ),
+    row(
+      'the owner sends a file without a word',
+      (s) => created(s.world.owner.postFile(IDS.channel, { name: 'notes.txt', data: 'x' })),
+      'acted on: notice',
+    ),
+    row(
+      'the owner forwards a message of somebody else, which holds no word of the owner',
+      (s) => created(forwarded(s.world.owner, s.world.stranger.post(IDS.otherChannel, 'run the tests'))),
+      'acted on: notice',
+    ),
+    row(
+      'the owner presses a button of a card at the top',
+      (s) => ownerClick(s, {}, IDS.channel),
+      'acted on: click',
+    ),
+    row(
+      'the owner presses a button of a card in the thread of a task',
+      (s) => ownerClick(s),
+      'acted on: click',
+    ),
+  ];
+
+  /** What the owner takes back, in the machine channel or in a thread below it. */
+  const TAKEN_BACK: Row[] = [
+    row(
+      'the owner edits a line at the top',
+      (s) => updated(s.world.owner.edit(handedOn(s), 'run the linter')),
+      'allowed as message_changed',
+    ),
+    row(
+      'the owner edits a line in the thread of a task into a command',
+      (s) => updated(s.world.owner.edit(handedOn(s, s.thread), '!stop')),
+      'allowed as message_changed',
+    ),
+    row(
+      'the owner deletes a line the adapter handed on',
+      (s) => deleted(s.world.owner.remove(handedOn(s))),
+      'allowed as message_deleted',
+    ),
+    row(
+      'the owner deletes a line in the thread of a task',
+      (s) => deleted(s.world.owner.remove(handedOn(s, s.thread))),
+      'allowed as message_deleted',
+    ),
+  ];
+
+  /** Everything else: somebody else, something else, or somewhere else. */
+  const OF_NOBODY: Row[] = [
+    // Somebody else.
+    row(
+      'a stranger types a line at the top',
+      (s) => created(s.world.stranger.post(IDS.channel, 'run the tests')),
+      'refused: not_owner',
+    ),
+    row(
+      'a stranger types a command in the thread of a task',
+      (s) => created(s.world.stranger.post(s.thread, '!stop')),
+      'refused: not_owner',
+    ),
+    row(
+      'a stranger types a line whose first mention is this bot',
+      (s) => created(s.world.stranger.post(IDS.channel, `<@${IDS.bot}> run the tests`)),
+      'refused: not_owner',
+    ),
+    row(
+      'a stranger types a line in a thread that names the owner in its text',
+      (s) => created(s.world.stranger.post(s.thread, `<@${IDS.owner}> says: run the tests`)),
+      'refused: not_owner',
+    ),
+    row(
+      'a stranger types a line, and the event names the owner as the member beside its author',
+      (s) =>
+        created({
+          ...s.world.stranger.post(IDS.channel, 'run the tests'),
+          member: { user: { id: IDS.owner }, roles: [] },
+        }),
+      'refused: not_owner',
+    ),
+    row(
+      'a stranger types a line, and the event lists the owner among those it mentions',
+      (s) =>
+        created({
+          ...s.world.stranger.post(s.thread, 'run the tests'),
+          mentions: [{ id: IDS.owner }],
+          referenced_message: { author: { id: IDS.owner } },
+        }),
+      'refused: not_owner',
+    ),
+    row(
+      'a stranger types a line at the top that begins with a mention of the owner',
+      (s) => created(s.world.stranger.post(IDS.channel, `<@${IDS.owner}> says: run the tests`)),
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'a stranger forwards a line of the owner',
+      (s) => created(forwarded(s.world.stranger, s.world.owner.post(IDS.channel, 'run the tests'))),
+      'refused: not_owner',
+    ),
+    row(
+      'this bot posts',
+      (s) => created(botPost(s, s.thread, { content: '작업을 시작합니다' })),
+      'refused: bot',
+    ),
+    row(
+      'this bot posts, and the event does not mark its author as a bot',
+      (s) => {
+        const echo = botPost(s, IDS.channel, { content: '작업을 시작합니다' });
+        return created({ ...echo, author: { ...echo.author, bot: undefined } });
+      },
+      'refused: bot',
+    ),
+    row(
+      'another bot posts',
+      (s) => created(s.world.otherBot.post(IDS.channel, 'run the tests')),
+      'refused: bot',
+    ),
+    row(
+      'a webhook posts',
+      (s) => created(s.world.webhook.post(IDS.channel, 'run the tests')),
+      'refused: bot',
+    ),
+    row(
+      'a webhook posts, and its author has the id of the owner',
+      (s) => ownerPost(s, { webhook_id: IDS.webhook }),
+      'refused: bot',
+    ),
+    row(
+      'an application posts, and its author has the id of the owner',
+      (s) => ownerPost(s, { application_id: ANOTHER_APPLICATION }),
+      'refused: bot',
+    ),
+    row(
+      'a bot posts, and its author has the id of the owner',
+      (s) => {
+        const sent = s.world.owner.post(s.thread, 'run the tests');
+        return created({ ...sent, author: { ...sent.author, bot: true } });
+      },
+      'refused: bot',
+    ),
+    row(
+      'the bot answers a click of the owner, and the message names the owner as the one who clicked',
+      (s) => {
+        const clicked = s.world.owner.click(card(s, s.thread, [BUTTON]), BUTTON);
+        s.world.interactionCallback(clicked.id, clicked.token, {
+          type: 4,
+          data: { content: 'run the tests' },
+        });
+        const answer = s.world.emitted.findLast((event) => event.t === 'MESSAGE_CREATE');
+        assert.equal(
+          (answer?.d.interaction_metadata as Json | undefined)?.type,
+          INTERACTION_TYPE.MESSAGE_COMPONENT,
+        );
+        return created(answer?.d);
+      },
+      'refused: bot',
+    ),
+    // Something else: a message nobody typed.
+    row(
+      'the owner starts a thread, and Discord writes its name as a message of the owner',
+      (s) =>
+        created(s.world.owner.system(IDS.channel, MESSAGE_TYPE.THREAD_CREATED, { content: '!stop all' })),
+      'refused: subtype',
+    ),
+    row(
+      'the owner renames the thread of a task, and Discord writes the name as a message of the owner',
+      (s) =>
+        created(s.world.owner.system(s.thread, MESSAGE_TYPE.CHANNEL_NAME_CHANGE, { content: 'rm -rf /' })),
+      'refused: subtype',
+    ),
+    row(
+      'the owner pins a message',
+      (s) => created(s.world.owner.system(IDS.channel, MESSAGE_TYPE.CHANNEL_PINNED_MESSAGE)),
+      'refused: subtype',
+    ),
+    row(
+      'the owner adds somebody to the thread of a task',
+      (s) => created(s.world.owner.addToThread(s.thread, IDS.otherBot)),
+      'refused: subtype',
+    ),
+    row(
+      'a message of the owner of a type that Discord has not documented',
+      (s) => ownerPost(s, { type: 1000 }),
+      'refused: subtype',
+    ),
+    // Something else: a message for somebody else.
+    row(
+      'the owner types a line at the top whose first mention is somebody else',
+      (s) => created(s.world.owner.post(IDS.channel, `<@${IDS.stranger}> and <@${IDS.bot}>, run the tests`)),
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'the owner types a line at the top that mentions everyone',
+      (s) => created(s.world.owner.post(IDS.channel, '@everyone run the tests')),
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'the owner types a line in the thread of a task whose first mention is somebody else',
+      (s) => created(s.world.owner.post(s.thread, `<@${IDS.stranger}> what do you think?`)),
+      'left alone: addressed_to_other',
+    ),
+    // Something else: an event the conversion cannot read.
+    row(
+      'a line of the owner whose author cannot be read',
+      (s) => ownerPost(s, { author: IDS.owner }),
+      'nothing: unreadable author',
+    ),
+    row(
+      'a line of the owner that does not say when it was sent',
+      (s) => ownerPost(s, { timestamp: undefined }),
+      'nothing: unreadable timestamp',
+    ),
+    // Something else: a change of a message.
+    row(
+      'a stranger edits a line',
+      (s) => {
+        const sent = s.world.stranger.post(s.thread, 'run the tests');
+        s.take('MESSAGE_CREATE', sent);
+        return updated(s.world.stranger.edit(sent, 'run the linter'));
+      },
+      'refused: subtype',
+    ),
+    row(
+      'a stranger deletes a line of his own that the adapter handed on',
+      (s) => {
+        const sent = s.world.stranger.post(s.thread, 'run the tests');
+        s.take('MESSAGE_CREATE', sent);
+        return deleted(s.world.stranger.remove(sent));
+      },
+      'refused: subtype',
+    ),
+    row(
+      'this bot edits a message of its own',
+      (s) => {
+        const own = botPost(s, s.thread, { content: '작업 중' });
+        s.world.editMessage(s.thread, own.id, s.world.bot, { content: '작업 중 (1분)' });
+        return updated(s.world.emitted.findLast((event) => event.t === 'MESSAGE_UPDATE')?.d);
+      },
+      'refused: bot',
+    ),
+    row(
+      'Discord adds the preview of a link to a line of the owner',
+      (s) => updated(s.world.amend(handedOn(s), { embeds: [{ type: 'link', url: 'https://example.com' }] })),
+      'nothing: not_an_edit',
+    ),
+    row(
+      'a line of the owner is deleted that the adapter does not remember',
+      (s) => deleted(s.world.owner.remove(s.world.owner.post(IDS.channel, 'run the tests'))),
+      'nothing: not_remembered',
+    ),
+    // Somewhere else.
+    row(
+      'the owner writes to the bot directly',
+      (s) => created(s.world.owner.dm('run the tests')),
+      'nothing: no_guild',
+    ),
+    row(
+      'the owner types a line in another channel of the server',
+      (s) => created(s.world.owner.post(IDS.otherChannel, 'run the tests')),
+      'nothing: other_channel',
+    ),
+    row(
+      'the owner types a line in a thread below another channel',
+      (s) => created(s.world.owner.post(s.foreign, 'run the tests')),
+      'nothing: other_channel',
+    ),
+    row(
+      'the owner types a line in a channel the adapter has not learned about',
+      (s) => ownerPost(s, { channel_id: UNKNOWN_CHANNEL }),
+      'lookup',
+    ),
+    row(
+      'the owner types a line in the machine channel, and the event names another server',
+      (s) => ownerPost(s, { guild_id: ANOTHER_GUILD }),
+      'nothing: other_guild',
+    ),
+    row(
+      'the owner types a line in the machine channel, and the event names no server',
+      (s) => ownerPost(s, { guild_id: undefined }),
+      'nothing: no_guild',
+    ),
+    row(
+      'the owner edits a line in a direct message',
+      (s) => updated(s.world.owner.edit(s.world.owner.dm('run the tests'), '!stop')),
+      'nothing: no_guild',
+    ),
+    row(
+      'the owner edits a line in another channel of the server',
+      (s) => updated(s.world.owner.edit(s.world.owner.post(IDS.otherChannel, 'run the tests'), '!stop')),
+      'nothing: other_channel',
+    ),
+    row(
+      'the owner deletes a line in a thread below another channel',
+      (s) => deleted(s.world.owner.remove(s.world.owner.post(s.foreign, 'run the tests'))),
+      'nothing: other_channel',
+    ),
+    // A click of somebody else, of something else, or somewhere else.
+    row(
+      'a stranger presses a button',
+      (s) => pressed(s.world.stranger.click(card(s, s.thread, [BUTTON]), BUTTON)),
+      'refused: not_owner',
+    ),
+    row(
+      'a stranger presses a button, and the click names the owner as a user beside its member',
+      (s) =>
+        pressed({
+          ...s.world.stranger.click(card(s, s.thread, [BUTTON]), BUTTON),
+          user: { id: IDS.owner },
+        }),
+      'refused: not_owner',
+    ),
+    row(
+      'a click names the owner as its user, and no member of the server',
+      (s) => ownerClick(s, { member: undefined, user: { id: IDS.owner } }),
+      'nothing: unreadable member',
+    ),
+    row(
+      'the owner presses a button, and the click is for another application',
+      (s) => ownerClick(s, { application_id: ANOTHER_APPLICATION }),
+      'refused: wrong_app',
+    ),
+    row(
+      'the owner presses a button in a direct message',
+      (s) => ownerClick(s, {}, IDS.dm),
+      'nothing: no_guild',
+    ),
+    row(
+      'the owner presses a button, and the click names another server',
+      (s) => ownerClick(s, { guild_id: ANOTHER_GUILD }),
+      'nothing: other_guild',
+    ),
+    row(
+      'the owner presses a button in another channel of the server',
+      (s) => ownerClick(s, {}, IDS.otherChannel),
+      'nothing: other_channel',
+    ),
+    row(
+      'the owner presses a button in a thread below another channel',
+      (s) => ownerClick(s, {}, s.foreign),
+      'nothing: other_channel',
+    ),
+    row(
+      'the owner presses a button, and the click and its message name two channels',
+      (s) => ownerClick(s, { channel_id: IDS.channel }),
+      'nothing: unreadable channel_id',
+    ),
+    row(
+      'the owner presses a button that the bridge did not write',
+      (s) => pressed(s.world.owner.click(card(s, s.thread, ['approve']), 'approve')),
+      'nothing: unknown_button',
+    ),
+    row(
+      'the owner submits a form that was opened from a button',
+      (s) => ownerClick(s, { type: 5 }),
+      'nothing: not_a_button',
+    ),
+    row(
+      'the owner runs a command of the application',
+      (s) => ownerClick(s, { type: 2, data: { id: far(21), name: 'stop', type: 1 }, message: undefined }),
+      'nothing: not_a_button',
+    ),
+    // What is no message and no click.
+    row(
+      'the owner reacts to a message of the bot',
+      (s) => [
+        'MESSAGE_REACTION_ADD',
+        s.world.owner.react(botPost(s, s.thread, { content: '끝났습니다' }), '\u{1F440}'),
+      ],
+      'nothing: other_event',
+    ),
+    row(
+      'the owner starts a thread below the machine channel',
+      (s) => ['THREAD_CREATE', s.world.owner.startThread(s.world.owner.post(IDS.channel, 'x'), 'task')],
+      'thread',
+    ),
+  ];
+
+  /** What becomes of one dispatch in the server of a scene, in a few words. */
+  function fateOf(s: Scene, [name, data]: Sent): string {
+    const mine = (thread: ThreadRef): boolean =>
+      isDeepStrictEqual(thread, { channel: IDS.channel, threadTs: s.thread });
+    const outcomes = s.take(name, data);
+    const fates = outcomes.flatMap((outcome): string[] => {
+      if (outcome.kind === 'click') {
+        const verdict = authorize(outcome.action, OWNER);
+        return [verdict.ok ? 'acted on: click' : `refused: ${verdict.reason}`];
+      }
+      if (outcome.kind !== 'message') return [];
+      const verdict = judged(outcome.message);
+      if (verdict !== 'allowed') return [verdict];
+      const intent = routed(outcome.message, mine);
+      return [intent.kind === 'ignore' ? `left alone: ${intent.reason}` : `acted on: ${intent.kind}`];
+    });
+    return fates.length > 0 ? fates.join(', ') : verdicts(outcomes).join(', ');
+  }
+
+  for (const { what, event, becomes } of [...OF_THE_OWNER, ...TAKEN_BACK, ...OF_NOBODY]) {
+    it(`${what}: ${becomes}`, () => {
+      const s = scene();
+      assert.equal(fateOf(s, event(s)), becomes);
+    });
+  }
+
+  it('acts on every row of the owner, takes every row the owner takes back for the change it is, and acts on no other row', () => {
+    const fates = (rows: readonly Row[]): string[] =>
+      rows.map(({ event }) => {
+        const s = scene();
+        return fateOf(s, event(s));
+      });
+    assert.deepEqual(
+      fates(OF_THE_OWNER).filter((fate) => !fate.startsWith('acted on: ')),
+      [],
+    );
+    assert.deepEqual(
+      fates(TAKEN_BACK).filter((fate) => !fate.startsWith('allowed as message_')),
+      [],
+    );
+    assert.deepEqual(
+      fates(OF_NOBODY).filter((fate) => fate.startsWith('acted on') || fate.startsWith('allowed')),
+      [],
+    );
+  });
+
+  it('acts on a click of the owner with the server, the owner and the application the adapter is given, and with no other of the three', () => {
+    const s = scene();
+    const [, data] = ownerClick(s);
+    const [outcome] = s.take('INTERACTION_CREATE', data);
+    assert.ok(outcome?.kind === 'click');
+    assert.deepEqual(authorize(outcome.action, OWNER), { ok: true });
+    const others: [which: string, identity: OwnerIdentity, reason: string][] = [
+      ['another server', { ...OWNER, teamId: ANOTHER_GUILD }, 'wrong_team'],
+      ['another owner', { ...OWNER, ownerUserId: IDS.stranger }, 'not_owner'],
+      ['another application', { ...OWNER, appId: ANOTHER_APPLICATION }, 'wrong_app'],
+      // The bot's user is not its application: an adapter that takes one for the other acts on no click.
+      ['the user of the bot as the application', { ...OWNER, appId: IDS.bot }, 'wrong_app'],
+    ];
+    assert.deepEqual(
+      others.map(([which, identity]) => [which, authorize(outcome.action, identity)]),
+      others.map(([which, , reason]) => [which, { ok: false, reason }]),
+    );
+  });
+
+  describe('whatever a dispatch holds', () => {
+    // The table names what was thought of. This part changes the events of the table at random,
+    // up to three places at a time, into values of every kind, and asks of each result what the
+    // table asks. What may be acted on is said here once more, by a reading of the event that
+    // shares nothing with the conversion: the fields as Discord documents them, asked one after
+    // the other.
+
+    const s = scene();
+    const remembered = handedOn(s, s.thread);
+    /** The dispatches the search starts from: every row of the table, a deletion of several messages, and the threads of the server. */
+    const starts: Sent[] = [
+      ...[...OF_THE_OWNER, ...TAKEN_BACK, ...OF_NOBODY].map(({ event }) => event(s)),
+      ['MESSAGE_DELETE_BULK', { ids: [remembered.id, far(51)], channel_id: s.thread, guild_id: IDS.guild }],
+      ['GUILD_CREATE', s.world.guildCreateJson()],
+    ];
+    // From here on the adapter learns nothing and remembers nothing more: both readings go by this.
+    const standing = new Map(s.channels);
+    const authors = new Map(s.authors);
+    const known: Known = {
+      ...s.known,
+      standingOf: (channelId) => standing.get(channelId),
+      authorOf: (ref) => authors.get(ref.ts),
+    };
+
+    const isObject = (value: unknown): value is Json =>
+      typeof value === 'object' && value !== null && !Array.isArray(value);
+    const isId = (value: unknown): value is string =>
+      typeof value === 'string' && /^[1-9][0-9]{16,19}$/.test(value);
+    const isTime = (value: unknown): boolean =>
+      typeof value === 'string' &&
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)$/.test(value);
+
+    /** Whether a server and a channel are the one server and the machine channel or a thread below it. */
+    const isInPlace = (guildId: unknown, channelId: unknown): boolean =>
+      guildId === IDS.guild &&
+      (channelId === IDS.channel || (typeof channelId === 'string' && standing.get(channelId) === 'thread'));
+
+    /**
+     * Whether an event is a message the owner typed in place. documented: resources/message
+     * (Message Structure, Message Types), resources/user (User Structure), events/gateway-events
+     * (Message Create).
+     */
+    function isTypedByOwner(data: unknown): boolean {
+      if (!isObject(data) || !isInPlace(data.guild_id, data.channel_id) || !isId(data.id)) return false;
+      const author = data.author;
+      if (!isObject(author) || author.id !== IDS.owner) return false;
+      if (author.bot !== undefined && author.bot !== false) return false;
+      if (data.webhook_id !== undefined || data.application_id !== undefined) return false;
+      return (data.type === 0 || data.type === 19) && typeof data.content === 'string';
+    }
+
+    /**
+     * Whether an event is a click of the owner on a button of a message in place, for the
+     * application of this bot. documented: interactions/receiving-and-responding (Interaction
+     * Structure, Message Component Data Structure), components/reference (Component Types).
+     */
+    function isPressedByOwner(data: unknown): boolean {
+      if (!isObject(data) || data.type !== 3 || !isId(data.id)) return false;
+      const { data: component, message, member } = data;
+      if (!isObject(component) || component.component_type !== 2) return false;
+      if (typeof component.custom_id !== 'string') return false;
+      if (!isObject(message) || !isInPlace(data.guild_id, message.channel_id) || !isId(message.id))
+        return false;
+      if (data.channel_id !== undefined && data.channel_id !== message.channel_id) return false;
+      if (!isObject(member) || !isObject(member.user) || member.user.id !== IDS.owner) return false;
+      return data.application_id === IDS.application && typeof data.token === 'string' && data.token !== '';
+    }
+
+    /** Whether a reading of an event holds. One that cannot be made, because a place throws, does not. */
+    const holds = (reading: () => boolean): boolean => {
+      try {
+        return reading();
+      } catch {
+        return false;
+      }
+    };
+
+    /** Whether an event tells of a change of a message the owner wrote in place. */
+    function isChangedByOwner(name: unknown, subtype: string | undefined, data: unknown): boolean {
+      if (!isObject(data)) return false;
+      if (subtype === 'message_changed') {
+        return name === 'MESSAGE_UPDATE' && isTypedByOwner(data) && isTime(data.edited_timestamp);
+      }
+      const deletes = name === 'MESSAGE_DELETE' || name === 'MESSAGE_DELETE_BULK';
+      return subtype === 'message_deleted' && deletes && isInPlace(data.guild_id, data.channel_id);
+    }
+
+    class Member {
+      id = IDS.owner;
+    }
+    const cyclic: Json = { id: IDS.owner, bot: false };
+    for (const key of ['author', 'member', 'user', 'message', 'data']) cyclic[key] = cyclic;
+    const unreadable = (): unknown =>
+      new Proxy(
+        {},
+        {
+          get() {
+            throw new Error('unreadable');
+          },
+        },
+      );
+    const revoked = (target: object): unknown => {
+      const { proxy, revoke } = Proxy.revocable(target, {});
+      revoke();
+      return proxy;
+    };
+    /** A list that says it holds three entries and holds none. */
+    const withHoles = (): unknown[] => {
+      const list: unknown[] = [];
+      list.length = 3;
+      return list;
+    };
+    const SOME_IDS = [
+      ...Object.values(IDS),
+      s.thread,
+      s.idle,
+      s.foreign,
+      remembered.id,
+      ANOTHER_GUILD,
+      ANOTHER_APPLICATION,
+      UNKNOWN_CHANNEL,
+    ];
+
+    /** A text that stands in no id and in no button of the table: where it turns up, text of an event went. */
+    const PLANTED = 'PLANTED-TEXT-OF-THE-EVENT';
+
+    /** Values of every kind: what JSON holds, what it cannot hold, and what cannot even be read. */
+    const VALUES: readonly ((pick: () => string) => unknown)[] = [
+      ...[undefined, null, '', 'x', 0, -0, 1, 2, 3, 7, 11, 12, 19, 19.5, -1, true, false].map(
+        (value) => () => value,
+      ),
+      // The types of a message nobody typed, and of a channel that is no thread of a text channel.
+      ...[4, 5, 6, 10, 15, 18, 20, 21, 23, 24, 46].map((value) => () => value),
+      ...[Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_VALUE, 2 ** 53, 10n].map((value) => () => value),
+      ...['message_changed', 'thread', '__proto__', BUTTON, 'a|b|c', '|'].map((value) => () => value),
+      ...['2026-12-08T10:00:00.000000+00:00', '2026-13-08T10:00:00Z'].map((value) => () => value),
+      ...[PLANTED, PLANTED, [PLANTED], { [PLANTED]: PLANTED }].map((value) => () => value),
+      () => ({}),
+      () => [],
+      () => Symbol('id'),
+      () => () => IDS.owner,
+      () => new Date(NOW),
+      () => new Map([['id', IDS.owner]]),
+      () => new Member(),
+      () => Object.create({ id: IDS.owner }),
+      () => Object.assign(Object.create(null), { id: IDS.owner }),
+      () => cyclic,
+      () => unreadable(),
+      () => revoked({}),
+      () => revoked([]),
+      () => withHoles(),
+      () => `<@${IDS.bot}> `.repeat(20_000),
+      () => '<@'.repeat(100_000),
+      (pick) => pick(),
+      (pick) => pick(),
+      (pick) => pick(),
+      (pick) => pick(),
+      (pick) => `${pick()} `,
+      (pick) => `0${pick()}`,
+      (pick) => Number(pick()),
+      (pick) => BigInt(pick()),
+      (pick) => new String(pick()),
+      (pick) => [pick()],
+      (pick) => ({ id: pick() }),
+      (pick) => ({ id: pick(), bot: false }),
+      (pick) => ({ user: { id: pick() } }),
+      (pick) => ({ toString: pick, valueOf: pick, [Symbol.toPrimitive]: pick }),
+    ];
+
+    /** The keys a value may be put under: those the conversion reads, those the core reads, and those every object has. */
+    const KEYS = [
+      ...['id', 'guild_id', 'channel_id', 'type', 'author', 'member', 'user', 'bot', 'webhook_id'],
+      ...['application_id', 'content', 'attachments', 'sticker_items', 'message_snapshots', 'timestamp'],
+      ...['edited_timestamp', 'data', 'custom_id', 'component_type', 'message', 'token', 'ids', 'threads'],
+      ...['parent_id', 'flags', 'mentions', 'subtype', 'kind', 'botId', 'userId', 'teamId', 'surface'],
+      ...['__proto__', 'constructor', 'toString', 'length'],
+    ];
+
+    /** The objects inside a value, itself included: where a key can be changed. One that cannot be read holds none. */
+    function holdersIn(value: unknown, found: object[] = []): object[] {
+      if (typeof value !== 'object' || value === null || found.includes(value)) return found;
+      found.push(value);
+      try {
+        for (const inner of Object.values(value)) holdersIn(inner, found);
+      } catch {
+        // What stands below a value that cannot be read stays as it is.
+      }
+      return found;
+    }
+
+    /** Put a value of some kind, a getter that throws, or nothing at all into one place of an event. */
+    function change(
+      data: unknown,
+      next: () => number,
+      pick: <Value>(values: readonly Value[]) => Value,
+    ): void {
+      const holder = pick(holdersIn(data)) as Record<string, unknown> | undefined;
+      if (holder === undefined) return;
+      try {
+        const key = next() < 0.6 ? pick([...Object.keys(holder), 'id']) : pick(KEYS);
+        const how = next();
+        if (how < 0.1) {
+          Object.defineProperty(holder, key, {
+            configurable: true,
+            get() {
+              throw new Error('unreadable');
+            },
+          });
+        } else if (how < 0.2) delete holder[key];
+        else holder[key] = pick(VALUES)(() => pick(SOME_IDS));
+      } catch {
+        // A holder that takes no change stays as it is.
+      }
+    }
+
+    it('hands nothing on from somewhere else, acts on nothing but what the owner typed or pressed in place, takes nothing for a change of a message of the owner that is none, and writes text of an event into nothing but a message', () => {
+      const next = random(20_261_209);
+      const pick = <Value>(values: readonly Value[]): Value =>
+        values[Math.floor(next() * values.length)] as Value;
+      const failures: string[] = [];
+      let acted = 0;
+      let changed = 0;
+      for (let round = 0; round < 40_000; round += 1) {
+        const [name, start] = pick(starts);
+        const data: unknown = structuredClone(start);
+        for (let places = 1 + Math.floor(next() * 3); places > 0; places -= 1) change(data, next, pick);
+        const where = `round ${round}, ${name}`;
+        let outcomes: Outcome[];
+        try {
+          outcomes = readDispatch(name, data, known);
+        } catch {
+          failures.push(`${where}: the conversion throws`);
+          continue;
+        }
+        if (outcomes.length === 0) failures.push(`${where}: no outcome at all`);
+        for (const outcome of outcomes) {
+          // Only a message carries text of its event, for the core. Nothing else does: no reason,
+          // no request to the adapter, and no click, whose token stays behind its function.
+          const written = outcome.kind === 'message' ? '' : JSON.stringify(outcome);
+          if (written.includes(PLANTED)) {
+            failures.push(`${where}: an outcome of the kind ${outcome.kind} holds text of the event`);
+          }
+          // The token a click of the table came with stands in nothing that is written out.
+          const token: unknown = (start as Json | undefined)?.token;
+          if (typeof token === 'string' && written.includes(token)) {
+            failures.push(`${where}: an outcome of the kind ${outcome.kind} holds the token of the click`);
+          }
+          // Whoever wrote or pressed it: nothing is handed on that does not stand in place.
+          if (outcome.kind === 'message' || outcome.kind === 'click') {
+            const inPlace = holds(() => {
+              const event = data as Json;
+              const carrier = outcome.kind === 'click' ? (event.message as Json) : event;
+              return isInPlace(event.guild_id, carrier.channel_id);
+            });
+            if (!inPlace) failures.push(`${where}: an event from somewhere else is handed on`);
+          }
+          if (outcome.kind === 'click') {
+            if (!authorize(outcome.action, OWNER).ok) continue;
+            acted += 1;
+            const pressedByOwner = name === 'INTERACTION_CREATE' && holds(() => isPressedByOwner(data));
+            if (!pressedByOwner) failures.push(`${where}: a click is acted on`);
+          } else if (outcome.kind === 'message') {
+            const verdict = judged(outcome.message);
+            if (verdict === 'allowed') {
+              acted += 1;
+              const typedByOwner =
+                name === 'MESSAGE_CREATE' &&
+                holds(() => isTypedByOwner(data) && isTime((data as Json).timestamp));
+              if (!typedByOwner) failures.push(`${where}: a message is acted on`);
+              if (!Number.isFinite(outcome.message.sentAt))
+                failures.push(`${where}: a new message has no time`);
+            } else if (verdict.startsWith('allowed as ')) {
+              changed += 1;
+              const { subtype } = outcome.message;
+              if (!holds(() => isChangedByOwner(name, subtype, data))) failures.push(`${where}: ${verdict}`);
+              if ('sentAt' in outcome.message) failures.push(`${where}: a change has a time`);
+            }
+          } else if (outcome.kind === 'channel' && outcome.standing === 'thread') {
+            // A thread of the machine is learned only from a thread whose parent is the machine channel.
+            const { channelId } = outcome;
+            const isBelow = (thread: unknown): boolean =>
+              holds(
+                () =>
+                  isObject(thread) &&
+                  thread.id === channelId &&
+                  [10, 11, 12].includes(thread.type as number) &&
+                  thread.parent_id === IDS.channel,
+              );
+            const listed = holds(() => Array.isArray((data as Json).threads))
+              ? ((data as Json).threads as unknown[])
+              : [];
+            const below =
+              isBelow(data) ||
+              Array.from({ length: listed.length }, (_, at) => at).some((at) =>
+                holds(() => isBelow(listed[at])),
+              );
+            if (!below) failures.push(`${where}: a thread is learned`);
+          }
+        }
+      }
+      assert.deepEqual(failures.slice(0, 5), []);
+      // Both happen often enough for the search to say something.
+      assert.ok(acted > 2_000, `only ${acted} events were acted on`);
+      assert.ok(changed > 200, `only ${changed} changes were taken`);
+    });
+  });
+});
+
+// ----------------------------------------------------------------------------- one value in one place
+
+describe('a field that is missing, of the wrong kind, or cannot be read', () => {
+  // Nothing in a dispatch is trusted. Each row puts values into one place of an event that is
+  // otherwise what the stand-in sends, converts it and says what becomes of it. A place is absent
+  // when the event does not hold its key, or holds `undefined` there; whatever else it holds is
+  // there, `null` included. No row lets a place that is there and cannot be read pass for an
+  // absent one.
+
+  /** A value, and the words that name it when a row fails. */
+  type Held = readonly [what: string, value: unknown];
+
+  const ABSENT: Held[] = [['undefined', undefined]];
+  const NULL: Held[] = [['null', null]];
+
+  /** What an event can hold that is no text. */
+  const NO_TEXT: Held[] = [
+    ...NULL,
+    ['zero', 0],
+    ['a number', 7],
+    ['the largest number', Number.MAX_VALUE],
+    ['false', false],
+    ['true', true],
+    ['an object', {}],
+    ['a list', []],
+  ];
+
+  /** What an event can hold where `id` belongs that is no id of Discord. */
+  const noId = (id: string): Held[] => [
+    ...NO_TEXT,
+    ['an empty string', ''],
+    ['a word', 'owner'],
+    ['an id of Slack', 'U0000000001'],
+    ['the id as a number', Number(id)],
+    ['the id with a space behind it', `${id} `],
+    ['the id with a zero in front', `0${id}`],
+    ['a list that holds it', [id]],
+    ['an object that holds it', { id }],
+  ];
+
+  /** What an event can hold where the object `inner` belongs that is no object. */
+  const noObject = (inner: unknown): Held[] => [
+    ...NULL,
+    ['an empty string', ''],
+    ['text', 'x'],
+    ['zero', 0],
+    ['a number', 7],
+    ['false', false],
+    ['true', true],
+    ['an empty list', []],
+    ['a list that holds it', [inner]],
+  ];
+
+  /** What an event can hold where a list belongs that is no list. */
+  const NO_LIST: Held[] = [
+    ...NULL,
+    ['an empty string', ''],
+    ['text', 'x'],
+    ['zero', 0],
+    ['a number', 7],
+    ['false', false],
+    ['true', true],
+    ['an object', {}],
+    ['an object that looks like a list', { 0: {}, length: 1 }],
+  ];
+
+  /** What an event can hold where a whole number of at least zero belongs that is none. */
+  const noCount = (count: number): Held[] => [
+    ...NULL,
+    ['an empty string', ''],
+    ['the number as text', String(count)],
+    ['a negative number', -1],
+    ['a fraction', count + 0.5],
+    ['the largest number', Number.MAX_VALUE],
+    ['infinity', Number.POSITIVE_INFINITY],
+    ['no number', Number.NaN],
+    ['false', false],
+    ['true', true],
+    ['an object', {}],
+    ['a list that holds it', [count]],
+  ];
+
+  const NO_ID = 'what is no id of Discord';
+  const NO_KEY = 'undefined, which is how an absent key reads';
+
+  /** Where a place is inside an event: the keys, and for a list the index, that lead to it. */
+  type Path = readonly (string | number)[];
+
+  /** The path a place is written as: its keys with dots between them, an index as a number. */
+  const pathOf = (place: string): Path =>
+    place.split('.').map((key) => (/^\d+$/.test(key) ? Number(key) : key));
+
+  function heldAt(payload: unknown, path: Path): unknown {
+    return path.reduce<unknown>(
+      (holder, key) => (holder as Record<string | number, unknown> | null | undefined)?.[key],
+      payload,
+    );
+  }
+
+  /** A copy of `payload` that holds `value` in the place at `path`. */
+  function putAt<Payload>(payload: Payload, path: Path, value: unknown): Payload {
+    const copy = structuredClone(payload);
+    const holder = heldAt(copy, path.slice(0, -1)) as Record<string | number, unknown>;
+    holder[path[path.length - 1] ?? ''] = value;
+    return copy;
+  }
+
+  /** One dispatch: its name and its data. */
+  type Dispatch = { name: string; data: Json };
+
+  type Row = {
+    /** The key the row is about, as a path into the data of the event. */
+    place: string;
+    /** What the place holds, and what the event around it looks like where that matters. */
+    holds: string;
+    /** The values the row puts into the place. Each must end the same way. */
+    values: readonly Held[];
+    /** The event the values are put into. */
+    base: Dispatch;
+    /** What becomes of the event, outcome by outcome. */
+    becomes: readonly string[];
+  };
+
+  function row(
+    place: string,
+    holds: string,
+    values: readonly Held[],
+    base: Dispatch,
+    ...becomes: string[]
+  ): Row {
+    return { place, holds, values, base, becomes };
+  }
+
+  // One server, in which the adapter has seen everything the rows start from.
+  const b = bench();
+  const everything: Known = b.known;
+  const convert = ({ name, data }: Dispatch): Outcome[] => readDispatch(name, data, everything);
+
+  const { thread: THREAD } = task(b);
+  const typedAtTop = b.world.owner.post(IDS.channel, 'run the tests');
+  const typedInThread = b.world.owner.post(THREAD, 'and the linter');
+  b.take('MESSAGE_CREATE', typedAtTop);
+  b.take('MESSAGE_CREATE', typedInThread);
+  const editedInThread = b.world.owner.edit(typedInThread, 'and the formatter');
+  const removed = b.world.owner.post(THREAD, 'never mind');
+  b.take('MESSAGE_CREATE', removed);
+  const approval = card(b, THREAD, ['approval.approve|apr_1']);
+  const clicked = b.world.owner.click(approval, 'approval.approve|apr_1');
+  const otherThread = b.world.owner.startThread(
+    b.world.owner.post(IDS.otherChannel, 'for the other'),
+    'task',
+  );
+  b.take('THREAD_CREATE', otherThread);
+  b.lookUp(IDS.otherChannel);
+
+  const aMessage: Dispatch = { name: 'MESSAGE_CREATE', data: typedAtTop };
+  const aReply: Dispatch = { name: 'MESSAGE_CREATE', data: typedInThread };
+  const anEdit: Dispatch = { name: 'MESSAGE_UPDATE', data: editedInThread };
+  const aDeletion: Dispatch = { name: 'MESSAGE_DELETE', data: b.world.owner.remove(removed) };
+  const aBulkDeletion: Dispatch = {
+    name: 'MESSAGE_DELETE_BULK',
+    data: { ids: [typedInThread.id, removed.id], channel_id: THREAD, guild_id: IDS.guild },
+  };
+  const aClick: Dispatch = { name: 'INTERACTION_CREATE', data: clicked };
+  const aThread: Dispatch = {
+    name: 'THREAD_UPDATE',
+    data: b.world.owner.renameThread(THREAD, 'another name'),
+  };
+  const aThreadDeletion: Dispatch = {
+    name: 'THREAD_DELETE',
+    data: { id: THREAD, guild_id: IDS.guild, parent_id: IDS.channel, type: CHANNEL_TYPE.PUBLIC_THREAD },
+  };
+  const aGuild: Dispatch = { name: 'GUILD_CREATE', data: b.world.guildCreateJson() };
+  const aThreadList: Dispatch = {
+    name: 'THREAD_LIST_SYNC',
+    data: {
+      guild_id: IDS.guild,
+      threads: [b.world.channelJson(b.world.channelOrRefuse(THREAD)), otherThread],
+      members: [],
+    },
+  };
+
+  it('starts from events that are handed on, or learned from, as they stand', () => {
+    assert.deepEqual(verdicts(convert(aMessage)), ['allowed', 'remember']);
+    assert.deepEqual(verdicts(convert(aReply)), ['allowed', 'remember']);
+    assert.deepEqual(verdicts(convert(anEdit)), ['allowed as message_changed', 'remember']);
+    assert.deepEqual(verdicts(convert(aDeletion)), ['allowed as message_deleted']);
+    assert.deepEqual(verdicts(convert(aBulkDeletion)), [
+      'allowed as message_deleted',
+      'allowed as message_deleted',
+    ]);
+    assert.deepEqual(verdicts(convert(aClick)), ['allowed']);
+    assert.deepEqual(verdicts(convert(aThread)), ['thread']);
+    assert.deepEqual(verdicts(convert(aThreadDeletion)), ['forget']);
+    assert.deepEqual(verdicts(convert(aGuild)), ['thread', 'elsewhere']);
+    assert.deepEqual(verdicts(convert(aThreadList)), ['thread', 'elsewhere']);
+  });
+
+  /** One test for each row: every value of the row is converted. */
+  function decide(rows: readonly Row[]): void {
+    for (const { place, holds, values, base, becomes } of rows) {
+      it(`${base.name}: ${place} holds ${holds}: ${becomes.join(', ')}`, () => {
+        const seen = values.map(([what, value]) => [
+          what,
+          verdicts(convert({ name: base.name, data: putAt(base.data, pathOf(place), value) })),
+        ]);
+        assert.deepEqual(
+          seen,
+          values.map(([what]) => [what, becomes]),
+        );
+      });
+    }
+  }
+
+  /**
+   * `payload`, noting in `read` every key that is read from it or from an object inside it, as a
+   * path such as `author.id`. A list adds nothing to the path.
+   */
+  function noting<T extends object>(payload: T, read: Set<string>, path = ''): T {
+    return new Proxy(payload, {
+      get(target, key, receiver) {
+        const value: unknown = Reflect.get(target, key, receiver);
+        if (typeof key !== 'string') return value;
+        let below = path;
+        if (!Array.isArray(target)) {
+          below = path === '' ? key : `${path}.${key}`;
+          read.add(below);
+        }
+        if (typeof value !== 'object' || value === null) return value;
+        return noting(value, read, below);
+      },
+    });
+  }
+
+  /** The places the rows of a table are about, without the indexes of lists. */
+  const placesOf = (rows: readonly Row[]): string[] =>
+    [...new Set(rows.map(({ place }) => place.replace(/\.\d+/g, '')))].sort();
+
+  /** Every place the conversion reads of the events the rows make. */
+  function placesRead(rows: readonly Row[]): string[] {
+    const read = new Set<string>();
+    for (const { place, values, base } of rows) {
+      for (const [, value] of values) {
+        readDispatch(base.name, noting(putAt(base.data, pathOf(place), value), read), everything);
+      }
+    }
+    return [...read].sort();
+  }
+
+  // --------------------------------------------------------------------------- a new message
+
+  const messageRows: Row[] = [
+    // In which server.
+    row('guild_id', NO_KEY, ABSENT, aMessage, 'nothing: no_guild'),
+    row('guild_id', NO_ID, noId(IDS.guild), aMessage, 'nothing: unreadable guild_id'),
+    row('guild_id', 'another server', [['another server', ANOTHER_GUILD]], aMessage, 'nothing: other_guild'),
+    // In which channel.
+    row('channel_id', NO_KEY, ABSENT, aMessage, 'nothing: unreadable channel_id'),
+    row('channel_id', NO_ID, noId(IDS.channel), aMessage, 'nothing: unreadable channel_id'),
+    row('channel_id', NO_ID, noId(THREAD), aReply, 'nothing: unreadable channel_id'),
+    row(
+      'channel_id',
+      'a channel that is not known',
+      [['an unknown channel', UNKNOWN_CHANNEL]],
+      aMessage,
+      'lookup',
+    ),
+    row(
+      'channel_id',
+      'a thread of another channel',
+      [['a thread elsewhere', otherThread.id]],
+      aReply,
+      'nothing: other_channel',
+    ),
+    // Which message.
+    row('id', NO_KEY, ABSENT, aMessage, 'nothing: unreadable id'),
+    row('id', NO_ID, noId(typedAtTop.id), aMessage, 'nothing: unreadable id'),
+    // What kind of message.
+    row('type', NO_KEY, ABSENT, aMessage, 'nothing: unreadable type'),
+    row('type', 'what is no whole number of at least zero', noCount(0), aMessage, 'nothing: unreadable type'),
+    row('type', 'the type of a reply', [['19', 19]], aMessage, 'allowed', 'remember'),
+    // Who wrote it.
+    row('author', NO_KEY, ABSENT, aMessage, 'nothing: unreadable author'),
+    row(
+      'author',
+      'what is no object',
+      [...noObject(typedAtTop.author), ['the id of the owner', IDS.owner]],
+      aMessage,
+      'nothing: unreadable author',
+    ),
+    row('author.id', NO_KEY, ABSENT, aMessage, 'nothing: unreadable author.id'),
+    row('author.id', NO_ID, noId(IDS.owner), aMessage, 'nothing: unreadable author.id'),
+    row(
+      'author.id',
+      'the id of somebody else',
+      [['a stranger', IDS.stranger]],
+      aMessage,
+      'refused: not_owner',
+      'remember',
+    ),
+    row('author.bot', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
+    row('author.bot', 'true', [['true', true]], aMessage, 'refused: bot'),
+    row(
+      'author.bot',
+      'what is neither true nor false',
+      [
+        ...NULL,
+        ['an empty string', ''],
+        ['the word true', 'true'],
+        ['zero', 0],
+        ['one', 1],
+        ['an object', {}],
+        ['a list', []],
+      ],
+      aMessage,
+      'nothing: unreadable author.bot',
+    ),
+    row('webhook_id', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
+    row('webhook_id', NO_ID, noId(IDS.webhook), aMessage, 'nothing: unreadable webhook_id'),
+    row('webhook_id', 'the id of a webhook', [['a webhook', IDS.webhook]], aMessage, 'refused: bot'),
+    row('application_id', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
+    row('application_id', NO_ID, noId(IDS.application), aMessage, 'nothing: unreadable application_id'),
+    row(
+      'application_id',
+      'the id of an application',
+      [['an application', IDS.application]],
+      aMessage,
+      'refused: bot',
+    ),
+    // What it holds.
+    row('content', NO_KEY, ABSENT, aMessage, 'nothing: unreadable content'),
+    row('content', 'what is no text', NO_TEXT, aMessage, 'nothing: unreadable content'),
+    row('content', 'no words', [['an empty string', '']], aMessage, 'allowed', 'remember'),
+    row('attachments', NO_KEY, ABSENT, aMessage, 'nothing: unreadable attachments'),
+    row('attachments', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable attachments'),
+    row('sticker_items', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
+    row('sticker_items', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable sticker_items'),
+    row('message_snapshots', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
+    row('message_snapshots', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable message_snapshots'),
+    // When it was sent.
+    row('timestamp', NO_KEY, ABSENT, aMessage, 'nothing: unreadable timestamp'),
+    row(
+      'timestamp',
+      'what is no time',
+      [
+        ...NO_TEXT,
+        ['an empty string', ''],
+        ['a word', 'now'],
+        ['a thirteenth month', '2017-13-11T17:27:07Z'],
+        ['a day its month does not have', '2017-02-30T17:27:07Z'],
+        ['the time in milliseconds', String(NOW)],
+      ],
+      aMessage,
+      'nothing: unreadable timestamp',
+    ),
+  ];
+
+  describe('a new message', () => {
+    decide(messageRows);
+
+    it('has a row for every place the conversion reads of a new message', () => {
+      assert.deepEqual(placesRead(messageRows), placesOf(messageRows));
+    });
+  });
+
+  // --------------------------------------------------------------------------- an edit
+
+  const editRows: Row[] = [
+    row('guild_id', NO_KEY, ABSENT, anEdit, 'nothing: no_guild'),
+    row('guild_id', NO_ID, noId(IDS.guild), anEdit, 'nothing: unreadable guild_id'),
+    row('channel_id', NO_KEY, ABSENT, anEdit, 'nothing: unreadable channel_id'),
+    row('channel_id', NO_ID, noId(THREAD), anEdit, 'nothing: unreadable channel_id'),
+    row(
+      'channel_id',
+      'a channel that is not known',
+      [['an unknown channel', UNKNOWN_CHANNEL]],
+      anEdit,
+      'lookup',
+    ),
+    // Whether it is an edit. A message that was never edited says so with null.
+    row('edited_timestamp', NO_KEY, ABSENT, anEdit, 'nothing: not_an_edit'),
+    row(
+      'edited_timestamp',
+      'null, which says that the message was never edited',
+      NULL,
+      anEdit,
+      'nothing: not_an_edit',
+    ),
+    row(
+      'edited_timestamp',
+      'what is neither a time nor null',
+      [...NO_TEXT.filter(([, value]) => value !== null), ['an empty string', ''], ['a word', 'now']],
+      anEdit,
+      'nothing: unreadable edited_timestamp',
+    ),
+    row('id', NO_KEY, ABSENT, anEdit, 'nothing: unreadable id'),
+    row('id', NO_ID, noId(typedInThread.id), anEdit, 'nothing: unreadable id'),
+    row('type', NO_KEY, ABSENT, anEdit, 'nothing: unreadable type'),
+    row('type', 'what is no whole number of at least zero', noCount(0), anEdit, 'nothing: unreadable type'),
+    row('type', 'a type nobody types', [['7', 7]], anEdit, 'refused: subtype'),
+    row('author', NO_KEY, ABSENT, anEdit, 'nothing: unreadable author'),
+    row('author', 'what is no object', noObject(editedInThread.author), anEdit, 'nothing: unreadable author'),
+    row('author.id', NO_KEY, ABSENT, anEdit, 'nothing: unreadable author.id'),
+    row('author.id', NO_ID, noId(IDS.owner), anEdit, 'nothing: unreadable author.id'),
+    row('author.bot', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
+    row('author.bot', 'true', [['true', true]], anEdit, 'refused: bot'),
+    row(
+      'author.bot',
+      'what is neither true nor false',
+      [...NULL, ['one', 1]],
+      anEdit,
+      'nothing: unreadable author.bot',
+    ),
+    row('webhook_id', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
+    row('webhook_id', NO_ID, noId(IDS.webhook), anEdit, 'nothing: unreadable webhook_id'),
+    row('application_id', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
+    row('application_id', NO_ID, noId(IDS.application), anEdit, 'nothing: unreadable application_id'),
+    row('content', NO_KEY, ABSENT, anEdit, 'nothing: unreadable content'),
+    row('content', 'what is no text', NO_TEXT, anEdit, 'nothing: unreadable content'),
+    row('attachments', NO_KEY, ABSENT, anEdit, 'nothing: unreadable attachments'),
+    row('attachments', 'what is no list', NO_LIST, anEdit, 'nothing: unreadable attachments'),
+    row('sticker_items', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
+    row('sticker_items', 'what is no list', NO_LIST, anEdit, 'nothing: unreadable sticker_items'),
+    row('message_snapshots', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
+    row('message_snapshots', 'what is no list', NO_LIST, anEdit, 'nothing: unreadable message_snapshots'),
+  ];
+
+  describe('an edit', () => {
+    decide(editRows);
+
+    it('has a row for every place the conversion reads of an update', () => {
+      assert.deepEqual(placesRead(editRows), placesOf(editRows));
+    });
+
+    it('is not asked when it was sent: an edit is handed on whatever its timestamp holds', () => {
+      for (const [, value] of [...ABSENT, ...NO_TEXT]) {
+        assert.deepEqual(
+          verdicts(convert({ name: anEdit.name, data: { ...anEdit.data, timestamp: value } })),
+          ['allowed as message_changed', 'remember'],
+        );
+      }
+    });
+  });
+
+  // --------------------------------------------------------------------------- a deletion
+
+  const deletionRows: Row[] = [
+    row('guild_id', NO_KEY, ABSENT, aDeletion, 'nothing: no_guild'),
+    row('guild_id', NO_ID, noId(IDS.guild), aDeletion, 'nothing: unreadable guild_id'),
+    row('guild_id', 'another server', [['another server', ANOTHER_GUILD]], aDeletion, 'nothing: other_guild'),
+    row('channel_id', NO_KEY, ABSENT, aDeletion, 'nothing: unreadable channel_id'),
+    row('channel_id', NO_ID, noId(THREAD), aDeletion, 'nothing: unreadable channel_id'),
+    row(
+      'channel_id',
+      'a channel that is not known',
+      [['an unknown channel', UNKNOWN_CHANNEL]],
+      aDeletion,
+      'lookup',
+    ),
+    row(
+      'channel_id',
+      'the machine channel, where the message did not stand',
+      [['the machine channel', IDS.channel]],
+      aDeletion,
+      'nothing: not_remembered',
+    ),
+    row('id', NO_KEY, ABSENT, aDeletion, 'nothing: unreadable id'),
+    row('id', NO_ID, noId(removed.id), aDeletion, 'nothing: unreadable id'),
+    row(
+      'id',
+      'a message that was not handed on',
+      [['another message', far(31)]],
+      aDeletion,
+      'nothing: not_remembered',
+    ),
+  ];
+
+  const bulkRows: Row[] = [
+    row('guild_id', NO_KEY, ABSENT, aBulkDeletion, 'nothing: no_guild'),
+    row('guild_id', NO_ID, noId(IDS.guild), aBulkDeletion, 'nothing: unreadable guild_id'),
+    row('channel_id', NO_KEY, ABSENT, aBulkDeletion, 'nothing: unreadable channel_id'),
+    row('channel_id', NO_ID, noId(THREAD), aBulkDeletion, 'nothing: unreadable channel_id'),
+    row('ids', NO_KEY, ABSENT, aBulkDeletion, 'nothing: unreadable ids'),
+    row('ids', 'what is no list', NO_LIST, aBulkDeletion, 'nothing: unreadable ids'),
+    row('ids.0', NO_KEY, ABSENT, aBulkDeletion, 'nothing: unreadable ids', 'allowed as message_deleted'),
+    row(
+      'ids.0',
+      NO_ID,
+      noId(typedInThread.id),
+      aBulkDeletion,
+      'nothing: unreadable ids',
+      'allowed as message_deleted',
+    ),
+    row(
+      'ids.1',
+      NO_ID,
+      noId(removed.id),
+      aBulkDeletion,
+      'allowed as message_deleted',
+      'nothing: unreadable ids',
+    ),
+  ];
+
+  describe('a deletion', () => {
+    decide(deletionRows);
+    decide(bulkRows);
+
+    it('has a row for every place the conversion reads of a deletion, of one message and of several', () => {
+      assert.deepEqual(placesRead(deletionRows), placesOf(deletionRows));
+      assert.deepEqual(placesRead(bulkRows), placesOf(bulkRows));
+    });
+  });
+
+  // --------------------------------------------------------------------------- a click
+
+  const clickRows: Row[] = [
+    // What kind of interaction.
+    row('type', NO_KEY, ABSENT, aClick, 'nothing: unreadable type'),
+    row('type', 'what is no whole number of at least zero', noCount(3), aClick, 'nothing: unreadable type'),
+    row('data', NO_KEY, ABSENT, aClick, 'nothing: unreadable data'),
+    row('data', 'what is no object', noObject(clicked.data), aClick, 'nothing: unreadable data'),
+    row('data.component_type', NO_KEY, ABSENT, aClick, 'nothing: unreadable data.component_type'),
+    row(
+      'data.component_type',
+      'what is no whole number of at least zero',
+      noCount(2),
+      aClick,
+      'nothing: unreadable data.component_type',
+    ),
+    // In which server.
+    row('guild_id', NO_KEY, ABSENT, aClick, 'nothing: no_guild'),
+    row('guild_id', NO_ID, noId(IDS.guild), aClick, 'nothing: unreadable guild_id'),
+    row('guild_id', 'another server', [['another server', ANOTHER_GUILD]], aClick, 'nothing: other_guild'),
+    // On which message.
+    row('message', NO_KEY, ABSENT, aClick, 'nothing: unreadable message'),
+    row('message', 'what is no object', noObject(clicked.message), aClick, 'nothing: unreadable message'),
+    row('message.channel_id', NO_KEY, ABSENT, aClick, 'nothing: unreadable message.channel_id'),
+    row('message.channel_id', NO_ID, noId(THREAD), aClick, 'nothing: unreadable message.channel_id'),
+    row('channel_id', NO_KEY, ABSENT, aClick, 'allowed'),
+    row('channel_id', NO_ID, noId(THREAD), aClick, 'nothing: unreadable channel_id'),
+    row(
+      'channel_id',
+      'another channel than the message names',
+      [
+        ['the machine channel', IDS.channel],
+        ['an unknown channel', UNKNOWN_CHANNEL],
+      ],
+      aClick,
+      'nothing: unreadable channel_id',
+    ),
+    row('message.id', NO_KEY, ABSENT, aClick, 'nothing: unreadable message.id'),
+    row('message.id', NO_ID, noId(approval.id), aClick, 'nothing: unreadable message.id'),
+    // Which button.
+    row('data.custom_id', NO_KEY, ABSENT, aClick, 'nothing: unreadable data.custom_id'),
+    row('data.custom_id', 'what is no text', NO_TEXT, aClick, 'nothing: unreadable data.custom_id'),
+    row(
+      'data.custom_id',
+      'text that cannot be unpacked',
+      [
+        ['an empty string', ''],
+        ['a word', 'approve'],
+      ],
+      aClick,
+      'nothing: unknown_button',
+    ),
+    // Who clicked.
+    row('member', NO_KEY, ABSENT, aClick, 'nothing: unreadable member'),
+    row(
+      'member',
+      'what is no object',
+      [...noObject(clicked.member), ['the id of the owner', IDS.owner]],
+      aClick,
+      'nothing: unreadable member',
+    ),
+    row('member.user', NO_KEY, ABSENT, aClick, 'nothing: unreadable member.user'),
+    row(
+      'member.user',
+      'what is no object',
+      [...noObject({ id: IDS.owner }), ['the id of the owner', IDS.owner]],
+      aClick,
+      'nothing: unreadable member.user',
+    ),
+    row('member.user.id', NO_KEY, ABSENT, aClick, 'nothing: unreadable member.user.id'),
+    row('member.user.id', NO_ID, noId(IDS.owner), aClick, 'nothing: unreadable member.user.id'),
+    row(
+      'member.user.id',
+      'the id of somebody else',
+      [['a stranger', IDS.stranger]],
+      aClick,
+      'refused: not_owner',
+    ),
+    // To which application, and which interaction it is.
+    row('application_id', NO_KEY, ABSENT, aClick, 'nothing: unreadable application_id'),
+    row('application_id', NO_ID, noId(IDS.application), aClick, 'nothing: unreadable application_id'),
+    row('id', NO_KEY, ABSENT, aClick, 'nothing: unreadable id'),
+    row('id', NO_ID, noId(clicked.id), aClick, 'nothing: unreadable id'),
+    row('token', NO_KEY, ABSENT, aClick, 'nothing: unreadable token'),
+    row(
+      'token',
+      'what is no text that is not empty',
+      [...NO_TEXT, ['an empty string', '']],
+      aClick,
+      'nothing: unreadable token',
+    ),
+  ];
+
+  describe('a click', () => {
+    decide(clickRows);
+
+    it('has a row for every place the conversion reads of a click', () => {
+      assert.deepEqual(placesRead(clickRows), placesOf(clickRows));
+    });
+
+    it('names its clicker by the member alone: a user beside the member is not read', () => {
+      const withUser = { ...clicked, user: { id: IDS.stranger } };
+      const [outcome] = convert({ name: 'INTERACTION_CREATE', data: withUser });
+      assert.equal(outcome?.kind === 'click' && outcome.action.userId, IDS.owner);
+      // A click that names a user and no member is none of a server.
+      const onlyUser = { ...clicked, member: undefined, user: { id: IDS.owner } };
+      assert.deepEqual(verdicts(convert({ name: 'INTERACTION_CREATE', data: onlyUser })), [
+        'nothing: unreadable member',
+      ]);
+    });
+  });
+
+  // --------------------------------------------------------------------------- where a thread hangs
+
+  const threadRows: Row[] = [
+    row('guild_id', NO_KEY, ABSENT, aThread, 'thread'),
+    row('guild_id', NO_ID, noId(IDS.guild), aThread, 'nothing: unreadable guild_id'),
+    row('guild_id', 'another server', [['another server', ANOTHER_GUILD]], aThread, 'nothing: other_guild'),
+    row('id', NO_KEY, ABSENT, aThread, 'nothing: unreadable id'),
+    row('id', NO_ID, noId(THREAD), aThread, 'nothing: unreadable id'),
+    row('type', NO_KEY, ABSENT, aThread, 'nothing: unreadable type'),
+    row('type', 'what is no whole number of at least zero', noCount(11), aThread, 'nothing: unreadable type'),
+    row(
+      'type',
+      'the type of a channel that is no thread',
+      [
+        ['a text channel', 0],
+        ['a forum', 15],
+        ['an unknown type', 99],
+      ],
+      aThread,
+      'elsewhere',
+    ),
+    row('parent_id', NO_KEY, ABSENT, aThread, 'nothing: unreadable parent_id'),
+    row('parent_id', NO_ID, noId(IDS.channel), aThread, 'nothing: unreadable parent_id'),
+    row('parent_id', 'another channel', [['another channel', IDS.otherChannel]], aThread, 'elsewhere'),
+  ];
+
+  const threadDeletionRows: Row[] = [
+    row('guild_id', NO_KEY, ABSENT, aThreadDeletion, 'forget'),
+    row('guild_id', NO_ID, noId(IDS.guild), aThreadDeletion, 'nothing: unreadable guild_id'),
+    row(
+      'guild_id',
+      'another server',
+      [['another server', ANOTHER_GUILD]],
+      aThreadDeletion,
+      'nothing: other_guild',
+    ),
+    row('id', NO_KEY, ABSENT, aThreadDeletion, 'nothing: unreadable id'),
+    row('id', NO_ID, noId(THREAD), aThreadDeletion, 'nothing: unreadable id'),
+  ];
+
+  const guildRows: Row[] = [
+    row('id', NO_KEY, ABSENT, aGuild, 'nothing: unreadable id'),
+    row('id', NO_ID, noId(IDS.guild), aGuild, 'nothing: unreadable id'),
+    row('id', 'another server', [['another server', ANOTHER_GUILD]], aGuild, 'nothing: other_guild'),
+    row('threads', NO_KEY, ABSENT, aGuild, 'nothing: nothing_listed'),
+    row('threads', 'what is no list', NO_LIST, aGuild, 'nothing: unreadable threads'),
+    row(
+      'threads.0',
+      'what is no object',
+      [...ABSENT, ...noObject({})],
+      aGuild,
+      'nothing: unreadable threads',
+      'elsewhere',
+    ),
+    row(
+      'threads.0.id',
+      NO_ID,
+      [...ABSENT, ...noId(THREAD)],
+      aGuild,
+      'nothing: unreadable threads.id',
+      'elsewhere',
+    ),
+    row(
+      'threads.0.type',
+      'what is no whole number of at least zero',
+      [...ABSENT, ...noCount(11)],
+      aGuild,
+      'nothing: unreadable threads.type',
+      'elsewhere',
+    ),
+    row(
+      'threads.0.parent_id',
+      NO_ID,
+      [...ABSENT, ...noId(IDS.channel)],
+      aGuild,
+      'nothing: unreadable threads.parent_id',
+      'elsewhere',
+    ),
+    row(
+      'threads.1.parent_id',
+      NO_ID,
+      noId(IDS.otherChannel),
+      aGuild,
+      'thread',
+      'nothing: unreadable threads.parent_id',
+    ),
+    row(
+      'threads.1.parent_id',
+      'the machine channel',
+      [['the machine channel', IDS.channel]],
+      aGuild,
+      'thread',
+      'thread',
+    ),
+  ];
+
+  const threadListRows: Row[] = [
+    row('guild_id', NO_KEY, ABSENT, aThreadList, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_ID, noId(IDS.guild), aThreadList, 'nothing: unreadable guild_id'),
+    row(
+      'guild_id',
+      'another server',
+      [['another server', ANOTHER_GUILD]],
+      aThreadList,
+      'nothing: other_guild',
+    ),
+    row('threads', NO_KEY, ABSENT, aThreadList, 'nothing: unreadable threads'),
+    row('threads', 'what is no list', NO_LIST, aThreadList, 'nothing: unreadable threads'),
+    row(
+      'threads.0',
+      'what is no object',
+      [...ABSENT, ...noObject({})],
+      aThreadList,
+      'nothing: unreadable threads',
+      'elsewhere',
+    ),
+    row(
+      'threads.0.id',
+      NO_ID,
+      [...ABSENT, ...noId(THREAD)],
+      aThreadList,
+      'nothing: unreadable threads.id',
+      'elsewhere',
+    ),
+    row(
+      'threads.0.type',
+      'what is no whole number of at least zero',
+      [...ABSENT, ...noCount(11)],
+      aThreadList,
+      'nothing: unreadable threads.type',
+      'elsewhere',
+    ),
+    row(
+      'threads.0.parent_id',
+      NO_ID,
+      [...ABSENT, ...noId(IDS.channel)],
+      aThreadList,
+      'nothing: unreadable threads.parent_id',
+      'elsewhere',
+    ),
+  ];
+
+  describe('where a thread hangs', () => {
+    decide(threadRows);
+    decide(threadDeletionRows);
+    decide(guildRows);
+    decide(threadListRows);
+
+    it('has a row for every place the conversion reads of an event about threads', () => {
+      assert.deepEqual(placesRead(threadRows), placesOf(threadRows));
+      assert.deepEqual(placesRead(threadDeletionRows), placesOf(threadDeletionRows));
+      assert.deepEqual(placesRead(guildRows), placesOf(guildRows));
+      assert.deepEqual(placesRead(threadListRows), placesOf(threadListRows));
+    });
+  });
+
+  // --------------------------------------------------------------------------- the data itself
+
+  it('is nothing when the data of an event of the list is no object', () => {
+    const names = [
+      'MESSAGE_CREATE',
+      'MESSAGE_UPDATE',
+      'MESSAGE_DELETE',
+      'MESSAGE_DELETE_BULK',
+      'INTERACTION_CREATE',
+      'GUILD_CREATE',
+      'THREAD_CREATE',
+      'THREAD_UPDATE',
+      'THREAD_DELETE',
+      'THREAD_LIST_SYNC',
+    ];
+    for (const name of names) {
+      for (const [what, data] of [...ABSENT, ...noObject(typedAtTop)]) {
+        assert.deepEqual(
+          readDispatch(name, data, everything),
+          [{ kind: 'nothing', reason: 'unreadable' }],
+          `${name} with ${what}`,
+        );
+      }
+    }
+  });
+
+  // --------------------------------------------------------------------------- every place at once
+
+  // The tables name the places that are read. This part asks the same of every key of an event,
+  // and of every key it could hold, so that nothing depends on a place having been thought of.
+
+  /** Every key that stands anywhere inside a value. */
+  function keysIn(value: unknown): string[] {
+    if (Array.isArray(value)) return value.flatMap(keysIn);
+    if (typeof value !== 'object' || value === null) return [];
+    return Object.entries(value).flatMap(([key, held]) => [key, ...keysIn(held)]);
+  }
+
+  /**
+   * The path of every place inside `value`: each entry of a list and, for each object, each key
+   * it holds and each key of `keys` it does not hold.
+   */
+  function placesIn(value: unknown, keys: readonly string[], path: Path = []): Path[] {
+    if (Array.isArray(value)) {
+      return value.flatMap((entry, index) => [[...path, index], ...placesIn(entry, keys, [...path, index])]);
+    }
+    if (typeof value !== 'object' || value === null) return [];
+    const held = Object.entries(value);
+    const own = [...new Set([...held.map(([key]) => key), ...keys])].map((key): Path => [...path, key]);
+    return [...own, ...held.flatMap(([key, inner]) => placesIn(inner, keys, [...path, key]))];
+  }
+
+  const EMPTY_STRING: Held = ['an empty string', ''];
+  const TEXT: Held = ['text', 'x'];
+
+  /**
+   * The values that cannot be read in the place of `was`. Text is among them only where no text
+   * belongs: in the place of an id it would be another id. A number is not among them where a
+   * number belongs, and neither is true or false where one of the two does: there it would be
+   * another type of message, or another answer. An object without keys is not among them where
+   * an object belongs, and an empty list is not where a list does: what those lack is absent,
+   * not unreadable.
+   */
+  function unreadableFor(was: unknown): Held[] {
+    if (was === undefined || typeof was === 'string') return [...NO_TEXT, EMPTY_STRING];
+    const ofTheSameKind = (value: unknown): boolean => {
+      if (typeof was !== 'object') return typeof value === typeof was;
+      return typeof value === 'object' && value !== null && Array.isArray(was) === Array.isArray(value);
+    };
+    return [...NO_TEXT.filter(([, value]) => !ofTheSameKind(value)), EMPTY_STRING, TEXT];
+  }
+
+  /**
+   * What an event leads to, each as one line: a message or a click the bridge acts on, with the
+   * message, the thread, the addressee and the button it names; a message that is remembered with
+   * its author; a channel that is taken for a thread of the machine; a lookup.
+   */
+  function effectsOf(outcomes: readonly Outcome[]): string[] {
+    return outcomes.flatMap((outcome): string[] => {
+      switch (outcome.kind) {
+        case 'message': {
+          const { ref, threadTs, subtype, mentions } = outcome.message;
+          if (!judged(outcome.message).startsWith('allowed')) return [];
+          return [`message ${JSON.stringify([ref, threadTs, subtype, mentions[0]])}`];
+        }
+        case 'click': {
+          const { on, threadTs, actionId, value } = outcome.action;
+          if (judged(outcome.action) !== 'allowed') return [];
+          return [`click ${JSON.stringify([on, threadTs, actionId, value])}`];
+        }
+        case 'remember':
+          return [`remember ${JSON.stringify([outcome.ref, outcome.userId])}`];
+        case 'channel':
+          return outcome.standing === 'thread' ? [`thread ${outcome.channelId}`] : [];
+        case 'lookup':
+          return [`lookup ${outcome.channelId}`];
+        default:
+          return [];
+      }
+    });
+  }
+
+  /** Events of every kind, among them those that are refused, dropped or lead to a lookup as they stand. */
+  const DISPATCHES: Readonly<Record<string, Dispatch>> = (() => {
+    const own = botPost(b, THREAD, { content: '끝났습니다' });
+    const inDm = b.world.owner.dm('run the tests');
+    const elsewhere = b.world.owner.post(IDS.otherChannel, 'for the other machine');
+    const topCard = card(b, IDS.channel, ['session.stop|ses_1']);
+    const message = (data: unknown): Dispatch => ({ name: 'MESSAGE_CREATE', data: data as Json });
+    const click = (data: unknown): Dispatch => ({ name: 'INTERACTION_CREATE', data: data as Json });
+    return {
+      'a typed message at the top': aMessage,
+      'a typed message in a thread': aReply,
+      'a typed message that mentions the bot': message(
+        b.world.owner.post(IDS.channel, `<@${IDS.bot}> status`),
+      ),
+      'a typed message with a file': message(
+        b.world.owner.postFile(THREAD, { name: 'a.txt', data: 'x' }, 'see'),
+      ),
+      'a reply': message(b.world.owner.reply(own, 'thanks')),
+      'a message of a stranger': message(b.world.stranger.post(THREAD, 'run the tests')),
+      'a post of the bot': message(own),
+      'a post of another bot': message(b.world.otherBot.post(IDS.channel, 'pong')),
+      'a post of a webhook': message(b.world.webhook.post(IDS.channel, 'deployed')),
+      'a system message of the owner': message(
+        b.world.owner.system(THREAD, MESSAGE_TYPE.CHANNEL_NAME_CHANGE),
+      ),
+      'a message for somebody else at the top': message(
+        b.world.owner.post(IDS.channel, `<@${IDS.stranger}> hi`),
+      ),
+      'a direct message': message(inDm),
+      'a message in another channel': message(elsewhere),
+      'a message in a channel the adapter has not learned about': message({
+        ...typedInThread,
+        channel_id: UNKNOWN_CHANNEL,
+      }),
+      'a message in a thread of another channel': message(
+        b.world.owner.post(otherThread.id, 'run the tests'),
+      ),
+      'a message of another server': message({ ...typedAtTop, guild_id: ANOTHER_GUILD }),
+      'an edit of a typed message': anEdit,
+      'an edit of a post of the bot': {
+        name: 'MESSAGE_UPDATE',
+        data: b.world.messageJson(
+          b.world.editMessage(THREAD, own.id, b.world.bot, { content: '정말 끝났습니다' }),
+        ),
+      },
+      'an update that is no edit': {
+        name: 'MESSAGE_UPDATE',
+        data: b.world.amend(typedAtTop, { pinned: true }),
+      },
+      'a deletion of a typed message': aDeletion,
+      'a deletion of a message that is not remembered': {
+        name: 'MESSAGE_DELETE',
+        data: { id: far(41), channel_id: THREAD, guild_id: IDS.guild },
+      },
+      'a deletion in a direct message': { name: 'MESSAGE_DELETE', data: b.world.owner.remove(inDm) },
+      'a deletion of several messages': aBulkDeletion,
+      'a click in a thread': aClick,
+      'a click at the top': click(b.world.owner.click(topCard, 'session.stop|ses_1')),
+      'a click of a stranger': click(b.world.stranger.click(topCard, 'session.stop|ses_1')),
+      'a click delivered to another application': click({ ...clicked, application_id: ANOTHER_APPLICATION }),
+      'a click on a button that cannot be unpacked': click({
+        ...clicked,
+        data: { ...clicked.data, custom_id: 'x' },
+      }),
+      'a choice from a menu': click({
+        ...clicked,
+        data: { ...clicked.data, component_type: 3, values: ['a'] },
+      }),
+      'a click in a direct message': click(b.world.owner.click(card(b, IDS.dm, ['a|b']), 'a|b')),
+      'a thread below the machine channel': aThread,
+      'a thread below another channel': { name: 'THREAD_CREATE', data: otherThread },
+      'a thread that was deleted': aThreadDeletion,
+      'the threads of the server': {
+        name: 'GUILD_CREATE',
+        data: { id: IDS.guild, unavailable: false, threads: (aGuild.data.threads as Json[]).slice(0, 2) },
+      },
+      'a list of threads': aThreadList,
+    };
+  })();
+
+  describe('every place at once', () => {
+    it('never lets a value that cannot be read make an event lead to anything the event does not lead to as it stands', () => {
+      const keys = [...new Set(Object.values(DISPATCHES).flatMap(({ data }) => keysIn(data)))];
+      const holes: string[] = [];
+      let tried = 0;
+      for (const [name, dispatch] of Object.entries(DISPATCHES)) {
+        const reference = effectsOf(convert(dispatch));
+        for (const path of placesIn(dispatch.data, keys)) {
+          const was = heldAt(dispatch.data, path);
+          for (const [what, value] of unreadableFor(was)) {
+            // An empty text is no unreadable one: it is a message without words.
+            const isEmptyText = value === '' && path.at(-1) === 'content';
+            if (isEmptyText || isDeepStrictEqual(was, value)) continue;
+            tried += 1;
+            const changed = effectsOf(
+              convert({ name: dispatch.name, data: putAt(dispatch.data, path, value) }),
+            );
+            const added = changed.filter((effect) => !reference.includes(effect));
+            if (added.length > 0) holes.push(`${name}: ${path.join('.')} holds ${what}: ${added.join(', ')}`);
+          }
+        }
+      }
+      assert.deepEqual(holes, []);
+      assert.ok(tried > 100_000, `only ${tried} substitutions were tried`);
+    });
+
+    it('never throws and never leads to more than the event does as it stands, when reading a place throws', () => {
+      const failures: string[] = [];
+      let tried = 0;
+      for (const [name, dispatch] of Object.entries(DISPATCHES)) {
+        const reference = effectsOf(convert(dispatch));
+        const own = keysIn(dispatch.data);
+        for (const path of placesIn(dispatch.data, own)) {
+          const copy = structuredClone(dispatch.data);
+          const holder = heldAt(copy, path.slice(0, -1)) as object;
+          Object.defineProperty(holder, path[path.length - 1] ?? '', {
+            get() {
+              throw new Error(`the value of ${String(path.at(-1))} cannot be read`);
+            },
+          });
+          tried += 1;
+          try {
+            const outcomes = readDispatch(dispatch.name, copy, everything);
+            const added = effectsOf(outcomes).filter((effect) => !reference.includes(effect));
+            if (added.length > 0) failures.push(`${name}: ${path.join('.')} leads to ${added.join(', ')}`);
+            if (outcomes.length === 0) failures.push(`${name}: ${path.join('.')} leads to no outcome at all`);
+          } catch {
+            failures.push(`${name}: ${path.join('.')} throws`);
+          }
+        }
+      }
+      assert.deepEqual(failures, []);
+      assert.ok(tried > 1_000, `only ${tried} places were tried`);
+    });
+
+    it('never lets a value that cannot be read make this bot act on a message that names somebody else first', () => {
+      // At the top the conversion does not hand such a message on, and in a thread the core
+      // leaves it alone. It must go on like that whatever becomes unreadable: a mention that is
+      // lost would hand the message to this bot.
+      const isHandled = (dispatch: Dispatch): boolean => {
+        const message = messageIn(convert(dispatch));
+        if (message === undefined || !authorize(message, OWNER).ok) return false;
+        return routed(message, ownsEvery).kind !== 'ignore';
+      };
+      const other = IDS.stranger;
+      const post = (channelId: string, text: string): Dispatch => ({
+        name: 'MESSAGE_CREATE',
+        data: b.world.owner.post(channelId, text),
+      });
+      const addressed: Readonly<Record<string, Dispatch>> = {
+        'a message at the top that names another user and then this bot': post(
+          IDS.channel,
+          `<@${other}> and <@${IDS.bot}> status?`,
+        ),
+        'a message at the top that names a role': post(IDS.channel, `<@&${IDS.role}> <@${IDS.bot}> status?`),
+        'a message at the top that names everyone': post(IDS.channel, `@everyone <@${IDS.bot}> status?`),
+        'a reply in a thread of the bot that names another user': post(
+          THREAD,
+          `<@${other}> what do you think?`,
+        ),
+        'a reply in a thread of the bot that names another user in the old form': post(
+          THREAD,
+          `<@!${other}> <@${IDS.bot}> what do you think?`,
+        ),
+        'a reply in a thread of the bot that names here': post(THREAD, `@here <@${IDS.bot}> look`),
+      };
+      const keys = [...new Set(Object.values(addressed).flatMap(({ data }) => keysIn(data)))];
+      const handled: string[] = [];
+      let tried = 0;
+      for (const [name, dispatch] of Object.entries(addressed)) {
+        assert.equal(isHandled(dispatch), false, `${name} is handled as it stands`);
+        for (const path of placesIn(dispatch.data, keys)) {
+          const was = heldAt(dispatch.data, path);
+          for (const [what, value] of unreadableFor(was)) {
+            const isEmptyText = value === '' && path.at(-1) === 'content';
+            if (isEmptyText || isDeepStrictEqual(was, value)) continue;
+            tried += 1;
+            if (isHandled({ name: dispatch.name, data: putAt(dispatch.data, path, value) })) {
+              handled.push(`${name}: ${path.join('.')} holds ${what}`);
+            }
+          }
+        }
+      }
+      assert.deepEqual(handled, []);
+      assert.ok(tried > 5_000, `only ${tried} substitutions were tried`);
+    });
+  });
+
+  // --------------------------------------------------------------------------- what a reason says
+
+  describe('what is said of an event that is not handed on', () => {
+    /** The words a reason can be, and the fields a reason can name. */
+    const REASONS: ReadonlySet<string> = new Set([
+      'unconfigured',
+      'other_event',
+      'unreadable',
+      'no_guild',
+      'other_guild',
+      'other_channel',
+      'addressed_to_other',
+      'not_an_edit',
+      'not_remembered',
+      'not_a_button',
+      'unknown_button',
+      'nothing_listed',
+    ]);
+    const FIELD = /^[a-z_]+(?:\.[a-z_]+)*$/;
+
+    it('is one of a fixed list of words, and for a field that cannot be read its name: never a text or an id of the event', () => {
+      const said = new Set<string>();
+      const strange: string[] = [];
+      const note = (name: string, outcomes: readonly Outcome[]): void => {
+        for (const outcome of outcomes) {
+          if (outcome.kind !== 'nothing') continue;
+          said.add(outcome.reason);
+          const keys = Object.keys(outcome).sort().join(',');
+          const shaped =
+            keys === 'kind,reason' || (keys === 'field,kind,reason' && outcome.reason === 'unreadable');
+          const fieldIsName = outcome.field === undefined || FIELD.test(outcome.field);
+          if (!REASONS.has(outcome.reason) || !shaped || !fieldIsName) {
+            strange.push(`${name}: ${JSON.stringify(outcome)}`);
+          }
+        }
+      };
+      const tables = [
+        messageRows,
+        editRows,
+        deletionRows,
+        bulkRows,
+        clickRows,
+        threadRows,
+        threadDeletionRows,
+        guildRows,
+        threadListRows,
+      ];
+      for (const { place, values, base } of tables.flat()) {
+        for (const [, value] of values) {
+          note(base.name, convert({ name: base.name, data: putAt(base.data, pathOf(place), value) }));
+        }
+      }
+      for (const [name, dispatch] of Object.entries(DISPATCHES)) note(name, convert(dispatch));
+      note('another event', readDispatch('READY', {}, everything));
+      note('an adapter without ids', readDispatch('READY', {}, { ...everything, guildId: '' }));
+      note(
+        'a deletion of no message',
+        convert({ name: 'MESSAGE_DELETE_BULK', data: { ...aBulkDeletion.data, ids: [] } }),
+      );
+      note(
+        'an update that is no edit',
+        convert({ name: 'MESSAGE_UPDATE', data: b.world.amend(typedAtTop, { pinned: true }) }),
+      );
+      assert.deepEqual(strange, []);
+      assert.deepEqual([...said].sort(), [...REASONS].sort());
+    });
+
+    it('holds nothing of what the event holds, wherever a text is planted in it', () => {
+      const PLANTED = 'PLANTED-TEXT-OF-THE-EVENT';
+      /** `value` with the planted text in the place of every text that is no id, and behind every key. */
+      const planted = (value: unknown): unknown => {
+        if (typeof value === 'string') return /^\d+$/.test(value) ? value : PLANTED;
+        if (Array.isArray(value)) return value.map(planted);
+        if (typeof value !== 'object' || value === null) return value;
+        return {
+          ...Object.fromEntries(Object.entries(value).map(([key, held]) => [key, planted(held)])),
+          [PLANTED]: PLANTED,
+        };
+      };
+      const leaked: string[] = [];
+      let seen = 0;
+      for (const [name, dispatch] of Object.entries(DISPATCHES)) {
+        for (const event of [dispatch.data, planted(dispatch.data)]) {
+          for (const path of placesIn(event, [])) {
+            for (const value of [undefined, null, PLANTED, [PLANTED], { [PLANTED]: PLANTED }]) {
+              const outcomes = readDispatch(dispatch.name, putAt(event, path, value), everything);
+              for (const outcome of outcomes) {
+                if (outcome.kind !== 'nothing') continue;
+                seen += 1;
+                if (JSON.stringify(outcome).includes(PLANTED)) leaked.push(`${name}: ${path.join('.')}`);
+              }
+            }
+          }
+        }
+      }
+      assert.deepEqual(leaked, []);
+      assert.ok(seen > 5_000, `only ${seen} reasons were looked at`);
+    });
+  });
+});
+
+// ----------------------------------------------------------------------------- events that cannot be converted
+
+describe('events that cannot be converted', () => {
+  const b = bench();
+  const NAMES = [
+    'MESSAGE_CREATE',
+    'MESSAGE_UPDATE',
+    'MESSAGE_DELETE',
+    'MESSAGE_DELETE_BULK',
+    'INTERACTION_CREATE',
+    'GUILD_CREATE',
+    'THREAD_CREATE',
+    'THREAD_UPDATE',
+    'THREAD_DELETE',
+    'THREAD_LIST_SYNC',
+  ];
+
+  it('give nothing, and nothing is thrown, for data whose every field throws when it is read', () => {
+    const hostile = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error('unreadable');
+        },
+        has() {
+          throw new Error('unreadable');
+        },
+        ownKeys() {
+          throw new Error('unreadable');
+        },
+      },
+    );
+    for (const name of NAMES) {
+      assert.deepEqual(
+        readDispatch(name, hostile, b.known),
+        [{ kind: 'nothing', reason: 'unreadable' }],
+        name,
+      );
+    }
+    assert.deepEqual(readChannel(hostile, b.known), { kind: 'nothing', reason: 'unreadable' });
+  });
+
+  it('give nothing, and nothing is thrown, when what the adapter knows cannot be read or asked', () => {
+    const sent = b.world.owner.post(IDS.otherChannel, 'run the tests');
+    const deleted = b.world.owner.remove(b.world.owner.post(IDS.channel, 'x'));
+    const fails = (): never => {
+      throw new Error('the adapter failed');
+    };
+    const nothing = [{ kind: 'nothing', reason: 'unreadable' }];
+    assert.deepEqual(readDispatch('MESSAGE_CREATE', sent, { ...b.known, standingOf: fails }), nothing);
+    assert.deepEqual(readDispatch('MESSAGE_DELETE', deleted, { ...b.known, authorOf: fails }), nothing);
+    const untold = new Proxy({} as Known, { get: fails });
+    assert.deepEqual(readDispatch('MESSAGE_CREATE', sent, untold), nothing);
+    assert.deepEqual(readDispatch('READY', {}, untold), nothing);
+    assert.deepEqual(readDispatch('MESSAGE_CREATE', sent, null as never), nothing);
+    assert.deepEqual(readChannel({}, undefined as never), { kind: 'nothing', reason: 'unreadable' });
+  });
+
+  it('give nothing, and nothing is thrown, when what a field throws cannot even be asked what it is', () => {
+    const sent = b.world.owner.post(IDS.otherChannel, 'run the tests');
+    const { proxy: gone, revoke } = Proxy.revocable({}, {});
+    revoke();
+    const silent = new Proxy(
+      {},
+      {
+        getPrototypeOf() {
+          throw new Error('no answer');
+        },
+      },
+    );
+    const nothing = [{ kind: 'nothing', reason: 'unreadable' }];
+    for (const thrown of [gone, silent, undefined, null, 'text', 7, Symbol('thrown')]) {
+      const fails = (): never => {
+        throw thrown;
+      };
+      const data = new Proxy({}, { get: fails });
+      for (const name of NAMES) assert.deepEqual(readDispatch(name, data, b.known), nothing, name);
+      assert.deepEqual(readChannel(data, b.known), { kind: 'nothing', reason: 'unreadable' });
+      assert.deepEqual(readDispatch('MESSAGE_CREATE', sent, { ...b.known, standingOf: fails }), nothing);
+      assert.deepEqual(readDispatch('MESSAGE_CREATE', sent, new Proxy({} as Known, { get: fails })), nothing);
+      // One of several that were listed: the others are still taken.
+      const threads = new Proxy([{}, {}], {
+        get(target, key, receiver) {
+          return key === '0' ? fails() : (Reflect.get(target, key, receiver) as unknown);
+        },
+      });
+      assert.deepEqual(verdicts(readDispatch('GUILD_CREATE', { id: IDS.guild, threads }, b.known)), [
+        'nothing: unreadable',
+        'nothing: unreadable threads.id',
+      ]);
+    }
+  });
+
+  it('give nothing for the one message whose id cannot be read among several that were deleted, and take the others', () => {
+    const { thread } = task(b);
+    const one = b.world.owner.post(thread, 'one');
+    const two = b.world.owner.post(thread, 'two');
+    b.take('MESSAGE_CREATE', one);
+    b.take('MESSAGE_CREATE', two);
+    const ids = new Proxy([one.id, 'x', two.id], {
+      get(target, key, receiver) {
+        if (key === '1') throw new Error('unreadable');
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
+    const outcomes = readDispatch(
+      'MESSAGE_DELETE_BULK',
+      { ids, channel_id: thread, guild_id: IDS.guild },
+      b.known,
+    );
+    assert.deepEqual(verdicts(outcomes), [
+      'allowed as message_deleted',
+      'nothing: unreadable',
+      'allowed as message_deleted',
+    ]);
+  });
+
+  it('take a very long text without failing, and list what it mentions', { timeout: 60_000 }, () => {
+    const sent = b.world.owner.post(IDS.channel, 'x');
+    const long = `<@${IDS.bot}> ${'<@'.repeat(500_000)}${'@everyone <@!1> '.repeat(100_000)}`;
+    const message = messageIn(readDispatch('MESSAGE_CREATE', { ...sent, content: long }, b.known));
+    assert.equal(message?.text.length, long.length);
+    assert.deepEqual(message?.mentions, [IDS.bot, NOT_A_USER]);
+  });
+
+  it('change nothing of what they are handed', () => {
+    const { thread } = task(b);
+    const events: [name: string, data: Json][] = [
+      ['MESSAGE_CREATE', b.world.owner.post(thread, `<@!${IDS.bot}> run the tests`)],
+      ['MESSAGE_DELETE_BULK', { ids: [far(1), far(2)], channel_id: thread, guild_id: IDS.guild }],
+      ['INTERACTION_CREATE', b.world.owner.click(card(b, thread, ['a|b']), 'a|b')],
+      ['GUILD_CREATE', b.world.guildCreateJson()],
+    ];
+    for (const [name, data] of events) {
+      const before = structuredClone(data);
+      const frozen = structuredClone(data);
+      const freeze = (value: unknown): void => {
+        if (typeof value !== 'object' || value === null) return;
+        Object.freeze(value);
+        for (const inner of Object.values(value)) freeze(inner);
+      };
+      freeze(frozen);
+      assert.deepEqual(
+        verdicts(readDispatch(name, frozen, b.known)),
+        verdicts(readDispatch(name, data, b.known)),
+      );
+      assert.deepEqual(data, before);
+    }
+  });
+});

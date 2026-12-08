@@ -1,13 +1,15 @@
 /**
  * What the renderer and `safeAnswer` build under every chat profile: Slack's, a toy that differs
- * from it in everything the type allows, and profiles made from the toy for the sizes of the
- * dialog, the fence, and the smallest sizes there are.
+ * from it in everything the type allows, profiles made from the toy for the sizes of the
+ * dialog, the fence, and the smallest sizes there are, Slack's writers at small sizes, where
+ * the lines of a card can hold more than the whole card, and Discord's.
  *
  * Every builder, every notice, every Markdown text and every plan of an answer is tried with
- * hostile input, and held to the chat profile it was built for: a card passes `cardProblem`
- * with that chat profile's limits, also once the mention of the owner is added; every line and
- * every text is harmless by the judge of that chat profile; and nothing the renderer writes
- * under the toy holds a sign of Slack. `test/unit/render.test.ts` keeps the wide run for Slack.
+ * input that is hostile to each of these services, and held to the chat profile it was built
+ * for: a card passes `cardProblem` with that chat profile's limits, also once the mention of the
+ * owner is added; every line and every text is harmless by the judge of that chat profile; and
+ * nothing the renderer writes under the toy holds a sign of Slack. `test/unit/render.test.ts`
+ * keeps the wide run for Slack.
  */
 
 import assert from 'node:assert/strict';
@@ -18,6 +20,7 @@ import { safeAnswer } from '../../src/core/answer.ts';
 import { cardProblem, fileProblem, outgoingProblem } from '../../src/core/cards.ts';
 import type { CardLimits, ChatProfile } from '../../src/core/profile.ts';
 import { slackProfile } from '../../src/core/profile.ts';
+import { discordProfile } from '../../src/core/profile-discord.ts';
 import * as slackNames from '../../src/core/render.ts';
 import type {
   ActivityView,
@@ -41,6 +44,12 @@ import type {
   PermissionRequest,
   TurnOutcome,
 } from '../../src/core/types.ts';
+import {
+  DISCORD_OWNER,
+  DISCORD_STRANGER,
+  discordSafety,
+  LONGEST_DISCORD_OWNER,
+} from '../fakes/discord-safety.ts';
 import { type SafetyJudge, slackSafety } from '../fakes/fake-chat.ts';
 import {
   assertProfileContract,
@@ -94,6 +103,36 @@ const SMALLEST: ChatProfile = (() => {
   return { ...sized, limits: { ...sized.limits, markdownLength: longestHelp } };
 })();
 
+/**
+ * Slack's writers at small sizes: a card of 1,900 characters whose lines hold up to 1,000 each
+ * and whose code holds up to 1,500, no dialog, no fence in preformatted text, and a message of
+ * 2,000. Every sentence of the renderer still fits, but one line of untrusted text can fill
+ * more than half the card, and a writer that lengthens text fills it sooner.
+ */
+const SMALL: ChatProfile = {
+  ...slackProfile,
+  limits: {
+    markdownLength: 2000,
+    card: {
+      fallbackLength: 150,
+      headerLength: 100,
+      lines: 40,
+      lineLength: 1000,
+      codeLength: 1500,
+      buttons: 25,
+      actionIdLength: 40,
+      buttonValueLength: 59,
+      confirmTitleLength: 0,
+      confirmTextLength: 0,
+      confirmButtonLength: 0,
+      totalLength: 1900,
+    },
+    fenceInCode: false,
+    fileNameLength: 255,
+  },
+  answer: { chunkLength: 1900, maxChunks: 6 },
+};
+
 type Subject = {
   name: string;
   profile: ChatProfile;
@@ -108,6 +147,11 @@ type Subject = {
   roomy: boolean;
   /** How many generated inputs every builder is tried with, besides the strange ones. */
   seeds: number;
+  /**
+   * A user id of another chat service that is no user id of this one, where the one the other
+   * subjects are tried with is: the owner of the toy has an id of Discord's shape.
+   */
+  foreign?: string;
 };
 
 const SUBJECTS: readonly Subject[] = [
@@ -171,7 +215,33 @@ const SUBJECTS: readonly Subject[] = [
     roomy: false,
     seeds: 40,
   },
+  {
+    name: "Slack's writers at small sizes",
+    profile: SMALL,
+    judge: slackSafety,
+    owners: [SLACK_OWNER, LONGEST_SLACK_OWNER],
+    toy: false,
+    asks: false,
+    roomy: true,
+    seeds: 40,
+  },
+  {
+    name: "Discord's chat profile",
+    profile: discordProfile,
+    judge: discordSafety,
+    owners: [DISCORD_OWNER, LONGEST_DISCORD_OWNER],
+    toy: false,
+    asks: false,
+    roomy: true,
+    seeds: 40,
+    foreign: SLACK_OWNER,
+  },
 ];
+
+/** A user id that is none of the subject's chat profile: one of another chat service. */
+function foreignId(subject: Subject): string {
+  return subject.foreign ?? (subject.toy ? SLACK_OWNER : TOY_OWNER);
+}
 
 // ----------------------------------------------------------------------------- hostile input
 
@@ -214,12 +284,23 @@ const LOW_SURROGATE = String.fromCharCode(0xde42);
 
 const FENCE = '`'.repeat(3);
 
-/** Text that is hostile to Slack and to the toy at once: what either service acts on, and what breaks a layout. */
+/** What Discord reads: a mention of a stranger in both forms, of a role, the tokens, the words that notify, and signs behind backslashes. */
+const DISCORD_HOSTILE = [
+  `@everyone <@${DISCORD_STRANGER}> <@!${DISCORD_STRANGER}> <@&${DISCORD_STRANGER}> <#${DISCORD_STRANGER}>`,
+  `<t:1700000000:R> </deploy now:${DISCORD_STRANGER}> <a:probe:${DISCORD_STRANGER}> <id:customize>`,
+  `||hidden|| ~~struck~~ \\<@${DISCORD_STRANGER}> \\\\@everyone \\`,
+].join(' ');
+
+/**
+ * Text that is hostile to Slack, to the toy and to Discord at once: what each service acts on,
+ * and what breaks a layout.
+ */
 const HOSTILE = [
   `x <!channel> <!here> <@${SLACK_OWNER}> <@${SLACK_STRANGER}> <https://evil.example|click> &lt;b&gt; &amp;`,
   `@here @{${TOY_OWNER}} @{${TOY_STRANGER}} name@example.com ${TOY_SPAN_OPEN}@x${TOY_SPAN_CLOSE} ${TOY_SPAN_OPEN}@open`,
   `${RIGHT_TO_LEFT_OVERRIDE}desrever${POP_DIRECTIONAL} zero${ZERO_WIDTH_SPACE}width ${BELL}bell`,
   'second line `tick` *bold* **strong** _it_ __under__ ~s~ [label](https://evil.example) ](',
+  DISCORD_HOSTILE,
   `${FENCE}\nrm -rf /\n${FENCE}`,
 ].join('\n');
 
@@ -253,6 +334,19 @@ function strangeTexts(long: number): Readonly<Record<string, string>> {
     'a run of slashes in front of a name': `${'/'.repeat(long)}srv`,
     'a path inside home': `${HOME}/work/site`,
     'a name every object inherits': 'constructor',
+    'what Discord reads': DISCORD_HOSTILE,
+    'mentions of a stranger and of a role on Discord':
+      `<@${DISCORD_STRANGER}> <@&${DISCORD_STRANGER}> `.repeat(long / 44),
+    'the words that notify everyone on Discord': '@everyone @here '.repeat(long / 16),
+    'tokens of Discord': '<t:1700000000:R> </a b:1> <:a:1> <a:a:1> <id:guide> <#1> '.repeat(long / 58),
+    'backslashes only': '\\'.repeat(long),
+    'signs behind backslashes': '\\<\\@\\*\\`\\\\'.repeat(long / 10),
+    'backslashes in front of signs, one more each time': '\\<@1> \\\\<@1> \\\\\\<@1> '.repeat(long / 24),
+    'spoiler marks and tildes': '||~~'.repeat(long / 4),
+    'a hyphen at the very start': `- ${'item '.repeat(20)}`,
+    'a number and a full stop at the very start': `1. ${'item '.repeat(20)}`,
+    'a mark of small text at the very start': '-# small text',
+    'a mark of a header at the very start': '# header',
   };
 }
 
@@ -372,6 +466,21 @@ const TEXT_PIECES: readonly string[] = [
   LINE_SEPARATOR,
   HIGH_SURROGATE,
   LOW_SURROGATE,
+  '@everyone',
+  `<@${DISCORD_STRANGER}>`,
+  `<@&${DISCORD_STRANGER}>`,
+  `</deploy:${DISCORD_STRANGER}>`,
+  `<a:probe:${DISCORD_STRANGER}>`,
+  '<t:1700000000:R>',
+  '<id:customize>',
+  '||',
+  '~~',
+  '\\<',
+  '\\@',
+  '- ',
+  '1. ',
+  '-# ',
+  '# ',
 ];
 
 /** A text of up to a dozen pieces; now and then a piece is repeated very often, so that cuts fall in every place. */
@@ -881,9 +990,44 @@ describe('the tables of this file', () => {
     }
   });
 
+  it('try every builder with text that is hostile to Discord', () => {
+    for (const subject of SUBJECTS) {
+      const texts = strangeInputs(subject).map(([, input]) => input.text);
+      const holds = (what: string): boolean => texts.some((text) => text.includes(what));
+      for (const what of [
+        '@everyone',
+        '@here',
+        `<@${DISCORD_STRANGER}>`,
+        `<@!${DISCORD_STRANGER}>`,
+        `<@&${DISCORD_STRANGER}>`,
+        `<#${DISCORD_STRANGER}>`,
+        '<t:1700000000:R>',
+        `</deploy now:${DISCORD_STRANGER}>`,
+        `<a:probe:${DISCORD_STRANGER}>`,
+        '<id:customize>',
+        '||hidden||',
+        `\\<@${DISCORD_STRANGER}>`,
+        '\\\\@everyone',
+        '[label](https://evil.example)',
+        '**',
+        '`',
+      ]) {
+        assert.ok(holds(what), `${subject.name}: no text with ${JSON.stringify(what)}`);
+      }
+      assert.ok(
+        texts.some((text) => text.endsWith('\\')),
+        `${subject.name}: no text that ends in a backslash`,
+      );
+      assert.ok(
+        texts.some((text) => /^- /.test(text)),
+        `${subject.name}: no text that begins with a list mark`,
+      );
+    }
+  });
+
   it('name chat profiles that keep the promises of the type, each with the judge of its own rules', () => {
     for (const subject of SUBJECTS) {
-      const others = subject.toy ? [SLACK_OWNER, ''] : [TOY_OWNER, ''];
+      const others = [foreignId(subject), ''];
       assertProfileContract(subject.profile, {
         ids: subject.owners,
         notIds: [...others, 42, undefined, null],
@@ -991,7 +1135,7 @@ for (const subject of SUBJECTS) {
         '!channel',
         `${owner} `,
         `${owner}>`,
-        subject.toy ? SLACK_OWNER : TOY_OWNER,
+        foreignId(subject),
         42,
         undefined,
         null,
@@ -1591,6 +1735,268 @@ describe('the sizes of a chat profile', () => {
     assert.ok(spare - held < cut.length, 'no more is cut than has to be');
     assert.equal(card.lines[0], '⏳ __작업 중__ · 1분 1초 경과 · 단계 5개', 'a short line stays whole');
     assert.equal(cardProblem(renderer.withMention(card, TOY_OWNER), toyProfile.limits), undefined);
+  });
+});
+
+// ----------------------------------------------------------------------------- the room of a detail
+
+describe('the room an approval keeps for the detail of its request', () => {
+  /** The lines of an approval, and how long its places are. */
+  type Crowd = { label: string; fill: string; name: number };
+
+  /**
+   * Approvals whose lines hold as much as their fields can give them. The fields are a letter
+   * or what a writer lengthens (an ampersand and a bracket under Slack's, an at sign under the
+   * toy's). A place, a path and a host are as long as the renderer shows one, or short enough
+   * that a line of the toy holds one whole and does not lose it to the cut at the end of a line.
+   */
+  const CROWDS: readonly Crowd[] = ['p', '&', '<', '@'].flatMap((fill) =>
+    [200, 85].map((name) => ({ label: `lines of ${JSON.stringify(fill)}, places of ${name}`, fill, name })),
+  );
+
+  /**
+   * An approval with every line its card can have: a summary, a tool, a host, a place and four
+   * paths of nothing but the fill of `crowd`. The detail begins with a character that is not
+   * shown, which the card says in a line of its own.
+   */
+  function crowded(renderer: Renderer, crowd: Crowd, detail: string): ApprovalMessage {
+    const { fill, name } = crowd;
+    const path = `/${fill.repeat(name - 1)}`;
+    return renderer.approvalCard(
+      {
+        id: 'r1',
+        kind: 'command',
+        tool: fill.repeat(60),
+        summary: fill.repeat(300),
+        detail: `${ZERO_WIDTH_SPACE}${detail}`,
+        paths: [path, path, path, path],
+        host: fill.repeat(name),
+        cwd: path,
+        escalation: true,
+      },
+      {
+        agent: 'claude',
+        sessionId: 'x',
+        approvalId: 'x',
+        mode: 'ask',
+        machine: 'mbp',
+        cwd: `/srv/${fill.repeat(name - 5)}`,
+        offers: EVERY_CHOICE,
+      },
+    );
+  }
+
+  /** `profile` with a card of ten times the size, and the same size for everything in it. */
+  function tenfold(profile: ChatProfile): ChatProfile {
+    const { card } = profile.limits;
+    return {
+      ...profile,
+      limits: { ...profile.limits, card: { ...card, totalLength: card.totalLength * 10 } },
+    };
+  }
+
+  /** A count as the renderer writes it: with a comma between every three digits. */
+  function counted(value: number): string {
+    return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  /** The mark that ends the excerpt of a detail of `total` characters, as the renderer writes it. */
+  function excerptMark(total: number, shown: number): string {
+    return `\n… [발췌 끝: 전체 ${counted(total)}자 가운데 앞 ${counted(shown)}자만 표시]`;
+  }
+
+  /** How many characters of its detail a card shows in front of the mark of an excerpt. */
+  function shownOf(card: Card): number {
+    return (card.code ?? '').indexOf('\n…');
+  }
+
+  /** How many characters the lines of a card hold together. */
+  function heldBy(card: Card): number {
+    return card.lines.reduce((sum, line) => sum + line.length, 0);
+  }
+
+  const LONG = 'x'.repeat(3000);
+  const LONGEST_MARK = excerptMark(LONG.length, LONG.length).length;
+
+  /** The room an approval keeps for a detail as long as `LONG`, as the top of `renderer.ts` states it. */
+  function keptUnder(profile: ChatProfile): number {
+    const { totalLength, codeLength } = profile.limits.card;
+    return Math.min(codeLength, Math.floor(totalLength / 3) + LONGEST_MARK);
+  }
+
+  for (const subject of SUBJECTS) {
+    it(`under ${subject.name} is a third of the whole card and the mark of an excerpt, never more than code may hold, whatever the lines hold`, () => {
+      const { profile } = subject;
+      const renderer = createRenderer(profile);
+      const roomy = createRenderer(tenfold(profile));
+      const { totalLength, codeLength } = profile.limits.card;
+      const kept = keptUnder(profile);
+      // An excerpt is never longer than 1,500 characters, and a detail of more than 2,500 is never shown whole.
+      const least = Math.min(1500, kept - LONGEST_MARK);
+      const short = 'x'.repeat(Math.min(2500, Math.floor(totalLength / 3), codeLength));
+      let crowds = 0;
+      for (const crowd of CROWDS) {
+        const where = crowd.label;
+        // The same approval on a card where nothing has to give way, and what its lines hold there.
+        const uncut = crowded(roomy, crowd, LONG).card;
+        const left = totalLength - (profile.mention.longest + 1) - (uncut.header ?? '').length - kept;
+        if (heldBy(uncut) > left) crowds += 1;
+
+        const { card, attachment } = crowded(renderer, crowd, LONG);
+        assertCard(subject, renderer, card, where);
+        assert.deepEqual(attachment, { name: 'approval-command.txt', content: LONG }, `${where}: the file`);
+        const shown = shownOf(card);
+        assert.ok(shown >= least, `${where}: the card shows ${shown} characters of the detail, not ${least}`);
+        assert.equal(card.code, `${'x'.repeat(shown)}${excerptMark(LONG.length, shown)}`, where);
+        assert.equal(card.lines.length, uncut.lines.length, `${where}: no line is lost`);
+
+        const whole = crowded(renderer, crowd, short);
+        assertCard(subject, renderer, whole.card, where);
+        assert.equal(
+          whole.card.code,
+          short,
+          `${where}: a detail of ${short.length} characters is shown whole`,
+        );
+        assert.equal(
+          whole.attachment,
+          undefined,
+          `${where}: no file is made of a detail that is shown whole`,
+        );
+      }
+      // Slack's sizes are the ones under which the lines of an approval cannot hold that much.
+      assert.equal(
+        crowds > 0,
+        profile !== slackProfile,
+        `${crowds} of these approvals have lines that hold more than the card leaves them beside that room`,
+      );
+    });
+  }
+
+  it('with a card of 1,900 characters shows the first 633 characters of a long detail and a detail of 633 whole, where the lines alone hold more than the card', () => {
+    const renderer = createRenderer(SMALL);
+    const roomy = createRenderer(tenfold(SMALL));
+    const { totalLength, lineLength } = SMALL.limits.card;
+    assert.equal(Math.floor(totalLength / 3), 633);
+    for (const crowd of CROWDS.filter((each) => each.name === 200)) {
+      const where = crowd.label;
+      const uncut = crowded(roomy, crowd, LONG).card;
+      assert.ok(heldBy(uncut) > totalLength, `${where}: the lines hold ${heldBy(uncut)} characters`);
+
+      const { card } = crowded(renderer, crowd, LONG);
+      const shown = shownOf(card);
+      assert.ok(shown >= 633, `${where}: ${shown} characters of the detail`);
+      // The lines that are cut share one length, which leaves less than a character of each
+      // unused, and a cut takes half an entity with it: up to five characters more.
+      assert.ok(shown < 633 + 6 * card.lines.length, `${where}: no more is cut than has to be`);
+
+      // The lines give way: none is lost, the longest are cut to one length, and each of them says so.
+      assert.equal(card.header, '승인 필요', where);
+      assert.equal(card.lines.length, 8, where);
+      assert.equal(uncut.lines.length, 8, where);
+      const longest = Math.max(...card.lines.map((line) => line.length));
+      assert.ok(longest < lineLength, `${where}: the longest line has ${longest} characters`);
+      for (const [index, line] of card.lines.entries()) {
+        const whole = uncut.lines[index] ?? '';
+        if (whole.length <= longest) {
+          assert.equal(
+            line,
+            whole,
+            `${where}: line ${index + 1} is no longer than the others and stays whole`,
+          );
+          continue;
+        }
+        assert.ok(line.endsWith('…'), `${where}: line ${index + 1} was cut and says so`);
+        assert.ok(
+          whole.startsWith(line.slice(0, -1)),
+          `${where}: line ${index + 1} is the start of what it said`,
+        );
+        // Half an entity in front of the cut is removed with it: up to five characters.
+        assert.ok(line.length >= longest - 5, `${where}: line ${index + 1} is cut to the common length`);
+      }
+      // What the renderer says in its own words is among the short lines: the warning, the two
+      // notes about the detail and the line about a reply.
+      for (const index of [0, 5, 6, 7]) {
+        assert.equal(card.lines[index], uncut.lines[index], `${where}: line ${index + 1} is whole`);
+      }
+      assert.ok(card.lines[0]?.startsWith('⚠️ *샌드박스 밖 실행 요청입니다.*'), where);
+      assert.equal(card.lines.at(-1), '답글을 달면 그 내용을 사유로 이 요청을 거부합니다.', where);
+
+      const whole = crowded(renderer, crowd, 'x'.repeat(633));
+      assert.equal(whole.card.code, 'x'.repeat(633), `${where}: a detail of 633 characters`);
+      assert.equal(whole.attachment, undefined, where);
+      assert.equal(whole.card.lines.length, 7, `${where}: no line about a file`);
+    }
+  });
+
+  it('is the least a detail gets, not the most: beside short lines a detail is shown whole up to what code may hold, and an excerpt fills that', () => {
+    const renderer = createRenderer(SMALL);
+    const { codeLength } = SMALL.limits.card;
+    const ask = (detail: string): ApprovalMessage =>
+      renderer.approvalCard(
+        { id: 'r1', kind: 'command', tool: 'Bash', summary: 'npm test', detail, escalation: false },
+        {
+          agent: 'claude',
+          sessionId: 'x',
+          approvalId: 'x',
+          mode: 'ask',
+          machine: 'mbp',
+          cwd: '/srv',
+          offers: [],
+        },
+      );
+    const fits = ask('x'.repeat(codeLength));
+    assert.equal(fits.card.code, 'x'.repeat(codeLength));
+    assert.equal(fits.attachment, undefined);
+    const { card, attachment } = ask('x'.repeat(codeLength + 1));
+    assert.deepEqual(attachment, { name: 'approval-command.txt', content: 'x'.repeat(codeLength + 1) });
+    assert.equal(shownOf(card), codeLength - excerptMark(codeLength + 1, codeLength + 1).length);
+  });
+
+  it('is never more than code may hold: where code holds 200 characters of a card of 1,900, the lines keep the rest of the card', () => {
+    const { card: sizes } = SMALL.limits;
+    const narrow: ChatProfile = {
+      ...SMALL,
+      limits: { ...SMALL.limits, card: { ...sizes, codeLength: 200 } },
+    };
+    const renderer = createRenderer(narrow);
+    for (const crowd of CROWDS.filter((each) => each.name === 200)) {
+      const where = crowd.label;
+      const { card } = crowded(renderer, crowd, LONG);
+      assert.equal(shownOf(card), 200 - LONGEST_MARK, `${where}: the excerpt fills what code may hold`);
+      // What the card leaves its lines beside the mention, the header and the code it shows.
+      const beside = sizes.totalLength - (SMALL.mention.longest + 1) - '승인 필요'.length;
+      const left = beside - (card.code ?? '').length;
+      const held = heldBy(card);
+      assert.ok(held <= left, `${where}: the lines hold ${held} characters of ${left}`);
+      assert.ok(
+        held > left - 6 * card.lines.length,
+        `${where}: the lines hold ${held} characters of ${left}`,
+      );
+      assert.equal(
+        cardProblem(renderer.withMention(card, LONGEST_SLACK_OWNER), narrow.limits),
+        undefined,
+        where,
+      );
+    }
+  });
+
+  it("changes no card under Slack's sizes: beside lines as long as they get a detail has more room than it is ever shown in, and the approval is built as on a card ten times the size", () => {
+    const renderer = createRenderer(slackProfile);
+    const roomy = createRenderer(tenfold(slackProfile));
+    const { totalLength, codeLength } = slackProfile.limits.card;
+    const beside = totalLength - (slackProfile.mention.longest + 1) - '승인 필요'.length;
+    // Details that are shown whole, and excerpts: of letters, and of ampersands, which are written as five characters each.
+    const details = ['x'.repeat(2500), '&'.repeat(500), LONG, 'x'.repeat(20_000), '&'.repeat(20_000)];
+    for (const crowd of CROWDS) {
+      for (const detail of details) {
+        const where = `${crowd.label}, a detail of ${detail.length} characters`;
+        const built = crowded(renderer, crowd, detail);
+        assert.deepEqual(built, crowded(roomy, crowd, detail), where);
+        // A detail is shown whole up to 2,500 characters, and in an excerpt of 1,500 and its mark.
+        const room = Math.min(codeLength, beside - heldBy(built.card));
+        assert.ok(room >= 2500, `${where}: the lines leave room for ${room} characters of code`);
+      }
+    }
   });
 });
 

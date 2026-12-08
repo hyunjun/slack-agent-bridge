@@ -91,6 +91,65 @@
  * fences and code spans on one line as code, and a code span that runs over two lines, a table
  * cell, a quote, a list item and an HTML block as prose in which a mention is live.
  *
+ * The flavour for Discord. Everything above is Slack's and was measured on Slack;
+ * `neutralizeMarkdown` is that flavour. `neutralizeDiscordMarkdown` makes the same text harmless
+ * for Discord. Nothing of it has met Discord: a fact below is "documented: <page>", read in
+ * Discord's developer documentation or in its Help Center, or "recalled, to be measured", and a
+ * recipe that rests on a recalled fact names the question of the trial of the real service that
+ * settles it (g1 and T3a: what keeps a sign literal; g2 and T3b: how a token that may not notify
+ * is drawn, and whether code keeps everything literal; T3c: which links hide their address; U2:
+ * what Discord stores as a mention). It differs from Slack's flavour in what it looks for, in
+ * what it writes, and in what follows from that where code is looked for:
+ *
+ * - The tokens. documented: reference (Message Formatting): `<@id>`, `<@!id>`, `<@&id>` and
+ *   `<@$id>` name a user, a role and a game profile, `<#id>` a channel, `</name:id>` a command,
+ *   `<:name:id>` and `<a:name:id>` an emoji, `<t:seconds>` and `<t:seconds:style>` a time,
+ *   `<id:type>` a place in the server. So a `<` counts when it is followed by `@`, `#` or `:`, by
+ *   `a:`, `t:` or `id:` in letters of either case, or by `/` with a colon before the next bracket
+ *   of its line, which is what tells a command from a closing tag. Backslashes behind the bracket
+ *   and in front of the colon are passed over, as above. There is no `<url|label>` on Discord, so
+ *   a URL in angle brackets is left as it is: its address shows.
+ * - The words. documented: resources/message (Allowed Mentions Object): `@everyone` and `@here`
+ *   notify without a bracket. They count in letters of either case and wherever they stand, also
+ *   inside a longer word.
+ * - What is written. recalled, to be measured (g1, T3a): Discord shows an entity as it is typed,
+ *   and shows a sign that has a backslash in front of it as that sign. So no entity is written: a
+ *   backslash goes in front of the `<` of a token and in front of the `@` of such a word, the
+ *   `>` behind a token stays, and a bracket or an at sign that has a backslash in front of it
+ *   already (an odd number of them) is left alone. Whether such a backslash also keeps Discord
+ *   from storing a mention is another question (U2), and nothing rests on it: who is notified is
+ *   decided by the `allowed_mentions` the adapter sends with every message. This function
+ *   decides what a message shows. recalled, to be measured (g2, T3b): a token that may not
+ *   notify is drawn as a name, a channel or a time all the same, which is why it is made inert.
+ * - Links are rewritten by rules 2 and 3 as they are. documented: Help Center (Markdown Text
+ *   101): `[label](url)` is a link that shows its label. recalled, to be measured (T3c): which
+ *   other forms hide an address on Discord, and whether a link definition gives one.
+ * - Code. What counts as code is judged as above, and so is what follows from a bracket that
+ *   stays in the text. Slack's flavour writes the `<` of a comment, of a declaration and of a
+ *   URL in angle brackets as an entity, because each begins like a token there. Here they stay,
+ *   and the usual rules read them raw: a line that begins with `<!` starts an HTML block, and
+ *   such a bracket, or a URL in angle brackets, with a backtick in front of its end closes the
+ *   search for code in its run of lines. A token keeps its bracket behind the backslash, so it
+ *   is asked about in the same way, and a line that begins with one starts no HTML block.
+ * - Blocks. documented: Help Center (Markdown Text 101): a code block is text wrapped in three
+ *   backticks, and two tildes strike text out. So a fenced block is code only where the usual
+ *   rules and that sentence read it alike: a line that opens it with three backticks, lines
+ *   that hold no run of three, and a line of three backticks that closes it. From the first
+ *   line the two read differently, nothing is code, to the end of the text: a block that is
+ *   opened by tildes or by more than three backticks; a block that no fence closes, to the end
+ *   of the text or of its list item; a run of three backticks inside a block, which is also a
+ *   closing fence of more than three; and a run of three backticks outside a block, in a quote
+ *   or in the middle of a line. recalled, to be measured (T3b asks about the plain block only):
+ *   what Discord makes of each of these.
+ *
+ * recalled, to be measured, and asked by no question of the trial beyond a code span on one line
+ * and a block between two lines of three backticks (T3a, T3b): whether Discord reads as code
+ * what is left alone as code here, and whether what stands in front of code can take it out of
+ * it. The usual rules read a code span before anything else and end it with its line. Where
+ * Discord pairs a backtick with one on a later line, or first reads bold, a link or an address
+ * that begins in front of a code span or a block and ends inside it, a token or a link that
+ * this flavour leaves alone as code is read by Discord.
+ *
  * Pure: no I/O, no state between calls.
  */
 
@@ -118,17 +177,48 @@
  *   for each `](` and `]:`. Replacing a lone surrogate does not change the length.
  */
 export function neutralizeMarkdown(text: string): string {
+  return neutralize(text, SLACK);
+}
+
+/**
+ * Make agent-written Markdown inert for Discord; see "The flavour for Discord" at the top of
+ * this file for what it looks for and what it writes. Every recipe in it is provisional until
+ * the trial of the real service.
+ *
+ * Guarantees, which are those of `neutralizeMarkdown` with a backslash in the place of an entity:
+ * - The result is well-formed Unicode, and a value that is not a string gives an empty text.
+ * - Outside code the result holds no `<` that starts a token of Discord and no `@everyone` or
+ *   `@here` without an odd number of backslashes right in front of it, no `](` except in a link
+ *   whose label is its address, and no line that starts with `[label]:`. "Outside code" is
+ *   judged on the result itself.
+ * - Code (a block wrapped in three backticks, a code span on one line) is returned as it is,
+ *   apart from a lone surrogate in it and the last resort. A fenced block of any other shape is
+ *   no code, and nothing behind it is.
+ * - Nothing else is changed but `[`, `![`, `](` and `]:` in the places described, and a backslash
+ *   that is added in front of a `<` or an `@`; no other character is added, removed or moved, no
+ *   entity is written, and line endings are kept as they are.
+ * - Idempotent, and it never throws. If judging the structure fails or does not settle, every
+ *   such `<`, every such `@`, every `](` and every `]:` in the text is made inert, code included.
+ * - The result is longer than the input by at most one character for each `<`, each `@`, each
+ *   `](` and each `]:`.
+ */
+export function neutralizeDiscordMarkdown(text: string): string {
+  return neutralize(text, DISCORD);
+}
+
+/** Make `text` inert as one flavour does it: pass by pass until nothing changes, then the last resort. */
+function neutralize(text: string, flavour: Flavour): string {
   const source = typeof text === 'string' ? text.toWellFormed() : '';
   try {
     let current = source;
     for (let pass = 0; pass < MAX_PASSES; pass += 1) {
-      const next = neutralizeOnce(current);
+      const next = neutralizeOnce(current, flavour);
       if (next === current) return current;
       current = next;
     }
-    return neutralizeEverything(current);
+    return neutralizeEverything(current, flavour);
   } catch {
-    return neutralizeEverything(source);
+    return neutralizeEverything(source, flavour);
   }
 }
 
@@ -137,6 +227,40 @@ export function neutralizeMarkdown(text: string): string {
  * token or link, and real answers settle in two (one that changes the text, one that confirms it).
  */
 const MAX_PASSES = 8;
+
+/**
+ * What differs between the chat services a text is made harmless for: what counts as a token, and
+ * how one is made inert. Lines, blocks, code spans and links are judged in one way for both. The
+ * two flavours stand at the end of this file.
+ */
+type Flavour = {
+  /** A `<` and what makes it the start of a token, as a pattern that matches where it is put. */
+  readonly token: RegExp;
+  /**
+   * An `@` and the word that makes it notify without a bracket, as a pattern that matches where
+   * it is put. Absent where no word does.
+   */
+  readonly word: RegExp | undefined;
+  /**
+   * How a token is made inert. False: its `<` is written as the entity `&lt;` and the next `>` on
+   * its line as `&gt;`, which no parser reads as a bracket. True: a backslash is put in front of
+   * the `<` of a token and of the `@` of a word, and one that has a backslash in front of it
+   * already is left alone. Such a bracket is still one to a parser that does not honour the
+   * backslash, and a `<!` and a URI in angle brackets stay in the text, so where code is looked
+   * for they are judged as the usual rules read them.
+   */
+  readonly backslash: boolean;
+  /**
+   * What the last resort makes inert wherever it stands, as a pattern for a whole text: every
+   * `<` that starts a token and, where brackets become entities, every `>`; every `@` of a word.
+   */
+  readonly signs: RegExp;
+  /**
+   * Which fenced blocks are code. False: every block the usual rules read as one. True: only a
+   * block as the chat service documents one, text wrapped in three backticks (`wrappedOnly`).
+   */
+  readonly wrappedBlocks: boolean;
+};
 
 // ----------------------------------------------------------------------------- lines
 
@@ -170,16 +294,19 @@ function splitLines(text: string): SourceLine[] {
 }
 
 /** One pass: judge every line, then rewrite the prose of each run of text lines. */
-function neutralizeOnce(text: string): string {
+function neutralizeOnce(text: string, flavour: Flavour): string {
   const lines = splitLines(text);
-  const kinds = classifyLines(lines.map((line) => line.text));
+  const kinds = classifyLines(
+    lines.map((line) => line.text),
+    flavour,
+  );
   const isProse = (index: number): boolean => kinds[index] === 'text' || kinds[index] === 'untrusted';
   let result = '';
   let index = 0;
   while (index < lines.length) {
     if (!isProse(index)) {
       const text = lines[index]?.text ?? '';
-      result += kinds[index] === 'opener' ? rewriteProse(text, []) : text;
+      result += kinds[index] === 'opener' ? rewriteProse(text, [], flavour) : text;
       result += lines[index]?.end ?? '';
       index += 1;
       continue;
@@ -191,6 +318,7 @@ function neutralizeOnce(text: string): string {
     const rewritten = neutralizeRun(
       run.map((line) => line.text),
       firstUntrusted,
+      flavour,
     );
     for (const [offset, line] of run.entries()) result += (rewritten[offset] ?? line.text) + line.end;
     index = end;
@@ -202,13 +330,13 @@ function neutralizeOnce(text: string): string {
  * Neutralise a run of consecutive text lines (no blank line and no code line between them).
  * @param firstUntrusted Index of the first line in which nothing counts as code; -1 when there is none.
  */
-function neutralizeRun(lines: readonly string[], firstUntrusted: number): string[] {
+function neutralizeRun(lines: readonly string[], firstUntrusted: number, flavour: Flavour): string[] {
   const text = lines.join('\n');
   let stopAt = text.length;
   if (firstUntrusted >= 0) {
     stopAt = lines.slice(0, firstUntrusted).reduce((offset, line) => offset + line.length + 1, 0);
   }
-  return rewriteProse(text, findCodeSpans(text, lines, stopAt)).split('\n');
+  return rewriteProse(text, findCodeSpans(text, lines, stopAt, flavour), flavour).split('\n');
 }
 
 // ----------------------------------------------------------------------------- blocks
@@ -270,6 +398,17 @@ const HTML_RAW_TEXT_END = /<\/(?:pre|script|style|textarea)>/i;
 /** A processing instruction, which runs to `?>`. */
 const HTML_INSTRUCTION = /^ {0,3}<\?/;
 const HTML_INSTRUCTION_END = /\?>/;
+/**
+ * A line that begins with `<!`: a comment, which runs to `-->`, a CDATA section, which runs to
+ * `]]>`, or a declaration, which runs to `>`. Asked about only where such a bracket stays in the
+ * text (`Flavour.backslash`).
+ */
+const HTML_DECLARATION = /^ {0,3}<!/;
+const HTML_DECLARATION_END = />/;
+const HTML_COMMENT = /^ {0,3}<!--/;
+const HTML_COMMENT_END = /-->/;
+const HTML_CDATA = /^ {0,3}<!\[CDATA\[/;
+const HTML_CDATA_END = /\]\]>/;
 /**
  * A line that starts with a tag, opening or closing: an HTML block that runs to a blank line.
  *
@@ -380,10 +519,6 @@ function startsBlock(rest: string): boolean {
   return ATX_HEADING.test(rest) || THEMATIC_BREAK.test(rest) || listMarker(rest) !== undefined;
 }
 
-function startsBlockOrHtml(rest: string): boolean {
-  return startsBlock(rest) || startsHtmlBlock(rest);
-}
-
 /** Whether a line would open a fence, a block quote or a list item if it were not inside an HTML block. */
 function changesStructure(rest: string): boolean {
   const indent = indentOf(rest);
@@ -396,6 +531,7 @@ function changesStructure(rest: string): boolean {
  * paragraphs (for lazy continuation lines) and HTML blocks. Everything else is prose to it.
  */
 class BlockScanner {
+  readonly #flavour: Flavour;
   #containers: Container[] = [];
   #fence: Fence | undefined;
   #html: HtmlBlock | undefined;
@@ -407,6 +543,10 @@ class BlockScanner {
   #definitions = false;
   /** Nothing from here on is taken for code. */
   #tainted = false;
+
+  constructor(flavour: Flavour) {
+    this.#flavour = flavour;
+  }
 
   /**
    * Judge the next line of the document.
@@ -447,13 +587,13 @@ class BlockScanner {
         // A lazy continuation line, if what it continues is a paragraph. With HTML blocks a line
         // that starts one is not; with tables the rows above are no paragraph; and a parser that
         // takes link definitions out as it meets them has no paragraph left. All are unknown.
-        if (startsHtmlBlock(rest) || this.#table || isTableDelimiter(rest) || this.#definitions) {
+        if (this.#startsHtml(rest) || this.#table || isTableDelimiter(rest) || this.#definitions) {
           return this.#taint();
         }
         // Four columns in, the line is a lazy one whatever it holds. A parser that measures the
         // indentation from the item it has just left (markdown-it) reads a fence, a quote or a
         // list marker there, and ends the paragraph and the item with it.
-        if (indentOf(rest) >= 4 && startsBlockOrHtml(rest.trimStart())) return this.#taint();
+        if (indentOf(rest) >= 4 && this.#startsBlockOrHtml(rest.trimStart())) return this.#taint();
         return 'text';
       }
       this.#containers.length = matched;
@@ -466,6 +606,31 @@ class BlockScanner {
   #taint(): LineKind {
     this.#tainted = true;
     return 'untrusted';
+  }
+
+  /**
+   * Whether a line can start an HTML block: as `startsHtmlBlock` says. Where a backslash is what
+   * makes a token inert, two things differ. A `<!` stays in the text, so a line that begins with
+   * one starts a block. And a line that begins with a token starts none: it gets its backslash,
+   * and a line that begins with a backslash is no HTML to any parser.
+   */
+  #startsHtml(rest: string): boolean {
+    if (!this.#flavour.backslash) return startsHtmlBlock(rest);
+    if (HTML_DECLARATION.test(rest)) return true;
+    return startsHtmlBlock(rest) && matchesAt(this.#flavour.token, rest, indentOf(rest)) === null;
+  }
+
+  #startsBlockOrHtml(rest: string): boolean {
+    return startsBlock(rest) || this.#startsHtml(rest);
+  }
+
+  /** The text that ends the HTML block a line starts; undefined when a blank line ends it. */
+  #htmlEnd(rest: string): RegExp | undefined {
+    if (this.#flavour.backslash && HTML_DECLARATION.test(rest)) {
+      if (HTML_COMMENT.test(rest)) return HTML_COMMENT_END;
+      return HTML_CDATA.test(rest) ? HTML_CDATA_END : HTML_DECLARATION_END;
+    }
+    return htmlBlockEnd(rest);
   }
 
   #inFence(rest: string, fence: Fence): LineKind {
@@ -499,7 +664,7 @@ class BlockScanner {
     if (html === undefined) return 'untrusted';
     // A block that has met its closing text is over, and the next line may start another one that
     // runs to a closing text of its own. Until a blank line the lines stay untrusted either way.
-    html.until ??= htmlBlockEnd(rest);
+    html.until ??= this.#htmlEnd(rest);
     if (html.until?.test(raw) === true) html.until = undefined;
     return 'untrusted';
   }
@@ -557,8 +722,8 @@ class BlockScanner {
       this.#paragraph = false;
       return trusted ? 'opener' : 'text';
     }
-    if (startsHtmlBlock(rest)) {
-      const until = htmlBlockEnd(rest);
+    if (this.#startsHtml(rest)) {
+      const until = this.#htmlEnd(rest);
       this.#html = { until: until?.test(raw) === true ? undefined : until };
       this.#paragraph = false;
       return 'untrusted';
@@ -576,9 +741,58 @@ class BlockScanner {
   }
 }
 
-function classifyLines(lines: readonly string[]): LineKind[] {
-  const scanner = new BlockScanner();
-  return lines.map((line, index) => scanner.next(line, lines[index + 1]));
+function classifyLines(lines: readonly string[], flavour: Flavour): LineKind[] {
+  const scanner = new BlockScanner(flavour);
+  const kinds = lines.map((line, index) => scanner.next(line, lines[index + 1]));
+  return flavour.wrappedBlocks ? wrappedOnly(lines, kinds) : kinds;
+}
+
+/** A run of three backticks: what a code block is wrapped in where a chat service documents no other fence. */
+const WRAP = '```';
+/** The fence of a line that opens a block: its first run of backticks or tildes, since no marker in front of it holds either. */
+const FIRST_FENCE = /`{3,}|~{3,}/;
+/** A line that is a run of three backticks and nothing else. */
+const WRAP_LINE = /^\s*```\s*$/;
+
+/**
+ * The kinds of the lines of a text where a fenced block is code only as text wrapped in three
+ * backticks: a line that opens the block with a run of three backticks, lines that hold no such
+ * run, and a line of three backticks that closes it. From the first line that is not read the
+ * same way by the usual rules and by "a run of three backticks opens a block and the next one
+ * closes it", nothing is code:
+ *
+ * - a block that is opened by tildes or by more than three backticks, from its opening line;
+ * - a block that is never closed by a fence, to the end of the text or of the list item it
+ *   stands in, from its opening line;
+ * - a line inside a block that holds a run of three backticks and is not three backticks alone,
+ *   which is also a closing fence that is longer than three;
+ * - a line outside a block that holds a run of three backticks: in a quote, in the middle of a
+ *   line, or without a partner.
+ */
+function wrappedOnly(lines: readonly string[], kinds: LineKind[]): LineKind[] {
+  const from = firstNotWrapped(lines, kinds);
+  return from === undefined ? kinds : kinds.map((kind, index) => (index < from ? kind : 'untrusted'));
+}
+
+/** The first line from which a text is not read as `wrappedOnly` asks; undefined when all of it is. */
+function firstNotWrapped(lines: readonly string[], kinds: readonly LineKind[]): number | undefined {
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index] ?? '';
+    if (kinds[index] !== 'opener') {
+      if (line.includes(WRAP)) return index;
+      index += 1;
+      continue;
+    }
+    if (FIRST_FENCE.exec(line)?.[0] !== WRAP) return index;
+    let close = index + 1;
+    while (kinds[close] === 'code' && !(lines[close] ?? '').includes(WRAP)) close += 1;
+    // The lines of the block ended, with the text or with their list item, and no fence closed it.
+    if (kinds[close] !== 'code') return index;
+    if (!WRAP_LINE.test(lines[close] ?? '')) return close;
+    index = close + 1;
+  }
+  return undefined;
 }
 
 // ----------------------------------------------------------------------------- code spans
@@ -594,9 +808,27 @@ type Span = { start: number; end: number };
  */
 const TOKEN_OPENER = String.raw`<\\*(?:[@!#]|[A-Za-z][A-Za-z0-9+.\\-]*:)`;
 const TOKEN_START = new RegExp(TOKEN_OPENER, 'y');
+/**
+ * `<` followed by what makes it a token of Discord: `@` (a user, a role, a game profile), `#` (a
+ * channel), `:` or `a:` (an emoji), `t:` (a time), `id:` (a place in the server), or `/` with a
+ * colon before the next bracket of the line (a command, which the colon tells from a closing
+ * tag). documented: reference (Message Formatting). Backslashes are passed over as in
+ * `TOKEN_OPENER`. recalled, to be measured: that the letters count in lower case only; they are
+ * taken in either case, which costs nothing.
+ */
+const DISCORD_TOKEN_OPENER = String.raw`<\\*(?:[@#:]|/[^<>\n]*:|(?:[Aa]|[Tt]|[Ii][Dd])\\*:)`;
+const DISCORD_TOKEN_START = new RegExp(DISCORD_TOKEN_OPENER, 'y');
+/**
+ * `@everyone` and `@here`, which notify without a bracket. documented: resources/message (Allowed
+ * Mentions Object). recalled, to be measured: whether they count in another case or inside a
+ * longer word; they are taken in either case, of the letters A to Z, and whatever follows.
+ */
+const DISCORD_WORD_START = /@(?:everyone|here)/iy;
 const OPEN_TAG_AT = new RegExp(OPEN_TAG, 'y');
 const EMAIL_AUTOLINK_AT =
   /<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*>/y;
+/** A URI in angle brackets: a scheme and its colon, then no white space and no bracket up to the `>`. */
+const URI_AUTOLINK_AT = /<[A-Za-z][A-Za-z0-9+.-]*:[^\s<>]*>/y;
 const LINK_LABEL = String.raw`\[(?:[^\[\]\\]|\\[\s\S]){1,999}\]`;
 const LINK_LABEL_AT = new RegExp(LINK_LABEL, 'y');
 /** What may stand in front of the content of a line: indentation, quote markers and list markers. */
@@ -665,14 +897,18 @@ function closingRun(text: string, from: number, end: number, length: number): nu
 class SpanFinder {
   readonly #text: string;
   readonly #facts: RunFacts;
+  readonly #flavour: Flavour;
   readonly #spans: Span[] = [];
   #tagBudget = TAG_BUDGET;
   /** Offset of the first backtick at or after the last offset asked about; the search only moves forward. */
   #tick = -1;
+  /** The same for each text that ends a comment, a CDATA section or a declaration. */
+  readonly #ends = new Map<string, number>();
 
-  constructor(text: string, lines: readonly string[]) {
+  constructor(text: string, lines: readonly string[], flavour: Flavour) {
     this.#text = text;
     this.#facts = runFacts(text, lines);
+    this.#flavour = flavour;
   }
 
   /** @param stopAt Offset of the first line in which nothing is taken for code; the length of the text when there is none. */
@@ -732,17 +968,23 @@ class SpanFinder {
 
   /**
    * Whether the `<` at `at` may begin something a parser reads raw and that holds a backtick: an
-   * HTML tag with a quoted attribute, a processing instruction, an e-mail autolink. Chat tokens,
-   * comments, declarations and URI autolinks are not asked about: their `<` becomes an entity.
+   * HTML tag with a quoted attribute, a processing instruction, an e-mail autolink, a URI in
+   * angle brackets, a comment or a declaration. Where the `<` of a token becomes an entity,
+   * tokens are not asked about, and there a comment, a declaration and a URI in angle brackets
+   * begin with one. Where it gets a backslash, a parser that does not honour the backslash still
+   * reads a bracket, so every `<` is asked about.
    */
   #hidesBacktick(at: number): boolean {
     const text = this.#text;
     const facts = this.#facts;
-    if (at >= facts.lastTick || matchesAt(TOKEN_START, text, at) !== null) return false;
+    if (at >= facts.lastTick) return false;
+    if (!this.#flavour.backslash && matchesAt(this.#flavour.token, text, at) !== null) return false;
     if (matchesAt(EMAIL_AUTOLINK_AT, text, at)?.[0].includes('`') === true) return true;
+    if (matchesAt(URI_AUTOLINK_AT, text, at)?.[0].includes('`') === true) return true;
     const tick = this.#nextTick(at);
     const next = text.charAt(at + 1);
     if (next === '?') return tick < facts.lastInstructionEnd;
+    if (next === '!') return tick < this.#declarationEnd(at);
     // A tag can only hold a backtick that comes before its closing `>`.
     if (!/[A-Za-z]/.test(next) || tick > facts.lastGreater) return false;
     this.#tagBudget -= 1;
@@ -756,14 +998,31 @@ class SpanFinder {
     return this.#tick;
   }
 
+  /**
+   * Where what begins with the `<!` at `at` ends, as the usual rules read it raw: a comment at
+   * `-->`, a CDATA section at `]]>`, a declaration at `>`. The end of the text when it never ends:
+   * what a parser makes of that is not known.
+   */
+  #declarationEnd(at: number): number {
+    const text = this.#text;
+    const end = text.startsWith('<!--', at) ? '-->' : text.startsWith('<![CDATA[', at) ? ']]>' : '>';
+    const from = at + 2;
+    const known = this.#ends.get(end);
+    if (known !== undefined && known >= from) return known;
+    const found = text.indexOf(end, from);
+    const next = found === -1 ? text.length : found;
+    this.#ends.set(end, next);
+    return next;
+  }
+
   /** Whether the `[` at `at`, right after a `]`, begins a link label with a backtick in it. */
   #labelHidesBacktick(at: number): boolean {
     return matchesAt(LINK_LABEL_AT, this.#text, at)?.[0].includes('`') === true;
   }
 }
 
-function findCodeSpans(text: string, lines: readonly string[], stopAt: number): Span[] {
-  return new SpanFinder(text, lines).find(stopAt);
+function findCodeSpans(text: string, lines: readonly string[], stopAt: number, flavour: Flavour): Span[] {
+  return new SpanFinder(text, lines, flavour).find(stopAt);
 }
 
 // ----------------------------------------------------------------------------- prose
@@ -798,16 +1057,18 @@ function applyEdits(text: string, edits: Edit[]): string {
  */
 class ProseRewriter {
   readonly #text: string;
+  readonly #flavour: Flavour;
   readonly #edits: Edit[] = [];
   /** Offsets of the `[` on the current line that no `]` has closed yet. */
   #brackets: number[] = [];
-  /** Token openers on the current line whose closing `>` has not come yet. */
+  /** Token openers on the current line whose closing `>` has not come yet; counted where a bracket becomes an entity. */
   #openTokens = 0;
   /** Where the content of the current line begins, behind its indentation and container markers. */
   #contentStart: number;
 
-  constructor(text: string) {
+  constructor(text: string, flavour: Flavour) {
     this.#text = text;
+    this.#flavour = flavour;
     this.#contentStart = this.#contentStartOf(0);
   }
 
@@ -842,14 +1103,16 @@ class ProseRewriter {
     } else if (char === '\\') {
       return this.#escape(at);
     } else if (char === '<') {
-      if (matchesAt(TOKEN_START, text, at) !== null) {
-        this.#edits.push({ at, length: 1, insert: '&lt;' });
-        this.#openTokens += 1;
-      }
+      if (matchesAt(this.#flavour.token, text, at) !== null) this.#token(at);
     } else if (char === '>') {
       if (this.#openTokens > 0) {
         this.#edits.push({ at, length: 1, insert: '&gt;' });
         this.#openTokens -= 1;
+      }
+    } else if (char === '@') {
+      const word = this.#flavour.word;
+      if (word !== undefined && matchesAt(word, text, at) !== null) {
+        this.#edits.push({ at, length: 0, insert: '\\' });
       }
     } else if (char === '[') {
       this.#brackets.push(at);
@@ -863,14 +1126,31 @@ class ProseRewriter {
   }
 
   /**
+   * The `<` at `at`, which starts a token. Where a backslash makes it inert, one is put in front
+   * of it; a `<` that has one already does not get here (`#escape`). Otherwise the bracket is
+   * written as an entity, and so is the next `>` on its line.
+   */
+  #token(at: number): void {
+    if (this.#flavour.backslash) {
+      this.#edits.push({ at, length: 0, insert: '\\' });
+      return;
+    }
+    this.#edits.push({ at, length: 1, insert: '&lt;' });
+    this.#openTokens += 1;
+  }
+
+  /**
    * A backslash. An escaped bracket is no bracket to a parser that honours escapes and one to a
    * parser that does not, so it never opens a label, and a `](` or `]:` behind it is broken apart.
-   * A `<` is looked at whatever stands before it: the chat service ignores the backslash.
+   * Where the bracket of a token becomes an entity, a `<` is looked at whatever stands before it:
+   * that chat service ignores the backslash. Where a backslash is what makes a `<` or an `@`
+   * inert, one that stands behind a backslash is passed over.
    */
   #escape(at: number): number {
     const text = this.#text;
     const escaped = text.charAt(at + 1);
     if (escaped === '\\' || escaped === '[') return at + 2;
+    if (this.#flavour.backslash && (escaped === '<' || escaped === '@')) return at + 2;
     if (escaped !== ']') return at + 1;
     const next = text.charAt(at + 2);
     if (next === '(') this.#edits.push({ at: at + 2, length: 0, insert: ' ' });
@@ -903,25 +1183,32 @@ class ProseRewriter {
   }
 }
 
-function rewriteProse(text: string, spans: readonly Span[]): string {
-  return new ProseRewriter(text).rewrite(spans);
+function rewriteProse(text: string, spans: readonly Span[], flavour: Flavour): string {
+  return new ProseRewriter(text, flavour).rewrite(spans);
 }
 
 // ----------------------------------------------------------------------------- last resort
 
 const TOKEN_BRACKET = new RegExp(`<(?=${TOKEN_OPENER.slice(1)})|>`, 'g');
+/** Every `<` that starts a token of Discord and the `@` of every word that notifies, wherever they stand. */
+const DISCORD_SIGN = new RegExp(`<(?=${DISCORD_TOKEN_OPENER.slice(1)})|@(?=everyone|here)`, 'gi');
 
 /**
  * Neutralise without looking for code: every token opener and the `>` after it, every `](` and
- * every `]:`, wherever they are. Plain string replacement, so it cannot fail, and applying it twice
- * changes nothing more.
+ * every `]:`, wherever they are. Where a backslash is what makes a token inert, every opener and
+ * every word that notifies gets one, unless an odd number of them stands in front of it already.
+ * Plain string replacement, so it cannot fail, and applying it twice changes nothing more.
  */
-function neutralizeEverything(text: string): string {
-  const lines = text.replaceAll('](', '] (').replaceAll(']:', ']\\:').split('\n');
+function neutralizeEverything(text: string, flavour: Flavour): string {
+  const parted = text.replaceAll('](', '] (').replaceAll(']:', ']\\:');
+  if (flavour.backslash) {
+    return parted.replace(flavour.signs, (sign, at: number) => (isEscaped(parted, at) ? sign : `\\${sign}`));
+  }
+  const lines = parted.split('\n');
   return lines
     .map((line) => {
       let open = 0;
-      return line.replace(TOKEN_BRACKET, (bracket) => {
+      return line.replace(flavour.signs, (bracket) => {
         if (bracket === '<') {
           open += 1;
           return '&lt;';
@@ -933,3 +1220,23 @@ function neutralizeEverything(text: string): string {
     })
     .join('\n');
 }
+
+// ----------------------------------------------------------------------------- the two flavours
+
+/** Slack's: a token is `<` and `@`, `!`, `#` or a URI scheme, and its brackets are written as entities. */
+const SLACK: Flavour = {
+  token: TOKEN_START,
+  word: undefined,
+  backslash: false,
+  signs: TOKEN_BRACKET,
+  wrappedBlocks: false,
+};
+
+/** Discord's: see "The flavour for Discord" at the top of this file. Provisional until the trial. */
+const DISCORD: Flavour = {
+  token: DISCORD_TOKEN_START,
+  word: DISCORD_WORD_START,
+  backslash: true,
+  signs: DISCORD_SIGN,
+  wrappedBlocks: true,
+};

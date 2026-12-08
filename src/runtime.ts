@@ -8,9 +8,11 @@
  *
  * The runtime writes for one chat profile (`core/profile.ts`), which `startApp` names; a caller
  * that names none gets Slack's. It is read here once and handed on from here: its renderer to
- * the session runner and the bridge, its pace to the outbox, and what it has an agent told
- * about formatting to what an agent is opened with. Nothing behind the runtime names a chat
- * profile of its own.
+ * the session runner and the bridge, whether the id of a message is a time to the bridge, its
+ * pace to the outbox, and what it has an agent told about formatting to what an agent is opened
+ * with. Nothing behind the runtime names a chat profile of its own. The bridge is told that the
+ * id of a message is a time only where the chat profile says exactly that: one that does not
+ * say has no id read as a time.
  *
  * The life of a runtime, in order:
  *
@@ -381,6 +383,9 @@ export function createRuntime(parts: RuntimeParts): Runtime {
         approvalTtlMs: limits.approvalTtlMs,
         maxRunningTurns: limits.maxRunningTurns,
         renderer,
+        // Said in every case: a bridge that is told nothing reads the id as a time, so a chat
+        // profile that does not say is handed on as one whose ids are no time.
+        messageIdIsTime: profile.messageIdIsTime === true,
       });
       // A runtime that was stopped tells nobody that it is up: the word could not leave.
       if (gate.isOpen()) announce();

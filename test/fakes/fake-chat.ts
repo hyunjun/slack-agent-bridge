@@ -73,7 +73,12 @@
  * under every chat profile.
  *
  * The shape of a place, the names of reactions and the timestamps of messages are Slack's under
- * every chat profile: the core reads none of them.
+ * every chat profile. The core reads no place and no name of a reaction. It reads the timestamp
+ * of a message in one place, the rule of the bridge about late messages, and only under a chat
+ * profile that says the id of a message is a time (`ChatProfile.messageIdIsTime`), which is
+ * Slack's: there a message that does not say when it was sent is read by its timestamp. Under
+ * any other chat profile no timestamp is read, and a test says when each message was sent
+ * (`InboundMessage.sentAt`).
  */
 
 import assert from 'node:assert/strict';

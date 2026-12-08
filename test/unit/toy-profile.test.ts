@@ -66,6 +66,7 @@ describe('the toy chat profile', () => {
       longest: profile.mention.longest,
       room: profile.mention.room,
       formattingRule: profile.formattingRule,
+      messageIdIsTime: profile.messageIdIsTime,
     });
     const slack = sizes(slackProfile);
     for (const [name, value] of Object.entries(sizes(toyProfile))) {
@@ -291,6 +292,16 @@ describe('the contract check of a chat profile', () => {
       'a formatting rule with the mark of a list item',
       { ...toyProfile, formattingRule: '- Use lists.' },
       /formattingRule comes without the mark of a list item/,
+    ],
+    [
+      'a chat profile that does not say whether the id of a message is a time',
+      { ...toyProfile, messageIdIsTime: undefined as unknown as boolean },
+      /messageIdIsTime is a flag/,
+    ],
+    [
+      'a word in the place of the flag about the id of a message',
+      { ...toyProfile, messageIdIsTime: 'no' as unknown as boolean },
+      /messageIdIsTime is a flag/,
     ],
   ];
 

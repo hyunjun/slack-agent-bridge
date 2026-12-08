@@ -11,6 +11,7 @@ import { safeAnswer } from '../../src/core/answer.ts';
 import { cardProblem, fileProblem, outgoingProblem } from '../../src/core/cards.ts';
 import { agentInstructions } from '../../src/core/instructions.ts';
 import { type CardLimits, type ChatLimits, type ChatProfile, slackProfile } from '../../src/core/profile.ts';
+import { discordProfile } from '../../src/core/profile-discord.ts';
 import type { Button, Card, Outgoing } from '../../src/core/types.ts';
 import { toyProfile } from '../fakes/toy-profile.ts';
 
@@ -394,5 +395,95 @@ describe('agentInstructions with the formatting rule of a chat profile', () => {
         String(rule),
       );
     }
+  });
+});
+
+describe("the same functions under Discord's chat profile", () => {
+  const limit = discordProfile.answer.chunkLength;
+  const paragraph = (words: number): string => 'word '.repeat(words).trim();
+
+  it("makes a short answer harmless by Discord's rule: a backslash in front of what Discord reads, and no entity", () => {
+    const text =
+      'ask @here and <@100000000000000002> at <t:1700000000:R>, see [label](target) and <!channel>';
+    assert.deepEqual(safeAnswer(text, {}, discordProfile), {
+      kind: 'chunks',
+      chunks: [
+        'ask \\@here and \\<@100000000000000002> at \\<t:1700000000:R>, see label (target) and <!channel>',
+      ],
+    });
+  });
+
+  it("splits an answer at 1,900 characters that Slack's chat profile posts whole, and attaches one that needs more than six messages", () => {
+    const two = `${paragraph(300)}\n\n${paragraph(300)}`;
+    assert.ok(two.length > limit && two.length <= 2 * limit);
+    assert.deepEqual(safeAnswer(two, {}, discordProfile), {
+      kind: 'chunks',
+      chunks: [paragraph(300), paragraph(300)],
+    });
+    assert.deepEqual(safeAnswer(two), { kind: 'chunks', chunks: [two] });
+
+    const seven = Array.from({ length: 7 }, () => paragraph(300)).join('\n\n');
+    assert.equal(safeAnswer(seven).kind, 'chunks', "Slack's chat profile posts it in one message");
+    const six = Array.from({ length: 6 }, () => paragraph(300)).join('\n\n');
+    assert.equal(safeAnswer(six, {}, discordProfile).kind, 'chunks', 'six messages are still posted');
+    const answer = safeAnswer(`${seven} @everyone`, {}, discordProfile);
+    assert.equal(answer.kind, 'file');
+    if (answer.kind !== 'file') return;
+    assert.deepEqual(answer.file, { name: 'answer.md', content: `${seven} @everyone` });
+    assert.ok(answer.summary !== undefined && answer.summary.length <= limit, 'a summary within the limit');
+    assert.equal(discordProfile.neutralize(answer.summary), answer.summary);
+  });
+
+  it('keeps every piece of an answer whose backslashes make it longer within one message behind the longest mention', () => {
+    // Each word grows by one character, so the pieces are measured on the text that is posted.
+    const text = '@everyone '.repeat(600);
+    const answer = safeAnswer(text, {}, discordProfile);
+    assert.equal(answer.kind, 'chunks');
+    const chunks = answer.kind === 'chunks' ? answer.chunks : [];
+    assert.ok(chunks.length >= 3);
+    for (const chunk of chunks) {
+      assert.ok(chunk.length <= limit, `a piece of ${chunk.length} characters`);
+      assert.ok(!/(?<!\\)@everyone/.test(chunk), 'no word without its backslash');
+      const led = `${discordProfile.mention.write(`1${'0'.repeat(19)}`)}\n\n${chunk}`;
+      assert.equal(outgoingProblem(markdown(led), discordProfile.limits), undefined);
+    }
+  });
+
+  it('holds a card to the sizes of Discord, where the judges of Slack take it', () => {
+    const over: readonly (readonly [Card, string])[] = [
+      [card({ lines: [long(1001)] }), 'card line 1 has 1001 characters (limit 1000)'],
+      [card({ code: long(1501) }), 'card code has 1501 characters (limit 1500)'],
+      [
+        card({ lines: [long(500)], code: long(1401) }),
+        'card header, lines and code have 1901 characters together (limit 1900)',
+      ],
+      [card({ buttons: [button({ value: long(60) })] }), 'button 1 value has 60 characters (limit 59)'],
+      [card({ buttons: [button({ actionId: long(41) })] }), 'button 1 actionId has 41 characters (limit 40)'],
+      [
+        card({ buttons: [button({ confirm: CONFIRM })] }),
+        'button 1 confirm title has 7 characters (limit 0)',
+      ],
+      [card({ code: 'npm test\n```\nrm -rf' }), 'card code holds a run of three backticks'],
+    ];
+    for (const [built, problem] of over) {
+      assert.equal(cardProblem(built, discordProfile.limits), problem);
+      assert.equal(cardProblem(built), undefined, problem);
+    }
+    assert.equal(outgoingProblem(markdown(long(2000)), discordProfile.limits), undefined);
+    assert.equal(
+      outgoingProblem(markdown(long(2001)), discordProfile.limits),
+      'markdown text has 2001 characters (limit 2000)',
+    );
+  });
+
+  it('tells an agent the formatting rule of Discord in the place of the rule of Slack, and nothing else differs', () => {
+    const told = agentInstructions({ machine: 'mbp', formattingRule: discordProfile.formattingRule });
+    assert.ok(told.includes(`\n- ${discordProfile.formattingRule}\n`));
+    assert.ok(told.includes('A table is not drawn'));
+    assert.ok(!told.includes(slackProfile.formattingRule));
+    assert.equal(
+      told.replace(`- ${discordProfile.formattingRule}`, `- ${slackProfile.formattingRule}`),
+      agentInstructions({ machine: 'mbp' }),
+    );
   });
 });

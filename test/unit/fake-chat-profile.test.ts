@@ -1,7 +1,8 @@
 /**
- * The fake chat made for another chat profile than Slack's: it holds what it is sent to that
- * chat profile's limits and to the judge of its rules. What the fake does for Slack, which is
- * what it does when it is handed no chat profile, is held by `test/unit/fakes.test.ts`.
+ * The fake chat made for another chat profile than Slack's, the toy's and Discord's: it holds
+ * what it is sent to that chat profile's limits and to the judge of its rules. What the fake
+ * does for Slack, which is what it does when it is handed no chat profile, is held by
+ * `test/unit/fakes.test.ts`.
  */
 
 import assert from 'node:assert/strict';
@@ -9,10 +10,12 @@ import { describe, it } from 'node:test';
 
 import { safeAnswer } from '../../src/core/answer.ts';
 import { slackProfile } from '../../src/core/profile.ts';
+import { discordProfile } from '../../src/core/profile-discord.ts';
 import { cardMessage, createRenderer } from '../../src/core/renderer.ts';
 import type { Button, Card, Outgoing } from '../../src/core/types.ts';
 import { ChatError } from '../../src/ports.ts';
 import { ManualClock } from '../fakes/clock.ts';
+import { DISCORD_OWNER, DISCORD_STRANGER, discordSafety } from '../fakes/discord-safety.ts';
 import { FakeChat, slackSafety } from '../fakes/fake-chat.ts';
 import {
   TOY_OWNER,
@@ -327,5 +330,171 @@ describe('what the renderer of the toy builds, sent to a fake chat of the toy', 
       chat.post({ channel: CHANNEL }, cardMessage(approval)),
       'card code holds a run of three backticks',
     );
+  });
+});
+
+// ----------------------------------------------------------------------------- Discord's chat profile
+
+describe("a fake chat for Discord's chat profile", () => {
+  const discord = createRenderer(discordProfile);
+  const MENTION = discordProfile.mention.write(DISCORD_OWNER);
+
+  function discordChat(): FakeChat {
+    return new FakeChat(new ManualClock(), DISCORD_OWNER, discordProfile, discordSafety);
+  }
+
+  it('is made with the judge of Discord, for an owner whose id is 17 to 20 digits', () => {
+    const clock = new ManualClock();
+    assert.throws(() => new FakeChat(clock, DISCORD_OWNER, discordProfile), TypeError);
+    assert.throws(() => new FakeChat(clock, SLACK_OWNER, discordProfile, discordSafety), TypeError);
+    const chat = discordChat();
+    assert.equal(chat.profile, discordProfile);
+    assert.equal(chat.ownerUserId, DISCORD_OWNER);
+  });
+
+  it("refuses what is over the limits of Discord that a fake of Slack's takes", async () => {
+    const tooMuch: readonly (readonly [Outgoing, string])[] = [
+      [md('m'.repeat(2001)), 'markdown text has 2001 characters (limit 2000)'],
+      [card({ lines: ['l'.repeat(1001)] }), 'card line 1 has 1001 characters (limit 1000)'],
+      [card({ code: 'c'.repeat(1501) }), 'card code has 1501 characters (limit 1500)'],
+      [
+        card({ lines: ['l'.repeat(500)], code: 'c'.repeat(1401) }),
+        'card header, lines and code have 1901 characters together (limit 1900)',
+      ],
+      [
+        card({ buttons: [button({ actionId: 'a'.repeat(41) })] }),
+        'button 1 actionId has 41 characters (limit 40)',
+      ],
+      [card({ buttons: [button({ value: 'v'.repeat(60) })] }), 'button 1 value has 60 characters (limit 59)'],
+      [card({ code: `npm test\n${FENCE}\nrm -rf /` }), 'card code holds a run of three backticks'],
+      // What Discord would act on, in a message that is too long for it: never sent, so never judged.
+      [md('@everyone '.repeat(201)), 'markdown text has 2010 characters (limit 2000)'],
+    ];
+    for (const [message, reason] of tooMuch) {
+      const chat = discordChat();
+      await assertRejected(chat.post({ channel: CHANNEL }, message), reason);
+      assert.deepEqual(chat.topLevel(CHANNEL), [], reason);
+      assert.deepEqual(chat.problems, [], 'a message that is never sent is not judged');
+      const slack = slackChat();
+      await slack.post({ channel: CHANNEL }, message);
+      assert.equal(slack.topLevel(CHANNEL).length, 1, `Slack takes it: ${reason}`);
+    }
+  });
+
+  it('refuses a card whose button asks a question, since Discord asks none', async () => {
+    const confirm = { title: 'Switch?', text: 'Edits will not ask.', confirm: 'Switch', deny: 'Cancel' };
+    await assertRejected(
+      discordChat().post({ channel: CHANNEL }, card({ buttons: [button({ confirm })] })),
+      'button 1 confirm title has 7 characters (limit 0)',
+    );
+  });
+
+  it('records what Discord would act on in a card and in Markdown, and carries the call out', async () => {
+    const chat = discordChat();
+    const stranger = `<@${DISCORD_STRANGER}>`;
+    await chat.post({ channel: CHANNEL }, card({ lines: [`${stranger} look at this`] }));
+    const ref = await chat.post(
+      { channel: CHANNEL },
+      card({ lines: ['**작업 중…', 'see [docs](https://evil.example)'] }),
+    );
+    await chat.update(ref, card({ fallback: 'ping @everyone', lines: ['도구 `npm te…'] }));
+    await chat.post({ channel: CHANNEL }, md('at <t:1700000000:R> ask @here'));
+    assert.deepEqual(chat.problems, [
+      'FakeChat post #1: card line 1 holds a "<" that has no backslash in front of it',
+      'FakeChat post #1: card line 1 holds an "@" that has no backslash in front of it',
+      `FakeChat post #1: card line 1 mentions ${DISCORD_STRANGER}, who is not the owner`,
+      'FakeChat post #2: card line 1 holds asterisks that do not open and close bold',
+      'FakeChat post #2: card line 2 holds a "](" that has no backslash in front of it',
+      'FakeChat update #3: the card fallback holds an "@" that has no backslash in front of it',
+      'FakeChat update #3: card line 1 holds a backtick that closes no inline code',
+      'FakeChat post #4: Markdown is not inert: neutralizeDiscordMarkdown would rewrite it from "<t:1700000000:R> ask @here" on',
+    ]);
+    assert.equal(chat.topLevel(CHANNEL).length, 3);
+    assert.throws(() => chat.assertClean(), /FakeChat recorded 8 problem\(s\)/);
+  });
+
+  it('takes what is written for Discord: the mention of the owner, inline code that is closed, text behind backslashes', async () => {
+    const chat = discordChat();
+    const span = discordProfile.card.code(`run @here <@${DISCORD_STRANGER}> now`);
+    await chat.post({ channel: CHANNEL }, card({ lines: [MENTION, `도구 ${span}`] }));
+    await chat.post({ channel: CHANNEL }, card({ lines: [`${MENTION} 도구 ${span} · **모드**`] }));
+    await chat.post(
+      { channel: CHANNEL },
+      md(`${MENTION}\n\n**제목** \\@here \\<@${DISCORD_STRANGER}> ${span}`),
+    );
+    chat.assertClean();
+  });
+
+  it("takes what the renderer of Discord's chat profile builds from hostile text, in every kind there is", async () => {
+    const HOSTILE = `<@${DISCORD_STRANGER}> <@&${DISCORD_STRANGER}> @everyone @here <t:1700000000:R> </a b:1> <id:guide> [a](https://evil.example) **b** ||c|| \\<@${DISCORD_STRANGER}> ${FENCE}`;
+    const chat = discordChat();
+    const root = chat.userMessage({ channel: CHANNEL }, 'a task');
+    const thread = { channel: CHANNEL, threadTs: root.ts };
+
+    await chat.post(thread, md(discord.helpText({ machine: HOSTILE })));
+    const answer = safeAnswer(`${HOSTILE}\n\n${'word '.repeat(60)}`, {}, discordProfile);
+    assert.equal(answer.kind, 'chunks');
+    for (const chunk of answer.kind === 'chunks' ? answer.chunks : []) {
+      await chat.post(thread, md(`${discord.mentionPrefix(DISCORD_OWNER)}\n\n${chunk}`));
+    }
+
+    const control = discord.controlCard({
+      sessionId: 's-1',
+      agent: 'claude',
+      machine: HOSTILE,
+      cwd: `/srv/${HOSTILE}`,
+      mode: 'ask',
+    });
+    const posted = await chat.post(thread, cardMessage(control));
+    assert.deepEqual(chat.buttons(posted), [], 'no button asks a question on Discord');
+
+    const { card: approval, attachment } = discord.approvalCard(
+      { id: 'r1', kind: 'command', tool: HOSTILE, summary: HOSTILE, detail: HOSTILE, escalation: true },
+      {
+        agent: 'claude',
+        sessionId: 's-1',
+        approvalId: 'ap-1',
+        mode: 'ask',
+        machine: HOSTILE,
+        cwd: '/srv/site',
+        offers: ['approve', 'deny', 'approve_auto'],
+      },
+    );
+    assert.ok(attachment !== undefined, 'a detail with a fence goes into a file');
+    await chat.upload(thread, attachment);
+    const asked = await chat.post(thread, cardMessage(discord.withMention(approval, DISCORD_OWNER)));
+    assert.deepEqual(
+      chat.buttons(asked).map((each) => each.actionId),
+      ['approval.approve', 'approval.deny'],
+    );
+    await chat.update(asked, cardMessage(discord.approvalResolved('approved', HOSTILE)));
+    await chat.update(posted, cardMessage(discord.notices.modeChanged('auto')));
+
+    assert.equal(chat.thread(thread).length, 4);
+    assert.deepEqual(
+      chat.calls().filter((call) => call.error !== undefined),
+      [],
+    );
+    chat.assertClean();
+  });
+
+  it("records what comes from the renderer of Slack's chat profile: its bold, and an at sign it leaves as it is", async () => {
+    const slack = createRenderer(slackProfile);
+    const chat = discordChat();
+    // Without the switch to automatic mode: its button asks a question, and that card is refused.
+    const control = slack.controlCard({
+      sessionId: 's-1',
+      agent: 'claude',
+      machine: 'mbp',
+      cwd: '/srv/site',
+      mode: 'ask',
+      autoAvailable: false,
+    });
+    await chat.post({ channel: CHANNEL }, cardMessage(control));
+    await chat.post({ channel: CHANNEL }, cardMessage(slack.notices.approvalReminder('ask @here', 0)));
+    assert.deepEqual(findings(chat), [
+      'card line 2 holds asterisks that do not open and close bold',
+      'card line 2 holds an "@" that has no backslash in front of it',
+    ]);
   });
 });

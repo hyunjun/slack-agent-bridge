@@ -62,6 +62,17 @@
  *   `limits.card.codeLength`, and shows no more: the detail of a request that does not fit, or
  *   that preformatted text cannot hold, goes into a file whole and the card shows an excerpt
  *   with its mark; the text of a failure and an answer shown as plain text are cut, with a mark.
+ * - An approval keeps room for the detail of its request ahead of its lines, because the detail
+ *   is what the owner decides on: a third of `limits.card.totalLength` and the mark of an
+ *   excerpt, and never more than `limits.card.codeLength`. The lines get what the detail
+ *   leaves once it is placed: where they hold more, the longest of them are cut as `fit` cuts
+ *   them, down to one character each. So whatever the summary, the tool, the host and the paths
+ *   hold, a detail that this room holds is shown whole (up to `INLINE_DETAIL_LIMIT`), and the
+ *   excerpt of a longer one has that third to fill (up to `EXCERPT_LIMIT`): on a card of 1,900
+ *   characters, 633 characters of the detail as the chat profile writes them. It is the least
+ *   a detail gets: beside short lines it has what they leave. Under Slack's sizes it changes no
+ *   card: beside the longest lines of an approval a detail has more room than it is ever shown
+ *   in.
  * - Each builder bounds what else it shows: a header holds a name of at most 60 characters, and
  *   the lines and buttons of a card are a fixed few. The card that asks for a project is the one
  *   that grows with the configuration: it lists and offers as many projects as fit its lines,
@@ -158,6 +169,11 @@ export const ACTIVITY_STEPS_SHOWN = 5;
 
 /** Longest excerpt of a detail that went into a file, measured like `INLINE_DETAIL_LIMIT`. */
 const EXCERPT_LIMIT = 1500;
+/**
+ * How much of a whole card an approval keeps for the detail of its request ahead of its lines:
+ * one part in this many. See "Sizes" at the top of this file.
+ */
+const DETAIL_SHARE = 3;
 /**
  * Longest error message shown. Like the excerpt it becomes `code`, and where a card has less
  * room for code, that room is the limit.
@@ -1127,6 +1143,12 @@ export function createRenderer(profile: ChatProfile) {
   /** How many projects one card offers at most: a button each, and the last button of the card cancels. */
   const projectsOffered = Math.max(0, sizes.buttons - 1);
 
+  /**
+   * The part of a whole card an approval keeps for the detail of its request ahead of its lines,
+   * in characters. The mark of an excerpt comes on top, and `fit` gives code no more than it may hold.
+   */
+  const detailShare = Math.floor(sizes.totalLength / DETAIL_SHARE);
+
   // ----------------------------------------------------------------------------- untrusted text
 
   /**
@@ -1518,6 +1540,11 @@ export function createRenderer(profile: ChatProfile) {
    *   the card has room for, at most 1,500 characters, and ends in front of such a run. A detail
    *   that shows nothing (whitespace, however much of it) is no detail: the card says that there
    *   is none, and no file is made of it.
+   * - The card keeps room for the detail ahead of its lines: a third of the whole card and the
+   *   mark of an excerpt, never more than code may hold ("Sizes" at the top of this file). Where
+   *   the lines would leave less, the longest of them are cut, visibly, and none is dropped. So
+   *   the card has that room for a detail, and the excerpt of a longer one has that third to
+   *   fill, however long the summary, the tool, the host and the paths are.
    * - Invisible characters are removed from everything shown, the attached file included. For the
    *   detail the card says how many were removed and that the real request holds them.
    * - The card shows the request summary, the agent, the kind of request, the tool, the directory of
@@ -1563,9 +1590,13 @@ export function createRenderer(profile: ChatProfile) {
       ...detailNotes(detail, attached),
       '답글을 달면 그 내용을 사유로 이 요청을 거부합니다.',
     ];
-    /** How long a detail may be, written, to be shown whole: no longer than the room the lines leave. */
+    // The room that is kept for the detail ahead of the lines: its share of the card and the mark
+    // of an excerpt at its longest, so that an excerpt always has room for its mark.
+    const longestMark = excerptMark(detail.text.length, detail.text.length).length;
+    const kept = detailShare + longestMark;
+    /** How long a detail may be, written, to be shown whole: no longer than the room the lines leave it. */
     const inlineLimit = (): number =>
-      Math.min(INLINE_DETAIL_LIMIT, fit(header, linesWith(undefined), 0).room);
+      Math.min(INLINE_DETAIL_LIMIT, fit(header, linesWith(undefined), kept).room);
     const inline =
       detail.text.trim() === '' ||
       (holds(detail.text) &&
@@ -1573,13 +1604,11 @@ export function createRenderer(profile: ChatProfile) {
         detail.text.length <= INLINE_DETAIL_LIMIT &&
         writtenLength(detail.text) <= inlineLimit());
     const lines = linesWith(inline ? undefined : fileName);
-    // An excerpt always has room for its mark: that much is kept free of the lines.
-    const longestMark = excerptMark(detail.text.length, detail.text.length).length;
     const card = buildCard({
       fallback: `${inertLine(where.machine, 60)}: 승인 필요 - ${summary}`,
       header,
       lines,
-      code: inline ? detail.text : excerptOf(detail.text, fit(header, lines, longestMark).room),
+      code: inline ? detail.text : excerptOf(detail.text, fit(header, lines, kept).room),
       buttons: approvalButtons(where, escalation),
     });
     return inline ? { card } : { card, attachment: { name: fileName, content: detail.text } };

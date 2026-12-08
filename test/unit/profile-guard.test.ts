@@ -15,6 +15,16 @@
  * C. The first link. `startApp` hands Slack's chat profile to `createRuntime`. Nothing that runs
  *    can show this while Slack's is the only chat profile and the one a caller gets when it
  *    names none, so it is held as text.
+ * D. Discord. Its chat profile (`src/core/profile-discord.ts`) is the one place of the core where
+ *    a size, a sign or a sentence of Discord is written, beside the flavour of the neutraliser
+ *    for it. No module imports that chat profile but the Discord adapter may, since nothing is
+ *    wired for Discord yet, and its neutraliser is imported by its chat profile alone. The
+ *    Discord adapter may import the judges of `cards.ts` as the Slack adapter does, and names
+ *    the limits of Discord's chat profile in every call of one: a judge that is handed none
+ *    judges by Slack's. No line of code of the core and its wiring writes a sign of Discord (a
+ *    word that notifies everyone, the shape of an id, what tells a token) or the one size of a
+ *    Discord message the core has no other use for, and no other module under `src/` holds a
+ *    sentence of what an agent is told about Discord.
  *
  * What it cannot see: a dependency that a wiring forgets to hand on, which then means Slack
  * without any import. `test/unit/profile-wiring.test.ts` holds that, link by link. A sign that
@@ -30,6 +40,7 @@ import { dirname, join, posix } from 'node:path';
 import { describe, it } from 'node:test';
 
 import { slackProfile } from '../../src/core/profile.ts';
+import { discordProfile } from '../../src/core/profile-discord.ts';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 
@@ -119,14 +130,32 @@ function isSlackAdapter(file: string): boolean {
   return /^src\/adapters\/slack[^/]*\.ts$/.test(file);
 }
 
+/** The Discord adapter and what belongs to it: the modules that may read a value of Discord's chat profile directly. */
+function isDiscordAdapter(file: string): boolean {
+  return /^src\/adapters\/discord[^/]*\.ts$/.test(file);
+}
+
 const RENDER = 'src/core/render.ts';
+const DISCORD_PROFILE = 'src/core/profile-discord.ts';
+const NEUTRALISER = 'src/core/markdown-safety.ts';
+
+/** The judges of `src/core/cards.ts`: each judges by Slack's limits when its caller names none. */
+const JUDGES = ['cardProblem', 'outgoingProblem', 'fileProblem'] as const;
 
 /**
  * Who may import a name. `by` lists every module that does; `slack` says that the Slack adapter
- * may as well. A module that is neither fails the test, and so does a listed module that no
- * longer imports the name: the list says what is, not what was.
+ * may as well, and `discord` that the Discord adapter may. A module that is neither fails the
+ * test, and so does a listed module that no longer imports the name: the list says what is, not
+ * what was.
  */
-type Rule = { name: string; from: string; by: readonly string[]; slack?: true; why: string };
+type Rule = {
+  name: string;
+  from: string;
+  by: readonly string[];
+  slack?: true;
+  discord?: true;
+  why: string;
+};
 
 const RULES: readonly Rule[] = [
   {
@@ -148,8 +177,8 @@ const RULES: readonly Rule[] = [
   {
     name: 'profileOr',
     from: 'src/core/profile.ts',
-    by: ['src/core/renderer.ts', 'src/runtime.ts'],
-    why: "a caller that names no chat profile gets Slack's in these two places",
+    by: ['src/core/bridge.ts', 'src/core/renderer.ts', 'src/runtime.ts'],
+    why: "a caller that names no chat profile gets Slack's in these three places",
   },
   {
     name: 'rendererOr',
@@ -188,12 +217,14 @@ const RULES: readonly Rule[] = [
     by: ['src/core/profile.ts'],
     why: "Slack's rule for Markdown is a member of Slack's chat profile",
   },
-  ...(['cardProblem', 'outgoingProblem', 'fileProblem'] as const).map(
+  ...JUDGES.map(
     (name): Rule => ({
       name,
       from: 'src/core/cards.ts',
       by: [],
       slack: true,
+      // The Discord adapter names the limits it judges by in every call: see the tests of Discord below.
+      discord: true,
       why: "a judge that is handed no limits judges by Slack's",
     }),
   ),
@@ -229,11 +260,26 @@ const RULES: readonly Rule[] = [
     by: ['src/runtime.ts'],
     why: "an outbox that is handed no pace keeps Slack's",
   },
+  {
+    name: 'discordProfile',
+    from: DISCORD_PROFILE,
+    by: [],
+    discord: true,
+    why: "nothing is wired for Discord yet, so no module of the core and no wiring names Discord's chat profile",
+  },
+  {
+    name: 'neutralizeDiscordMarkdown',
+    from: NEUTRALISER,
+    by: [DISCORD_PROFILE],
+    why: "Discord's rule for Markdown is a member of Discord's chat profile",
+  },
 ];
 
 /** Whether `file` may take the name of a rule. */
 function allowed(rule: Rule, file: string): boolean {
-  return rule.by.includes(file) || (rule.slack === true && isSlackAdapter(file));
+  if (rule.slack === true && isSlackAdapter(file)) return true;
+  if (rule.discord === true && isDiscordAdapter(file)) return true;
+  return rule.by.includes(file);
 }
 
 describe('who imports what of the chat profile', () => {
@@ -267,8 +313,14 @@ describe('who imports what of the chat profile', () => {
 
   for (const rule of RULES) {
     const where = rule.by.length === 0 ? 'no module' : rule.by.join(', ');
-    const adapter =
-      rule.slack === true ? (rule.by.length === 0 ? ' but the Slack adapter' : ' and the Slack adapter') : '';
+    const adapters = [
+      rule.slack === true ? 'Slack' : undefined,
+      rule.discord === true ? 'Discord' : undefined,
+    ]
+      .filter((service) => service !== undefined)
+      .map((service) => `the ${service} adapter`)
+      .join(' and ');
+    const adapter = adapters === '' ? '' : `${rule.by.length === 0 ? ' but' : ' and'} ${adapters}`;
 
     it(`${rule.name} is imported by ${where}${adapter}: ${rule.why}`, () => {
       const exported = new RegExp(`^export (?:const|function|type|class) ${rule.name}\\b`, 'm');
@@ -287,10 +339,14 @@ describe('who imports what of the chat profile', () => {
   }
 });
 
-/** The modules whose code is scanned: the core, without the two that are Slack's by their purpose, and its wiring. */
+/**
+ * The modules whose code is scanned: the core, without the three that are a chat service's by
+ * their purpose (Slack's chat profile, Discord's, and the neutraliser with its two flavours), and
+ * its wiring.
+ */
 function scanned(): string[] {
   const core = sourceFiles('src/core').filter(
-    (file) => file !== 'src/core/profile.ts' && file !== 'src/core/markdown-safety.ts',
+    (file) => file !== 'src/core/profile.ts' && file !== NEUTRALISER && file !== DISCORD_PROFILE,
   );
   return [...core, 'src/runtime.ts', 'src/app.ts', 'src/ports.ts', 'src/adapters/launch.ts'];
 }
@@ -427,6 +483,209 @@ describe('what the code of the core and its wiring writes', () => {
   it('finds no size of a Slack message in a line of code', () => {
     const found = scanned().flatMap(sizesIn);
     assert.deepEqual(found, [], 'how much fits into a message is read from the chat profile');
+  });
+});
+
+/** The signs of Discord that no code of the core writes itself. */
+const DISCORD_SIGNS: Readonly<Record<string, RegExp>> = {
+  // `@everyone` and `@here`, as a text or as the pattern that looks for them.
+  'a word that notifies everyone': /@(?:\(\?:)?(?:everyone|here)\b/,
+  // A count of digits that starts at 17: an id of Discord is that long at the least.
+  'the shape of a Discord id': /\\d\{17,/,
+  // A bracket in front of what tells a channel, an emoji, a time, a place in the server or a
+  // command, as a text or as the class of the pattern that looks for it. A mention needs no
+  // entry here: both services write one with `<@`, which the scan for Slack's signs finds.
+  'what tells a token of Discord': /<(?:[#:]|(?:a|t|id):|\/[\w -]*:)|\[@#:\]/,
+};
+
+/**
+ * The sizes of Discord that say how much text fits and that the core has no other use for, read
+ * from its chat profile: a card and a piece of an answer (1,900). A message (2,000), the code of
+ * a card (1,500) and a line (1,000) are numbers the core also counts other things in, so they are
+ * not scanned.
+ */
+const DISCORD_SIZES: readonly number[] = [
+  ...new Set([discordProfile.limits.card.totalLength, discordProfile.answer.chunkLength]),
+];
+
+/** The signs and sizes of Discord the code of a module holds, each with the number of its line. */
+function discordIn(file: string): string[] {
+  const found: string[] = [];
+  for (const [number, line] of codeLines(file)) {
+    for (const [sign, pattern] of Object.entries(DISCORD_SIGNS)) {
+      if (pattern.test(line)) found.push(`${file}:${number} holds ${sign}`);
+    }
+    if (NAMES_A_TIME.test(line)) continue;
+    for (const size of DISCORD_SIZES) {
+      if (writtenAs(size).test(line)) found.push(`${file}:${number} holds ${size}`);
+    }
+  }
+  return found;
+}
+
+/** The code of a module without what it takes from other modules: where a name stands there, it is used. */
+function bodyOf(file: string): string {
+  return codeLines(file)
+    .map(([, line]) => line)
+    .join('\n')
+    .replace(DECLARATION, '');
+}
+
+/** The arguments between the bracket at `open` and its partner, parted where a comma stands inside no other bracket. */
+function argumentsAt(code: string, open: number): string[] {
+  const given: string[] = [];
+  let depth = 0;
+  let from = open + 1;
+  for (let at = open; at < code.length; at += 1) {
+    const char = code.charAt(at);
+    if ('([{'.includes(char)) depth += 1;
+    else if (')]}'.includes(char)) depth -= 1;
+    if (depth === 0 || (depth === 1 && char === ',')) {
+      given.push(code.slice(from, at).trim());
+      from = at + 1;
+    }
+    if (depth === 0) break;
+  }
+  // A comma behind the last argument adds none.
+  return given.filter((argument, index) => argument !== '' || index < given.length - 1);
+}
+
+/**
+ * Every place where `code` names `name`, in the order they stand: the arguments it is called
+ * with there, or undefined where it is named without being called.
+ */
+function usesOf(code: string, name: string): (string[] | undefined)[] {
+  return [...code.matchAll(new RegExp(`\\b${name}\\b`, 'g'))].map((use) => {
+    const open = use.index + name.length;
+    return code.charAt(open) === '(' ? argumentsAt(code, open) : undefined;
+  });
+}
+
+describe('what the code of the core and its wiring writes of Discord', () => {
+  it('reads the arguments of a call on one line and over several, and a name that is not called', () => {
+    const code = [
+      'const fits = (message) => outgoingProblem(message, discordProfile.limits);',
+      'const problem = outgoingProblem(',
+      '  readOnce(given, [first, second]),',
+      '  limits,',
+      ');',
+      'const judge = outgoingProblem;',
+      'fileProblem(file)',
+    ].join('\n');
+    assert.deepEqual(usesOf(code, 'outgoingProblem'), [
+      ['message', 'discordProfile.limits'],
+      ['readOnce(given, [first, second])', 'limits'],
+      undefined,
+    ]);
+    assert.deepEqual(usesOf(code, 'fileProblem'), [['file']]);
+    assert.deepEqual(usesOf(code, 'cardProblem'), []);
+    assert.equal(bodyOf('src/adapters/slack.ts').includes("from '../core/cards.ts'"), false);
+    assert.deepEqual(usesOf(bodyOf('src/adapters/slack.ts'), 'outgoingProblem'), [['message']]);
+  });
+
+  it("names the limits of Discord's chat profile in every call of a judge of cards.ts in the Discord adapter, which names a judge nowhere else: a judge that is handed none judges by Slack's", () => {
+    const adapter = sourceFiles().filter(isDiscordAdapter);
+    const calls: string[] = [];
+    for (const file of adapter) {
+      const code = bodyOf(file);
+      for (const judge of JUDGES) {
+        for (const given of usesOf(code, judge)) {
+          assert.ok(given !== undefined, `${file} names ${judge} without calling it`);
+          assert.deepEqual(
+            given.slice(1),
+            ['discordProfile.limits'],
+            `${file} calls ${judge} without the limits of Discord's chat profile`,
+          );
+          calls.push(`${file}: ${judge}`);
+        }
+      }
+    }
+    assert.deepEqual(
+      calls,
+      ['src/adapters/discord-body.ts: outgoingProblem', 'src/adapters/discord-body.ts: fileProblem'],
+      'the Discord adapter holds a message and a file to the limits before it builds a request',
+    );
+  });
+
+  it("leaves out the module that is Discord's by its purpose, as it leaves out the two that hold Slack's", () => {
+    const files = scanned();
+    assert.ok(sourceFiles().includes(DISCORD_PROFILE), `${DISCORD_PROFILE} is no more: the guard is stale`);
+    for (const file of [DISCORD_PROFILE, 'src/core/profile.ts', NEUTRALISER]) {
+      assert.ok(!files.includes(file), file);
+    }
+    assert.ok(files.includes('src/core/renderer.ts') && files.includes('src/core/bridge.ts'));
+  });
+
+  it("finds every sign of Discord where it is known to be: in Discord's chat profile and in the neutraliser", () => {
+    const found = [...discordIn(DISCORD_PROFILE), ...discordIn(NEUTRALISER)].join('\n');
+    for (const sign of Object.keys(DISCORD_SIGNS)) {
+      assert.ok(found.includes(`holds ${sign}`), `${sign} is not found`);
+    }
+  });
+
+  it('takes the words and the pattern that looks for them for a word that notifies everyone, and a count of digits for the shape of an id', () => {
+    const word = DISCORD_SIGNS['a word that notifies everyone'] as RegExp;
+    for (const code of ["'ping @everyone'", "text.includes('@here')", '/@(?:everyone|here)/iy']) {
+      assert.match(code, word, code);
+    }
+    for (const code of ['name@example.com', "'@heretic'", 'everyone and here', '@ everyone']) {
+      assert.doesNotMatch(code, word, code);
+    }
+    const shape = DISCORD_SIGNS['the shape of a Discord id'] as RegExp;
+    assert.match('/^\\d{17,20}$/', shape);
+    assert.doesNotMatch('/^\\d{1,9}[.)]/', shape, 'the number of a list item is no id');
+  });
+
+  it('takes a bracket in front of the sign of a channel, an emoji, a time, a place or a command, and the class that looks for one, for what tells a token', () => {
+    const token = DISCORD_SIGNS['what tells a token of Discord'] as RegExp;
+    const written = [
+      "'<t:' + seconds + ':R>'",
+      "'<#' + channel + '>'",
+      "'<:probe:' + id",
+      "'<a:probe:'",
+      "'<id:customize>'",
+      "'</deploy now:' + command + '>'",
+      'String.raw`<\\\\*(?:[@#:]|/[^<>\\n]*:)`',
+    ];
+    for (const code of written) assert.match(code, token, code);
+    const ordinary = [
+      'Map<string, number>',
+      'Promise<{ ok: true }>',
+      'if (a < b && c > d) return;',
+      "'</div>'",
+      "'<tag attr>'",
+      'const total: number = held<T>(lines);',
+      'for (let at = 0; at < text.length; at += 1) {',
+      '/[@#!]/',
+    ];
+    for (const code of ordinary) assert.doesNotMatch(code, token, code);
+  });
+
+  it("finds the size of a Discord card where it is known to be: in Discord's chat profile", () => {
+    assert.deepEqual([...DISCORD_SIZES], [1900]);
+    const found = discordIn(DISCORD_PROFILE).join('\n');
+    for (const size of DISCORD_SIZES) assert.ok(found.includes(`holds ${size}`), `${size} is not found`);
+  });
+
+  it("finds no sign and no size of Discord in a line of code, nor in Slack's chat profile", () => {
+    const found = [...scanned(), 'src/core/profile.ts'].flatMap(discordIn);
+    assert.deepEqual(found, [], "a sign and a size of Discord are written by Discord's chat profile");
+  });
+
+  it("finds each sentence an agent is told about Discord in Discord's chat profile, and in no other module under src/", () => {
+    const sentences = discordProfile.formattingRule.split(/(?<=\.) /);
+    assert.equal(sentences.length, 3);
+    for (const sentence of sentences) {
+      const holders = sourceFiles().filter((file) => read(file).includes(sentence));
+      assert.deepEqual(holders, [DISCORD_PROFILE], sentence);
+    }
+  });
+
+  it("finds no size of a Slack message in Discord's chat profile, and no sign of Slack but the bracket of a mention, which both write", () => {
+    assert.deepEqual(sizesIn(DISCORD_PROFILE), []);
+    const signs = signsIn(DISCORD_PROFILE);
+    assert.equal(signs.length, 1, signs.join('\n'));
+    assert.match(signs[0] ?? '', /holds an angle bracket in front of an at sign$/);
   });
 });
 

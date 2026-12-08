@@ -18,7 +18,8 @@
  *
  * A promise is tried on hostile text and at every place a line can be cut, not on one example.
  * A chat profile whose pace the outbox would replace by Slack's without a word (a negative time,
- * a count below one) fails here.
+ * a count below one) fails here, and so does one that does not say whether the id of a message
+ * is a time: a bridge that is told nothing reads the id as a time, as on Slack.
  *
  * ## What it cannot see
  *
@@ -102,6 +103,17 @@ const HOSTILE_LINES: readonly string[] = [
   '`'.repeat(40),
   '⟨'.repeat(40),
   '🙂'.repeat(20),
+  '@everyone <@100000000000000002> <@!100000000000000002> <@&100000000000000002> <#100000000000000002>',
+  '<t:1700000000:R> </deploy now:100000000000000002> <a:probe:100000000000000002> <id:customize>',
+  '||hidden|| ~~struck~~ \\<@100000000000000002> \\\\@here \\\\\\* ends in a backslash \\',
+  '- a list item',
+  '12. a numbered item',
+  '-# small text',
+  '. a full stop first, as behind a number',
+  '`code` ```a block``` and an open `name',
+  '\\'.repeat(40),
+  '*'.repeat(40),
+  '|'.repeat(40),
 ];
 
 /** Texts of several lines, for the rule that makes Markdown harmless. */
@@ -115,6 +127,12 @@ const HOSTILE_TEXTS: readonly string[] = [
   '| a | b |\n| - | - |\n| `<@U0000000001>` | @here |',
   'text\n```\nnever closed <!channel> @{100000000000000002}',
   `${'x'.repeat(300)}\n${'<@U0000000001> '.repeat(40)}`,
+  '```\n<@100000000000000002> @everyone <t:1700000000:R>\n```',
+  '10. ten\n    ```\n    @here\n    ```',
+  '</deploy now:100000000000000002> text\n```\n@here\n```',
+  '<!--\n`@here` <@100000000000000002>\n\n-->\n\n`@here`',
+  '<https://evil.example/`x> <@&100000000000000002> `@here`',
+  `${'\\'.repeat(300)}<@100000000000000002>\n${'@everyone '.repeat(40)}`,
 ];
 
 /** What is no text, where a text belongs. */
@@ -316,6 +334,14 @@ function assertFormattingRule(profile: ChatProfile): void {
   assert.doesNotMatch(rule, /^[-*+]\s/, 'formattingRule comes without the mark of a list item');
 }
 
+function assertMessageId(profile: ChatProfile): void {
+  assert.equal(
+    typeof profile.messageIdIsTime,
+    'boolean',
+    'messageIdIsTime is a flag that says whether the id of a message is a time',
+  );
+}
+
 /**
  * Fails when `profile` breaks a promise of the type `ChatProfile`, and names the promise.
  *
@@ -328,13 +354,15 @@ function assertFormattingRule(profile: ChatProfile): void {
  * of an id and none of the others, no mention is longer than `mention.longest`, and
  * `mention.room` holds it with a blank line; the sizes are whole numbers of at least the
  * smallest (`smallestCardLimits`), and the sizes of the dialog are all 0 or all positive; the
- * pace is one the outbox can keep; the formatting rule is one line without a list mark.
+ * pace is one the outbox can keep; the formatting rule is one line without a list mark; whether
+ * the id of a message is a time is said by a flag, `true` or `false`.
  */
 export function assertProfileContract(profile: ChatProfile, examples: ProfileExamples): void {
   assertMention(profile, examples);
   assertSizes(profile);
   assertPace(profile);
   assertFormattingRule(profile);
+  assertMessageId(profile);
   assertOneLine(profile, examples.ids);
   assertLineMarkup(profile);
   assertNeutraliser(profile, examples.ids);

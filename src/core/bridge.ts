@@ -74,9 +74,16 @@
  *
  * Step 4 counts the age of a message from the time it was sent to the time of this machine's
  * clock when the message arrives. When it was sent, its `sentAt` says, in milliseconds since
- * the epoch: the adapter of a chat service whose message id is not a time sets it. A message
- * without a `sentAt` is read by its timestamp, a decimal number of seconds since the epoch.
- * Where a `sentAt` is there, it alone counts, whatever the timestamp reads as.
+ * the epoch: the adapter of a chat service whose message id is not a time sets it. Where a
+ * `sentAt` is there, it alone counts, whatever the timestamp reads as.
+ *
+ * A message without a `sentAt` is read by its timestamp, a decimal number of seconds since the
+ * epoch, where the id of a message is a time. The chat profile this machine posts under says
+ * whether it is, and the bridge is told (`BridgeDeps.messageIdIsTime`); a bridge that is told
+ * nothing goes by Slack's chat profile, where it is. Where it is not, no timestamp is read as
+ * a time, whatever it looks like, and a message without a `sentAt` has no time: an adapter
+ * that leaves the `sentAt` out has every new message told that it came late, and no old
+ * message carried out because its id reads as a time ahead of the clock.
  *
  * A `sentAt` that is no finite number is no time, and neither is a timestamp that is no decimal
  * number or no finite one. A message whose time is no time cannot show that it is fresh, and
@@ -379,6 +386,7 @@ import { authorize } from './authz.ts';
 import type { Command, Task, UnknownCommand } from './directives.ts';
 import { AVAILABLE_COMMANDS } from './directives.ts';
 import type { Delivery, Outbox } from './outbox.ts';
+import { profileOr } from './profile.ts';
 import type { ChoiceOutcome, ProjectsView, Renderer, StatusView } from './renderer.ts';
 import { ACTIONS, cardMessage, rendererOr } from './renderer.ts';
 import type { Intent, RouterContext } from './router.ts';
@@ -469,6 +477,12 @@ export type BridgeDeps = {
    * from them. Absent means the renderer of Slack's chat profile.
    */
   renderer?: Renderer;
+  /**
+   * Whether the id of a message is the time it was sent, as the chat profile this machine posts
+   * under says (`ChatProfile.messageIdIsTime`): see "The time a message was sent". Absent means
+   * what Slack's chat profile says. What is there and is not `true` says that it is no time.
+   */
+  messageIdIsTime?: boolean;
 };
 
 export interface Bridge {
@@ -643,6 +657,12 @@ export function createBridge(deps: BridgeDeps): Bridge {
     withMention,
   } = rendererOr(deps.renderer);
 
+  // Whether a message that does not say when it was sent is read by its timestamp: what the
+  // bridge is told of the id of a message, or what Slack's chat profile says where it is told
+  // nothing. Only `true` says that the id is a time.
+  const told: unknown = deps.messageIdIsTime;
+  const idIsTime = (told === undefined ? profileOr(undefined).messageIdIsTime : told) === true;
+
   let closed = false;
 
   /** What cancels the timer of every task that waits for its project, by the id of its record. */
@@ -783,7 +803,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
     }
     rememberOwnerConversation(message);
     const now = deps.clock.now();
-    const age = ageOf(message.ref.ts, sentAt, now);
+    const age = ageOf(message.ref.ts, sentAt, now, idIsTime);
     // A time that is no time cannot show that the message is fresh, so the message counts as late.
     if (age === undefined || age > LATE_MS) {
       say(intent.thread, cardMessage(notices.arrivedLate()));
@@ -1830,9 +1850,11 @@ function sameThread(a: ThreadRef, b: ThreadRef): boolean {
  * How old a message is at `now`, by the time it was sent; undefined when that is no time. The
  * time is `sentAt`, in milliseconds since the epoch, where the message has one: one that is no
  * finite number is no time, whatever the timestamp reads as. A message without one is read by
- * its own timestamp `ts`, as seconds since the epoch.
+ * its own timestamp `ts`, as seconds since the epoch, where the id of a message is a time
+ * (`idIsTime`); where it is not, such a message has no time.
  */
-function ageOf(ts: string, sentAt: unknown, now: number): number | undefined {
+function ageOf(ts: string, sentAt: unknown, now: number, idIsTime: boolean): number | undefined {
+  if (sentAt === undefined && !idIsTime) return undefined;
   const sent = sentAt === undefined ? timeOf(ts) : sentAt;
   if (typeof sent !== 'number') return undefined;
   const age = now - sent;

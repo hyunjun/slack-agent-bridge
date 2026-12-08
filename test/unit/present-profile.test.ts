@@ -14,11 +14,13 @@ import type { ChatEffect, Outbound, PresentContext } from '../../src/core/presen
 import { interruptedActivity, present, restartNotice } from '../../src/core/present.ts';
 import type { ChatProfile } from '../../src/core/profile.ts';
 import { slackProfile } from '../../src/core/profile.ts';
+import { discordProfile } from '../../src/core/profile-discord.ts';
 import { ACTIONS, createRenderer, type Renderer } from '../../src/core/renderer.ts';
 import type { Saying, SessionLimits, SessionState } from '../../src/core/session.ts';
 import { applyStep, applyText, startTurn } from '../../src/core/turn.ts';
 import type { Card, Outgoing, PermissionRequest, SessionRecord } from '../../src/core/types.ts';
 import { ManualClock } from '../fakes/clock.ts';
+import { DISCORD_OWNER, DISCORD_STRANGER, discordSafety } from '../fakes/discord-safety.ts';
 import { FakeChat, type SafetyJudge, slackSafety } from '../fakes/fake-chat.ts';
 import {
   TOY_OWNER,
@@ -50,14 +52,15 @@ const LIMITS: SessionLimits = {
   dailyTokenCap: 20_000_000,
 };
 
-/** Text that is hostile to Slack and to the toy at once. */
-const HOSTILE = `<!channel> <@U0000000003> &amp; *bold* @{${TOY_STRANGER}} @here _it_ ${TOY_SPAN_OPEN}@x${TOY_SPAN_CLOSE} [a](b)`;
+/** Text that is hostile to Slack, to the toy and to Discord at once. */
+const HOSTILE = `<!channel> <@U0000000003> &amp; *bold* @{${TOY_STRANGER}} @here _it_ ${TOY_SPAN_OPEN}@x${TOY_SPAN_CLOSE} [a](b) <@${DISCORD_STRANGER}> @everyone <t:1700000000:R> ||x|| \\<@&${DISCORD_STRANGER}>`;
 
 type Subject = { name: string; profile: ChatProfile; judge: SafetyJudge; owner: string };
 
 const SUBJECTS: readonly Subject[] = [
   { name: "Slack's chat profile", profile: slackProfile, judge: slackSafety, owner: SLACK_OWNER },
   { name: 'the toy chat profile', profile: toyProfile, judge: toySafety, owner: TOY_OWNER },
+  { name: "Discord's chat profile", profile: discordProfile, judge: discordSafety, owner: DISCORD_OWNER },
 ];
 
 function record(overrides: Partial<SessionRecord> = {}): SessionRecord {

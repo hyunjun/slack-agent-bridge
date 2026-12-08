@@ -4,10 +4,12 @@
  *
  * One value of the type `ChatProfile` holds it: the sizes of a message, a card and a file name,
  * the functions that write markup, the rule that makes text of an agent harmless, the shape and
- * the writing of a mention, the pace of the outbox, and what an agent is told about how chat
- * shows its answers. The renderer (`renderer.ts`), the judges of `cards.ts`, `safeAnswer`
- * (`answer.ts`), the outbox and the instructions of an agent work with the chat profile they are
- * handed, so a second chat service is added by writing a second chat profile and an adapter.
+ * the writing of a mention, the pace of the outbox, what an agent is told about how chat shows
+ * its answers, and whether the id of a message is the time it was sent. The renderer
+ * (`renderer.ts`), the judges of `cards.ts`, `safeAnswer` (`answer.ts`), the outbox, the
+ * instructions of an agent and the rule of the bridge about late messages (`bridge.ts`) work
+ * with the chat profile they are handed, or with the member of it they are handed, so a second
+ * chat service is added by writing a second chat profile and an adapter.
  *
  * `slackProfile` is Slack's, and this module is the one place of the core where a size, a sign
  * or a sentence of Slack is written. `types.ts`, `cards.ts`, `chunk.ts`, `answer.ts`,
@@ -99,7 +101,8 @@ export type LineMarkup = {
    */
   code(text: string): string;
   /**
-   * A written line that was cut to its size and ends in `…`, without what the cut left half of.
+   * A written line that was cut to its size and ends in `…`, with nothing in it that the cut
+   * left half of: such a half is removed, or closed again where its start can stand as it is.
    * Never longer than `line`; it still ends in `…`; applied twice it gives what it gives once.
    * After it, what `inert` and `code` wrote in front of the cut is as harmless as it was. Slack:
    * an `&` with up to four letters in front of the `…` is removed, since every `&` of a written
@@ -182,6 +185,15 @@ export type ChatProfile = {
    * (`instructions.ts`), on one line, without the mark of a list item.
    */
   readonly formattingRule: string;
+
+  /**
+   * Whether the id of a message (`MessageRef.ts`) is the time the message was sent, written as a
+   * decimal number of seconds since the epoch. Where it is, a new message that does not say when
+   * it was sent (`InboundMessage.sentAt`) is read by its id. Where it is not, no id is ever read
+   * as a time, whatever it looks like: the adapter says when every new message was sent, and one
+   * that does not say counts as late (`bridge.ts`, "The time a message was sent"). Slack true.
+   */
+  readonly messageIdIsTime: boolean;
 };
 
 /** How Slack's mrkdwn wants the three characters it reads as markup control written. */
@@ -251,6 +263,9 @@ export const slackProfile = {
 
   formattingRule:
     'Use standard Markdown: headings, lists, tables and fenced code blocks. Mentions of people and channels do not work from your text, and a link is shown with its address.',
+
+  // The timestamp of a Slack message is its id and the time it was sent, in seconds.
+  messageIdIsTime: true,
 } as const satisfies ChatProfile;
 
 /**

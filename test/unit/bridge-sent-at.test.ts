@@ -10,6 +10,14 @@
  * whatever it says about its time; and a message that says nothing about when it was sent is
  * read by its timestamp.
  *
+ * Whether the id of a message is a time, the chat profile says (`ChatProfile.messageIdIsTime`),
+ * and the bridge is told (`BridgeDeps.messageIdIsTime`). A bridge that is told nothing goes by
+ * Slack's chat profile, where it is one: that is the bridge of every test here that names
+ * nothing else, and what such a bridge does with an id that is no time is what an adapter that
+ * forgets `sentAt` would meet under Slack's chat profile. Where the bridge is told that the id
+ * is no time, it reads no id as a time, whatever the id looks like: a new message that does not
+ * say when it was sent counts as late, as one whose `sentAt` is no finite number does.
+ *
  * The world, the events and the expectations are those of `bridge.test.ts`, as far as these
  * tests need them. The store is the memory store itself: its `writes` say what the bridge stored.
  */
@@ -309,7 +317,16 @@ type Seed = {
   sessions?: readonly SessionRecord[];
   /** The projects of the machine: `scratch` and `bookmarks` unless a test says otherwise. */
   aliases?: readonly string[];
+  /**
+   * What the bridge is told of the id of a message (`BridgeDeps.messageIdIsTime`), where a test
+   * names it: `true`, `false`, or a value the type forbids. A world that names none tells the
+   * bridge nothing.
+   */
+  idIsTime?: unknown;
 };
+
+/** What a bridge is told under a chat profile whose message id is no time. */
+const NO_TIME: Seed = { idIsTime: false };
 
 type World = {
   bridge: Bridge;
@@ -341,6 +358,7 @@ function world(seed: Seed = {}): World {
     defaultAgent: 'claude',
     autoAvailable: true,
     approvalTtlMs: TTL,
+    ...('idIsTime' in seed ? { messageIdIsTime: untyped<boolean>(seed.idIsTime) } : {}),
   };
   return { bridge: createBridge(deps), clock, memory, logger, journal };
 }
@@ -611,6 +629,33 @@ describe('bridge: a message that says when it was sent', () => {
     );
   }
 
+  for (const row of rows) {
+    it(
+      `goes by that time for ${row.name} under a chat profile whose message id is no time, and takes one that does not say it for late`,
+      QUICK,
+      async () => {
+        const seed = (): Seed => ({ ...machine(), ...NO_TIME });
+        const late = row.event(timeAgo(LATE_MS + 1));
+        const tooLate = world(seed());
+        assert.deepEqual(await handled(tooLate, late), toldLate(row.thread));
+        assert.deepEqual(stored(tooLate), taken(late));
+
+        const fresh = row.event(timeAgo(1_000));
+        const inTime = world(seed());
+        assert.deepEqual(await handled(inTime, fresh), row.carriedOut);
+        assert.deepEqual(stored(inTime), taken(fresh));
+
+        // It is claimed and its thread is told once, as for any message that came late.
+        const silent = row.event(untyped<number>(undefined));
+        const on = world(seed());
+        assert.deepEqual(await handled(on, silent), toldLate(row.thread));
+        assert.deepEqual(stored(on), taken(silent));
+        assert.deepEqual(await handled(on, silent, silent), toldLate(row.thread));
+        assert.deepEqual(stored(on), taken(silent));
+      },
+    );
+  }
+
   it('says nothing about a late message that is not for this bot, and stores nothing', QUICK, async () => {
     const on = world(machine());
     assert.deepEqual(await handled(on, inChannel('fix the tests', { sentAt: timeAgo(LATE_MS + 1) })), []);
@@ -774,6 +819,38 @@ describe('bridge: the time of a message, by what it says and what its id reads a
       },
     );
   }
+
+  for (const [reads, ts] of ids) {
+    it(
+      `goes by what the message says and never by its id under a chat profile whose message id is no time, for an id that reads as ${reads}`,
+      QUICK,
+      async () => {
+        const ref: MessageRef = { channel: DM, ts };
+        const top: ThreadRef = { channel: DM, threadTs: ts };
+        const carried: Entry[] = [
+          begun(started(top, 'fix the tests'), { id: ts, text: 'fix the tests', directives: DEFAULTS }),
+          receipt(ref),
+        ];
+        const cases: [string, Partial<InboundMessage>, Verdict][] = [
+          // A message that says nothing has no time, whatever its id reads as.
+          ['nothing', {}, 'late'],
+          ['undefined', { sentAt: undefined }, 'late'],
+          ...said.map(([name, sentAt, verdict]): [string, Partial<InboundMessage>, Verdict] => [
+            name,
+            { sentAt: untyped<number>(sentAt) },
+            verdict,
+          ]),
+        ];
+        for (const [name, over, verdict] of cases) {
+          const on = world({ aliases: ALONE, ...NO_TIME });
+          const event = dm('fix the tests', { ref, ...over });
+          const label = `a message that says ${name}`;
+          assert.deepEqual(await handled(on, event), verdict === 'fresh' ? carried : toldLate(top), label);
+          assert.deepEqual(stored(on), taken(event), label);
+        }
+      },
+    );
+  }
 });
 
 // ----------------------------------------------------------------------------- a time that is none
@@ -811,6 +888,19 @@ describe('bridge: a message whose sentAt is there and is no finite number', () =
       assert.deepEqual(stored(on), taken(event));
     });
   }
+
+  it(
+    'counts as late for each of them where the id of a message is no time as well: no message is carried out there for anything but a time it says itself',
+    QUICK,
+    async () => {
+      for (const [name, value] of values) {
+        const on = world({ aliases: ALONE, ...NO_TIME });
+        const event = dm('fix the tests', { ref, sentAt: untyped<number>(value) });
+        assert.deepEqual(await handled(on, event), toldLate(top), name);
+        assert.deepEqual(stored(on), taken(event), name);
+      }
+    },
+  );
 
   it('leaves nothing of that value in the log', QUICK, async () => {
     /** A word no log line may repeat. */
@@ -862,6 +952,25 @@ describe('bridge: an event whose sentAt cannot be read', () => {
       );
     });
   }
+
+  it(
+    'stores nothing and hands nothing on for any of them under a chat profile whose message id is no time',
+    QUICK,
+    async () => {
+      for (const [name, seed, event] of events) {
+        const on = world({ ...seed, ...NO_TIME });
+        await assert.doesNotReject(on.bridge.handle(withUnreadable(event, 'sentAt')), name);
+        await settle();
+        assert.deepEqual(on.journal, [], name);
+        assert.deepEqual(on.memory.writes, [], name);
+        assert.deepEqual(
+          on.logger.lines.map((line) => line.level),
+          ['error'],
+          `${name}: one line says so`,
+        );
+      }
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- no time of its own
@@ -916,6 +1025,144 @@ describe('bridge: a message that does not say when it was sent', () => {
   );
 });
 
+// ----------------------------------------------------------------------------- an id that is no time
+
+describe('bridge: a message that does not say when it was sent, under a chat profile whose message id is no time', () => {
+  it(
+    'counts as late whenever it arrives when its id is 17 to 20 digits: the id is not read as a time far ahead',
+    QUICK,
+    async () => {
+      for (const ts of DIGITS) {
+        // At once, and long after the id was made.
+        for (const waited of [0, LATE_MS * 1_000]) {
+          const on = world({ aliases: ALONE, ...NO_TIME });
+          on.clock.advance(waited);
+          const event = dm('fix the tests', { ref: { channel: DM, ts } });
+          const label = `an id of ${ts.length} digits, ${waited} ms after the clock's start`;
+          assert.deepEqual(await handled(on, event), toldLate({ channel: DM, threadTs: ts }), label);
+          assert.deepEqual(
+            stored(on).map((change) => change.op),
+            ['claim', 'setValue'],
+            label,
+          );
+        }
+      }
+    },
+  );
+
+  it(
+    'counts as late when its id is two such ids joined by a colon, as it does under a chat profile whose id is a time',
+    QUICK,
+    async () => {
+      const on = world({ sessions: [session('s-dm', DM_THREAD)], ...NO_TIME });
+      assert.deepEqual(await handled(on, reply('one more thing')), toldLate(DM_THREAD));
+    },
+  );
+
+  it(
+    'counts as late also when its id reads as a time a moment ago: a timestamp is carried out only where the id is a time',
+    QUICK,
+    async () => {
+      const ref: MessageRef = { channel: DM, ts: sentAgo(1_000) };
+      const event = dm('fix the tests', { ref });
+      assert.equal(
+        carriedOut(await handled(world({ aliases: ALONE }), event)),
+        true,
+        'where the id is a time',
+      );
+      const on = world({ aliases: ALONE, ...NO_TIME });
+      assert.deepEqual(await handled(on, event), toldLate({ channel: DM, threadTs: ref.ts }));
+      assert.deepEqual(stored(on), taken(event));
+    },
+  );
+
+  it(
+    'is told that it came late exactly as one whose sentAt is no finite number: the notice, the claim and the line in the log',
+    QUICK,
+    async () => {
+      const silent = world({ aliases: ALONE, ...NO_TIME });
+      await handled(silent, dm('fix the tests'));
+      const noTime = world({ aliases: ALONE, ...NO_TIME });
+      await handled(noTime, dm('fix the tests', { sentAt: Number.NaN }));
+      assert.deepEqual(silent.journal, toldLate(DM_TOP));
+      assert.deepEqual(silent.journal, noTime.journal);
+      assert.deepEqual(stored(silent), stored(noTime));
+      assert.deepEqual(silent.logger.lines, noTime.logger.lines);
+      assert.deepEqual(
+        silent.logger.lines.map((line) => [line.level, line.message]),
+        [['warn', 'bridge: a message came late and was not carried out']],
+      );
+    },
+  );
+
+  it('is carried out once it says when it was sent, whatever its id is', QUICK, async () => {
+    for (const ts of [...DIGITS, REPLY_ID, sentAgo(LATE_MS * 10), 'yesterday']) {
+      const on = world({ aliases: ALONE, ...NO_TIME });
+      const acts = await handled(
+        on,
+        dm('fix the tests', { ref: { channel: DM, ts }, sentAt: timeAgo(1_000) }),
+      );
+      assert.equal(carriedOut(acts), true, `the id ${ts}`);
+    }
+  });
+});
+
+describe('bridge: what the bridge is told of the id of a message', () => {
+  /** By its id the message was sent a moment ago, and it says nothing else about its time. */
+  const ref: MessageRef = { channel: DM, ts: sentAgo(1_000) };
+  const top: ThreadRef = { channel: DM, threadTs: ref.ts };
+  const silent = (): InboundMessage => dm('fix the tests', { ref });
+
+  it('reads the id as a time where it is told so, as where it is told nothing', QUICK, async () => {
+    const told: [string, Seed][] = [
+      ['nothing', {}],
+      ['undefined', { idIsTime: undefined }],
+      ['true', { idIsTime: true }],
+    ];
+    for (const [name, seed] of told) {
+      const ages: [number, boolean][] = [
+        [LATE_MS, true],
+        [LATE_MS + 1, false],
+      ];
+      for (const [age, expected] of ages) {
+        const on = world({ aliases: ALONE, ...seed });
+        const acts = await handled(on, dm('fix the tests', { ref: { channel: DM, ts: sentAgo(age) } }));
+        assert.equal(carriedOut(acts), expected, `told ${name}, ${age} ms old`);
+      }
+    }
+  });
+
+  const others: [string, unknown][] = [
+    ['false', false],
+    ['null', null],
+    ['zero', 0],
+    ['one', 1],
+    ['NaN', Number.NaN],
+    ['an empty text', ''],
+    ['the word true', 'true'],
+    ['a true in an object', new Boolean(true)],
+    ['an empty object', {}],
+    ['a list that holds true', [true]],
+    ['a function that says true', () => true],
+  ];
+
+  for (const [name, value] of others) {
+    it(
+      `reads no id as a time where it is told ${name} in that place: only true says that it is one`,
+      QUICK,
+      async () => {
+        const on = world({ aliases: ALONE, idIsTime: value });
+        const event = silent();
+        assert.deepEqual(await handled(on, event), toldLate(top));
+        assert.deepEqual(stored(on), taken(event));
+        // What the message says of its time still counts.
+        const said = world({ aliases: ALONE, idIsTime: value });
+        assert.equal(carriedOut(await handled(said, { ...silent(), sentAt: timeAgo(1_000) })), true);
+      },
+    );
+  }
+});
+
 // ----------------------------------------------------------------------------- dropped before
 
 describe('bridge: a new message that is dropped before its time is asked for', () => {
@@ -951,6 +1198,29 @@ describe('bridge: a new message that is dropped before its time is asked for', (
       },
     );
   }
+
+  it(
+    'drops each of them in the same way under a chat profile whose message id is no time, whether or not it says when it was sent',
+    QUICK,
+    async () => {
+      for (const [name, event] of dropped) {
+        const plain = world();
+        await handled(plain, event);
+        const marked: [string, InboundMessage][] = [
+          ['nothing', event],
+          ['a moment ago', { ...event, sentAt: timeAgo(1_000) }],
+          ['what cannot be read', withUnreadable(event, 'sentAt')],
+        ];
+        for (const [says, other] of marked) {
+          const on = world(NO_TIME);
+          const label = `${name}, with a sentAt that is ${says}`;
+          assert.deepEqual(await handled(on, other), [], label);
+          assert.deepEqual(on.memory.writes, [], label);
+          assert.deepEqual(on.logger.lines, plain.logger.lines, label);
+        }
+      }
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- edits and deletions
@@ -1003,6 +1273,56 @@ describe('bridge: an edit or a deletion, whatever it says about when its message
           await handled(on, change);
           assert.deepEqual(on.memory.listChoices(), [], label);
         }
+      }
+    },
+  );
+
+  it(
+    'is never late under a chat profile whose message id is no time either: a change that names no time takes back a message that waits',
+    QUICK,
+    async () => {
+      const changes: [string, InboundMessage][] = [
+        ['an edit that says nothing', reply('something else', { subtype: 'message_changed' })],
+        ['a deletion that says nothing', reply('', { subtype: 'message_deleted' })],
+        [
+          'an edit whose sentAt is undefined',
+          reply('something else', { subtype: 'message_changed', sentAt: undefined }),
+        ],
+        [
+          'a deletion of a message sent long ago',
+          reply('', { subtype: 'message_deleted', sentAt: timeAgo(LATE_MS * 10) }),
+        ],
+        [
+          'an edit whose sentAt is no number',
+          reply('something else', { subtype: 'message_changed', sentAt: Number.NaN }),
+        ],
+      ];
+      for (const [name, change] of changes) {
+        const on = world({ sessions: [holdsReply()], ...NO_TIME });
+        assert.deepEqual(await handled(on, change), tookReplyBack(), name);
+        assert.deepEqual(stored(on), [], name);
+      }
+    },
+  );
+
+  it(
+    'ends the wait of a task for its project under such a chat profile, also where the change names no time',
+    QUICK,
+    async () => {
+      for (const change of [
+        dm('fix the docs', { subtype: 'message_changed' }),
+        dm('', { subtype: 'message_deleted' }),
+      ]) {
+        const on = world(NO_TIME);
+        const label = `${change.subtype} that says nothing about a time`;
+        await handled(on, dm('fix the tests', { sentAt: timeAgo(1_000) }));
+        assert.deepEqual(
+          on.memory.listChoices().map((record) => record.id),
+          ['choice-1'],
+          label,
+        );
+        await handled(on, change);
+        assert.deepEqual(on.memory.listChoices(), [], label);
       }
     },
   );
