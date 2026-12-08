@@ -4,6 +4,7 @@ import { describe, it } from 'node:test';
 import { findMessage, findTarget, isDiscordId, nameMessage } from '../../src/adapters/discord-place.ts';
 import type { Built, Due } from '../../src/adapters/discord-rest-shape.ts';
 import { requests } from '../../src/adapters/discord-rest-shape.ts';
+import { discordProfile } from '../../src/core/profile-discord.ts';
 import type { MessageRef } from '../../src/core/types.ts';
 import type { PostTarget } from '../../src/ports.ts';
 import { FIRST_MADE_ID, IDS } from '../fakes/fake-discord.ts';
@@ -101,6 +102,42 @@ describe('an id of Discord', () => {
     assert.deepEqual(
       NO_ID.filter(([, value]) => isDiscordId(value)).map(([what]) => what),
       [],
+    );
+  });
+
+  it('is what the chat profile of Discord takes for the id of a user: the two say the same of every value', () => {
+    // The core takes nothing from an adapter, so its chat profile has a pattern of its own.
+    const { isUserId } = discordProfile.mention;
+    /** Every count of digits around the two ends, with every digit in front and a zero or a nine behind it. */
+    const digits = Array.from({ length: 23 }, (_, length) => length).flatMap((length) =>
+      [...'0123456789'].flatMap((first) =>
+        length === 0 ? [''] : [`${first}${'0'.repeat(length - 1)}`, `${first}${'9'.repeat(length - 1)}`],
+      ),
+    );
+    const values: unknown[] = [
+      ...Object.values(IDS),
+      MESSAGE,
+      THREAD,
+      REPLY,
+      ...digits,
+      ...NO_ID.map(([, value]) => value),
+    ];
+    const apart = values.filter((value) => isUserId(value as string) !== isDiscordId(value));
+    assert.deepEqual(apart, []);
+    // Both happen often enough for the comparison to say something.
+    const ids = digits.filter((value) => isDiscordId(value));
+    assert.equal(ids.length, 4 * 9 * 2, 'four counts of digits, nine digits in front, two digits behind');
+    assert.ok(digits.length - ids.length > 300);
+    assert.deepEqual(
+      [`0${'1'.padEnd(16, '0')}`, `0${'1'.padEnd(19, '0')}`].map((zeroLed) => [
+        zeroLed.length,
+        isDiscordId(zeroLed),
+        isUserId(zeroLed),
+      ]),
+      [
+        [17, false, false],
+        [20, false, false],
+      ],
     );
   });
 });

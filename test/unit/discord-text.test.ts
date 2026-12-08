@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { inspect, isDeepStrictEqual } from 'node:util';
 
-import { findMessage } from '../../src/adapters/discord-place.ts';
-import type { ChannelStanding, Known, Outcome } from '../../src/adapters/discord-text.ts';
+import { findMessage, isDiscordId } from '../../src/adapters/discord-place.ts';
+import type { ChannelStanding, Known, Listed, Outcome } from '../../src/adapters/discord-text.ts';
 import {
   CUSTOM_ID_LENGTH,
   mentionsOf,
@@ -79,6 +79,7 @@ function bench(): Bench {
     guildId: IDS.guild,
     channelId: IDS.channel,
     botUserId: IDS.bot,
+    applicationId: IDS.application,
     standingOf: (channelId) => channels.get(channelId),
     authorOf: (ref) => authors.get(ref.ts),
   };
@@ -457,13 +458,14 @@ describe('the type of a message', () => {
     const message = messageIn(outcomes);
     assert.ok(message !== undefined);
     assert.equal(message.subtype, undefined);
-    // The reply mentions the bot it answers without a token in its text: it addresses nobody.
+    // The reply mentions the bot it answers without a token in its text: the bot is addressed.
     assert.deepEqual(
       reply.mentions.map((user) => user.id),
       [IDS.bot],
     );
-    assert.deepEqual(message.mentions, []);
-    assert.equal(routed(message).kind, 'new_task');
+    assert.deepEqual(message.mentions, [IDS.bot]);
+    const intent = routed(message);
+    assert.equal(intent.kind === 'new_task' && intent.task.prompt, 'now run the linter');
   });
 });
 
@@ -861,6 +863,16 @@ describe('the text and the mentions of a message', () => {
   const OTHER = IDS.stranger;
   const ROLE = IDS.role;
 
+  /** What Discord lists for a message: the users, the roles, and whether it mentions everyone. */
+  const lists = (users: string[] = [], roles: string[] = [], everyone = false): Listed => ({
+    users,
+    roles,
+    everyone,
+  });
+
+  /** Whom a text mentions for this bot, by what Discord lists for it. */
+  const mentioned = (typed: string, listed: Listed): string[] => mentionsOf(typed, listed, BOT);
+
   it('rewrites the old form of a user mention, and nothing else', () => {
     const cases: [typed: string, text: string][] = [
       [`<@!${BOT}> status`, `<@${BOT}> status`],
@@ -881,47 +893,62 @@ describe('the text and the mentions of a message', () => {
     );
   });
 
-  it('lists the users a text mentions, each once, in the order they first stand in it', () => {
-    const cases: [typed: string, mentions: string[]][] = [
-      ['run the tests', []],
-      [`<@${BOT}> status`, [BOT]],
-      [`<@!${BOT}> status`, [BOT]],
-      [`<@${OTHER}> and <@${BOT}>`, [OTHER, BOT]],
-      [`<@${BOT}> and <@${OTHER}>, <@${BOT}> again`, [BOT, OTHER]],
-      [`<@${BOT}><@!${BOT}>`, [BOT]],
-      [`no space<@${BOT}>around`, [BOT]],
+  it('lists the users whose tokens stand in the text and whom Discord lists, each once, in the order their tokens first stand in the text', () => {
+    const cases: [typed: string, users: string[], mentions: string[]][] = [
+      ['run the tests', [], []],
+      [`<@${BOT}> status`, [BOT], [BOT]],
+      [`<@!${BOT}> status`, [BOT], [BOT]],
+      [`<@${OTHER}> and <@${BOT}>`, [OTHER, BOT], [OTHER, BOT]],
+      // The order is that of the text, whatever the order of the list of Discord.
+      [`<@${OTHER}> and <@${BOT}>`, [BOT, OTHER], [OTHER, BOT]],
+      [`<@${BOT}> and <@${OTHER}>`, [OTHER, BOT], [BOT, OTHER]],
+      [`<@${BOT}> and <@${OTHER}>, <@${BOT}> again`, [BOT, OTHER], [BOT, OTHER]],
+      [`<@${BOT}><@!${BOT}>`, [BOT], [BOT]],
+      [`no space<@${BOT}>around`, [BOT], [BOT]],
+      // A user that Discord lists twice stands in the list once.
+      [`<@${BOT}> status`, [BOT, BOT], [BOT]],
     ];
     assert.deepEqual(
-      cases.map(([typed]) => mentionsOf(typed)),
-      cases.map(([, mentions]) => mentions),
+      cases.map(([typed, users]) => mentioned(typed, lists(users))),
+      cases.map(([, , mentions]) => mentions),
     );
   });
 
-  it('lists a mention of everyone, of here or of a role as a mark that is no user id, where it stands', () => {
-    const cases: [typed: string, mentions: string[]][] = [
-      ['@everyone look', [NOT_A_USER]],
-      ['@here look', [NOT_A_USER]],
-      [`<@&${ROLE}> look`, [NOT_A_USER]],
-      [`@here <@${BOT}> status`, [NOT_A_USER, BOT]],
-      [`<@${BOT}> tell @everyone`, [BOT, NOT_A_USER]],
-      [`<@&${ROLE}> <@${OTHER}> @here <@${BOT}> @everyone`, [NOT_A_USER, OTHER, BOT]],
-      // Discord reads the two words wherever they stand, so they are listed wherever they stand.
-      ['all@everyone', [NOT_A_USER]],
-      [['dev', 'hereford'].join('@'), [NOT_A_USER]],
-      ['`@everyone`', [NOT_A_USER]],
-      // Only these two words, in small letters.
-      ['@Everyone @HERE @channel @her', []],
+  it('lists everyone, here and a role as one mark that is no user id, where the first token of the kind stands, when Discord lists them', () => {
+    const cases: [typed: string, listed: Listed, mentions: string[]][] = [
+      ['@everyone look', lists([], [], true), [NOT_A_USER]],
+      ['@here look', lists([], [], true), [NOT_A_USER]],
+      [`<@&${ROLE}> look`, lists([], [ROLE]), [NOT_A_USER]],
+      [`@here <@${BOT}> status`, lists([BOT], [], true), [NOT_A_USER, BOT]],
+      [`<@${BOT}> tell @everyone`, lists([BOT], [], true), [BOT, NOT_A_USER]],
+      [`<@${BOT}> tell <@&${ROLE}>`, lists([BOT], [ROLE]), [BOT, NOT_A_USER]],
+      [
+        `<@&${ROLE}> <@${OTHER}> @here <@${BOT}> @everyone`,
+        lists([OTHER, BOT], [ROLE], true),
+        [NOT_A_USER, OTHER, BOT],
+      ],
+      [`<@${BOT}> <@&${ROLE}> @here`, lists([BOT], [ROLE], true), [BOT, NOT_A_USER]],
+      // Discord says where the two words count: inside a longer word too, when it lists them.
+      ['all@everyone', lists([], [], true), [NOT_A_USER]],
     ];
     assert.deepEqual(
-      cases.map(([typed]) => mentionsOf(typed)),
-      cases.map(([, mentions]) => mentions),
+      cases.map(([typed, listed]) => mentioned(typed, listed)),
+      cases.map(([, , mentions]) => mentions),
     );
     assert.equal(NOT_A_USER, '(not-a-user)');
     assert.doesNotMatch(NOT_A_USER, /^\d+$/, 'the mark is shaped like an id');
+    assert.equal(isDiscordId(NOT_A_USER), false);
   });
 
-  it('lists what has the form of a mention and names no user as the same mark, never as nobody', () => {
-    const tokens = [
+  it('takes a token that Discord does not list for text, which addresses nobody: one in code, inside a word, or that names nobody', () => {
+    const typed = [
+      // What Discord decides: here it listed nothing for them.
+      '`@everyone`',
+      'all@everyone',
+      ['dev', 'hereford.example'].join('@'),
+      `\`<@${OTHER}>\` and \`\`\`\n<@&${ROLE}>\n\`\`\``,
+      `<@${OTHER}> <@!${OTHER}> <@${BOT}> <@&${ROLE}> @everyone @here`,
+      // What has the form of a mention and names nobody.
       '<@>',
       '<@!>',
       '<@1234>',
@@ -936,17 +963,7 @@ describe('the text and the mentions of a message', () => {
       '<@U0000000001>',
       `<@${'1'.padEnd(21, '0')}>`,
       `<@${BOT}\n>`,
-    ];
-    assert.deepEqual(
-      tokens.map((token) => mentionsOf(`${token} status`)),
-      tokens.map(() => [NOT_A_USER]),
-    );
-    // A mention behind it is still the second one.
-    assert.deepEqual(mentionsOf(`<@abc> <@${BOT}>`), [NOT_A_USER, BOT]);
-  });
-
-  it('finds no mention in the other tokens of Discord, in a token that is not closed, or in an at sign alone', () => {
-    const typed = [
+      // The other tokens of Discord, a token that is not closed, an at sign alone.
       `<#${IDS.channel}>`,
       `<:wave:${A_STICKER}>`,
       `<a:wave:${A_STICKER}>`,
@@ -958,16 +975,248 @@ describe('the text and the mentions of a message', () => {
       `@${BOT}`,
       'dev@example.com',
       '@ everyone',
+      '@Everyone @HERE @channel @her',
       'a < b && c > d',
     ];
     assert.deepEqual(
-      typed.map((text) => mentionsOf(text)),
+      typed.map((text) => mentioned(text, lists())),
       typed.map(() => []),
+    );
+    // What Discord lists of one kind makes no token of another kind count.
+    const every = `<@${OTHER}> <@&${ROLE}> @here <@${BOT}>`;
+    assert.deepEqual(mentioned(every, lists([BOT])), [BOT]);
+    assert.deepEqual(mentioned(every, lists([], [ROLE])), [NOT_A_USER]);
+    assert.deepEqual(mentioned(every, lists([], [], true)), [NOT_A_USER]);
+    // A token that names nobody in front of one that counts does not take its place.
+    assert.deepEqual(mentioned(`<@abc> <@1234> <@&${ROLE}> @here <@${BOT}> status`, lists([BOT])), [BOT]);
+  });
+
+  it('takes the token of a role for no token of a user with that id, and the token of a user for none of a role', () => {
+    // The user stands in the list without a token of its own, so it comes first: see below.
+    assert.deepEqual(mentioned(`<@${BOT}> <@&${OTHER}>`, lists([BOT, OTHER])), [OTHER, BOT]);
+    assert.deepEqual(mentioned(`<@${BOT}> <@${OTHER}>`, lists([BOT, OTHER])), [BOT, OTHER]);
+    assert.deepEqual(mentioned(`<@${BOT}> <@${ROLE}>`, lists([BOT], [ROLE])), [NOT_A_USER, BOT]);
+    assert.deepEqual(mentioned(`<@${BOT}> <@&${ROLE}>`, lists([BOT], [ROLE])), [BOT, NOT_A_USER]);
+    assert.deepEqual(mentioned(`<@${BOT}> <@!&${ROLE}> <@&!${ROLE}>`, lists([BOT], [ROLE])), [
+      NOT_A_USER,
+      BOT,
+    ]);
+  });
+
+  it('lists a user that Discord lists without a token in the text: in front when it is somebody else, at the end when it is this bot', () => {
+    // recalled, to be measured: a reply that mentions the author it answers lists that author,
+    // and its text holds no token for the author.
+    const cases: [what: string, typed: string, users: string[], mentions: string[]][] = [
+      ['the owner answers this bot', 'now run the linter', [BOT], [BOT]],
+      ['the owner answers somebody else', 'what do you think?', [OTHER], [OTHER]],
+      ['somebody else, and names this bot in the text', `<@${BOT}> take over`, [BOT, OTHER], [OTHER, BOT]],
+      ['the same, listed the other way round', `<@${BOT}> take over`, [OTHER, BOT], [OTHER, BOT]],
+      ['this bot, and names somebody else in the text', `<@${OTHER}> look`, [OTHER, BOT], [OTHER, BOT]],
+      ['the same, listed the other way round', `<@${OTHER}> look`, [BOT, OTHER], [OTHER, BOT]],
+      // Several whom no token names keep the order of the list, in front of whom the text names.
+      ['two others and this bot', `<@${BOT}> hi`, [IDS.owner, BOT, OTHER], [IDS.owner, OTHER, BOT]],
+      ['two others, without this bot', 'hi', [OTHER, IDS.owner], [OTHER, IDS.owner]],
+    ];
+    assert.deepEqual(
+      cases.map(([what, typed, users]) => [what, mentioned(typed, lists(users))]),
+      cases.map(([what, , , mentions]) => [what, mentions]),
+    );
+    assert.deepEqual(mentioned('@everyone look', lists([BOT], [], true)), [NOT_A_USER, BOT]);
+    // Which bot comes last is the bot the list is made for.
+    assert.deepEqual(mentionsOf('hi', lists([BOT, OTHER]), OTHER), [BOT, OTHER]);
+  });
+
+  it('lists a role and everyone that Discord lists without a token for them in front, as somebody else', () => {
+    const cases: [typed: string, listed: Listed, mentions: string[]][] = [
+      ['run the tests', lists([], [], true), [NOT_A_USER]],
+      ['run the tests', lists([], [ROLE]), [NOT_A_USER]],
+      [`<@${BOT}> run the tests`, lists([BOT], [], true), [NOT_A_USER, BOT]],
+      [`<@${BOT}> run the tests`, lists([BOT], [ROLE]), [NOT_A_USER, BOT]],
+      // One of two roles has its token, the other has none.
+      [`<@${BOT}> <@&${ROLE}> run`, lists([BOT], [ROLE, far(5)]), [NOT_A_USER, BOT]],
+      [`<@${BOT}> @everyone run`, lists([BOT], [ROLE], true), [NOT_A_USER, BOT]],
+      [`<@${BOT}> <@&${ROLE}> run`, lists([BOT], [ROLE], true), [NOT_A_USER, BOT]],
+      // Behind the users that no token names.
+      ['run the tests', lists([OTHER, BOT], [ROLE]), [OTHER, NOT_A_USER, BOT]],
+    ];
+    assert.deepEqual(
+      cases.map(([typed, listed]) => mentioned(typed, listed)),
+      cases.map(([, , mentions]) => mentions),
     );
   });
 
-  it('lists a mention inside code as well: Discord may act on it there', () => {
-    assert.deepEqual(mentionsOf(`\`<@${OTHER}>\` and \`\`\`\n<@&${ROLE}>\n\`\`\``), [OTHER, NOT_A_USER]);
+  it('never lists whom Discord does not list and never misses whom it lists, whatever the text holds', () => {
+    const next = random(20_261_213);
+    const pick = <Value>(values: readonly Value[]): Value =>
+      values[Math.floor(next() * values.length)] as Value;
+    const USERS: string[] = [BOT, OTHER, IDS.owner, IDS.otherBot];
+    const ROLES: string[] = [ROLE, far(5)];
+    const pieces = [
+      ...USERS.flatMap((user) => [`<@${user}>`, `<@!${user}>`, `<@${user}`, `\`<@${user}>\``]),
+      ...ROLES.flatMap((role) => [`<@&${role}>`, `<@&${role}`]),
+      ...['@everyone', '@here', '`@everyone`', 'all@everyone', '@ here', '<@', '>', '<', '@', '&', '!'],
+      ...['<@>', '<@abc>', '<@1234>', `<@$${BOT}>`, `<#${IDS.channel}>`, ' ', ' ', '\n', 'run', '```'],
+    ];
+    const some = <Value>(values: readonly Value[]): Value[] => values.filter(() => next() < 0.4);
+    /** Where the first of these tokens stands in a text: infinitely far when none of them does. */
+    const firstOf = (text: string, tokens: readonly string[]): number =>
+      Math.min(...tokens.map((token) => text.indexOf(token)).map((at) => (at === -1 ? Infinity : at)));
+    let addressed = 0;
+    let unplaced = 0;
+    for (let round = 0; round < 20_000; round += 1) {
+      const text = Array.from({ length: Math.floor(next() * 8) }, () => pick(pieces)).join('');
+      const users = some(USERS).sort(() => next() - 0.5);
+      const roles = some(ROLES);
+      const everyone = next() < 0.3;
+      const listed = mentioned(text, lists(users, roles, everyone));
+      const where = JSON.stringify([text, users, roles, everyone]);
+
+      assert.equal(new Set(listed).size, listed.length, where);
+      // Nobody that Discord does not list, and everybody it lists.
+      assert.deepEqual(
+        listed.filter((who) => who !== NOT_A_USER && !users.includes(who)),
+        [],
+        where,
+      );
+      assert.deepEqual(
+        users.filter((user) => !listed.includes(user)),
+        [],
+        where,
+      );
+      assert.equal(listed.includes(NOT_A_USER), everyone || roles.length > 0, where);
+
+      // By a reading of its own: where the tokens of each stand, looked for one by one.
+      const at = new Map<string, number>(
+        users.map((user) => [user, firstOf(text, [`<@${user}>`, `<@!${user}>`])]),
+      );
+      const marks = [
+        ...roles.map((role) => firstOf(text, [`<@&${role}>`])),
+        ...(everyone ? [firstOf(text, ['@everyone', '@here'])] : []),
+      ];
+      const others = users.filter((user) => user !== BOT && at.get(user) === Infinity);
+      const inFront = marks.includes(Infinity) ? [...others, NOT_A_USER] : others;
+      const placed: [who: string, at: number][] = [
+        ...users.map((user): [string, number] => [user, at.get(user) ?? Infinity]),
+        ...marks.map((mark): [string, number] => [NOT_A_USER, mark]),
+      ];
+      const inText = placed
+        .filter(([, where]) => where !== Infinity)
+        .sort(([, one], [, other]) => one - other)
+        .map(([who]) => who);
+      const behind = users.includes(BOT) && at.get(BOT) === Infinity ? [BOT] : [];
+      assert.deepEqual(listed, [...new Set([...inFront, ...inText, ...behind])], where);
+
+      if (listed[0] === BOT) addressed += 1;
+      if (inFront.length > 0) unplaced += 1;
+    }
+    // Each happens often enough for the run to say something.
+    assert.ok(addressed > 300, `this bot came first only ${addressed} times`);
+    assert.ok(unplaced > 5_000, `only ${unplaced} lists held somebody without a token`);
+  });
+
+  it('takes every combination of two tokens and a reply by the lists of Discord: in prose, in a code span, in a fence and inside a word', () => {
+    type Kind = 'this bot' | 'a stranger' | 'a role' | 'everyone' | 'here';
+    type Where = 'in prose' | 'in a code span' | 'in a fence' | 'inside a word';
+    type Piece = { kind: Kind; where: Where };
+    const KINDS: Kind[] = ['this bot', 'a stranger', 'a role', 'everyone', 'here'];
+    const WHERES: Where[] = ['in prose', 'in a code span', 'in a fence', 'inside a word'];
+    const fence = '`'.repeat(3);
+    const TOKEN: Record<Kind, string> = {
+      'this bot': `<@${BOT}>`,
+      'a stranger': `<@${OTHER}>`,
+      'a role': `<@&${ROLE}>`,
+      everyone: '@everyone',
+      here: '@here',
+    };
+    /** Whom a token names for the bridge: the user, or the mark for what is no user. */
+    const NAMED: Record<Kind, string> = {
+      'this bot': BOT,
+      'a stranger': OTHER,
+      'a role': NOT_A_USER,
+      everyone: NOT_A_USER,
+      here: NOT_A_USER,
+    };
+    const written = ({ kind, where }: Piece): string => {
+      if (where === 'in prose') return `ask ${TOKEN[kind]} now`;
+      if (where === 'in a code span') return `the text \`${TOKEN[kind]}\` is code`;
+      return where === 'in a fence' ? `${fence}\n${TOKEN[kind]}\n${fence}` : `ask${TOKEN[kind]}now`;
+    };
+    /** recalled, to be measured, and what the stand-in plays: Discord lists a token wherever it stands but in code. */
+    const counts = ({ where }: Piece): boolean => where === 'in prose' || where === 'inside a word';
+    const isUser = ({ kind }: Piece): boolean => kind === 'this bot' || kind === 'a stranger';
+
+    const b = bench();
+    const { thread } = task(b);
+    const ofBot = {
+      top: botPost(b, IDS.channel, { content: '끝났습니다' }),
+      thread: botPost(b, thread, { content: '작업 중' }),
+    };
+    const ofOther = {
+      top: b.world.stranger.post(IDS.channel, 'what?'),
+      thread: b.world.stranger.post(thread, 'what?'),
+    };
+    const pieces = KINDS.flatMap((kind) => WHERES.map((where): Piece => ({ kind, where })));
+    const lines = [
+      ...pieces.map((piece) => [piece]),
+      ...pieces.flatMap((one) => pieces.map((other) => [one, other])),
+    ];
+    const answers: (undefined | 'this bot' | 'a stranger')[] = [undefined, 'this bot', 'a stranger'];
+    const seen = { handedOn: 0, dropped: 0, ordered: 0 };
+
+    for (const line of lines) {
+      for (const answered of answers) {
+        for (const place of ['top', 'thread'] as const) {
+          const text = line.map(written).join('\n');
+          const where = JSON.stringify([text, answered, place]);
+          const channel = place === 'top' ? IDS.channel : thread;
+          const target = answered === 'this bot' ? ofBot[place] : ofOther[place];
+          const sent =
+            answered === undefined ? b.world.owner.post(channel, text) : b.world.owner.reply(target, text);
+
+          // What Discord lists: whom a token outside code names, and the author a reply answers.
+          const users = [
+            ...new Set(line.filter((piece) => counts(piece) && isUser(piece)).map(({ kind }) => NAMED[kind])),
+          ];
+          if (answered !== undefined && !users.includes(NAMED[answered])) users.push(NAMED[answered]);
+          const role = line.some((piece) => counts(piece) && piece.kind === 'a role');
+          const everyone = line.some((piece) => counts(piece) && !isUser(piece) && piece.kind !== 'a role');
+          assert.deepEqual(
+            [sent.mentions.map((user) => user.id), sent.mention_roles, sent.mention_everyone],
+            [users, role ? [ROLE] : [], everyone],
+            where,
+          );
+
+          // Whom the line mentions for the bridge: who is listed, in the order the text names them.
+          const named: string[] = [];
+          for (const piece of line) {
+            const listed = isUser(piece)
+              ? users.includes(NAMED[piece.kind])
+              : piece.kind === 'a role'
+                ? role
+                : everyone;
+            if (listed && !named.includes(NAMED[piece.kind])) named.push(NAMED[piece.kind]);
+          }
+          const others = users.filter((user) => user !== BOT && !named.includes(user));
+          const last = users.includes(BOT) && !named.includes(BOT) ? [BOT] : [];
+          const mentions = [...others, ...named, ...last];
+
+          const outcomes = b.take('MESSAGE_CREATE', sent);
+          const first = mentions[0];
+          if (place === 'top' && first !== undefined && first !== BOT) {
+            assert.deepEqual(verdicts(outcomes), ['nothing: addressed_to_other'], where);
+            seen.dropped += 1;
+            continue;
+          }
+          assert.deepEqual(verdicts(outcomes), ['allowed', 'remember'], where);
+          assert.deepEqual(messageIn(outcomes)?.mentions, mentions, where);
+          seen.handedOn += 1;
+          if (mentions.length > 1) seen.ordered += 1;
+        }
+      }
+    }
+
+    assert.equal(lines.length, 20 + 20 * 20);
+    assert.ok(seen.dropped > 400 && seen.handedOn > 1000 && seen.ordered > 300, JSON.stringify(seen));
   });
 
   type Addressed = { first: string; typed: string; becomes: string[]; text?: string; mentions?: string[] };
@@ -1013,8 +1262,29 @@ describe('the text and the mentions of a message', () => {
     { first: 'here', typed: `@here <@${BOT}> the build is red`, becomes: ['nothing: addressed_to_other'] },
     { first: 'a role', typed: `<@&${ROLE}> the build is red`, becomes: ['nothing: addressed_to_other'] },
     {
-      first: 'a token that names no user',
+      first: 'this bot, behind a token that names no user',
       typed: `<@1234> <@${BOT}> status`,
+      becomes: ['allowed', 'remember'],
+      text: `<@1234> <@${BOT}> status`,
+      mentions: [BOT],
+    },
+    {
+      first: 'this bot, behind a role that the server does not have',
+      typed: `<@&${far(5)}> <@${BOT}> status`,
+      becomes: ['allowed', 'remember'],
+      text: `<@&${far(5)}> <@${BOT}> status`,
+      mentions: [BOT],
+    },
+    {
+      first: 'this bot, behind another user in inline code',
+      typed: `\`<@${OTHER}>\` <@${BOT}> who is that?`,
+      becomes: ['allowed', 'remember'],
+      text: `\`<@${OTHER}>\` <@${BOT}> who is that?`,
+      mentions: [BOT],
+    },
+    {
+      first: 'another user, behind this bot in a block of code',
+      typed: `\`\`\`\n<@${BOT}>\n\`\`\`\n<@${OTHER}> is this yours?`,
       becomes: ['nothing: addressed_to_other'],
     },
   ];
@@ -1030,6 +1300,172 @@ describe('the text and the mentions of a message', () => {
       assert.deepEqual(messageIn(outcomes)?.mentions, mentions);
     });
   }
+
+  it('at the top, a prompt that holds a word that notifies or a token in code, inside a word or in an address starts a task when Discord lists no mention for it', () => {
+    const b = bench();
+    const fence = '`'.repeat(3);
+    // What the stand-in lists nothing for: code, and a token that names nobody.
+    const prompts = [
+      'why does `@everyone` not work in the template?',
+      `what does ${fence}\n@here <@${OTHER}> <@&${ROLE}>\n${fence} do?`,
+      `who is <@${far(6)}>, and what is the role <@&${far(5)}>?`,
+    ];
+    for (const prompt of prompts) {
+      const sent = b.world.owner.post(IDS.channel, prompt);
+      assert.deepEqual([sent.mentions, sent.mention_roles, sent.mention_everyone], [[], [], false], prompt);
+      const message = messageIn(b.take('MESSAGE_CREATE', sent));
+      assert.deepEqual(message?.mentions, [], prompt);
+      const intent = message === undefined ? undefined : routed(message);
+      assert.equal(intent?.kind === 'new_task' && intent.task.prompt, prompt);
+    }
+    // Where Discord counts the two words is for Discord to say. Whatever the text holds, the
+    // prompt is taken when it lists nothing, and dropped when it says that everyone is mentioned.
+    const address = ['send it to dev', 'everyone.example and all', 'hereford.example'].join('@');
+    const sent = b.world.owner.post(IDS.channel, 'x');
+    const quiet = { ...sent, content: address, mention_everyone: false };
+    const loud = { ...sent, content: address, mention_everyone: true };
+    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', quiet)), ['allowed', 'remember']);
+    assert.deepEqual(messageIn(b.take('MESSAGE_CREATE', quiet))?.mentions, []);
+    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', loud)), ['nothing: addressed_to_other']);
+  });
+
+  it('counts a mention that Discord lists and the text does not hold, and none that the text holds and Discord does not list', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const typed = `<@${OTHER}> and <@${BOT}>, <@&${ROLE}> @everyone`;
+    const sent = b.world.owner.post(thread, typed);
+    assert.deepEqual(
+      [sent.mentions.map((user) => user.id), sent.mention_roles, sent.mention_everyone],
+      [[OTHER, BOT], [ROLE], true],
+    );
+    const withLists = (fields: Json): string[] | undefined =>
+      messageIn(b.take('MESSAGE_CREATE', { ...sent, ...fields }))?.mentions;
+    assert.deepEqual(withLists({}), [OTHER, BOT, NOT_A_USER]);
+    // The lists say less than the text: what is not listed is text.
+    assert.deepEqual(withLists({ mentions: [] }), [NOT_A_USER]);
+    assert.deepEqual(withLists({ mentions: [{ id: BOT }] }), [BOT, NOT_A_USER]);
+    assert.deepEqual(withLists({ mention_roles: [], mention_everyone: false }), [OTHER, BOT]);
+    assert.deepEqual(withLists({ mention_roles: [] }), [OTHER, BOT, NOT_A_USER]);
+    assert.deepEqual(withLists({ mentions: [], mention_roles: [], mention_everyone: false }), []);
+    // The lists say more than the text: what is listed counts, in front when it is somebody else.
+    assert.deepEqual(withLists({ mentions: [{ id: BOT }, { id: IDS.owner }, { id: OTHER }] }), [
+      IDS.owner,
+      OTHER,
+      BOT,
+      NOT_A_USER,
+    ]);
+    assert.deepEqual(withLists({ content: 'no token at all' }), [OTHER, NOT_A_USER, BOT]);
+    assert.deepEqual(withLists({ mention_roles: [ROLE, far(5)] }), [NOT_A_USER, OTHER, BOT]);
+  });
+
+  describe('a reply that mentions the author it answers', () => {
+    // documented: resources/message (Allowed Mentions Object): `replied_user`, "whether to mention
+    // the author of the message being replied to"; Help Center (Replies FAQ): a reply of a person
+    // does so unless the person switches it off.
+
+    it('at the top is a task for this bot when it answers this bot, with the switch on or off', () => {
+      const b = bench();
+      const answer = botPost(b, IDS.channel, { content: '끝났습니다' });
+      for (const ping of [true, false]) {
+        const reply = b.world.owner.reply(answer, 'now run the linter', { ping });
+        assert.deepEqual(
+          reply.mentions.map((user) => user.id),
+          ping ? [BOT] : [],
+        );
+        const outcomes = b.take('MESSAGE_CREATE', reply);
+        assert.deepEqual(verdicts(outcomes), ['allowed', 'remember']);
+        const message = messageIn(outcomes);
+        assert.deepEqual(message?.mentions, ping ? [BOT] : []);
+        assert.equal(message !== undefined && routed(message).kind, 'new_task');
+      }
+    });
+
+    it('at the top is not handed on when it answers somebody else: the author it answers is whom it addresses', () => {
+      const b = bench();
+      const theirs = b.world.stranger.post(IDS.channel, 'what is going on here?');
+      const texts = ['nothing much', `<@${BOT}> tell them`, `<@!${BOT}>, run the tests`, '!status'];
+      for (const text of texts) {
+        const reply = b.world.owner.reply(theirs, text);
+        assert.equal(reply.mentions.at(-1)?.id, OTHER, text);
+        assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', reply)), ['nothing: addressed_to_other'], text);
+      }
+      assert.equal(b.authors.size, 0);
+      // The same answers to a webhook, which is nobody to mention, and with the switch off, mention nobody.
+      const hook = b.world.webhook.post(IDS.channel, 'deployed');
+      for (const reply of [
+        b.world.owner.reply(hook, 'nothing much'),
+        b.world.owner.reply(theirs, 'nothing much', { ping: false }),
+      ]) {
+        assert.deepEqual(reply.mentions, []);
+        assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', reply)), ['allowed', 'remember']);
+      }
+    });
+
+    it('at the top is not handed on when it answers this bot and its text names somebody else first', () => {
+      const b = bench();
+      const answer = botPost(b, IDS.channel, { content: '끝났습니다' });
+      const reply = b.world.owner.reply(answer, `<@${OTHER}> what do you think of this?`);
+      assert.deepEqual(
+        reply.mentions.map((user) => user.id),
+        [OTHER, BOT],
+      );
+      assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', reply)), ['nothing: addressed_to_other']);
+      // The other way round the text addresses this bot, and the task is this bot's.
+      const mine = b.world.owner.reply(answer, `<@${BOT}> ask <@${OTHER}> about this`);
+      const message = messageIn(b.take('MESSAGE_CREATE', mine));
+      assert.deepEqual(message?.mentions, [BOT, OTHER]);
+      const intent = message === undefined ? undefined : routed(message);
+      assert.equal(intent?.kind === 'new_task' && intent.task.prompt, `ask <@${OTHER}> about this`);
+    });
+
+    it('in the thread of a task goes on with the task when it answers this bot, and is left alone when it answers somebody else', () => {
+      const b = bench();
+      const { thread } = task(b);
+      const progress = botPost(b, thread, { content: '작업 중' });
+      const theirs = b.world.stranger.post(thread, 'what is going on here?');
+      const toBot = messageIn(b.take('MESSAGE_CREATE', b.world.owner.reply(progress, 'and the linter')));
+      const toOther = messageIn(b.take('MESSAGE_CREATE', b.world.owner.reply(theirs, 'nothing much')));
+      const toOtherForBot = messageIn(
+        b.take('MESSAGE_CREATE', b.world.owner.reply(theirs, `<@${BOT}> and the linter`)),
+      );
+      assert.ok(toBot !== undefined && toOther !== undefined && toOtherForBot !== undefined);
+      assert.deepEqual(
+        [toBot.mentions, toOther.mentions, toOtherForBot.mentions],
+        [[BOT], [OTHER], [OTHER, BOT]],
+      );
+      assert.deepEqual(routed(toBot, ownsEvery), {
+        kind: 'follow_up',
+        thread: { channel: IDS.channel, threadTs: thread },
+        text: 'and the linter',
+        attachmentsIgnored: false,
+      });
+      assert.deepEqual(routed(toOther, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
+      assert.deepEqual(routed(toOtherForBot, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
+    });
+
+    it('to a line of the owner is somebody else as well where Discord lists the owner for it: nobody acts on it', () => {
+      // Not known: whether Discord lists the author of a message that the same author answers.
+      // The stand-in does, which is the harder reading: the answer then addresses the owner.
+      const b = bench();
+      const { first, thread } = task(b);
+      const atTop = b.world.owner.reply(first, 'and the linter');
+      assert.deepEqual(
+        atTop.mentions.map((user) => user.id),
+        [IDS.owner],
+      );
+      assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', atTop)), ['nothing: addressed_to_other']);
+      const inThread = b.world.owner.reply(b.world.owner.post(thread, 'and the linter'), 'and the types');
+      const message = messageIn(b.take('MESSAGE_CREATE', inThread));
+      assert.deepEqual(message?.mentions, [IDS.owner]);
+      assert.deepEqual(message === undefined ? undefined : routed(message, ownsEvery), {
+        kind: 'ignore',
+        reason: 'addressed_to_other',
+      });
+      // With the switch off Discord lists nobody, and the answer is the next line of the owner.
+      const quiet = b.world.owner.reply(first, 'and the linter', { ping: false });
+      assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', quiet)), ['allowed', 'remember']);
+    });
+  });
 
   it('lets the core take the mention of this bot off the text of a task', () => {
     const b = bench();
@@ -1459,14 +1895,62 @@ describe('a click on a button', () => {
     assert.deepEqual(verdicts(outcomes), ['refused: not_owner']);
   });
 
-  it('that was delivered to another application says so, and authorization refuses it', () => {
+  it('that was delivered to another application is not handed on, and nothing of it is there to answer it with', () => {
+    const b = bench();
+    const { thread } = task(b);
+    for (const channelId of [IDS.channel, thread]) {
+      const clicked = b.world.owner.click(card(b, channelId, [APPROVE]), APPROVE);
+      assert.equal(clicked.application_id, IDS.application);
+      for (const application of [ANOTHER_APPLICATION, IDS.otherApplication, IDS.bot, IDS.owner]) {
+        const outcomes = b.take('INTERACTION_CREATE', { ...clicked, application_id: application });
+        assert.deepEqual(outcomes, [{ kind: 'nothing', reason: 'other_application' }]);
+      }
+    }
+  });
+
+  it('is not handed on by an adapter that was told another application, the user of the bot included', () => {
     const b = bench();
     const clicked = b.world.owner.click(card(b, IDS.channel, [APPROVE]), APPROVE);
-    const outcomes = b.take('INTERACTION_CREATE', { ...clicked, application_id: ANOTHER_APPLICATION });
-    const [outcome] = outcomes;
-    assert.ok(outcome?.kind === 'click');
-    assert.equal(outcome.action.appId, ANOTHER_APPLICATION);
-    assert.deepEqual(verdicts(outcomes), ['refused: wrong_app']);
+    assert.deepEqual(verdicts(readDispatch('INTERACTION_CREATE', clicked, b.known)), ['allowed']);
+    // The bot's user is not its application: an adapter that takes one for the other hands no click on.
+    for (const applicationId of [ANOTHER_APPLICATION, IDS.bot]) {
+      assert.deepEqual(verdicts(readDispatch('INTERACTION_CREATE', clicked, { ...b.known, applicationId })), [
+        'nothing: other_application',
+      ]);
+    }
+  });
+
+  it('for another application is nothing for that before its button, its clicker or its thread is asked', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const clicked = b.world.owner.click(card(b, thread, [APPROVE]), APPROVE);
+    const foreign = { ...clicked, application_id: ANOTHER_APPLICATION };
+    const variants: Json[] = [
+      { ...foreign, data: { ...clicked.data, custom_id: 'approve' } },
+      { ...foreign, data: { ...clicked.data, custom_id: 7 } },
+      { ...foreign, member: null },
+      { ...foreign, id: null, token: '' },
+    ];
+    for (const variant of variants) {
+      assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', variant)), ['nothing: other_application']);
+    }
+    // A thread the adapter has not learned about is not looked up for it.
+    b.channels.clear();
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', foreign)), ['nothing: other_application']);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', clicked)), ['lookup']);
+    // Where it stands still comes first, and so does what kind of interaction it is.
+    b.lookUp(IDS.otherChannel);
+    const elsewhere = b.world.owner.click(card(b, IDS.otherChannel, [APPROVE]), APPROVE);
+    assert.deepEqual(
+      verdicts(b.take('INTERACTION_CREATE', { ...elsewhere, application_id: ANOTHER_APPLICATION })),
+      ['nothing: other_channel'],
+    );
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', { ...foreign, type: 2 })), [
+      'nothing: not_a_button',
+    ]);
+    assert.deepEqual(verdicts(b.take('INTERACTION_CREATE', { ...foreign, application_id: 7 })), [
+      'nothing: unreadable application_id',
+    ]);
   });
 
   it('carries an empty value when the button was written with none', () => {
@@ -2132,7 +2616,7 @@ describe('an event the bridge does not act on', () => {
 });
 
 describe('an adapter that was not told who it is', () => {
-  it('hands nothing on and asks for nothing while one of its three ids is no id of Discord', () => {
+  it('hands nothing on and asks for nothing while one of its four ids is no id of Discord', () => {
     const b = bench();
     const { thread } = task(b);
     const dispatches: [name: string, data: unknown][] = [
@@ -2151,8 +2635,11 @@ describe('an adapter that was not told who it is', () => {
     for (const [name, data] of dispatches) {
       assert.notDeepEqual(verdicts(readDispatch(name, data, knows({}))), ['nothing: unconfigured'], name);
     }
-    const untold: unknown[] = [undefined, null, '', 'machine-one', 7, Number(IDS.channel), {}, [IDS.channel]];
-    for (const key of ['guildId', 'channelId', 'botUserId'] as const) {
+    const untold: unknown[] = [
+      ...[undefined, null, '', 'machine-one', 7, Number(IDS.channel), {}, [IDS.channel]],
+      ...[`0${IDS.channel}`, `${IDS.channel} `, '1'.padEnd(16, '0'), '1'.padEnd(21, '0')],
+    ];
+    for (const key of ['guildId', 'channelId', 'botUserId', 'applicationId'] as const) {
       for (const value of untold) {
         const seen = dispatches.map(([name, data]) =>
           verdicts(readDispatch(name, data, knows({ [key]: value }))),
@@ -2294,6 +2781,26 @@ describe('who drives the bridge through Discord', () => {
       'acted on: new_task',
     ),
     row(
+      'the owner answers a message of the bot in the thread of a task with a reply',
+      (s) => created(s.world.owner.reply(botPost(s, s.thread, { content: '작업 중' }), 'and the linter')),
+      'acted on: follow_up',
+    ),
+    row(
+      'the owner types a line at the top that holds the word that notifies everyone in code',
+      (s) => created(s.world.owner.post(IDS.channel, 'why does `@everyone` not work?')),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner types a line at the top with a token of somebody else, for which Discord lists nobody',
+      (s) =>
+        created({
+          ...s.world.owner.post(IDS.channel, `who is <@${IDS.stranger}> in @everyone?`),
+          mentions: [],
+          mention_everyone: false,
+        }),
+      'acted on: new_task',
+    ),
+    row(
       'the owner types a line in the thread of a task',
       (s) => created(s.world.owner.post(s.thread, 'and the linter')),
       'acted on: follow_up',
@@ -2326,6 +2833,22 @@ describe('who drives the bridge through Discord', () => {
     row(
       'the owner presses a button of a card in the thread of a task',
       (s) => ownerClick(s),
+      'acted on: click',
+    ),
+    // The author of a message says who wrote it, and the member of a click who pressed: what
+    // stands beside them is not read, whoever it names.
+    row(
+      'the owner types a line, and the event names a stranger as the member beside its author',
+      (s) =>
+        created({
+          ...s.world.owner.post(IDS.channel, 'run the tests'),
+          member: { user: { id: IDS.stranger }, roles: [] },
+        }),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner presses a button, and the click names a stranger as a user beside its member',
+      (s) => ownerClick(s, { user: { id: IDS.stranger } }),
       'acted on: click',
     ),
   ];
@@ -2508,6 +3031,43 @@ describe('who drives the bridge through Discord', () => {
       (s) => created(s.world.owner.post(s.thread, `<@${IDS.stranger}> what do you think?`)),
       'left alone: addressed_to_other',
     ),
+    row(
+      'the owner answers a message of a stranger at the top with a reply, which mentions the stranger',
+      (s) =>
+        created(s.world.owner.reply(s.world.stranger.post(IDS.channel, 'what is this?'), 'run the tests')),
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'the owner answers a message of a stranger at the top with a reply that names this bot in its text',
+      (s) =>
+        created(
+          s.world.owner.reply(
+            s.world.stranger.post(IDS.channel, 'what is this?'),
+            `<@${IDS.bot}> run the tests`,
+          ),
+        ),
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'the owner answers a message of a stranger in the thread of a task with a reply, which mentions the stranger',
+      (s) => created(s.world.owner.reply(s.world.stranger.post(s.thread, 'what is this?'), '!stop')),
+      'left alone: addressed_to_other',
+    ),
+    row(
+      'the owner types a line at the top for which Discord lists a user that the text does not name',
+      (s) => ownerPost(s, { mentions: [{ id: IDS.stranger }] }),
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'the owner answers a line of the owner at the top with a reply, for which Discord lists the owner',
+      (s) => ownerPost(s, { type: MESSAGE_TYPE.REPLY, mentions: [{ id: IDS.owner }] }),
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'the owner types a line at the top for which Discord says that it mentions everyone',
+      (s) => ownerPost(s, { mention_everyone: true }),
+      'nothing: addressed_to_other',
+    ),
     // Something else: an event the conversion cannot read.
     row(
       'a line of the owner whose author cannot be read',
@@ -2518,6 +3078,16 @@ describe('who drives the bridge through Discord', () => {
       'a line of the owner that does not say when it was sent',
       (s) => ownerPost(s, { timestamp: undefined }),
       'nothing: unreadable timestamp',
+    ),
+    row(
+      'a line of the owner that does not say whom it mentions',
+      (s) => ownerPost(s, { mentions: undefined }),
+      'nothing: unreadable mentions',
+    ),
+    row(
+      'a line of the owner that does not say whether it mentions everyone',
+      (s) => ownerPost(s, { mention_everyone: null }),
+      'nothing: unreadable mention_everyone',
     ),
     // Something else: a change of a message.
     row(
@@ -2624,9 +3194,14 @@ describe('who drives the bridge through Discord', () => {
       'nothing: unreadable member',
     ),
     row(
-      'the owner presses a button, and the click is for another application',
+      'the owner presses a button, and the click was delivered to another application',
       (s) => ownerClick(s, { application_id: ANOTHER_APPLICATION }),
-      'refused: wrong_app',
+      'nothing: other_application',
+    ),
+    row(
+      'the owner presses a button at the top, and the click names the user of the bot as its application',
+      (s) => ownerClick(s, { application_id: IDS.bot }, IDS.channel),
+      'nothing: other_application',
     ),
     row(
       'the owner presses a button in a direct message',
@@ -2786,6 +3361,9 @@ describe('who drives the bridge through Discord', () => {
       guildId === IDS.guild &&
       (channelId === IDS.channel || (typeof channelId === 'string' && standing.get(channelId) === 'thread'));
 
+    /** Whether an optional place holds nothing: its key is missing, or it holds `undefined` or `null`. */
+    const isMissing = (value: unknown): boolean => value === undefined || value === null;
+
     /**
      * Whether an event is a message the owner typed in place. documented: resources/message
      * (Message Structure, Message Types), resources/user (User Structure), events/gateway-events
@@ -2795,9 +3373,22 @@ describe('who drives the bridge through Discord', () => {
       if (!isObject(data) || !isInPlace(data.guild_id, data.channel_id) || !isId(data.id)) return false;
       const author = data.author;
       if (!isObject(author) || author.id !== IDS.owner) return false;
-      if (author.bot !== undefined && author.bot !== false) return false;
-      if (data.webhook_id !== undefined || data.application_id !== undefined) return false;
+      if (!isMissing(author.bot) && author.bot !== false) return false;
+      if (!isMissing(data.webhook_id) || !isMissing(data.application_id)) return false;
       return (data.type === 0 || data.type === 19) && typeof data.content === 'string';
+    }
+
+    /**
+     * Whether Discord lists somebody for a message and does not list this bot, or does not say
+     * whom it lists: such a message is somebody else's, wherever its tokens stand. documented:
+     * resources/message (Message Structure): `mentions`, `mention_roles`, `mention_everyone`.
+     */
+    function listsOnlyOthers(data: Json): boolean {
+      const { mentions, mention_roles: roles, mention_everyone: everyone } = data;
+      if (!Array.isArray(mentions) || !Array.isArray(roles) || typeof everyone !== 'boolean') return true;
+      const users = Array.from({ length: mentions.length }, (_, at) => mentions[at] as unknown);
+      const listsThisBot = users.some((user) => isObject(user) && user.id === IDS.bot);
+      return !listsThisBot && (users.length > 0 || roles.length > 0 || everyone);
     }
 
     /**
@@ -2812,7 +3403,7 @@ describe('who drives the bridge through Discord', () => {
       if (typeof component.custom_id !== 'string') return false;
       if (!isObject(message) || !isInPlace(data.guild_id, message.channel_id) || !isId(message.id))
         return false;
-      if (data.channel_id !== undefined && data.channel_id !== message.channel_id) return false;
+      if (!isMissing(data.channel_id) && data.channel_id !== message.channel_id) return false;
       if (!isObject(member) || !isObject(member.user) || member.user.id !== IDS.owner) return false;
       return data.application_id === IDS.application && typeof data.token === 'string' && data.token !== '';
     }
@@ -2923,8 +3514,8 @@ describe('who drives the bridge through Discord', () => {
       ...['id', 'guild_id', 'channel_id', 'type', 'author', 'member', 'user', 'bot', 'webhook_id'],
       ...['application_id', 'content', 'attachments', 'sticker_items', 'message_snapshots', 'timestamp'],
       ...['edited_timestamp', 'data', 'custom_id', 'component_type', 'message', 'token', 'ids', 'threads'],
-      ...['parent_id', 'flags', 'mentions', 'subtype', 'kind', 'botId', 'userId', 'teamId', 'surface'],
-      ...['__proto__', 'constructor', 'toString', 'length'],
+      ...['parent_id', 'flags', 'mentions', 'mention_roles', 'mention_everyone', 'subtype', 'kind', 'botId'],
+      ...['userId', 'teamId', 'surface', '__proto__', 'constructor', 'toString', 'length'],
     ];
 
     /** The objects inside a value, itself included: where a key can be changed. One that cannot be read holds none. */
@@ -2971,6 +3562,7 @@ describe('who drives the bridge through Discord', () => {
       const failures: string[] = [];
       let acted = 0;
       let changed = 0;
+      let others = 0;
       for (let round = 0; round < 40_000; round += 1) {
         const [name, start] = pick(starts);
         const data: unknown = structuredClone(start);
@@ -3006,6 +3598,10 @@ describe('who drives the bridge through Discord', () => {
             if (!inPlace) failures.push(`${where}: an event from somewhere else is handed on`);
           }
           if (outcome.kind === 'click') {
+            // Whoever pressed it: nothing is handed on that was delivered to another application.
+            if (!holds(() => (data as Json).application_id === IDS.application)) {
+              failures.push(`${where}: a click of another application is handed on`);
+            }
             if (!authorize(outcome.action, OWNER).ok) continue;
             acted += 1;
             const pressedByOwner = name === 'INTERACTION_CREATE' && holds(() => isPressedByOwner(data));
@@ -3020,6 +3616,14 @@ describe('who drives the bridge through Discord', () => {
               if (!typedByOwner) failures.push(`${where}: a message is acted on`);
               if (!Number.isFinite(outcome.message.sentAt))
                 failures.push(`${where}: a new message has no time`);
+              // Somebody else's message is this bot's nowhere: not at the top, and in no thread.
+              const forOthers = !holds(() => !listsOnlyOthers(data as Json));
+              if (forOthers) {
+                others += 1;
+                if (routed(outcome.message, ownsEvery).kind !== 'ignore') {
+                  failures.push(`${where}: a message for somebody else is handled`);
+                }
+              }
             } else if (verdict.startsWith('allowed as ')) {
               changed += 1;
               const { subtype } = outcome.message;
@@ -3050,9 +3654,10 @@ describe('who drives the bridge through Discord', () => {
         }
       }
       assert.deepEqual(failures.slice(0, 5), []);
-      // Both happen often enough for the search to say something.
+      // Each happens often enough for the search to say something.
       assert.ok(acted > 2_000, `only ${acted} events were acted on`);
       assert.ok(changed > 200, `only ${changed} changes were taken`);
+      assert.ok(others > 500, `only ${others} messages for somebody else were handed on`);
     });
   });
 });
@@ -3061,16 +3666,25 @@ describe('who drives the bridge through Discord', () => {
 
 describe('a field that is missing, of the wrong kind, or cannot be read', () => {
   // Nothing in a dispatch is trusted. Each row puts values into one place of an event that is
-  // otherwise what the stand-in sends, converts it and says what becomes of it. A place is absent
-  // when the event does not hold its key, or holds `undefined` there; whatever else it holds is
-  // there, `null` included. No row lets a place that is there and cannot be read pass for an
-  // absent one.
+  // otherwise what the stand-in sends, converts it and says what becomes of it.
+  //
+  // A place that may be missing is absent when the event does not hold its key, or holds
+  // `undefined` or `null` there: the three lead to one outcome, and each table says so for
+  // every such place it has. Whatever else a place holds is there, and no row lets a place
+  // that is there and cannot be read pass for an absent one. A place that must be there cannot
+  // be read when it is absent, and `null` is no value of one.
 
   /** A value, and the words that name it when a row fails. */
   type Held = readonly [what: string, value: unknown];
 
   const ABSENT: Held[] = [['undefined', undefined]];
   const NULL: Held[] = [['null', null]];
+
+  /** What a place that may be missing holds when it holds nothing. */
+  const NOTHING: Held[] = [...ABSENT, ...NULL];
+
+  /** The values of a list that are there in a place that may be missing: every one but `null`. */
+  const there = (values: readonly Held[]): Held[] => values.filter(([, value]) => value !== null);
 
   /** What an event can hold that is no text. */
   const NO_TEXT: Held[] = [
@@ -3141,6 +3755,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
 
   const NO_ID = 'what is no id of Discord';
   const NO_KEY = 'undefined, which is how an absent key reads';
+  const NO_KEY_OR_NULL = 'nothing: undefined, which is how an absent key reads, or null';
 
   /** Where a place is inside an event: the keys, and for a list the index, that lead to it. */
   type Path = readonly (string | number)[];
@@ -3200,7 +3815,13 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   const typedInThread = b.world.owner.post(THREAD, 'and the linter');
   b.take('MESSAGE_CREATE', typedAtTop);
   b.take('MESSAGE_CREATE', typedInThread);
+  const typedToBot = b.world.owner.post(IDS.channel, `<@${IDS.bot}> status`);
+  const typedToRole = b.world.owner.post(THREAD, `<@&${IDS.role}> look`);
   const editedInThread = b.world.owner.edit(typedInThread, 'and the formatter');
+  const editedToBot = b.world.owner.edit(
+    b.world.owner.post(THREAD, 'and the types'),
+    `<@${IDS.bot}> and the types`,
+  );
   const removed = b.world.owner.post(THREAD, 'never mind');
   b.take('MESSAGE_CREATE', removed);
   const approval = card(b, THREAD, ['approval.approve|apr_1']);
@@ -3214,7 +3835,12 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
 
   const aMessage: Dispatch = { name: 'MESSAGE_CREATE', data: typedAtTop };
   const aReply: Dispatch = { name: 'MESSAGE_CREATE', data: typedInThread };
+  /** A message at the top that names this bot, and one in a thread that names a role. */
+  const aMention: Dispatch = { name: 'MESSAGE_CREATE', data: typedToBot };
+  const aRoleMention: Dispatch = { name: 'MESSAGE_CREATE', data: typedToRole };
   const anEdit: Dispatch = { name: 'MESSAGE_UPDATE', data: editedInThread };
+  /** An edit that names this bot. */
+  const anEditToBot: Dispatch = { name: 'MESSAGE_UPDATE', data: editedToBot };
   const aDeletion: Dispatch = { name: 'MESSAGE_DELETE', data: b.world.owner.remove(removed) };
   const aBulkDeletion: Dispatch = {
     name: 'MESSAGE_DELETE_BULK',
@@ -3242,7 +3868,12 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   it('starts from events that are handed on, or learned from, as they stand', () => {
     assert.deepEqual(verdicts(convert(aMessage)), ['allowed', 'remember']);
     assert.deepEqual(verdicts(convert(aReply)), ['allowed', 'remember']);
+    assert.deepEqual(verdicts(convert(aMention)), ['allowed', 'remember']);
+    assert.deepEqual(verdicts(convert(aRoleMention)), ['allowed', 'remember']);
+    assert.deepEqual(messageIn(convert(aMention))?.mentions, [IDS.bot]);
+    assert.deepEqual(messageIn(convert(aRoleMention))?.mentions, [NOT_A_USER]);
     assert.deepEqual(verdicts(convert(anEdit)), ['allowed as message_changed', 'remember']);
+    assert.deepEqual(verdicts(convert(anEditToBot)), ['allowed as message_changed', 'remember']);
     assert.deepEqual(verdicts(convert(aDeletion)), ['allowed as message_deleted']);
     assert.deepEqual(verdicts(convert(aBulkDeletion)), [
       'allowed as message_deleted',
@@ -3306,12 +3937,75 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     return [...read].sort();
   }
 
+  const isUnreadable = (verdict: string): boolean => verdict.startsWith('nothing: unreadable');
+
+  /** Outcomes as values that can be compared: a click with its token in the place of the function that holds it. */
+  const laidBare = (outcomes: readonly Outcome[]): unknown[] =>
+    outcomes.map((outcome) =>
+      outcome.kind === 'click'
+        ? { ...outcome, interaction: { id: outcome.interaction.id, token: outcome.interaction.token() } }
+        : outcome,
+    );
+
+  /**
+   * The places of a table that the conversion reads as places that may be missing: the event
+   * without the key of one is not unreadable.
+   */
+  function placesThatMayBeMissing(rows: readonly Row[]): string[] {
+    const found = new Set<string>();
+    for (const { place, base } of rows) {
+      const without = convert({ name: base.name, data: putAt(base.data, pathOf(place), undefined) });
+      if (!verdicts(without).some(isUnreadable)) found.add(place);
+    }
+    return [...found].sort();
+  }
+
+  /**
+   * One test for a table: the places that may be missing are the ones named here, and for each
+   * the table says what no key, `null` and a value of the wrong kind lead to. No key and `null`
+   * lead to one outcome, and the wrong kind cannot be read.
+   */
+  function decideMissing(what: string, rows: readonly Row[], optional: readonly string[]): void {
+    it(`${what}: names what no key, null and a wrong kind lead to in every place that may be missing: ${
+      optional.join(', ') || 'none'
+    }`, () => {
+      assert.deepEqual(placesThatMayBeMissing(rows), [...optional].sort());
+      const holds = ({ values }: Row, value: unknown): boolean => values.some(([, held]) => held === value);
+      for (const place of optional) {
+        const of = rows.filter((candidate) => candidate.place === place);
+        const forNothing = of.filter((candidate) => holds(candidate, undefined));
+        assert.ok(forNothing.length > 0, `${place}: no row for no key`);
+        assert.ok(
+          forNothing.every((candidate) => holds(candidate, null)),
+          `${place}: no key and null stand in two rows`,
+        );
+        const wrong = of.filter((candidate) => candidate.becomes.some(isUnreadable));
+        assert.ok(
+          wrong.some(({ values }) => values.length > 0),
+          `${place}: no row for a value of the wrong kind`,
+        );
+        assert.ok(
+          !wrong.some((candidate) => holds(candidate, null)),
+          `${place}: null is taken for a wrong kind`,
+        );
+        // The rule itself, whatever the rows say: null is read as no key is, in every event of the table.
+        for (const { name, data } of new Set(of.map((candidate) => candidate.base))) {
+          assert.deepEqual(
+            laidBare(convert({ name, data: putAt(data, pathOf(place), null) })),
+            laidBare(convert({ name, data: putAt(data, pathOf(place), undefined) })),
+            `${name}: ${place}`,
+          );
+        }
+      }
+    });
+  }
+
   // --------------------------------------------------------------------------- a new message
 
   const messageRows: Row[] = [
     // In which server.
-    row('guild_id', NO_KEY, ABSENT, aMessage, 'nothing: no_guild'),
-    row('guild_id', NO_ID, noId(IDS.guild), aMessage, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_KEY_OR_NULL, NOTHING, aMessage, 'nothing: no_guild'),
+    row('guild_id', NO_ID, there(noId(IDS.guild)), aMessage, 'nothing: unreadable guild_id'),
     row('guild_id', 'another server', [['another server', ANOTHER_GUILD]], aMessage, 'nothing: other_guild'),
     // In which channel.
     row('channel_id', NO_KEY, ABSENT, aMessage, 'nothing: unreadable channel_id'),
@@ -3357,13 +4051,13 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'refused: not_owner',
       'remember',
     ),
-    row('author.bot', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
+    row('author.bot', NO_KEY_OR_NULL, NOTHING, aMessage, 'allowed', 'remember'),
+    row('author.bot', 'false', [['false', false]], aMessage, 'allowed', 'remember'),
     row('author.bot', 'true', [['true', true]], aMessage, 'refused: bot'),
     row(
       'author.bot',
       'what is neither true nor false',
       [
-        ...NULL,
         ['an empty string', ''],
         ['the word true', 'true'],
         ['zero', 0],
@@ -3374,11 +4068,17 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aMessage,
       'nothing: unreadable author.bot',
     ),
-    row('webhook_id', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
-    row('webhook_id', NO_ID, noId(IDS.webhook), aMessage, 'nothing: unreadable webhook_id'),
+    row('webhook_id', NO_KEY_OR_NULL, NOTHING, aMessage, 'allowed', 'remember'),
+    row('webhook_id', NO_ID, there(noId(IDS.webhook)), aMessage, 'nothing: unreadable webhook_id'),
     row('webhook_id', 'the id of a webhook', [['a webhook', IDS.webhook]], aMessage, 'refused: bot'),
-    row('application_id', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
-    row('application_id', NO_ID, noId(IDS.application), aMessage, 'nothing: unreadable application_id'),
+    row('application_id', NO_KEY_OR_NULL, NOTHING, aMessage, 'allowed', 'remember'),
+    row(
+      'application_id',
+      NO_ID,
+      there(noId(IDS.application)),
+      aMessage,
+      'nothing: unreadable application_id',
+    ),
     row(
       'application_id',
       'the id of an application',
@@ -3392,10 +4092,75 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     row('content', 'no words', [['an empty string', '']], aMessage, 'allowed', 'remember'),
     row('attachments', NO_KEY, ABSENT, aMessage, 'nothing: unreadable attachments'),
     row('attachments', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable attachments'),
-    row('sticker_items', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
-    row('sticker_items', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable sticker_items'),
-    row('message_snapshots', NO_KEY, ABSENT, aMessage, 'allowed', 'remember'),
-    row('message_snapshots', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable message_snapshots'),
+    row('sticker_items', NO_KEY_OR_NULL, NOTHING, aMessage, 'allowed', 'remember'),
+    row('sticker_items', 'what is no list', there(NO_LIST), aMessage, 'nothing: unreadable sticker_items'),
+    row('message_snapshots', NO_KEY_OR_NULL, NOTHING, aMessage, 'allowed', 'remember'),
+    row(
+      'message_snapshots',
+      'what is no list',
+      there(NO_LIST),
+      aMessage,
+      'nothing: unreadable message_snapshots',
+    ),
+    // Whom it mentions, by the lists of Discord. Each of the three must be there.
+    row('mentions', NO_KEY, ABSENT, aMessage, 'nothing: unreadable mentions'),
+    row('mentions', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable mentions'),
+    row(
+      'mentions',
+      'a user that the text does not name',
+      [['a stranger', [{ id: IDS.stranger }]]],
+      aMessage,
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'mentions.0',
+      'what is no object',
+      [...ABSENT, ...noObject({ id: IDS.bot }), ['the id of this bot', IDS.bot]],
+      aMention,
+      'nothing: unreadable mentions',
+    ),
+    row('mentions.0.id', NO_KEY, ABSENT, aMention, 'nothing: unreadable mentions.id'),
+    row('mentions.0.id', NO_ID, noId(IDS.bot), aMention, 'nothing: unreadable mentions.id'),
+    row(
+      'mentions.0.id',
+      'the id of somebody else, whom the text does not name',
+      [['a stranger', IDS.stranger]],
+      aMention,
+      'nothing: addressed_to_other',
+    ),
+    row('mention_everyone', NO_KEY, ABSENT, aMessage, 'nothing: unreadable mention_everyone'),
+    row(
+      'mention_everyone',
+      'what is neither true nor false',
+      [
+        ...NULL,
+        ['an empty string', ''],
+        ['the word false', 'false'],
+        ['zero', 0],
+        ['one', 1],
+        ['an object', {}],
+        ['a list', []],
+      ],
+      aMessage,
+      'nothing: unreadable mention_everyone',
+    ),
+    row('mention_everyone', 'true', [['true', true]], aMessage, 'nothing: addressed_to_other'),
+    row('mention_roles', NO_KEY, ABSENT, aMessage, 'nothing: unreadable mention_roles'),
+    row('mention_roles', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable mention_roles'),
+    row(
+      'mention_roles',
+      'a role that the text does not name',
+      [['a role', [IDS.role]]],
+      aMessage,
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'mention_roles.0',
+      NO_ID,
+      [...ABSENT, ...noId(IDS.role)],
+      aRoleMention,
+      'nothing: unreadable mention_roles',
+    ),
     // When it was sent.
     row('timestamp', NO_KEY, ABSENT, aMessage, 'nothing: unreadable timestamp'),
     row(
@@ -3420,13 +4185,22 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     it('has a row for every place the conversion reads of a new message', () => {
       assert.deepEqual(placesRead(messageRows), placesOf(messageRows));
     });
+
+    decideMissing('a new message', messageRows, [
+      'guild_id',
+      'author.bot',
+      'webhook_id',
+      'application_id',
+      'sticker_items',
+      'message_snapshots',
+    ]);
   });
 
   // --------------------------------------------------------------------------- an edit
 
   const editRows: Row[] = [
-    row('guild_id', NO_KEY, ABSENT, anEdit, 'nothing: no_guild'),
-    row('guild_id', NO_ID, noId(IDS.guild), anEdit, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_KEY_OR_NULL, NOTHING, anEdit, 'nothing: no_guild'),
+    row('guild_id', NO_ID, there(noId(IDS.guild)), anEdit, 'nothing: unreadable guild_id'),
     row('channel_id', NO_KEY, ABSENT, anEdit, 'nothing: unreadable channel_id'),
     row('channel_id', NO_ID, noId(THREAD), anEdit, 'nothing: unreadable channel_id'),
     row(
@@ -3436,19 +4210,12 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       anEdit,
       'lookup',
     ),
-    // Whether it is an edit. A message that was never edited says so with null.
-    row('edited_timestamp', NO_KEY, ABSENT, anEdit, 'nothing: not_an_edit'),
-    row(
-      'edited_timestamp',
-      'null, which says that the message was never edited',
-      NULL,
-      anEdit,
-      'nothing: not_an_edit',
-    ),
+    // Whether it is an edit. A message that was never edited says so with null, or by leaving the time out.
+    row('edited_timestamp', NO_KEY_OR_NULL, NOTHING, anEdit, 'nothing: not_an_edit'),
     row(
       'edited_timestamp',
       'what is neither a time nor null',
-      [...NO_TEXT.filter(([, value]) => value !== null), ['an empty string', ''], ['a word', 'now']],
+      [...there(NO_TEXT), ['an empty string', ''], ['a word', 'now']],
       anEdit,
       'nothing: unreadable edited_timestamp',
     ),
@@ -3461,27 +4228,72 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     row('author', 'what is no object', noObject(editedInThread.author), anEdit, 'nothing: unreadable author'),
     row('author.id', NO_KEY, ABSENT, anEdit, 'nothing: unreadable author.id'),
     row('author.id', NO_ID, noId(IDS.owner), anEdit, 'nothing: unreadable author.id'),
-    row('author.bot', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
+    row('author.bot', NO_KEY_OR_NULL, NOTHING, anEdit, 'allowed as message_changed', 'remember'),
     row('author.bot', 'true', [['true', true]], anEdit, 'refused: bot'),
     row(
       'author.bot',
       'what is neither true nor false',
-      [...NULL, ['one', 1]],
+      [
+        ['one', 1],
+        ['the word false', 'false'],
+      ],
       anEdit,
       'nothing: unreadable author.bot',
     ),
-    row('webhook_id', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
-    row('webhook_id', NO_ID, noId(IDS.webhook), anEdit, 'nothing: unreadable webhook_id'),
-    row('application_id', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
-    row('application_id', NO_ID, noId(IDS.application), anEdit, 'nothing: unreadable application_id'),
+    row('webhook_id', NO_KEY_OR_NULL, NOTHING, anEdit, 'allowed as message_changed', 'remember'),
+    row('webhook_id', NO_ID, there(noId(IDS.webhook)), anEdit, 'nothing: unreadable webhook_id'),
+    row('application_id', NO_KEY_OR_NULL, NOTHING, anEdit, 'allowed as message_changed', 'remember'),
+    row('application_id', NO_ID, there(noId(IDS.application)), anEdit, 'nothing: unreadable application_id'),
     row('content', NO_KEY, ABSENT, anEdit, 'nothing: unreadable content'),
     row('content', 'what is no text', NO_TEXT, anEdit, 'nothing: unreadable content'),
     row('attachments', NO_KEY, ABSENT, anEdit, 'nothing: unreadable attachments'),
     row('attachments', 'what is no list', NO_LIST, anEdit, 'nothing: unreadable attachments'),
-    row('sticker_items', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
-    row('sticker_items', 'what is no list', NO_LIST, anEdit, 'nothing: unreadable sticker_items'),
-    row('message_snapshots', NO_KEY, ABSENT, anEdit, 'allowed as message_changed', 'remember'),
-    row('message_snapshots', 'what is no list', NO_LIST, anEdit, 'nothing: unreadable message_snapshots'),
+    row('sticker_items', NO_KEY_OR_NULL, NOTHING, anEdit, 'allowed as message_changed', 'remember'),
+    row('sticker_items', 'what is no list', there(NO_LIST), anEdit, 'nothing: unreadable sticker_items'),
+    row('message_snapshots', NO_KEY_OR_NULL, NOTHING, anEdit, 'allowed as message_changed', 'remember'),
+    row(
+      'message_snapshots',
+      'what is no list',
+      there(NO_LIST),
+      anEdit,
+      'nothing: unreadable message_snapshots',
+    ),
+    // Whom it mentions now. An edit is handed on whomever it mentions.
+    row('mentions', NO_KEY, ABSENT, anEdit, 'nothing: unreadable mentions'),
+    row('mentions', 'what is no list', NO_LIST, anEdit, 'nothing: unreadable mentions'),
+    row(
+      'mentions.0',
+      'what is no object',
+      [...ABSENT, ...noObject({ id: IDS.bot }), ['the id of this bot', IDS.bot]],
+      anEditToBot,
+      'nothing: unreadable mentions',
+    ),
+    row('mentions.0.id', NO_KEY, ABSENT, anEditToBot, 'nothing: unreadable mentions.id'),
+    row('mentions.0.id', NO_ID, noId(IDS.bot), anEditToBot, 'nothing: unreadable mentions.id'),
+    row(
+      'mentions.0.id',
+      'the id of somebody else',
+      [['a stranger', IDS.stranger]],
+      anEditToBot,
+      'allowed as message_changed',
+      'remember',
+    ),
+    row('mention_everyone', NO_KEY, ABSENT, anEdit, 'nothing: unreadable mention_everyone'),
+    row(
+      'mention_everyone',
+      'what is neither true nor false',
+      [...NULL, ['one', 1]],
+      anEdit,
+      'nothing: unreadable mention_everyone',
+    ),
+    row('mention_roles', NO_KEY, ABSENT, anEdit, 'nothing: unreadable mention_roles'),
+    row(
+      'mention_roles',
+      'what is no list of ids',
+      [...NO_LIST, ['a list that holds a word', ['operators']]],
+      anEdit,
+      'nothing: unreadable mention_roles',
+    ),
   ];
 
   describe('an edit', () => {
@@ -3490,6 +4302,16 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     it('has a row for every place the conversion reads of an update', () => {
       assert.deepEqual(placesRead(editRows), placesOf(editRows));
     });
+
+    decideMissing('an edit', editRows, [
+      'guild_id',
+      'edited_timestamp',
+      'author.bot',
+      'webhook_id',
+      'application_id',
+      'sticker_items',
+      'message_snapshots',
+    ]);
 
     it('is not asked when it was sent: an edit is handed on whatever its timestamp holds', () => {
       for (const [, value] of [...ABSENT, ...NO_TEXT]) {
@@ -3504,8 +4326,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   // --------------------------------------------------------------------------- a deletion
 
   const deletionRows: Row[] = [
-    row('guild_id', NO_KEY, ABSENT, aDeletion, 'nothing: no_guild'),
-    row('guild_id', NO_ID, noId(IDS.guild), aDeletion, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_KEY_OR_NULL, NOTHING, aDeletion, 'nothing: no_guild'),
+    row('guild_id', NO_ID, there(noId(IDS.guild)), aDeletion, 'nothing: unreadable guild_id'),
     row('guild_id', 'another server', [['another server', ANOTHER_GUILD]], aDeletion, 'nothing: other_guild'),
     row('channel_id', NO_KEY, ABSENT, aDeletion, 'nothing: unreadable channel_id'),
     row('channel_id', NO_ID, noId(THREAD), aDeletion, 'nothing: unreadable channel_id'),
@@ -3535,8 +4357,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   ];
 
   const bulkRows: Row[] = [
-    row('guild_id', NO_KEY, ABSENT, aBulkDeletion, 'nothing: no_guild'),
-    row('guild_id', NO_ID, noId(IDS.guild), aBulkDeletion, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_KEY_OR_NULL, NOTHING, aBulkDeletion, 'nothing: no_guild'),
+    row('guild_id', NO_ID, there(noId(IDS.guild)), aBulkDeletion, 'nothing: unreadable guild_id'),
     row('channel_id', NO_KEY, ABSENT, aBulkDeletion, 'nothing: unreadable channel_id'),
     row('channel_id', NO_ID, noId(THREAD), aBulkDeletion, 'nothing: unreadable channel_id'),
     row('ids', NO_KEY, ABSENT, aBulkDeletion, 'nothing: unreadable ids'),
@@ -3568,6 +4390,9 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       assert.deepEqual(placesRead(deletionRows), placesOf(deletionRows));
       assert.deepEqual(placesRead(bulkRows), placesOf(bulkRows));
     });
+
+    decideMissing('a deletion', deletionRows, ['guild_id']);
+    decideMissing('a deletion of several messages', bulkRows, ['guild_id']);
   });
 
   // --------------------------------------------------------------------------- a click
@@ -3587,16 +4412,30 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'nothing: unreadable data.component_type',
     ),
     // In which server.
-    row('guild_id', NO_KEY, ABSENT, aClick, 'nothing: no_guild'),
-    row('guild_id', NO_ID, noId(IDS.guild), aClick, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_KEY_OR_NULL, NOTHING, aClick, 'nothing: no_guild'),
+    row('guild_id', NO_ID, there(noId(IDS.guild)), aClick, 'nothing: unreadable guild_id'),
     row('guild_id', 'another server', [['another server', ANOTHER_GUILD]], aClick, 'nothing: other_guild'),
     // On which message.
     row('message', NO_KEY, ABSENT, aClick, 'nothing: unreadable message'),
     row('message', 'what is no object', noObject(clicked.message), aClick, 'nothing: unreadable message'),
     row('message.channel_id', NO_KEY, ABSENT, aClick, 'nothing: unreadable message.channel_id'),
     row('message.channel_id', NO_ID, noId(THREAD), aClick, 'nothing: unreadable message.channel_id'),
-    row('channel_id', NO_KEY, ABSENT, aClick, 'allowed'),
-    row('channel_id', NO_ID, noId(THREAD), aClick, 'nothing: unreadable channel_id'),
+    // To which application.
+    row('application_id', NO_KEY, ABSENT, aClick, 'nothing: unreadable application_id'),
+    row('application_id', NO_ID, noId(IDS.application), aClick, 'nothing: unreadable application_id'),
+    row(
+      'application_id',
+      'the id of another application',
+      [
+        ['another application', ANOTHER_APPLICATION],
+        ['the application of another bot', IDS.otherApplication],
+        ['the user of this bot', IDS.bot],
+      ],
+      aClick,
+      'nothing: other_application',
+    ),
+    row('channel_id', NO_KEY_OR_NULL, NOTHING, aClick, 'allowed'),
+    row('channel_id', NO_ID, there(noId(THREAD)), aClick, 'nothing: unreadable channel_id'),
     row(
       'channel_id',
       'another channel than the message names',
@@ -3648,9 +4487,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aClick,
       'refused: not_owner',
     ),
-    // To which application, and which interaction it is.
-    row('application_id', NO_KEY, ABSENT, aClick, 'nothing: unreadable application_id'),
-    row('application_id', NO_ID, noId(IDS.application), aClick, 'nothing: unreadable application_id'),
+    // Which interaction it is, and what answers it.
     row('id', NO_KEY, ABSENT, aClick, 'nothing: unreadable id'),
     row('id', NO_ID, noId(clicked.id), aClick, 'nothing: unreadable id'),
     row('token', NO_KEY, ABSENT, aClick, 'nothing: unreadable token'),
@@ -3670,6 +4507,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       assert.deepEqual(placesRead(clickRows), placesOf(clickRows));
     });
 
+    decideMissing('a click', clickRows, ['guild_id', 'channel_id']);
+
     it('names its clicker by the member alone: a user beside the member is not read', () => {
       const withUser = { ...clicked, user: { id: IDS.stranger } };
       const [outcome] = convert({ name: 'INTERACTION_CREATE', data: withUser });
@@ -3685,8 +4524,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   // --------------------------------------------------------------------------- where a thread hangs
 
   const threadRows: Row[] = [
-    row('guild_id', NO_KEY, ABSENT, aThread, 'thread'),
-    row('guild_id', NO_ID, noId(IDS.guild), aThread, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_KEY_OR_NULL, NOTHING, aThread, 'thread'),
+    row('guild_id', NO_ID, there(noId(IDS.guild)), aThread, 'nothing: unreadable guild_id'),
     row('guild_id', 'another server', [['another server', ANOTHER_GUILD]], aThread, 'nothing: other_guild'),
     row('id', NO_KEY, ABSENT, aThread, 'nothing: unreadable id'),
     row('id', NO_ID, noId(THREAD), aThread, 'nothing: unreadable id'),
@@ -3709,8 +4548,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   ];
 
   const threadDeletionRows: Row[] = [
-    row('guild_id', NO_KEY, ABSENT, aThreadDeletion, 'forget'),
-    row('guild_id', NO_ID, noId(IDS.guild), aThreadDeletion, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_KEY_OR_NULL, NOTHING, aThreadDeletion, 'forget'),
+    row('guild_id', NO_ID, there(noId(IDS.guild)), aThreadDeletion, 'nothing: unreadable guild_id'),
     row(
       'guild_id',
       'another server',
@@ -3726,8 +4565,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     row('id', NO_KEY, ABSENT, aGuild, 'nothing: unreadable id'),
     row('id', NO_ID, noId(IDS.guild), aGuild, 'nothing: unreadable id'),
     row('id', 'another server', [['another server', ANOTHER_GUILD]], aGuild, 'nothing: other_guild'),
-    row('threads', NO_KEY, ABSENT, aGuild, 'nothing: nothing_listed'),
-    row('threads', 'what is no list', NO_LIST, aGuild, 'nothing: unreadable threads'),
+    row('threads', NO_KEY_OR_NULL, NOTHING, aGuild, 'nothing: nothing_listed'),
+    row('threads', 'what is no list', there(NO_LIST), aGuild, 'nothing: unreadable threads'),
     row(
       'threads.0',
       'what is no object',
@@ -3836,6 +4675,11 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       assert.deepEqual(placesRead(guildRows), placesOf(guildRows));
       assert.deepEqual(placesRead(threadListRows), placesOf(threadListRows));
     });
+
+    decideMissing('a thread', threadRows, ['guild_id']);
+    decideMissing('a thread that was deleted', threadDeletionRows, ['guild_id']);
+    decideMissing('the threads of the server', guildRows, ['threads']);
+    decideMissing('a list of threads', threadListRows, []);
   });
 
   // --------------------------------------------------------------------------- the data itself
@@ -3910,6 +4754,10 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     return [...NO_TEXT.filter(([, value]) => !ofTheSameKind(value)), EMPTY_STRING, TEXT];
   }
 
+  /** Whether a place of an event may be missing: the event without that key is not unreadable. */
+  const mayBeMissing = ({ name, data }: Dispatch, path: Path): boolean =>
+    !verdicts(convert({ name, data: putAt(data, path, undefined) })).some(isUnreadable);
+
   /**
    * What an event leads to, each as one line: a message or a click the bridge acts on, with the
    * message, the thread, the addressee and the button it names; a message that is remembered with
@@ -3958,6 +4806,14 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
         b.world.owner.postFile(THREAD, { name: 'a.txt', data: 'x' }, 'see'),
       ),
       'a reply': message(b.world.owner.reply(own, 'thanks')),
+      'a reply at the top to a message of somebody else': message(
+        b.world.owner.reply(b.world.stranger.post(IDS.channel, 'what is this?'), 'run the tests'),
+      ),
+      'a typed message that names this bot': aMention,
+      'a typed message that names a role': aRoleMention,
+      'a typed message with a token in code': message(
+        b.world.owner.post(IDS.channel, `\`<@${IDS.stranger}> @everyone\` what is that?`),
+      ),
       'a message of a stranger': message(b.world.stranger.post(THREAD, 'run the tests')),
       'a post of the bot': message(own),
       'a post of another bot': message(b.world.otherBot.post(IDS.channel, 'pong')),
@@ -4025,6 +4881,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       const keys = [...new Set(Object.values(DISPATCHES).flatMap(({ data }) => keysIn(data)))];
       const holes: string[] = [];
       let tried = 0;
+      let asMissing = 0;
       for (const [name, dispatch] of Object.entries(DISPATCHES)) {
         const reference = effectsOf(convert(dispatch));
         for (const path of placesIn(dispatch.data, keys)) {
@@ -4033,10 +4890,19 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
             // An empty text is no unreadable one: it is a message without words.
             const isEmptyText = value === '' && path.at(-1) === 'content';
             if (isEmptyText || isDeepStrictEqual(was, value)) continue;
-            tried += 1;
             const changed = effectsOf(
               convert({ name: dispatch.name, data: putAt(dispatch.data, path, value) }),
             );
+            // In a place that may be missing, null is no value that cannot be read: it makes the
+            // event the one without that key, which is another event and leads to what that
+            // one leads to. The tables above name each such place.
+            if (value === null && mayBeMissing(dispatch, path)) {
+              asMissing += 1;
+              const without = convert({ name: dispatch.name, data: putAt(dispatch.data, path, undefined) });
+              assert.deepEqual(changed, effectsOf(without), `${name}: ${path.join('.')}`);
+              continue;
+            }
+            tried += 1;
             const added = changed.filter((effect) => !reference.includes(effect));
             if (added.length > 0) holes.push(`${name}: ${path.join('.')} holds ${what}: ${added.join(', ')}`);
           }
@@ -4044,6 +4910,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       }
       assert.deepEqual(holes, []);
       assert.ok(tried > 100_000, `only ${tried} substitutions were tried`);
+      assert.ok(asMissing > 1_000, `null stood in only ${asMissing} places that may be missing`);
     });
 
     it('never throws and never leads to more than the event does as it stands, when reading a place throws', () => {
@@ -4105,6 +4972,25 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
           `<@!${other}> <@${IDS.bot}> what do you think?`,
         ),
         'a reply in a thread of the bot that names here': post(THREAD, `@here <@${IDS.bot}> look`),
+        'an answer at the top to a message of somebody else, which mentions its author': {
+          name: 'MESSAGE_CREATE',
+          data: b.world.owner.reply(b.world.stranger.post(IDS.channel, 'what is this?'), 'run the tests'),
+        },
+        'an answer at the top to a message of somebody else that names this bot in its text': {
+          name: 'MESSAGE_CREATE',
+          data: b.world.owner.reply(
+            b.world.stranger.post(IDS.channel, 'what is this?'),
+            `<@${IDS.bot}> run the tests`,
+          ),
+        },
+        'an answer in a thread of the bot to a message of somebody else': {
+          name: 'MESSAGE_CREATE',
+          data: b.world.owner.reply(b.world.stranger.post(THREAD, 'what is this?'), 'and the linter'),
+        },
+        'a message at the top for which Discord lists everyone, without the word in its text': {
+          name: 'MESSAGE_CREATE',
+          data: { ...b.world.owner.post(IDS.channel, 'run the tests'), mention_everyone: true },
+        },
       };
       const keys = [...new Set(Object.values(addressed).flatMap(({ data }) => keysIn(data)))];
       const handled: string[] = [];
@@ -4143,6 +5029,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'not_an_edit',
       'not_remembered',
       'not_a_button',
+      'other_application',
       'unknown_button',
       'nothing_listed',
     ]);
@@ -4346,12 +5233,26 @@ describe('events that cannot be converted', () => {
     ]);
   });
 
-  it('take a very long text without failing, and list what it mentions', { timeout: 60_000 }, () => {
+  it('take a very long text and very long lists without failing, and list what they mention', {
+    timeout: 60_000,
+  }, () => {
     const sent = b.world.owner.post(IDS.channel, 'x');
     const long = `<@${IDS.bot}> ${'<@'.repeat(500_000)}${'@everyone <@!1> '.repeat(100_000)}`;
-    const message = messageIn(readDispatch('MESSAGE_CREATE', { ...sent, content: long }, b.known));
+    const listed = { mentions: [{ id: IDS.bot }], mention_everyone: true };
+    const message = messageIn(readDispatch('MESSAGE_CREATE', { ...sent, content: long, ...listed }, b.known));
     assert.equal(message?.text.length, long.length);
     assert.deepEqual(message?.mentions, [IDS.bot, NOT_A_USER]);
+    // As many users and roles as a text of that length could name, each listed and each named.
+    const users = Array.from({ length: 50_000 }, (_, index) => far(1000 + index));
+    const roles = Array.from({ length: 50_000 }, (_, index) => far(100_000 + index));
+    const crowded = {
+      ...sent,
+      content: `<@${IDS.bot}> ${[...users.map((user) => `<@${user}>`), ...roles.map((role) => `<@&${role}>`)].join(' ')}`,
+      mentions: [...users, IDS.bot].map((id) => ({ id })),
+      mention_roles: roles,
+    };
+    const crowd = messageIn(readDispatch('MESSAGE_CREATE', crowded, b.known));
+    assert.deepEqual(crowd?.mentions, [IDS.bot, ...users, NOT_A_USER]);
   });
 
   it('change nothing of what they are handed', () => {

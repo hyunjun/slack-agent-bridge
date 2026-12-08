@@ -325,6 +325,7 @@ describe('FakeDiscord: the numbers of the protocol', SUITE, () => {
   // The stand-in and its tests speak of these numbers by name, so a slip in one of them would
   // show nowhere else. Each is written out here once, as the documentation has it.
   it('are the opcodes and close codes of the gateway as the documentation lists them', () => {
+    // documented: topics/opcodes-and-status-codes (Gateway Opcodes): the thirteen rows of the table.
     assert.deepEqual(OP, {
       DISPATCH: 0,
       HEARTBEAT: 1,
@@ -337,6 +338,8 @@ describe('FakeDiscord: the numbers of the protocol', SUITE, () => {
       INVALID_SESSION: 9,
       HELLO: 10,
       HEARTBEAT_ACK: 11,
+      REQUEST_SOUNDBOARD_SOUNDS: 31,
+      REQUEST_CHANNEL_INFO: 43,
     });
     assert.deepEqual(CLOSE, {
       UNKNOWN_ERROR: 4000,
@@ -445,9 +448,18 @@ describe('FakeDiscord: the numbers of the protocol', SUITE, () => {
       UPDATE_MESSAGE: 7,
     });
     assert.deepEqual(INTERACTION_CONTEXT, { GUILD: 0, BOT_DM: 1 });
+    // documented: resources/application (Application Flags): the ten rows of the table.
     assert.deepEqual(APPLICATION_FLAG, {
+      APPLICATION_AUTO_MODERATION_RULE_CREATE_BADGE: 64,
+      GATEWAY_PRESENCE: 4096,
+      GATEWAY_PRESENCE_LIMITED: 8192,
+      GATEWAY_GUILD_MEMBERS: 16_384,
       GATEWAY_GUILD_MEMBERS_LIMITED: 32_768,
+      VERIFICATION_PENDING_GUILD_LIMIT: 65_536,
+      EMBEDDED: 131_072,
+      GATEWAY_MESSAGE_CONTENT: 262_144,
       GATEWAY_MESSAGE_CONTENT_LIMITED: 524_288,
+      APPLICATION_COMMAND_BADGE: 8_388_608,
     });
   });
 
@@ -727,6 +739,7 @@ describe('FakeDiscord: who the bot is and where', SUITE, () => {
     assert.equal((application.json.owner as Json).id, IDS.owner);
     assert.equal((application.json.bot as Json).id, IDS.bot);
     assert.equal(application.json.flags, APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED);
+    assert.equal(application.json.flags_new, String(APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED));
     assert.equal(application.json.interactions_endpoint_url, null);
     assert.deepEqual(
       guilds.list.map((entry) => [entry.id, entry.approximate_member_count]),
@@ -752,14 +765,23 @@ describe('FakeDiscord: who the bot is and where', SUITE, () => {
     const application = await call(fake, 'GET', '/applications/@me');
 
     fake.world.privilegedIntents = INTENT.GUILD_MEMBERS | INTENT.MESSAGE_CONTENT;
-    const withBoth = await call(fake, 'GET', '/applications/@me');
+    const withTwo = await call(fake, 'GET', '/applications/@me');
+    fake.world.privilegedIntents = PRIVILEGED_INTENTS;
+    const withAll = await call(fake, 'GET', '/applications/@me');
 
-    assert.equal(application.json.flags, 0);
+    assert.deepEqual([application.json.flags, application.json.flags_new], [0, '0']);
     assert.equal(application.json.interactions_endpoint_url, 'https://example.com/interactions');
     assert.equal(
-      withBoth.json.flags,
+      withTwo.json.flags,
       APPLICATION_FLAG.GATEWAY_GUILD_MEMBERS_LIMITED | APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED,
     );
+    // documented: resources/application (Application Flags): a bot in under 100 servers shows each
+    // switch as the flag whose name ends in LIMITED, and never as the flag of a bot in more.
+    const limited =
+      APPLICATION_FLAG.GATEWAY_PRESENCE_LIMITED |
+      APPLICATION_FLAG.GATEWAY_GUILD_MEMBERS_LIMITED |
+      APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED;
+    assert.deepEqual([withAll.json.flags, withAll.json.flags_new], [limited, String(limited)]);
   });
 
   it('answers a channel, a thread with the bot as its member, and the direct-message channel', async (t) => {
@@ -1165,6 +1187,133 @@ describe('FakeDiscord: messages', SUITE, () => {
     assert.deepEqual(fake.world.message(toNobody.json.id as string)?.mentions, [], 'nobody has that id');
   });
 
+  it('lists no mention that stands in code, and every mention that stands beside code', async (t) => {
+    const fake = await setup(t);
+    const tokens = `<@${IDS.stranger}> <@&${IDS.role}> @everyone`;
+    const fence = '`'.repeat(3);
+    const mentions = async (content: string): Promise<unknown[]> => {
+      const created = await post(fake, IDS.channel, { content });
+      const users = (created.json.mentions as Json[]).map((user) => user.id);
+      return [users, created.json.mention_roles, created.json.mention_everyone];
+    };
+    const inCode = [
+      `\`${tokens}\``,
+      `see \`a\` and \`${tokens}\` here`,
+      `\`\`${tokens}\`\``,
+      `\`\`one \` backtick and ${tokens}\`\``,
+      `\`over\n${tokens}\nlines\``,
+      `${fence}\n${tokens}\n${fence}`,
+      `${fence}ts\n${tokens}\n${fence}`,
+      `${fence}${tokens}${fence}`,
+      `${fence}\nan \`inline\` span and ${tokens}\n${fence}`,
+      `${fence}\n${tokens}\n${fence}${fence}`,
+    ];
+    const besideCode = [
+      tokens,
+      `\`code\` ${tokens}`,
+      `${tokens} \`code\``,
+      `\`a\` ${tokens} \`b\``,
+      `${fence}\ncode\n${fence}\n${tokens}`,
+      // A backtick that finds no partner of its own length opens no code.
+      `\`${tokens}`,
+      `${tokens}\``,
+      `\`\`${tokens}\``,
+      `${fence}\n${tokens}`,
+      `${fence}\n${tokens}\n\`\``,
+      // A token behind a backslash counts.
+      `\\<@${IDS.stranger}> \\<@&${IDS.role}> \\@everyone`,
+    ];
+
+    for (const content of inCode) assert.deepEqual(await mentions(content), [[], [], false], content);
+    for (const content of besideCode) {
+      assert.deepEqual(await mentions(content), [[IDS.stranger], [IDS.role], true], content);
+    }
+    // One of two: the token beside the code counts, the one inside does not.
+    assert.deepEqual(await mentions(`\`<@${IDS.owner}>\` <@${IDS.stranger}> \`@everyone\``), [
+      [IDS.stranger],
+      [],
+      false,
+    ]);
+  });
+
+  it('does not read a backslash in front of a backtick, which opens and closes code like any other, unless the test says that Discord reads it as its clients do', async (t) => {
+    const fake = await setup(t);
+    const tokens = `<@${IDS.stranger}> <@&${IDS.role}> @everyone`;
+    const mentions = async (content: string): Promise<unknown[]> => {
+      const created = await post(fake, IDS.channel, { content });
+      const users = (created.json.mentions as Json[]).map((user) => user.id);
+      return [users, created.json.mention_roles, created.json.mention_everyone];
+    };
+    const all = [[IDS.stranger], [IDS.role], true];
+    const nobody = [[], [], false];
+    const behindBackslashes = `\\\`${tokens}\\\``;
+    const oneFree = `\\\`a\` ${tokens} \`b\``;
+    // Two backslashes are a backslash and no more: the backtick behind them is read by both.
+    const behindTwo = `\\\\\`${tokens}\\\\\``;
+    // Inside code a backslash is read by neither: the backtick behind it ends the code.
+    const insideCode = `\`a\\\` ${tokens} \`b\``;
+    const each = async (): Promise<unknown[]> => [
+      await mentions(behindBackslashes),
+      await mentions(oneFree),
+      await mentions(behindTwo),
+      await mentions(insideCode),
+    ];
+
+    assert.equal(fake.world.backslashKeepsBacktick, false);
+    const unread = await each();
+    fake.world.backslashKeepsBacktick = true;
+    const read = await each();
+
+    assert.deepEqual(unread, [nobody, all, nobody, all]);
+    assert.deepEqual(read, [all, nobody, nobody, all]);
+  });
+
+  it('lists a role the server has and the author may mention, and no other', async (t) => {
+    // documented: resources/message (Allowed Mentions Object): "To mention roles and notify their
+    // members, the role's `mentionable` field must be set to `true`, or the bot must have the
+    // `MENTION_EVERYONE` permission".
+    const fake = await setup(t);
+    const quiet = fake.world.addRole({ name: 'auditors', mentionable: false }).id;
+    const nobody = String(FIRST_MADE_ID + 900n);
+    const text = `<@&${IDS.role}> <@&${quiet}> <@&${nobody}> look`;
+    const roles = async (): Promise<unknown> =>
+      (await post(fake, IDS.channel, { content: text })).json.mention_roles;
+
+    const withPermission = await roles();
+    fake.world.botCanMentionEveryone = false;
+    const without = await roles();
+    const ofThePerson = fake.owner.post(IDS.channel, text).mention_roles;
+    const guild = await call(fake, 'GET', `/guilds/${IDS.guild}`);
+
+    assert.deepEqual(withPermission, [IDS.role, quiet], 'no role has the third id');
+    assert.deepEqual(without, [IDS.role], 'only the role that is mentionable');
+    assert.deepEqual(ofThePerson, [IDS.role, quiet], 'a person is not held to what the bot may do');
+    assert.deepEqual(
+      (guild.json.roles as Json[]).map((role) => [role.id, role.name, role.mentionable]),
+      [
+        [IDS.guild, '@everyone', false],
+        [IDS.role, 'operators', true],
+        [quiet, 'auditors', false],
+      ],
+    );
+  });
+
+  it('lists a user the server knows, each once, and neither a webhook nor a token of another form', async (t) => {
+    const fake = await setup(t);
+    const users = async (content: string): Promise<unknown[]> =>
+      ((await post(fake, IDS.channel, { content })).json.mentions as Json[]).map((user) => user.id);
+
+    assert.deepEqual(await users(`<@${IDS.owner}> and <@!${IDS.stranger}>, <@${IDS.owner}> again`), [
+      IDS.owner,
+      IDS.stranger,
+    ]);
+    assert.deepEqual(await users(`<@${IDS.webhook}> deployed`), [], 'a webhook is no user');
+    assert.deepEqual(
+      await users(`<@ ${IDS.owner}> <@${IDS.owner} > <@!!${IDS.owner}> <@$${IDS.owner}> <#${IDS.owner}>`),
+      [],
+    );
+  });
+
   it('refuses allowed_mentions that name a kind both in parse and by ids', async (t) => {
     const fake = await setup(t);
 
@@ -1233,12 +1382,16 @@ describe('FakeDiscord: messages', SUITE, () => {
     assert.equal(lenient.json.type, MESSAGE_TYPE.DEFAULT);
   });
 
-  it('mentions the author a reply answers unless allowed_mentions are sent and do not ask for it', async (t) => {
+  it('mentions the author a reply answers only when allowed_mentions ask for it', async (t) => {
+    // documented: resources/message (Allowed Mentions Object): `replied_user` says "whether to
+    // mention the author of the message being replied to, defaults to false", and a regular
+    // message without the field is read as one that sends `parse` with the three kinds, which
+    // names no `replied_user`.
     const fake = await setup(t);
     const asked = fake.owner.post(IDS.channel, 'what is the time?');
-    const replyWith = async (allowed?: Json): Promise<Answer> =>
+    const replyWith = async (allowed?: Json, content = 'noon'): Promise<Answer> =>
       post(fake, IDS.channel, {
-        content: 'noon',
+        content,
         message_reference: { message_id: asked.id },
         ...(allowed === undefined ? {} : { allowed_mentions: allowed }),
       });
@@ -1248,40 +1401,52 @@ describe('FakeDiscord: messages', SUITE, () => {
 
     const bare = await replyWith();
     const quiet = await replyWith({ parse: [] });
+    const everyKind = await replyWith({ parse: ['users', 'roles', 'everyone'] });
     const refusing = await replyWith({ parse: ['users'], replied_user: false });
     const pinging = await replyWith({ parse: [], replied_user: true });
-    const bareEdited = await edit(bare, { content: 'noon, sharp', allowed_mentions: { parse: [] } });
+    const pingingEdited = await edit(pinging, { content: 'noon, sharp', allowed_mentions: { parse: [] } });
     const quietEdited = await edit(quiet, { content: 'noon, sharp' });
-    const naming = await post(fake, IDS.channel, {
-      content: `<@${IDS.owner}> noon`,
-      message_reference: { message_id: asked.id },
-    });
-    const namingEdited = await edit(naming, { content: `<@${IDS.owner}> noon, sharp` });
+    const naming = await replyWith(undefined, `<@${IDS.owner}> noon`);
+    const namingAndPinging = await replyWith(
+      { parse: ['users'], replied_user: true },
+      `<@${IDS.owner}> noon`,
+    );
     const toWebhook = await post(fake, IDS.channel, {
       content: 'thanks',
       message_reference: { message_id: fake.webhook.post(IDS.channel, 'deployed').id },
+      allowed_mentions: { parse: [], replied_user: true },
     });
 
     assert.deepEqual(
       mentioned(bare),
-      [IDS.owner],
-      'without allowed_mentions a reply mentions whom it answers',
+      [],
+      'without allowed_mentions a reply mentions nobody it does not name',
     );
     assert.deepEqual(mentioned(quiet), []);
+    assert.deepEqual(mentioned(everyKind), [], 'the three kinds are no word about the author it answers');
     assert.deepEqual(mentioned(refusing), []);
     assert.deepEqual(mentioned(pinging), [IDS.owner]);
-    assert.deepEqual(mentioned(bareEdited), [IDS.owner], 'an edit does not take the mention of a reply back');
+    assert.deepEqual(
+      mentioned(pingingEdited),
+      [IDS.owner],
+      'an edit does not take the mention of a reply back',
+    );
     assert.deepEqual(mentioned(quietEdited), [], 'and does not add one');
-    assert.deepEqual(mentioned(naming), [IDS.owner], 'once, also when the text names the same person');
-    assert.deepEqual(mentioned(namingEdited), [IDS.owner]);
+    assert.deepEqual(
+      mentioned(naming),
+      [IDS.owner],
+      'a token in the text mentions as it does in any message',
+    );
+    assert.deepEqual(
+      mentioned(namingAndPinging),
+      [IDS.owner],
+      'once, also when the text names the same person',
+    );
     assert.equal(toWebhook.json.type, MESSAGE_TYPE.REPLY);
     assert.deepEqual(mentioned(toWebhook), [], 'a webhook is nobody to mention');
     assert.deepEqual(
-      [
-        fake.world.message(String(bare.json.id))?.repliedUserId,
-        fake.world.message(String(quiet.json.id))?.repliedUserId,
-      ],
-      [IDS.owner, undefined],
+      [bare, quiet, pinging, naming].map((reply) => fake.world.message(String(reply.json.id))?.repliedUserId),
+      [undefined, undefined, IDS.owner, undefined],
     );
   });
 
@@ -1627,6 +1792,25 @@ describe('FakeDiscord: mentions under the components flag', SUITE, () => {
       [IDS.owner],
       'an edit without allowed_mentions parses by the defaults',
     );
+  });
+
+  it('reads each Text Display on its own: a backtick of one opens no code that a backtick of the next closes', async (t) => {
+    const fake = await setup(t);
+    const flags = MESSAGE_FLAG.IS_COMPONENTS_V2;
+    const display = (content: string): Json => ({ type: COMPONENT_TYPE.TEXT_DISPLAY, content });
+    const mentioned = (answer: Answer): unknown[] => (answer.json.mentions as Json[]).map((user) => user.id);
+
+    const apart = await post(fake, IDS.channel, {
+      flags,
+      components: [display('a ` b'), display(`<@${IDS.stranger}> c \` d`)],
+    });
+    const together = await post(fake, IDS.channel, {
+      flags,
+      components: [display(`a \` b <@${IDS.stranger}> c \` d`)],
+    });
+
+    assert.deepEqual(mentioned(apart), [IDS.stranger]);
+    assert.deepEqual(mentioned(together), [], 'in one text the two backticks are one piece of code');
   });
 });
 
@@ -2729,9 +2913,12 @@ describe('FakeDiscord: the gateway handshake', SUITE, () => {
     assert.equal(data.v, 10);
     assert.equal((data.user as Json).id, IDS.bot);
     assert.deepEqual(data.guilds, [{ id: IDS.guild, unavailable: true }]);
+    // documented: events/gateway-events (Ready): the application "Contains `id`, `flags`, and
+    // `flags_new`"; resources/application (Application Flags): `flags_new` is the same bits as text.
     assert.deepEqual(data.application, {
       id: IDS.application,
       flags: APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED,
+      flags_new: String(APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED),
     });
     assert.equal(data.resume_gateway_url, fake.resumeAddress);
     assert.deepEqual(data.shard, [0, 1]);
@@ -2814,6 +3001,35 @@ describe('FakeDiscord: the gateway handshake', SUITE, () => {
     await wire.identify(INTENT.GUILD_MESSAGES);
 
     assert.deepEqual(await wire.settled(), []);
+  });
+
+  it('shows in the application of READY what the test switched in the Developer Portal, as GET /applications/@me does', async (t) => {
+    const fake = await setup(t);
+    const readyWith = async (switched: number): Promise<Json> => {
+      fake.world.privilegedIntents = switched;
+      const wire = await connect(t, fake);
+      const ready = await wire.identify(INTENT.GUILD_MESSAGES);
+      const application = await call(fake, 'GET', '/applications/@me');
+      assert.deepEqual(
+        [(ready.application as Json).flags, (ready.application as Json).flags_new],
+        [application.json.flags, application.json.flags_new],
+      );
+      return ready.application as Json;
+    };
+
+    const none = await readyWith(0);
+    const content = await readyWith(INTENT.MESSAGE_CONTENT);
+    const all = await readyWith(PRIVILEGED_INTENTS);
+
+    assert.deepEqual(none, { id: IDS.application, flags: 0, flags_new: '0' });
+    assert.equal(content.flags, APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED);
+    assert.equal(
+      all.flags,
+      APPLICATION_FLAG.GATEWAY_PRESENCE_LIMITED |
+        APPLICATION_FLAG.GATEWAY_GUILD_MEMBERS_LIMITED |
+        APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED,
+    );
+    assert.equal(all.flags_new, String(all.flags));
   });
 
   it("closes with Discord's code for a wrong token, intents that are none, and intents that are not allowed", async (t) => {
@@ -2931,15 +3147,56 @@ describe('FakeDiscord: the gateway handshake', SUITE, () => {
     assert.equal(closed.code, 4002);
   });
 
-  it('takes presence updates and requests for members of a session without acting on them', async (t) => {
+  it('takes every other opcode the documentation lets a client send, of a session, without acting on it', async (t) => {
     const fake = await setup(t);
     const { wire } = await session(t, fake);
 
     wire.send({ op: OP.PRESENCE_UPDATE, d: { since: null, activities: [], status: 'online', afk: false } });
+    wire.send({ op: OP.VOICE_STATE_UPDATE, d: { guild_id: IDS.guild, channel_id: null } });
     wire.send({ op: OP.REQUEST_GUILD_MEMBERS, d: { guild_id: IDS.guild, query: '', limit: 0 } });
+    wire.send({ op: OP.REQUEST_SOUNDBOARD_SOUNDS, d: { guild_ids: [IDS.guild] } });
+    wire.send({ op: OP.REQUEST_CHANNEL_INFO, d: { guild_id: IDS.guild, fields: ['status'] } });
 
     assert.deepEqual(await wire.settled(), []);
     assert.equal(fake.openConnections().length, 1);
+  });
+
+  it('closes with 4003 for each of them before an Identify, and with 4001 for a number that is no opcode of the table', async (t) => {
+    const fake = await setup(t);
+    const closeOf = async (op: number, identified: boolean): Promise<number> => {
+      const wire = await connect(t, fake);
+      if (identified) await wire.identify();
+      wire.send({ op, d: null });
+      return (await wire.closed).code;
+    };
+    const sendable = [
+      OP.PRESENCE_UPDATE,
+      OP.VOICE_STATE_UPDATE,
+      OP.REQUEST_GUILD_MEMBERS,
+      OP.REQUEST_SOUNDBOARD_SOUNDS,
+      OP.REQUEST_CHANNEL_INFO,
+    ];
+    // The numbers next to the opcodes of the table.
+    const others = [5, 12, 30, 32, 42, 44];
+    assert.deepEqual(
+      others.filter((op) => (Object.values(OP) as number[]).includes(op)),
+      [],
+    );
+
+    const tooEarly: number[] = [];
+    for (const op of sendable) tooEarly.push(await closeOf(op, false));
+    const unknown: number[] = [];
+    for (const op of others) unknown.push(await closeOf(op, true));
+
+    assert.deepEqual(
+      tooEarly,
+      sendable.map(() => CLOSE.NOT_AUTHENTICATED),
+    );
+    assert.deepEqual(
+      unknown,
+      others.map(() => CLOSE.UNKNOWN_OPCODE),
+    );
+    assert.deepEqual([CLOSE.NOT_AUTHENTICATED, CLOSE.UNKNOWN_OPCODE], [4003, 4001]);
   });
 
   it('refuses a socket that asks for another version, another encoding or compression', async (t) => {
@@ -3187,7 +3444,8 @@ describe('FakeDiscord: what a session receives', SUITE, () => {
     const inChannel = fake.owner.post(IDS.channel, 'in the server');
     fake.owner.react(inChannel, EYES);
     fake.owner.typing(IDS.channel);
-    fake.owner.startThread(inChannel, 'a thread');
+    const thread = fake.owner.startThread(inChannel, 'a thread');
+    await call(fake, 'PUT', `/channels/${thread.id}/thread-members/@me`);
     const direct = fake.owner.dm('in private');
     fake.owner.react(direct, EYES);
     const arrived = await wire.settled();
@@ -3235,6 +3493,22 @@ describe('FakeDiscord: what a session receives', SUITE, () => {
 
     const click = fake.owner.click(card, 'ok');
 
+    assert.deepEqual((await wire.take()).d, click);
+  });
+
+  it('sends a click on a card of another bot to no session of this bot', async (t) => {
+    const fake = await setup(t);
+    const { wire } = await session(t, fake);
+    const card = fake.otherBot.post(IDS.channel, 'card', { body: { components: [row(button('ok'))] } });
+    await wire.settled();
+
+    const click = fake.owner.click(card, 'ok');
+
+    assert.deepEqual(await wire.settled(), []);
+    assert.equal(click.application_id, IDS.otherApplication);
+    assert.equal(fake.world.eventsNamed('INTERACTION_CREATE').length, 1);
+    // What a test sends itself goes to the session all the same: the click as no Discord would deliver it.
+    fake.dispatch('INTERACTION_CREATE', click);
     assert.deepEqual((await wire.take()).d, click);
   });
 
@@ -3356,6 +3630,78 @@ describe('FakeDiscord: what a session receives', SUITE, () => {
     assert.deepEqual(
       [notice?.type, notice?.content, notice?.channel_id, at(notice, 'author', 'id')],
       [MESSAGE_TYPE.THREAD_CREATED, 'the task', IDS.channel, IDS.bot],
+    );
+  });
+
+  it('sends the thread itself to a bot that is added to a thread that exists, without the mark of a new one', async (t) => {
+    // documented: events/gateway-events (Thread Create): "Sent when a thread is created, relevant
+    // to the current user, or when the current user is added to a thread", with `newly_created`
+    // when it is created and with a thread member object when the bot is added to a private
+    // thread that exists; topics/threads (Gaining Access to Public Threads): "the Gateway will
+    // send a Thread Create event when a user is added to _any_ thread".
+    const fake = await setup(t);
+    const { wire } = await session(t, fake);
+    const byWriting = fake.owner.startThread(fake.owner.post(IDS.channel, 'one'), 'by writing');
+    const byJoining = fake.owner.startThread(fake.owner.post(IDS.channel, 'two'), 'by joining');
+    const byInvitation = fake.owner.startThreadWithoutMessage(IDS.channel, 'by invitation', {
+      private: true,
+    });
+    await wire.settled();
+
+    await post(fake, byWriting.id, { content: 'on it' });
+    const written = await wire.settled();
+    await call(fake, 'PUT', `/channels/${byJoining.id}/thread-members/@me`);
+    const joined = await wire.settled();
+    fake.owner.addToThread(byInvitation, IDS.bot);
+    const invited = await wire.settled();
+    await post(fake, byWriting.id, { content: 'still on it' });
+    fake.owner.addToThread(byWriting, IDS.stranger);
+    const later = await wire.settled();
+
+    const names = (payloads: Payload[]): unknown[] => payloads.map((payload) => payload.t);
+    assert.deepEqual(names(written), ['THREAD_CREATE', 'THREAD_MEMBERS_UPDATE', 'MESSAGE_CREATE']);
+    assert.deepEqual(names(joined), ['THREAD_CREATE', 'THREAD_MEMBERS_UPDATE']);
+    assert.deepEqual(names(invited), ['THREAD_CREATE', 'THREAD_MEMBERS_UPDATE', 'MESSAGE_CREATE']);
+    assert.deepEqual(
+      names(later),
+      ['MESSAGE_CREATE', 'MESSAGE_CREATE'],
+      'a member is added no second time, and somebody else who is added is not this bot',
+    );
+    const threadOf = (payloads: Payload[]): Json => payloads[0]?.d as Json;
+    assert.deepEqual(
+      [written, joined, invited].map((payloads) => [
+        threadOf(payloads).id,
+        threadOf(payloads).type,
+        threadOf(payloads).parent_id,
+        'newly_created' in threadOf(payloads),
+      ]),
+      [
+        [byWriting.id, CHANNEL_TYPE.PUBLIC_THREAD, IDS.channel, false],
+        [byJoining.id, CHANNEL_TYPE.PUBLIC_THREAD, IDS.channel, false],
+        [byInvitation.id, CHANNEL_TYPE.PRIVATE_THREAD, IDS.channel, false],
+      ],
+    );
+    // The thread is the channel object, as the event of its creation held it.
+    assert.deepEqual(
+      Object.keys(threadOf(written)).sort(),
+      Object.keys(byWriting)
+        .filter((key) => key !== 'newly_created')
+        .sort(),
+    );
+    assert.deepEqual(
+      [threadOf(written).name, threadOf(written).guild_id, threadOf(written).owner_id],
+      ['by writing', IDS.guild, IDS.owner],
+    );
+    assert.equal(byWriting.newly_created, true);
+    assert.equal('member' in threadOf(written), false, 'a public thread comes without the membership');
+    assert.deepEqual(
+      [at(threadOf(invited), 'member', 'id'), at(threadOf(invited), 'member', 'user_id')],
+      [byInvitation.id, IDS.bot],
+      'a private thread comes with it',
+    );
+    assert.deepEqual(
+      [written, joined, invited].map((payloads) => at(payloads[1]?.d, 'added_members', 0, 'user_id')),
+      [IDS.bot, IDS.bot, IDS.bot],
     );
   });
 
@@ -4332,6 +4678,47 @@ describe('DiscordWorld: what a person does, as the dispatch Discord sends', SUIT
     assert.deepEqual(quiet.mentions, []);
   });
 
+  it('a reply of a person mentions the author it answers unless the person switches that off', () => {
+    // documented: Help Center (Replies FAQ, Reply Ping Toggle): "Replies will ping the recipient
+    // by default. You can toggle this off".
+    const world = new DiscordWorld();
+    const asked = world.stranger.post(IDS.channel, 'what is the time?');
+    const mentioned = (message: MessagePayload): string[] => message.mentions.map((user) => user.id);
+
+    const pinging = world.owner.reply(asked, 'noon');
+    const silent = world.owner.reply(asked, 'noon', { ping: false });
+    const naming = world.owner.reply(asked, `<@${IDS.bot}> what is the time?`, { ping: false });
+    const both = world.owner.reply(asked, `<@${IDS.bot}> and @everyone, what is the time?`);
+    const plain = world.owner.post(IDS.channel, 'no reply at all', { ping: true });
+    const ofABot = world.otherBot.reply(asked, 'noon');
+    const toItself = world.owner.reply(pinging, 'sharp');
+
+    assert.deepEqual(mentioned(pinging), [IDS.stranger]);
+    assert.deepEqual(mentioned(silent), []);
+    assert.deepEqual(mentioned(naming), [IDS.bot], 'the switch is no word about what the text names');
+    assert.deepEqual(
+      [mentioned(both), both.mention_everyone],
+      [[IDS.bot, IDS.stranger], true],
+      'whom the text names, and behind them the author it answers',
+    );
+    assert.deepEqual(mentioned(plain), [], 'only a reply answers somebody');
+    assert.deepEqual(mentioned(ofABot), [], 'a bot has no such switch: its reply is sent without the field');
+    // guess: the author is mentioned also when it answers a message of its own.
+    assert.deepEqual(mentioned(toItself), [IDS.owner]);
+    assert.deepEqual(
+      [pinging, silent, ofABot].map((reply) => world.message(reply)?.allowedMentions),
+      [
+        { parse: ['users', 'roles', 'everyone'], replied_user: true },
+        { parse: ['users', 'roles', 'everyone'], replied_user: false },
+        undefined,
+      ],
+    );
+    assert.deepEqual(
+      [pinging, silent].map((reply) => world.message(reply)?.repliedUserId),
+      [IDS.stranger, undefined],
+    );
+  });
+
   it('an edit: the whole message again, with the time of the edit', () => {
     let clock = 1_800_000_000_000;
     const world = new DiscordWorld({ now: () => clock });
@@ -4433,6 +4820,48 @@ describe('DiscordWorld: what a person does, as the dispatch Discord sends', SUIT
     assert.equal((click.user as Json).id, IDS.owner);
     assert.ok(!('member' in click) && !('guild_id' in click));
     assert.deepEqual([click.context, click.channel_id], [1, IDS.dm]);
+  });
+
+  it('a click on a card of another bot: for the application of that bot, and sent to no session of this one', () => {
+    // documented: interactions/receiving-and-responding: "An Interaction is the message that your
+    // application receives when a user uses an application command or a message component", and
+    // `application_id` is the "ID of the application this interaction is for".
+    const world = new DiscordWorld();
+    const components = [row(button('approve:7'))];
+    const own = world.person(IDS.bot).post(IDS.channel, 'Approval needed', { body: { components } });
+    const theirs = world.otherBot.post(IDS.channel, 'Approval needed', { body: { components } });
+
+    const mine = world.owner.click(own, 'approve:7');
+    const foreign = world.owner.click(theirs, 'approve:7');
+
+    assert.deepEqual([mine.application_id, foreign.application_id], [IDS.application, IDS.otherApplication]);
+    assert.equal(foreign.message.id, theirs.id);
+    assert.equal(((foreign.member as Json).user as Json).id, IDS.owner);
+    const [toThisBot, toTheOther] = world.eventsNamed('INTERACTION_CREATE');
+    assert.deepEqual([toThisBot?.d, toTheOther?.d], [mine, foreign]);
+    assert.deepEqual(toThisBot?.for(0), mine);
+    assert.equal(toTheOther?.for(ALL_INTENTS), undefined);
+    assert.deepEqual(
+      [world.interactions.get(mine.id)?.applicationId, world.interactions.get(foreign.id)?.applicationId],
+      [IDS.application, IDS.otherApplication],
+    );
+  });
+
+  it('no click on a message that no application wrote: there is nobody to send it to', () => {
+    const world = new DiscordWorld();
+    const components = [row(button('approve:7'))];
+    const typed = world.owner.post(IDS.channel, 'a person sends no button', { body: { components } });
+    const hooked = world.webhook.post(IDS.channel, 'deployed', { body: { components } });
+    const added = world.addMember({ username: 'third-bot', bot: true });
+    const ofAThirdBot = added.post(IDS.channel, 'the stand-in knows no application of this bot', {
+      body: { components },
+    });
+
+    for (const message of [typed, hooked, ofAThirdBot]) {
+      assert.throws(() => world.owner.click(message, 'approve:7'), /no application/);
+    }
+    assert.deepEqual(world.eventsNamed('INTERACTION_CREATE'), []);
+    assert.equal(world.interactions.size, 0);
   });
 
   it('a choice from a menu, and no click on what is not there to be pressed', () => {
@@ -4602,6 +5031,31 @@ describe('DiscordWorld: what a person does, as the dispatch Discord sends', SUIT
     );
     assert.ok(!('member' in fromHook), 'a webhook is no member');
     assert.equal(fromHook.guild_id, IDS.guild);
+  });
+
+  it('a message of a webhook mentions the users it names and nobody else, unless its allowed_mentions say more', () => {
+    // documented: resources/message (Allowed Mentions Object, Default Settings): "In interactions
+    // and webhooks, only user mentions are parsed", which is the same as `{ "parse": ["users"] }`.
+    const world = new DiscordWorld();
+    const text = `<@${IDS.owner}> <@&${IDS.role}> @everyone`;
+    const listed = (message: MessagePayload): unknown[] => [
+      message.mentions.map((user) => user.id),
+      message.mention_roles,
+      message.mention_everyone,
+    ];
+
+    const bare = world.webhook.post(IDS.channel, text);
+    const loud = world.webhook.post(IDS.channel, text, {
+      body: { allowed_mentions: { parse: ['users', 'roles', 'everyone'] } },
+    });
+    const quiet = world.webhook.post(IDS.channel, text, { body: { allowed_mentions: { parse: [] } } });
+
+    assert.deepEqual(listed(bare), [[IDS.owner], [], false]);
+    assert.deepEqual(listed(loud), [[IDS.owner], [IDS.role], true]);
+    assert.deepEqual(listed(quiet), [[], [], false]);
+    // A person and another bot send a regular message: every kind is parsed.
+    assert.deepEqual(listed(world.stranger.post(IDS.channel, text)), [[IDS.owner], [IDS.role], true]);
+    assert.deepEqual(listed(world.otherBot.post(IDS.channel, text)), [[IDS.owner], [IDS.role], true]);
   });
 
   it('a reaction, typing, and a mention of the bot and of everyone', () => {

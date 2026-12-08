@@ -122,8 +122,20 @@
  * - a card whose first line is the mention, or begins with the mention and a space.
  *
  * A mention anywhere else, in code, in another form or of another id lists nobody, and neither
- * does any message while the configured owner is not shaped like a user id of the chat profile.
- * A message with a file has no text, and lists nobody.
+ * does any message while the configured owner is not shaped like a user id of the chat profile,
+ * which is the shape of an id of Discord (`isDiscordId` of `discord-place.ts`). A message with
+ * a file has no text, and lists nobody.
+ *
+ * Listing the owner is what this file does; whether Discord then notifies the owner is
+ * Discord's. recalled, to be measured (U2b): Discord takes no token that stands in code for a
+ * mention. No page says what it takes for code when it looks for one, and no question of the
+ * trial asks what a backslash in front of a backtick does there. The mention of a card stands
+ * on the line below its header, and a backtick of the header is written behind a backslash.
+ * Were that backtick read as the start of code all the same, the next backtick of the card
+ * would end the code, the mention would stand inside it, and the owner would not be notified.
+ * The renderer writes a header without any sign (`card.plain`), and Markdown begins with its
+ * mention, so no message of the bridge depends on how that is read: only a card that somebody
+ * else built with a backtick in its header does.
  *
  * # Flags
  *

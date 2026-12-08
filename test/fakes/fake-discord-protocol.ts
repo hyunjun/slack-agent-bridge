@@ -110,7 +110,11 @@ export function timeOfDiscord(text: string): number {
 /** documented: reference (API Versioning): versions 9 and 10 are available; the stand-in plays 10. */
 export const API_VERSION = 10;
 
-/** documented: topics/opcodes-and-status-codes (Gateway Opcodes). */
+/**
+ * documented: topics/opcodes-and-status-codes (Gateway Opcodes): every row of the table. Those a
+ * client sends that the stand-in does not act on (a presence update, a voice state update and the
+ * three requests) are taken without an answer: they are no unknown opcode.
+ */
 export const OP = {
   DISPATCH: 0,
   HEARTBEAT: 1,
@@ -123,16 +127,8 @@ export const OP = {
   INVALID_SESSION: 9,
   HELLO: 10,
   HEARTBEAT_ACK: 11,
-} as const;
-
-/**
- * documented: topics/opcodes-and-status-codes (Gateway Opcodes): the two opcodes of the table that
- * `OP` does not name, both sent by a client. The stand-in takes them as it takes a presence
- * update, without acting on them: they are no unknown opcode.
- */
-export const OP_REQUEST = {
-  SOUNDBOARD_SOUNDS: 31,
-  CHANNEL_INFO: 43,
+  REQUEST_SOUNDBOARD_SOUNDS: 31,
+  REQUEST_CHANNEL_INFO: 43,
 } as const;
 
 /** documented: topics/opcodes-and-status-codes (Gateway Close Event Codes). */
@@ -273,10 +269,22 @@ export const CALLBACK_TYPE = {
 } as const;
 export const INTERACTION_CONTEXT = { GUILD: 0, BOT_DM: 1 } as const;
 
-/** documented: resources/application (Application Flags): the switch for message content of a bot in few servers. */
+/**
+ * documented: resources/application (Application Flags): every row of the table. Each of the three
+ * privileged intents has two flags: one for a bot in 100 or more servers, and one whose name ends
+ * in LIMITED for a bot in fewer, which is what the switch of the Developer Portal sets.
+ */
 export const APPLICATION_FLAG = {
+  APPLICATION_AUTO_MODERATION_RULE_CREATE_BADGE: 1 << 6,
+  GATEWAY_PRESENCE: 1 << 12,
+  GATEWAY_PRESENCE_LIMITED: 1 << 13,
+  GATEWAY_GUILD_MEMBERS: 1 << 14,
   GATEWAY_GUILD_MEMBERS_LIMITED: 1 << 15,
+  VERIFICATION_PENDING_GUILD_LIMIT: 1 << 16,
+  EMBEDDED: 1 << 17,
+  GATEWAY_MESSAGE_CONTENT: 1 << 18,
   GATEWAY_MESSAGE_CONTENT_LIMITED: 1 << 19,
+  APPLICATION_COMMAND_BADGE: 1 << 23,
 } as const;
 
 // ----------------------------------------------------------------------------- sizes and times

@@ -13,7 +13,7 @@ import {
   updateRequest,
   uploadRequest,
 } from '../../src/adapters/discord-body.ts';
-import { findMessage, nameMessage } from '../../src/adapters/discord-place.ts';
+import { findMessage, isDiscordId, nameMessage } from '../../src/adapters/discord-place.ts';
 import type { MessageBody } from '../../src/adapters/discord-rest-shape.ts';
 import { requests } from '../../src/adapters/discord-rest-shape.ts';
 import type { Known } from '../../src/adapters/discord-text.ts';
@@ -186,6 +186,16 @@ function random(seed: number): () => number {
 
 function freshWorld(): DiscordWorld {
   return new DiscordWorld({ now: () => NOW });
+}
+
+/**
+ * A model whose Discord reads a backslash in front of a backtick when it looks for mentions, as
+ * its clients are recalled to read one when they draw a message: the backtick opens no code. The
+ * stand-in does not read it unless it is told to, which is the harder reading for a bridge that
+ * writes a backslash in front of every sign of a header.
+ */
+function asDrawn(): DiscordWorld {
+  return Object.assign(freshWorld(), { backslashKeepsBacktick: true });
 }
 
 /** The message Discord makes of a body the bot posts into a channel, by the stand-in's model. */
@@ -1023,6 +1033,7 @@ describe('the buttons of a card', () => {
       guildId: IDS.guild,
       channelId: MACHINE,
       botUserId: IDS.bot,
+      applicationId: IDS.application,
       standingOf: (channelId) => (channelId === thread.id ? 'thread' : undefined),
       authorOf: () => undefined,
     };
@@ -1131,6 +1142,30 @@ describe('who a message may notify', () => {
     }
   });
 
+  it('notifies the owner behind a header that holds a backtick only when Discord reads the backslash in front of it, and behind a header of the renderer whatever Discord reads', () => {
+    // recalled, to be measured: Discord lists no mention that stands in code, and what it takes
+    // for code when it looks for mentions is not known. The header of a card is written with a
+    // backslash in front of each sign, and the mention stands on the line below it.
+    const lines = [MENTION, '요청 `npm test`'];
+    const body = created(cardMessage({ fallback: 'f', header: 'a ` b', lines }));
+    assert.equal(body.content, `**a \\\` b**\n${MENTION}\n요청 \`npm test\``);
+    assert.deepEqual(body.allowed_mentions, ONLY_THE_OWNER);
+    // The stand-in does not read the backslash: the backtick of the header opens code, the next
+    // backtick closes it, and the mention stands inside.
+    const world = freshWorld();
+    assert.deepEqual(notified(posted(world, MACHINE, body)), NOTIFIES_NOBODY);
+    // Read as a client draws the message, the backtick of the header is text.
+    assert.deepEqual(notified(posted(asDrawn(), MACHINE, body)), NOTIFIES_THE_OWNER);
+    // The renderer writes a header without any sign, so nothing above the mention opens code.
+    const header = discordProfile.card.plain('a ` b');
+    assert.equal(header, 'a  b');
+    const ofTheRenderer = created(cardMessage({ fallback: 'f', header, lines }));
+    assert.deepEqual(notified(posted(world, MACHINE, ofTheRenderer)), NOTIFIES_THE_OWNER);
+    // Markdown begins with the mention: nothing stands above it.
+    const answer = created(markdown(`${MENTION}\n\n\`a\` and \`b`));
+    assert.deepEqual(notified(posted(world, MACHINE, answer)), NOTIFIES_THE_OWNER);
+  });
+
   it('names nobody in any other message: a mention further down, in code, in another form or of somebody else', () => {
     const world = freshWorld();
     for (const [what, message] of NOT_LED) {
@@ -1162,7 +1197,15 @@ describe('who a message may notify', () => {
       `${OWNER}>`,
       `${OWNER}> <@${STRANGER}`,
       '1'.repeat(16),
+      // No id of Discord begins with a zero, however many digits follow.
+      `0${OWNER}`,
+      `0${'1'.padEnd(16, '0')}`,
+      `0${'1'.padEnd(19, '0')}`,
     ];
+    assert.deepEqual(
+      notIds.filter((value) => isDiscordId(value)),
+      [],
+    );
     for (const value of [...notIds, undefined, null, 7, [OWNER], hostile()]) {
       const owner = value as string;
       for (const text of [
@@ -1723,6 +1766,7 @@ describe('the code of a card', () => {
     ['a mention further in', `요청 ${MENTION}`, OPEN_SIGN],
     ['a mention with text right behind it', `${MENTION}:/b`, OPEN_SIGN],
     ['a mention of what is no user id', '<@1> 요청', OPEN_SIGN],
+    ['a mention of digits that begin with a zero', `<@0${OWNER}> 요청`, OPEN_SIGN],
     ['a mention of a role', `<@&${ROLE}> 요청`, OPEN_SIGN],
     ['a mention in front of a line break', `${MENTION}\n요청`, OPEN_SIGN],
     ['bold with nothing in it', '****', OPEN_BOLD],
@@ -1935,14 +1979,21 @@ describe('hostile text', () => {
   });
 
   it('notifies nobody from any field of a card, and nobody but the owner once the card begins with the mention', () => {
-    const world = freshWorld();
     const card = hostileCard();
-    assert.deepEqual(notified(posted(world, MACHINE, created(cardMessage(card)))), NOTIFIES_NOBODY);
     const led: Card = { ...card, lines: [MENTION, ...card.lines] };
+    // The header of this card holds backticks, which no header of the renderer does. Read as a
+    // client draws them, each behind its backslash is text, and the owner is notified below them.
+    const world = asDrawn();
+    assert.deepEqual(notified(posted(world, MACHINE, created(cardMessage(card)))), NOTIFIES_NOBODY);
     assert.deepEqual(notified(posted(world, MACHINE, created(cardMessage(led)))), NOTIFIES_THE_OWNER);
     const message = posted(world, MACHINE, created(cardMessage(led)));
     world.editMessage(MACHINE, message.id, world.bot, edited(cardMessage(card)));
     assert.deepEqual(notified(message), NOTIFIES_NOBODY);
+    // By the reading of the stand-in a backtick of the header takes the mention with it: nobody
+    // else is notified by that reading either.
+    const unread = freshWorld();
+    assert.deepEqual(notified(posted(unread, MACHINE, created(cardMessage(card)))), NOTIFIES_NOBODY);
+    assert.deepEqual(notified(posted(unread, MACHINE, created(cardMessage(led)))), NOTIFIES_NOBODY);
   });
 
   it('in the lines of a card without code goes out as it is, and still notifies nobody', () => {
@@ -2236,7 +2287,11 @@ describe('a message of any kind, with hostile text in every field', () => {
 
   it('is refused for one reason by every operation, or goes out inside the sizes of Discord: laid out by the rule, its code as code, its buttons as they were handed over, and nobody named but the owner behind the mention of the bridge', () => {
     const d = draw(20_261_211);
-    const world = freshWorld();
+    // A header made here holds any sign, a backtick among them, which no header of the renderer
+    // does: whom such a message notifies is asked by the reading of the clients, and by the
+    // reading of the stand-in only that it is nobody else.
+    const world = asDrawn();
+    const unread = freshWorld();
     const tally = { built: 0, refused: 0, led: 0, withCode: 0, withButtons: 0 };
     const reasons = new Set<string>();
     for (let round = 0; round < 4_000; round += 1) {
@@ -2286,6 +2341,11 @@ describe('a message of any kind, with hostile text in every field', () => {
       assert.deepEqual(notified(made), led ? NOTIFIES_THE_OWNER : NOTIFIES_NOBODY, where);
       world.editMessage(MACHINE, made.id, world.bot, taken(again, where).body as Json);
       assert.deepEqual(notified(made), led ? NOTIFIES_THE_OWNER : NOTIFIES_NOBODY, where);
+      // By the reading of the stand-in a backtick of the header can take the mention with it:
+      // nobody else is notified by that reading either, and the owner only behind the mention.
+      const byStandIn = notified(posted(unread, MACHINE, fresh.body));
+      const reached = led && byStandIn.users.length > 0;
+      assert.deepEqual(byStandIn, reached ? NOTIFIES_THE_OWNER : NOTIFIES_NOBODY, where);
     }
     // Each happens often enough for the run to say something.
     assert.ok(tally.built > 1_200, JSON.stringify(tally));
@@ -2936,6 +2996,12 @@ describe('every message the renderer makes under the chat profile of Discord', (
   const renderer = createRenderer(discordProfile);
   const inputs = strangeInputs();
 
+  /**
+   * A second server, whose Discord reads a backslash in front of a backtick as its clients do.
+   * Whom a message of the renderer notifies does not depend on which of the two readings holds.
+   */
+  const drawn = asDrawn();
+
   /** The content the lead's rule gives a card of the renderer, whose header holds no sign. */
   function expectedContent(card: Card): string {
     const parts: string[] = [];
@@ -2993,6 +3059,7 @@ describe('every message the renderer makes under the chat profile of Discord', (
       }
       const taken = posted(world, MACHINE, fresh);
       assert.deepEqual(notified(taken), led ? NOTIFIES_THE_OWNER : NOTIFIES_NOBODY, label);
+      assert.deepEqual(notified(posted(drawn, MACHINE, fresh)), notified(taken), label);
       assert.doesNotThrow(() => world.editMessage(MACHINE, taken.id, world.bot, again as Json), label);
     }
   }
@@ -3024,11 +3091,13 @@ describe('every message the renderer makes under the chat profile of Discord', (
       assert.deepEqual(again, { ...fresh, components: [] }, label);
       assertWithinDiscord(fresh, label);
       assert.equal(bodyProblem(fresh), undefined, label);
-      assert.deepEqual(
-        notified(posted(world, MACHINE, fresh)),
-        led ? NOTIFIES_THE_OWNER : NOTIFIES_NOBODY,
-        label,
-      );
+      for (const server of [world, drawn]) {
+        assert.deepEqual(
+          notified(posted(server, MACHINE, fresh)),
+          led ? NOTIFIES_THE_OWNER : NOTIFIES_NOBODY,
+          label,
+        );
+      }
     }
   }
 

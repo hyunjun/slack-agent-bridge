@@ -184,8 +184,14 @@ function withoutLoneBackslash(line: string): string {
   return slashes % 2 === 1 ? `${line.slice(0, -2)}…` : line;
 }
 
-/** A user id: 17 to 20 digits. With `<@` and `>` around it that is the longest mention, 23 characters. */
-const USER_ID = /^\d{17,20}$/;
+/**
+ * A user id: 17 to 20 digits, the first of them no zero. With `<@` and `>` around it that is the
+ * longest mention, 23 characters.
+ *
+ * The shape of an id of Discord is said by `isDiscordId` of the adapter (`discord-place.ts`), which
+ * the core does not import. This pattern says the same of every text, and a test holds it to that.
+ */
+const USER_ID = /^(?!0)\d{17,20}$/;
 
 /**
  * Discord's chat profile: the one place where a Discord size, sign or sentence of the core is
@@ -247,7 +253,9 @@ export const discordProfile = {
 
   mention: {
     // documented: reference (Snowflakes): an id is a number of up to 64 bits, written as a string
-    // of digits: 20 at the most. recalled, to be measured: that none has fewer than 17.
+    // of digits, 20 at the most, and its bits from 22 up are the milliseconds since the first
+    // second of 2015: one that was made after January of 2015 has 17 digits at least. A number
+    // is written without a zero in front.
     isUserId: (id: string): boolean => typeof id === 'string' && USER_ID.test(id),
     // documented: reference (Message Formatting): `<@USER_ID>`.
     write: (id: string): string => `<@${id}>`,

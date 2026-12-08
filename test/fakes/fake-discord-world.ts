@@ -8,8 +8,8 @@
  *
  * What is in it:
  * - The owner, the bot, another bot, a stranger and a webhook (`IDS`), the bot's application, one
- *   server with two text channels and a forum, and the direct-message channel between the bot and
- *   the owner.
+ *   server with two text channels, a forum and two roles, and the direct-message channel between
+ *   the bot and the owner.
  * - What the bot does through the HTTP API (`createMessage`, `editMessage`, `deleteMessage`,
  *   `react`, `typing`, the thread calls, `interactionCallback`) under Discord's rules, refused with
  *   Discord's codes (`DiscordRefusal`). Every change comes back as the dispatch Discord sends for it,
@@ -18,16 +18,19 @@
  *   channel, a thread or a direct message, reply, edit, delete, attach a file, press a button, react,
  *   start, rename, close and lock a thread, and leave any system message behind. A person is not held
  *   to the bot's limits. What Discord changes by itself, such as the preview of a link, is `amend`.
+ *   A click is for the application whose bot wrote the message: this bot is sent a click on a
+ *   message of its own, and none on a message of the other bot.
  * - Each message as the bot last sent it: flags, components and `allowed_mentions`, the body of every
  *   request that made it (`sent`), and who it mentions by Discord's rule.
  *
  * Where each rule comes from is said at the rule: "documented: <page>" or "recalled, to be
  * measured". Where the documentation is silent the model takes the reading that is hardest on a
- * client, says "guess", and where it can offers a setting: a mention counts wherever its token
- * stands, a reply without allowed_mentions mentions the author it answers, text is measured in
- * UTF-16 units, the bot may mention everyone, a notice about a new thread always arrives. Not
- * modelled: permissions per channel, embeds beyond their number, polls, stickers, voice, the quota
- * on edits of old messages, and when a thread archives itself.
+ * client, says "guess", and where it can offers a setting: outside code a mention counts wherever
+ * its token stands, a backslash keeps nothing from being read, text is measured in UTF-16 units,
+ * the bot may mention everyone, a notice about a new thread always arrives. Not modelled:
+ * permissions per channel, who may see a private thread (the bot is told of every thread, also of
+ * a private one it is no member of), embeds beyond their number, polls, stickers, voice, the
+ * quota on edits of old messages, and when a thread archives itself.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -97,6 +100,9 @@ export type FakeChannel = {
   deleted: boolean;
 };
 
+/** A role of the server. documented: topics/permissions (Role Structure): `mentionable`, "whether this role is mentionable". */
+export type FakeRole = { id: string; name: string; mentionable: boolean };
+
 /** A file as a multipart request carried it. */
 export type FakeUpload = { field: string; filename: string; contentType: string; bytes: Uint8Array };
 
@@ -150,6 +156,8 @@ export type FakeMessage = {
 export type FakeInteraction = {
   id: string;
   token: string;
+  /** The application the click is for: the one whose bot wrote the message. */
+  applicationId: string;
   messageId: string;
   channelId: string;
   userId: string;
@@ -249,10 +257,16 @@ export type WorldOptions = {
 export type PostOptions = {
   /** The message this one replies to. */
   replyTo?: MessageRef;
+  /**
+   * Whether the reply of a person mentions the author it answers: it does, unless this is `false`.
+   * documented: Help Center (Replies FAQ, Reply Ping Toggle): "Replies will ping the recipient by
+   * default. You can toggle this off".
+   */
+  ping?: boolean;
   files?: FakeFile[];
   /**
    * More of the message as a client sends it: `flags`, `embeds`, `components`, `nonce`, and
-   * `allowed_mentions: { replied_user: false }` for a reply that does not ping.
+   * `allowed_mentions`, which then says alone whom the message mentions: `ping` is not asked.
    */
   body?: Json;
 };
@@ -316,6 +330,67 @@ function displayedTexts(components: unknown): string[] {
   return texts;
 }
 
+/** How many backticks stand in a row from `at` on. */
+function backticksAt(text: string, at: number): number {
+  let length = 0;
+  while (text.charAt(at + length) === '`') length += 1;
+  return length;
+}
+
+/**
+ * Where the run of backticks begins that closes one of `length`, looked for from `from` on: the
+ * next run of as many, and for a fence of three and more the next of three and more. -1 when the
+ * text holds none.
+ */
+function closingBackticks(text: string, from: number, length: number): number {
+  let at = text.indexOf('`', from);
+  while (at !== -1) {
+    const found = backticksAt(text, at);
+    if (found === length || (found >= 3 && length >= 3)) return at;
+    at = text.indexOf('`', at + found);
+  }
+  return -1;
+}
+
+/** What a backslash keeps from being read when it stands in front of it: anything but a letter, a digit and white space. */
+const KEPT_BY_BACKSLASH = /^[^0-9A-Za-z\s]$/;
+
+/**
+ * A text without its code: what stands between a run of backticks and the run that closes it
+ * gives way to one space, the backticks with it. A run that finds no partner is text.
+ *
+ * recalled, to be measured: Discord lists no mention that stands in code.
+ * guess: what it takes for code when it looks for mentions, which no page says: a block between
+ * two fences of three backticks and more, and inline code between two runs of one backtick or of
+ * two, over as many lines as it runs. A backslash is not read: a backtick behind one opens and
+ * closes code like any other.
+ *
+ * @param backslashKeepsBacktick The other reading, for a test that asks for it
+ *   (`DiscordWorld.backslashKeepsBacktick`): outside code a backslash keeps the sign behind it
+ *   from being read, so that a backtick behind one opens no code. Inside code nothing is read, a
+ *   backslash neither.
+ */
+function outsideCode(text: string, backslashKeepsBacktick: boolean): string {
+  let kept = '';
+  let at = 0;
+  while (at < text.length) {
+    const char = text.charAt(at);
+    if (char === '`') {
+      const length = backticksAt(text, at);
+      const close = closingBackticks(text, at + length, length);
+      kept += close === -1 ? text.slice(at, at + length) : ' ';
+      at = close === -1 ? at + length : close + backticksAt(text, close);
+    } else if (char === '\\' && backslashKeepsBacktick && KEPT_BY_BACKSLASH.test(text.charAt(at + 1))) {
+      kept += text.slice(at, at + 2);
+      at += 2;
+    } else {
+      kept += char;
+      at += 1;
+    }
+  }
+  return kept;
+}
+
 /** Buttons and selects of a message's components, wherever they are nested. */
 export function interactiveComponents(components: unknown): Json[] {
   const found: Json[] = [];
@@ -371,6 +446,8 @@ export class DiscordWorld {
 
   /** Everybody the model knows, the webhook included, by id. */
   readonly users = new Map<string, FakeUser>();
+  /** The roles of the server, by id, in the order they were made: the one everybody has is the first. */
+  readonly roles = new Map<string, FakeRole>();
   /** Every channel, thread and direct-message channel, by id; a deleted one stays, marked. */
   readonly channels = new Map<string, FakeChannel>();
   /** Every click, by the id of its interaction. */
@@ -401,6 +478,14 @@ export class DiscordWorld {
   lengthUnit: 'utf16' | 'codepoints' = 'utf16';
   /** Whether the bot holds MENTION_EVERYONE. The agreed invitation does not grant it; a server could. */
   botCanMentionEveryone = true;
+  /**
+   * guess: whether a backslash in front of a backtick keeps that backtick from opening or closing
+   * code when Discord looks for mentions, as it is recalled to do when a client draws the message.
+   * No page says. It does not, unless a test says so: a backtick counts wherever it stands, which
+   * is the harder reading for a client that writes a backslash in front of a backtick and a
+   * mention behind it.
+   */
+  backslashKeepsBacktick = false;
   /** Whether the bot holds MANAGE_THREADS and MANAGE_MESSAGES. The agreed invitation grants neither. */
   botManagesThreads = false;
   botManagesMessages = false;
@@ -432,6 +517,9 @@ export class DiscordWorld {
     this.stranger = new Person(this, this.strangerUser);
     this.otherBot = new Person(this, this.otherBotUser);
     this.webhook = new Person(this, this.webhookUser);
+    // documented: topics/permissions (Role Object): the role everybody has carries the id of the server.
+    this.addRole({ id: IDS.guild, name: '@everyone', mentionable: false });
+    this.addRole({ id: IDS.role, name: 'operators' });
     this.addChannel({ id: IDS.channel, type: CHANNEL_TYPE.GUILD_TEXT, name: 'machine-one' });
     this.addChannel({ id: IDS.otherChannel, type: CHANNEL_TYPE.GUILD_TEXT, name: 'machine-two' });
     this.addChannel({ id: IDS.forum, type: CHANNEL_TYPE.GUILD_FORUM, name: 'tasks' });
@@ -508,6 +596,17 @@ export class DiscordWorld {
   /** Add a text channel, a forum or a category to the server. */
   addChannel(spec: { id?: string; type: number; name: string; topic?: string }): FakeChannel {
     return this.#newChannel({ ...spec, guildId: IDS.guild });
+  }
+
+  /** Add a role to the server: one that may be mentioned, unless the test says otherwise. */
+  addRole(spec: { id?: string; name: string; mentionable?: boolean }): FakeRole {
+    const role: FakeRole = {
+      id: spec.id ?? this.nextId(),
+      name: spec.name,
+      mentionable: spec.mentionable ?? true,
+    };
+    this.roles.set(role.id, role);
+    return role;
   }
 
   /** Add a member to the server. */
@@ -794,10 +893,7 @@ export class DiscordWorld {
       verification_level: 0,
       default_message_notifications: 0,
       explicit_content_filter: 0,
-      roles: [
-        { ...ROLE_DEFAULTS, id: IDS.guild, name: '@everyone', position: 0, mentionable: false },
-        { ...ROLE_DEFAULTS, id: IDS.role, name: 'operators', position: 1, mentionable: true },
-      ],
+      roles: [...this.roles.values()].map((role, position) => ({ ...ROLE_DEFAULTS, ...role, position })),
       emojis: [],
       features: [],
       mfa_level: 0,
@@ -835,13 +931,29 @@ export class DiscordWorld {
     );
   }
 
-  /** The application's public flags. documented: resources/application (Application Flags). */
+  /**
+   * The application's public flags. documented: resources/application (Application Flags): a bot
+   * in under 100 servers, as this one is, shows each privileged intent that is switched on in the
+   * Developer Portal as the flag whose name ends in LIMITED.
+   */
   applicationFlags(): number {
     let flags = 0;
-    if (this.messageContentEnabled) flags |= APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED;
+    if ((this.privilegedIntents & INTENT.GUILD_PRESENCES) !== 0)
+      flags |= APPLICATION_FLAG.GATEWAY_PRESENCE_LIMITED;
     if ((this.privilegedIntents & INTENT.GUILD_MEMBERS) !== 0)
       flags |= APPLICATION_FLAG.GATEWAY_GUILD_MEMBERS_LIMITED;
+    if (this.messageContentEnabled) flags |= APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED;
     return flags;
+  }
+
+  /**
+   * The flags as an application object carries them. documented: resources/application
+   * (Application Structure, Application Flags): `flags` is a number that holds the bits up to
+   * bit 30, and `flags_new` "a string-serialized integer containing the full set of flag bits".
+   */
+  applicationFlagsJson(): { flags: number; flags_new: string } {
+    const flags = this.applicationFlags();
+    return { flags, flags_new: String(flags) };
   }
 
   /** documented: resources/application (Application Structure). */
@@ -857,7 +969,7 @@ export class DiscordWorld {
       owner: this.userJson(this.ownerUser),
       verify_key: '0'.repeat(64),
       team: null,
-      flags: this.applicationFlags(),
+      ...this.applicationFlagsJson(),
       interactions_endpoint_url: this.interactionsEndpointUrl,
       integration_types_config: { '0': {} },
       approximate_guild_count: 1,
@@ -999,9 +1111,29 @@ export class DiscordWorld {
     );
   }
 
-  #join(thread: FakeChannel, userId: string): void {
+  /**
+   * Somebody becomes a member of a thread: by starting it, by writing in it, by joining it or by
+   * being added to it.
+   *
+   * documented: events/gateway-events (Thread Create): the thread is "Sent when a thread is
+   * created, relevant to the current user, or when the current user is added to a thread": with
+   * `newly_created` when it is created, and with a thread member object "When being added to an
+   * existing private thread"; topics/threads (Gaining Access to Public Threads): "the Gateway will
+   * send a Thread Create event when a user is added to _any_ thread"; (Thread Membership): Thread
+   * Members Update "is always sent when the current user is added to or removed from a thread".
+   * guess: the thread comes before the membership, and a bot that starts a thread is told of the
+   * thread once, by the event of its creation.
+   *
+   * @param how `starting` for whoever starts the thread, in the same act that created it.
+   */
+  #join(thread: FakeChannel, userId: string, how: 'starting' | 'added' = 'added'): void {
     if (thread.members.has(userId)) return;
     thread.members.set(userId, this.#now());
+    if (userId === this.bot.id && how === 'added') {
+      const json = this.channelJson(thread);
+      if (thread.type === CHANNEL_TYPE.PRIVATE_THREAD) json.member = this.threadMemberJson(thread, userId);
+      this.#emit('THREAD_CREATE', json, INTENT.GUILDS);
+    }
     this.#emitThreadMembers(thread, [userId], []);
   }
 
@@ -1026,15 +1158,30 @@ export class DiscordWorld {
   // --------------------------------------------------------------------------- mentions
 
   /**
-   * Whom a text mentions. documented: resources/message (Allowed Mentions Object): without the
-   * field a regular message parses users, roles and everyone, and an interaction answer users
-   * only; `parse` names the kinds to parse, `users` and `roles` the ids that may be mentioned;
-   * @everyone and @here need the MENTION_EVERYONE permission; components/reference (Text Display):
-   * a mention in a Text Display counts as one in the content does.
-   * guess: a token counts wherever it stands, also in code and after a backslash.
+   * Whom the texts of a message mention: what the message carries as `mentions`, `mention_roles`
+   * and `mention_everyone`.
+   *
+   * documented: resources/message (Message Structure): "users specifically mentioned in the
+   * message", "roles specifically mentioned in this message" and "whether this message mentions
+   * everyone"; reference (Message Formatting): a user is written `<@USER_ID>` or `<@!USER_ID>`,
+   * a role `<@&ROLE_ID>`; resources/message (Allowed Mentions Object): without the field a
+   * regular message parses users, roles and everyone, and "in interactions and webhooks, only
+   * user mentions are parsed": the answer to a click, and a message of a webhook;
+   * `parse` names the kinds to parse, `users` and `roles` the ids that may be mentioned; a role
+   * is mentioned when it is mentionable or the author holds MENTION_EVERYONE, which @everyone
+   * and @here need as well; components/reference (Text Display): a mention in a Text Display
+   * counts as one in the content does.
+   * recalled, to be measured: a token that stands in code mentions nobody (`outsideCode`); a
+   * token mentions somebody only when the server has a user or a role of its id; a webhook is
+   * no user; and what may not be mentioned is not listed.
+   * guess: outside code a token counts wherever it stands, behind a backslash too, and the two
+   * words count inside a longer word as well. That reading is the harder one for a client that
+   * means to notify nobody.
+   *
+   * @param texts The content of the message and the texts of its Text Displays, each read on its own.
    */
   #mentionsOf(
-    content: string,
+    texts: readonly string[],
     allowed: unknown,
     author: FakeUser,
     viaInteraction: boolean,
@@ -1042,29 +1189,33 @@ export class DiscordWorld {
     const mayMentionEveryone = author.id === this.bot.id ? this.botCanMentionEveryone : true;
     const listed = (value: unknown): Set<string> =>
       new Set(Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []);
+    const usersOnly = viaInteraction || author.webhook;
     let users: 'all' | Set<string> = 'all';
-    let roles: 'all' | Set<string> = viaInteraction ? new Set() : 'all';
-    let everyone = !viaInteraction;
+    let roles: 'all' | Set<string> = usersOnly ? new Set() : 'all';
+    let everyone = !usersOnly;
     if (isRecord(allowed)) {
       const parse = Array.isArray(allowed.parse) ? allowed.parse : [];
       users = parse.includes('users') ? 'all' : listed(allowed.users);
       roles = parse.includes('roles') ? 'all' : listed(allowed.roles);
       everyone = parse.includes('everyone');
     }
+    const shown = texts.map((text) => outsideCode(text, this.backslashKeepsBacktick)).join('\n');
     const mentions = new Set<string>();
-    for (const match of content.matchAll(/<@!?(\d{17,20})>/g)) {
-      const id = match[1] ?? '';
-      if (this.users.has(id) && (users === 'all' || users.has(id))) mentions.add(id);
+    for (const [, id = ''] of shown.matchAll(/<@!?(\d+)>/g)) {
+      const user = this.users.get(id);
+      const isUser = user !== undefined && !user.webhook;
+      if (isUser && (users === 'all' || users.has(id))) mentions.add(id);
     }
     const mentionRoles = new Set<string>();
-    for (const match of content.matchAll(/<@&(\d{17,20})>/g)) {
-      const id = match[1] ?? '';
-      if (roles === 'all' || roles.has(id)) mentionRoles.add(id);
+    for (const [, id = ''] of shown.matchAll(/<@&(\d+)>/g)) {
+      const role = this.roles.get(id);
+      const mayBeMentioned = role !== undefined && (role.mentionable || mayMentionEveryone);
+      if (mayBeMentioned && (roles === 'all' || roles.has(id))) mentionRoles.add(id);
     }
     return {
       mentions: [...mentions],
       mentionRoles: [...mentionRoles],
-      mentionEveryone: everyone && mayMentionEveryone && /@everyone|@here/.test(content),
+      mentionEveryone: everyone && mayMentionEveryone && /@everyone|@here/.test(shown),
     };
   }
 
@@ -1355,7 +1506,7 @@ export class DiscordWorld {
       embeds: Array.isArray(body.embeds) ? (structuredClone(body.embeds) as unknown[]) : [],
       attachments: this.#storeUploads(body, uploads),
       ...this.#mentionsOf(
-        [content, ...displayedTexts(body.components)].join('\n'),
+        [content, ...displayedTexts(body.components)],
         body.allowed_mentions,
         author,
         viaInteraction,
@@ -1384,11 +1535,12 @@ export class DiscordWorld {
    * Make the message a reply when its body names one. documented: resources/message (Message
    * Reference Object, Create Message): a reply has type 19; the message replied to must exist and
    * be no system message, unless fail_if_not_exists is false, which sends an ordinary message;
-   * inside allowed_mentions, replied_user decides whether its author is mentioned, and defaults to
-   * false.
-   * recalled, to be measured: a reply sent without allowed_mentions mentions the author it answers,
-   * though the page calls that case equal to parsing every kind. A person's reply is sent that way
-   * unless the test hands in allowed_mentions for it.
+   * (Allowed Mentions Object): `replied_user` says "For replies, whether to mention the author of
+   * the message being replied to, defaults to false", and a regular message without the field is
+   * read as one that sends `parse` with the three kinds, which names no `replied_user`. So a
+   * reply mentions the author it answers only when its allowed_mentions say `replied_user: true`.
+   * recalled, to be measured: such an author stands in `mentions` like a user the text names.
+   * guess: also when the author answers a message of its own.
    */
   #applyReference(message: FakeMessage, place: FakeChannel, body: Json, byBot: boolean): void {
     const reference = isRecord(body.message_reference) ? body.message_reference : undefined;
@@ -1413,8 +1565,7 @@ export class DiscordWorld {
       channel_id: target.channelId,
       ...this.#guildOfReference(place),
     };
-    const allowed = isRecord(body.allowed_mentions) ? body.allowed_mentions : undefined;
-    const pings = allowed === undefined || allowed.replied_user === true;
+    const pings = isRecord(body.allowed_mentions) && body.allowed_mentions.replied_user === true;
     if (!pings || target.author.webhook) return;
     message.repliedUserId = target.author.id;
     if (!message.mentions.includes(target.author.id)) message.mentions.push(target.author.id);
@@ -1528,7 +1679,7 @@ export class DiscordWorld {
       // guess: the time of the last edit moves with the text of a message, and with nothing else.
       message.content = next.content;
       message.editedAt = this.#now();
-      const shown = [next.content, ...displayedTexts(next.components)].join('\n');
+      const shown = [next.content, ...displayedTexts(next.components)];
       Object.assign(message, this.#mentionsOf(shown, body.allowed_mentions, actor, viaInteraction));
       // guess: the mention a reply made of the author it answers stays, whatever an edit says.
       const replied = message.repliedUserId;
@@ -1762,7 +1913,7 @@ export class DiscordWorld {
   #announceThread(thread: FakeChannel, starter: FakeUser, parent: FakeChannel): void {
     // documented: events/gateway-events (Thread Create): the channel with `newly_created`.
     this.#emit('THREAD_CREATE', { ...this.channelJson(thread), newly_created: true }, INTENT.GUILDS);
-    this.#join(thread, starter.id);
+    this.#join(thread, starter.id, 'starting');
     parent.lastMessageId = parent.type === CHANNEL_TYPE.GUILD_FORUM ? thread.id : parent.lastMessageId;
   }
 
@@ -1937,7 +2088,25 @@ export class DiscordWorld {
   // --------------------------------------------------------------------------- clicks
 
   /**
-   * Somebody presses a button or chooses from a menu, and Discord sends INTERACTION_CREATE.
+   * The application a click on a message is for: the one whose bot wrote the message.
+   *
+   * documented: interactions/receiving-and-responding: "An Interaction is the message that your
+   * application receives when a user uses an application command or a message component", and
+   * `application_id` is the "ID of the application this interaction is for".
+   * recalled, to be measured: a button stands on a message of an application only, and a click
+   * on it is for that application. The model knows two applications: this bot's and the other
+   * bot's. A message of anybody else carries no button a click could be made on.
+   */
+  #applicationOf(message: FakeMessage): string {
+    if (message.author.id === this.bot.id) return IDS.application;
+    if (message.author.id === this.otherBotUser.id) return IDS.otherApplication;
+    throw new Error(`no application wrote message ${message.id}: there is nobody to send a click on it to`);
+  }
+
+  /**
+   * Somebody presses a button or chooses from a menu, and Discord sends INTERACTION_CREATE to the
+   * application the click is for (`#applicationOf`): a click on a message of another bot is made
+   * and kept, and no session of this bot receives it.
    * documented: interactions/receiving-and-responding (Interaction Structure, Message Component
    * Data Structure): the clicker is `member` with its user in a server and `user` in a direct
    * message; the event needs no intent.
@@ -1951,6 +2120,7 @@ export class DiscordWorld {
     const message = this.#messages.get(idOf(messageRef));
     if (message === undefined || message.deleted)
       throw new Error(`there is no message ${idOf(messageRef)} to press a button on`);
+    const applicationId = this.#applicationOf(message);
     const component = interactiveComponents(message.components).find(
       (candidate) => candidate.custom_id === customId,
     );
@@ -1963,6 +2133,7 @@ export class DiscordWorld {
       id: this.nextId(),
       // recalled, to be measured: a token is a long run of URL-safe characters.
       token: randomBytes(96).toString('base64url'),
+      applicationId,
       messageId: message.id,
       channelId: message.channelId,
       userId: clicker.id,
@@ -1975,7 +2146,7 @@ export class DiscordWorld {
     this.interactions.set(interaction.id, interaction);
     const d: Json = {
       id: interaction.id,
-      application_id: IDS.application,
+      application_id: applicationId,
       type: INTERACTION_TYPE.MESSAGE_COMPONENT,
       data: {
         custom_id: customId,
@@ -2003,7 +2174,7 @@ export class DiscordWorld {
     }
     // documented: interactions/receiving-and-responding (Receiving an Interaction): an application
     // with an Interactions Endpoint URL gets its interactions there and not over the gateway.
-    const overGateway = this.interactionsEndpointUrl === null;
+    const overGateway = applicationId === IDS.application && this.interactionsEndpointUrl === null;
     return {
       interaction,
       event: this.#emit('INTERACTION_CREATE', d, 0, overGateway ? undefined : () => undefined),
@@ -2112,10 +2283,26 @@ export class Person {
     }));
   }
 
-  /** Write a message in a channel, a thread or a direct-message channel. Returns the MESSAGE_CREATE payload. */
+  /**
+   * Write a message in a channel, a thread or a direct-message channel. Returns the MESSAGE_CREATE
+   * payload.
+   *
+   * recalled, to be measured: the client of a person sends a reply with `allowed_mentions` that
+   * parse the three kinds and say with `replied_user` whether the author it answers is mentioned.
+   * A bot and a webhook have no such client: their reply carries the field only when the test
+   * hands it in.
+   */
   post(channel: ChannelRef, content: string, options: PostOptions = {}): MessagePayload {
     const body: Json = { ...options.body, content };
-    if (options.replyTo !== undefined) body.message_reference = { message_id: idOf(options.replyTo) };
+    if (options.replyTo !== undefined) {
+      body.message_reference = { message_id: idOf(options.replyTo) };
+      if (!this.user.bot) {
+        body.allowed_mentions ??= {
+          parse: ['users', 'roles', 'everyone'],
+          replied_user: options.ping !== false,
+        };
+      }
+    }
     return this.#act('MESSAGE_CREATE', () => {
       this.#world.createMessage(idOf(channel), this.user, body, this.#uploads(options.files ?? []));
     });
@@ -2166,7 +2353,10 @@ export class Person {
     return event.d;
   }
 
-  /** Press a button of a message. Returns the INTERACTION_CREATE payload, with the token an answer needs. */
+  /**
+   * Press a button of a message of this bot or of the other bot. Returns the INTERACTION_CREATE
+   * payload, with the token an answer needs; this bot is sent it only for a message of its own.
+   */
   click(message: MessageRef, customId: string): InteractionPayload {
     return this.#world.interact(message, customId, this.user).event.d as InteractionPayload;
   }

@@ -47,7 +47,15 @@ const ID = /^[1-9][0-9]{16,19}$/;
 /** What stands between the id of a thread and the id of a message in it. No id holds it. */
 const IN_THREAD = ':';
 
-/** Whether a value is an id of Discord: a text of 17 to 20 digits that does not begin with a zero. */
+/**
+ * Whether a value is an id of Discord: a text of 17 to 20 digits that does not begin with a zero.
+ *
+ * This function is the one that says what an id is: of a server, a channel, a thread, a message,
+ * a user, a role, an application or an interaction. The conversions of this adapter ask it. The
+ * chat profile of Discord, which the core may not take from an adapter, judges the id of a user
+ * by a pattern of its own (`mention.isUserId`), and a test holds the two to one answer for every
+ * value.
+ */
 export function isDiscordId(value: unknown): value is string {
   return typeof value === 'string' && ID.test(value);
 }

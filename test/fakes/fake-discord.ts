@@ -43,7 +43,8 @@
  * - The gateway: Hello, heartbeats acknowledged, Identify answered by READY and GUILD_CREATE or
  *   refused with Discord's close codes, a sequence log per session, Resume answered by a replay and
  *   RESUMED or by Invalid Session, dispatches for what happens in the model, sent only to a session
- *   whose intents ask for them, and without content where the session may not read it. Each Identify
+ *   whose intents ask for them, and without content where the session may not read it. A click is
+ *   sent when it is for this bot's application, and not when it is for another. Each Identify
  *   takes one from the session starts. The socket must be opened with `v=10&encoding=json`. A ping
  *   of the WebSocket protocol gets no pong unless a test says so.
  *
@@ -76,7 +77,6 @@ import {
   JSON_ERRORS,
   LIMITS,
   OP,
-  OP_REQUEST,
   opaqueId,
   PRIVILEGED_INTENTS,
   refusal,
@@ -1444,8 +1444,8 @@ export class FakeDiscord {
       case OP.PRESENCE_UPDATE:
       case OP.VOICE_STATE_UPDATE:
       case OP.REQUEST_GUILD_MEMBERS:
-      case OP_REQUEST.SOUNDBOARD_SOUNDS:
-      case OP_REQUEST.CHANNEL_INFO:
+      case OP.REQUEST_SOUNDBOARD_SOUNDS:
+      case OP.REQUEST_CHANNEL_INFO:
         // Taken and not acted on. documented: topics/opcodes-and-status-codes: 4003 for a payload before Identify.
         if (live.session === undefined) this.#close(live, CLOSE.NOT_AUTHENTICATED, 'Not authenticated.');
         return;
@@ -1567,7 +1567,8 @@ export class FakeDiscord {
     this.#attach(live, session);
     record.outcome = 'ready';
     record.sessionId = session.id;
-    // documented: events/gateway-events (Ready): the fields. The guilds start out unavailable.
+    // documented: events/gateway-events (Ready): the fields. The guilds start out unavailable, and
+    // the application "Contains `id`, `flags`, and `flags_new`".
     this.#deliver(session, {
       t: 'READY',
       d: {
@@ -1577,7 +1578,7 @@ export class FakeDiscord {
         session_id: session.id,
         resume_gateway_url: this.resumeGatewayUrl ?? this.resumeAddress,
         ...(shard === undefined ? {} : { shard }),
-        application: { id: IDS.application, flags: this.world.applicationFlags() },
+        application: { id: IDS.application, ...this.world.applicationFlagsJson() },
         _trace: ['stand-in'],
       },
     });

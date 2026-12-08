@@ -17,8 +17,9 @@
  * direct message is not handed on. Where a message, an edit or a deletion stands is asked
  * before anything else of it is read, and where a click stands as soon as it is known for a
  * click on a button: such an event is nothing for where it stands, whatever else it holds. The
- * adapter is told the server, the channel and the bot's own user when it is made; while one of
- * the three is no id of Discord, nothing is handed on and nothing is asked for.
+ * adapter is told the server, the channel, the bot's own user and the bot's application; while
+ * one of the four is no id of Discord (`isDiscordId`), nothing is handed on and nothing is
+ * asked for.
  *
  * The machine channel is handed to the core as a direct message: `surface` is `dm` for a
  * message at its top and for a message in a thread below it, and `teamId` is the server. So a
@@ -54,9 +55,15 @@
  *   refuses: so the name the owner gives a thread is no prompt.
  * - `text` is the content as it was typed. Nothing is decoded. One thing is rewritten: the old
  *   form of a user mention, `<@!id>`, becomes `<@id>`, the form the core reads.
- * - `mentions` lists whom the text mentions, each once, in the order they first stand in it
- *   (`mentionsOf`). Everyone, here, a role and a token that names no user stand in the list as
- *   `NOT_A_USER`: they address somebody else.
+ * - `mentions` lists whom the message mentions, each once (`mentionsOf`). A mention counts only
+ *   when Discord itself lists it: a user when the message's `mentions` hold that user, a role
+ *   when its `mention_roles` hold that role, everyone and here when its `mention_everyone` is
+ *   true. A role and everyone stand in the list as `NOT_A_USER`: they address somebody else.
+ *   The text says only in which order: whom its tokens name, in the order the tokens first
+ *   stand in it. A token that Discord does not list is text and addresses nobody: it stood in
+ *   code, or names nobody. What Discord lists and no token names is a mention all the same, as
+ *   of the author that a reply answers: it stands first when it is somebody else than this bot,
+ *   so that an answer to somebody else's message is nobody's task, and last when it is this bot.
  * - `hasFiles` says that the message holds what the bridge does not read: an attachment, a
  *   sticker, or a message that was forwarded. Nothing of a forwarded message is handed on.
  * - `sentAt` is the `timestamp` of a new message, in milliseconds since the epoch. An edit and
@@ -72,16 +79,48 @@
  *   and every edit that a person wrote comes with the request to remember its author under the
  *   name of the message.
  *
+ * Whom a message mentions rests on three fields of it. documented: resources/message (Message
+ * Structure): `mentions` are "users specifically mentioned in the message", `mention_roles`
+ * "roles specifically mentioned in this message", and `mention_everyone` says "whether this
+ * message mentions everyone"; none of the three is optional or nullable. (Allowed Mentions
+ * Object): a reply mentions the author it answers when its `replied_user` says so.
+ * recalled, to be measured: the three fields hold nothing that stood in code (U2b);
+ * `mention_everyone` is true for `@here` as well; the author that a reply mentions stands in
+ * `mentions`, and nobody else stands there without a token in the text. No page says in which
+ * order `mentions` lists its users. Not known, and no question of the trial asks it: whether a
+ * reply of the owner to a message of the owner lists the owner. Where it does, that reply
+ * addresses somebody else by the rule above, as every mention of the owner does.
+ *
  * # A click
  *
  * An interaction is handed on when it is a click on a button of a message (type 3, component
- * type 2) in the server: `teamId` is the server, `userId` the member who clicked, `appId` the
- * application the interaction says it is for, `on` the message, `actionId` and `value` what the
- * `custom_id` of the button unpacks to (`unpackCustomId`), and `actionTs` the id of the
- * interaction. What answers the interaction stands beside the action: its id once more, and
- * its token. The token is never in the action, and it is behind a function, so that an outcome
- * that is written out, into a log or anywhere else, does not hold it. A menu, a command, a
- * modal and a ping are nothing.
+ * type 2) in the server that was delivered to the application of this bot: `teamId` is the
+ * server, `userId` the member who clicked, `appId` the application the interaction says it is
+ * for, `on` the message, `actionId` and `value` what the `custom_id` of the button unpacks to
+ * (`unpackCustomId`), and `actionTs` the id of the interaction. What answers the interaction
+ * stands beside the action: its id once more, and its token. The token is never in the action,
+ * and it is behind a function, so that an outcome that is written out, into a log or anywhere
+ * else, does not hold it. A menu, a command, a modal and a ping are nothing.
+ *
+ * A click that was delivered to another application is nothing, for the reason
+ * `other_application`: it is not handed on, and nothing of it is there to acknowledge it with.
+ * That is asked as soon as it is known where the click stands, before its button, its clicker
+ * and its token are read, and before a channel is looked up for it. The core holds the
+ * application of a click it is handed against the application of this machine once more
+ * (`core/authz.ts`).
+ *
+ * Who wrote the message a click stands on is not asked: the application says whose click it
+ * is. documented: interactions/receiving-and-responding: an interaction is what "your
+ * application receives when a user uses an application command or a message component", and
+ * `application_id` is the "ID of the application this interaction is for". recalled, to be
+ * measured: a click on a button of another application's message is for that application, and
+ * Discord sends it to no other.
+ *
+ * Who clicked is the member of the click, and who wrote a message is its author. documented:
+ * the same page (Interaction Structure): `member` is "sent when the interaction is invoked in
+ * a guild", and `user` "when invoked in a DM"; events/gateway-events (Message Create): `member`
+ * holds "Member properties for this message's author". A `user` beside the member of a click,
+ * and a user inside the member of a message, is not read, whoever it names.
  *
  * # Where a channel hangs
  *
@@ -96,14 +135,24 @@
  * # Reading fails closed
  *
  * documented: reference (Nullable and Optional Resource Fields): a field that may be missing
- * is marked as optional, and one that may hold `null` as nullable.
+ * is marked as optional, and one that may hold `null` as nullable; change-log (Channel
+ * application_id is Now Nullable, August 5, 2026): an optional field that was not marked as
+ * nullable began to arrive as `null`.
  *
- * - A field is absent only when the data does not hold its key, or holds `undefined` there.
- *   Whatever else it holds is there, and `null` is such a value. It belongs in one field that
- *   is read here: the `edited_timestamp` of a message that was never edited.
+ * - A field that may be missing is absent when the data does not hold its key, or holds
+ *   `undefined` or `null` there: what Discord leaves out today it may send as `null` tomorrow,
+ *   and the bridge must not go deaf for it. These are the fields that are read so: `guild_id`
+ *   of a message, an edit, a deletion, a click and a thread; `bot` of an author; `webhook_id`,
+ *   `application_id`, `sticker_items` and `message_snapshots` of a message; `edited_timestamp`
+ *   of an update, where `null` says that the message was never edited; `channel_id` of an
+ *   interaction; `threads` of a server.
+ * - A field that must be there cannot be read when it is absent, and `null` is no value of
+ *   one: the ids, the type, the author, the content, the attachments, the time of a new
+ *   message, and what a message says of whom it mentions (`mentions`, `mention_roles` and
+ *   `mention_everyone`).
  * - A field that is there and does not hold what belongs there cannot be read: an id that is
  *   no id of Discord (`isDiscordId`), a text that is no text, a list that is no list. It is
- *   never read as absent. Neither can a field that must be there and is absent.
+ *   never read as absent, whether it may be missing or not.
  * - An event with a field the conversion reads and cannot read is nothing, with the reason
  *   `unreadable` and the name of the field. So is one whose reading throws, without a name.
  * - A reason is one word of a fixed list (`NothingReason`), and the name of a field is one
@@ -144,9 +193,9 @@ export const CUSTOM_ID_LENGTH = 100;
 const BETWEEN = '|';
 
 /**
- * What stands in `InboundMessage.mentions` for a mention that names no user: everyone, here, a
- * role, or a token of the form of a mention that holds no id of a user. It is no id, so it
- * never names the bot of a bridge, and it is not empty, so it counts as somebody.
+ * What stands in `InboundMessage.mentions` for a mention that names no user: a role, everyone
+ * or here. It is no id, so it never names the bot of a bridge, and it is not empty, so it
+ * counts as somebody.
  */
 export const NOT_A_USER = '(not-a-user)';
 
@@ -159,11 +208,7 @@ export type ChannelStanding =
   /** Anything else: another channel, a thread below another channel, a direct message. */
   | 'elsewhere';
 
-/**
- * What the adapter knows when it converts a dispatch. The fourth id it is told, the
- * application's, is not among them: a click says which application it is for, and
- * authorization holds that against the application of this machine.
- */
+/** What the adapter knows when it converts a dispatch. */
 export type Known = {
   /** The one server the bridge acts in. */
   guildId: string;
@@ -171,6 +216,12 @@ export type Known = {
   channelId: string;
   /** The bot's own user. */
   botUserId: string;
+  /**
+   * The application the bot belongs to: a click is handed on only when it was delivered to this
+   * one. recalled, to be measured: it is usually the same number as the bot's user, and it is
+   * told apart from it all the same.
+   */
+  applicationId: string;
   /**
    * What the adapter has learned of a channel that is not the machine channel; undefined when
    * it has learned nothing of it yet. Anything else than `thread` and undefined counts as
@@ -186,7 +237,7 @@ export type Known = {
 
 /** Why nothing comes of an event. A word to count and to log: it holds nothing of the event. */
 export type NothingReason =
-  /** One of the three ids the adapter was told is no id of Discord. */
+  /** One of the four ids the adapter was told is no id of Discord. */
   | 'unconfigured'
   /** An event the bridge does not act on. */
   | 'other_event'
@@ -206,6 +257,8 @@ export type NothingReason =
   | 'not_remembered'
   /** An interaction that is no click on a button of a message. */
   | 'not_a_button'
+  /** A click that was delivered to another application than the bot's. */
+  | 'other_application'
   /** A click on a button whose `custom_id` cannot be unpacked. */
   | 'unknown_button'
   /** A list of messages or of threads that holds none. */
@@ -294,15 +347,25 @@ function objectIn(holder: Json, key: string, field: string): Json {
   return isRecord(value) ? value : cannotRead(field);
 }
 
+/**
+ * Whether a field that may be missing holds nothing: the data does not hold its key, or holds
+ * `undefined` or `null` there. See "Reading fails closed" at the top of this file.
+ */
+function isMissing(value: unknown): value is undefined | null {
+  return value === undefined || value === null;
+}
+
 /** The id in a place where one must stand. */
 function idIn(holder: Json, key: string, field: string = key): string {
   const value = holder[key];
   return isDiscordId(value) ? value : cannotRead(field);
 }
 
-/** The id in a place that may be absent: undefined when it is. */
+/** The id in a place that may be missing: undefined when it is. */
 function idIfThere(holder: Json, key: string, field: string = key): string | undefined {
-  return holder[key] === undefined ? undefined : idIn(holder, key, field);
+  const value = holder[key];
+  if (isMissing(value)) return undefined;
+  return isDiscordId(value) ? value : cannotRead(field);
 }
 
 /** The whole number of at least zero in a place where one must stand. */
@@ -317,9 +380,11 @@ function listIn(holder: Json, key: string): unknown[] {
   return Array.isArray(value) ? value : cannotRead(key);
 }
 
-/** The list in a place that may be absent: an empty one when it is. */
+/** The list in a place that may be missing: an empty one when it is. */
 function listIfThere(holder: Json, key: string): unknown[] {
-  return holder[key] === undefined ? [] : listIn(holder, key);
+  const value = holder[key];
+  if (isMissing(value)) return [];
+  return Array.isArray(value) ? value : cannotRead(key);
 }
 
 /**
@@ -365,34 +430,87 @@ export function typedText(content: string): string {
 }
 
 /**
- * What may be a mention in a text: a token that begins with `<@`, and the two words that
- * mention everybody.
+ * Whom Discord lists as mentioned by a message.
  *
- * documented: reference (Message Formatting): `<@USER_ID>`, `<@!USER_ID>` and `<@&ROLE_ID>`,
- * and `<@$GAME_ID>`, the profile of a game, which begins the same way and names no user;
- * resources/message (Allowed Mentions Object): `@everyone` and `@here`.
+ * documented: resources/message (Message Structure): `mentions`, "users specifically mentioned
+ * in the message"; `mention_roles`, "roles specifically mentioned in this message";
+ * `mention_everyone`, "whether this message mentions everyone". The three are neither optional
+ * nor nullable. events/gateway-events (Message Create, Message Update): the event carries them,
+ * and each user of `mentions` may hold a partial member beside its own fields.
  */
-const MAY_MENTION = /<@([^<>]*)>|@everyone|@here/g;
+export type Listed = {
+  /** The users, by their ids, in the order Discord lists them. */
+  users: readonly string[];
+  /** The roles, by their ids. */
+  roles: readonly string[];
+  /** Whether the message mentions everyone, or everyone who is here. */
+  everyone: boolean;
+};
 
 /**
- * Whom a text mentions, each once, in the order they first stand in it. A user stands in the
- * list as its id. Everyone, here, a role and a token of the form of a mention that holds no id
- * of a user stand in it as `NOT_A_USER`, where they stand: the first mention of a message says
- * whom it addresses, and were such a mention left out, the next one would take its place.
+ * What can place a mention in a text: the token of a user, in its form of today and in the old
+ * one, the token of a role, and the two words that mention everybody.
  *
- * The list is read from the text alone. documented: resources/message (Message Structure): the
- * `mentions` of a message are "users specifically mentioned", in no order that is said, and a
- * reply can mention the author it answers without a token in its text; such a mention is not
- * listed. A token inside code is listed like any other.
- * recalled, to be measured: Discord acts on a mention inside code as well.
+ * documented: reference (Message Formatting): `<@USER_ID>`, `<@!USER_ID>` and `<@&ROLE_ID>`;
+ * resources/message (Allowed Mention Types): "everyone" "Controls @everyone and @here mentions".
  */
-export function mentionsOf(content: string): string[] {
-  const found = new Set<string>();
-  for (const [, inner] of content.matchAll(MAY_MENTION)) {
-    const user = inner?.startsWith('!') ? inner.slice(1) : inner;
-    found.add(isDiscordId(user) ? user : NOT_A_USER);
+const PLACES_A_MENTION = /<@([!&]?)(\d+)>|@everyone|@here/g;
+
+/**
+ * Whom a message mentions, each once: `InboundMessage.mentions`, whose first entry says whom
+ * the message addresses (`core/router.ts`). The list holds whom Discord lists, and the text
+ * says only in which order:
+ *
+ * 1. First what Discord lists and no token of the text names, when it is somebody else than
+ *    this bot: the users in the order Discord lists them, then `NOT_A_USER` for a role or for
+ *    everyone. The owner answered a message of somebody else with a reply that mentions its
+ *    author.
+ * 2. Then whom the tokens of the text name, in the order the tokens first stand in it: a user
+ *    for `<@id>` and `<@!id>` when Discord lists that user, and `NOT_A_USER` for `<@&id>` when
+ *    Discord lists that role, and for `@everyone` and `@here` when Discord says that the
+ *    message mentions everyone.
+ * 3. Last this bot, when Discord lists it and no token names it: the owner answered a message
+ *    of this bot.
+ *
+ * A token that Discord does not list is text: it stood in code, or names nobody. So no text
+ * puts into the list whom Discord does not list, and none keeps out of it whom Discord lists.
+ *
+ * documented: resources/message (Allowed Mentions Object): `replied_user` says "whether to
+ * mention the author of the message being replied to", and what a message may mention is
+ * "validated against your permissions and the presence of said mentions in the message".
+ * recalled, to be measured: the three lists hold whom the message notifies and nothing that
+ * stood in code (U2b); `mention_everyone` is true for `@here` as well; the author that a reply
+ * mentions stands in `mentions`, and nobody else stands there without a token; and no page says
+ * in which order `mentions` lists its users, which is why the text gives the order.
+ *
+ * @param botUserId The user of this bot: the one mention without a token that comes last.
+ */
+export function mentionsOf(content: string, listed: Listed, botUserId: string): string[] {
+  const users = new Set(listed.users);
+  const roles = new Set(listed.roles);
+  /** Whom the tokens that count name, in the order they first stand in the text. */
+  const named = new Set<string>();
+  const namedRoles = new Set<string>();
+  let namesEveryone = false;
+  for (const [, mark, id] of content.matchAll(PLACES_A_MENTION)) {
+    if (id === undefined) {
+      if (!listed.everyone) continue;
+      namesEveryone = true;
+      named.add(NOT_A_USER);
+    } else if (mark === '&') {
+      if (!roles.has(id)) continue;
+      namedRoles.add(id);
+      named.add(NOT_A_USER);
+    } else if (users.has(id)) {
+      named.add(id);
+    }
   }
-  return [...found];
+  const others = listed.users.filter((user) => user !== botUserId && !named.has(user));
+  const unnamedMark =
+    (listed.everyone && !namesEveryone) || listed.roles.some((role) => !namedRoles.has(role));
+  const first = unnamedMark ? [...others, NOT_A_USER] : others;
+  const last = users.has(botUserId) && !named.has(botUserId) ? [botUserId] : [];
+  return [...new Set([...first, ...named, ...last])];
 }
 
 // ----------------------------------------------------------------------------- the buttons of a card
@@ -430,9 +548,14 @@ export function unpackCustomId(customId: unknown): { actionId: string; value: st
 
 // ----------------------------------------------------------------------------- where an event stands
 
-/** Whether the adapter was told the three ids every comparison needs. */
+/** Whether the adapter was told the four ids the comparisons need. */
 function isConfigured(known: Known): boolean {
-  return isDiscordId(known.guildId) && isDiscordId(known.channelId) && isDiscordId(known.botUserId);
+  return (
+    isDiscordId(known.guildId) &&
+    isDiscordId(known.channelId) &&
+    isDiscordId(known.botUserId) &&
+    isDiscordId(known.applicationId)
+  );
 }
 
 /**
@@ -513,8 +636,27 @@ type Written = {
  */
 function isMarkedBot(author: Json): boolean {
   const bot = author.bot;
-  if (bot === undefined || bot === false) return false;
+  if (isMissing(bot) || bot === false) return false;
   return bot === true ? true : cannotRead('author.bot');
+}
+
+/**
+ * Whom Discord lists as mentioned by a message: each of the three fields must be there. A user
+ * is read for its id and for nothing else.
+ */
+function listedIn(message: Json): Listed {
+  const mentioned = listIn(message, 'mentions');
+  const users = Array.from({ length: mentioned.length }, (_, index) => {
+    const user: unknown = mentioned[index];
+    return isRecord(user) ? idIn(user, 'id', 'mentions.id') : cannotRead('mentions');
+  });
+  const mentionedRoles = listIn(message, 'mention_roles');
+  const roles = Array.from({ length: mentionedRoles.length }, (_, index) => {
+    const role: unknown = mentionedRoles[index];
+    return isDiscordId(role) ? role : cannotRead('mention_roles');
+  });
+  const everyone = message.mention_everyone;
+  return typeof everyone === 'boolean' ? { users, roles, everyone } : cannotRead('mention_everyone');
 }
 
 /**
@@ -523,7 +665,8 @@ function isMarkedBot(author: Json): boolean {
  * documented: resources/message (Message Structure): `author`, `webhook_id` ("if the message is
  * generated by a webhook"), `application_id` ("if the message is an Interaction or
  * application-owned webhook"), `type`, `content`, `attachments`, `sticker_items`,
- * `message_snapshots` (the copy a forwarded message carries; Message Reference Types).
+ * `message_snapshots` (the copy a forwarded message carries; Message Reference Types), and
+ * `mentions`, `mention_roles` and `mention_everyone` (`Listed`).
  * recalled, to be measured: a forwarded message has no content of its own.
  */
 function writtenIn(message: Json, known: Known): Written {
@@ -547,7 +690,7 @@ function writtenIn(message: Json, known: Known): Written {
     typed: TYPED.has(type),
     type,
     text: typedText(content),
-    mentions: mentionsOf(content),
+    mentions: mentionsOf(content, listedIn(message), known.botUserId),
     hasFiles: unread > 0,
   };
 }
@@ -623,7 +766,7 @@ function readNewMessage(data: Json, known: Known): Outcome[] {
  */
 function isEdited(message: Json): boolean {
   const edited = message.edited_timestamp;
-  if (edited === undefined || edited === null) return false;
+  if (isMissing(edited)) return false;
   return timeOf(edited) === undefined ? cannotRead('edited_timestamp') : true;
 }
 
@@ -675,10 +818,10 @@ function readDeletions(data: Json, known: Known): Outcome[] {
 
 /**
  * documented: interactions/receiving-and-responding (Interaction Structure, Interaction Type,
- * Message Component Data Structure): `id`, `application_id`, `type`, `data.custom_id`,
- * `data.component_type`, `guild_id`, `channel_id`, `member` ("sent when the interaction is
- * invoked in a guild", with its `user`), `token`, and `message`, the message the component is
- * attached to.
+ * Message Component Data Structure): `id`, `application_id` ("ID of the application this
+ * interaction is for"), `type`, `data.custom_id`, `data.component_type`, `guild_id`,
+ * `channel_id`, `member` ("sent when the interaction is invoked in a guild", with its `user`),
+ * `token`, and `message`, the message the component is attached to.
  *
  * The message says where it stands. The channel the interaction itself names is optional; when
  * it is there, it has to be the channel of the message, or the click does not say where it was
@@ -694,6 +837,8 @@ function readInteraction(data: Json, known: Known): Outcome[] {
   const carrier = objectIn(data, 'message', 'message');
   const stand = standIn(guildId, carrier, 'message.channel_id', known);
   if (!isStand(stand)) return [stand];
+  const appId = idIn(data, 'application_id');
+  if (appId !== known.applicationId) return [nothing('other_application')];
   const sentFrom = idIfThere(data, 'channel_id');
   if (sentFrom !== undefined && sentFrom !== carrier.channel_id) return cannotRead('channel_id');
   const messageId = idIn(carrier, 'id', 'message.id');
@@ -703,7 +848,6 @@ function readInteraction(data: Json, known: Known): Outcome[] {
   if (button === undefined) return [nothing('unknown_button')];
   const member = objectIn(data, 'member', 'member');
   const userId = idIn(objectIn(member, 'user', 'member.user'), 'id', 'member.user.id');
-  const appId = idIn(data, 'application_id');
   const interactionId = idIn(data, 'id');
   const token = data.token;
   if (typeof token !== 'string' || token === '') return cannotRead('token');

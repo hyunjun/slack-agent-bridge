@@ -690,10 +690,12 @@ describe("Discord's chat profile: a mention", () => {
     assert.equal(write(DISCORD_OWNER), '<@100000000000000001>');
   });
 
-  it('takes 17 to 20 digits for a user id, and nothing else', () => {
+  it('takes 17 to 20 digits that do not begin with a zero for a user id, and nothing else', () => {
     for (const digits of [17, 18, 19, 20]) {
-      const id = `1${'0'.repeat(digits - 1)}`;
-      assert.equal(isUserId(id), true, `${digits} digits`);
+      for (const first of ['1', '9']) {
+        const id = `${first}${'0'.repeat(digits - 1)}`;
+        assert.equal(isUserId(id), true, `${digits} digits behind a ${first}`);
+      }
     }
     for (const id of [DISCORD_OWNER, DISCORD_STRANGER, LONGEST_DISCORD_OWNER]) {
       assert.equal(isUserId(id), true, id);
@@ -703,6 +705,11 @@ describe("Discord's chat profile: a mention", () => {
       '1',
       `1${'0'.repeat(15)}`,
       `1${'0'.repeat(20)}`,
+      // A number is written without a zero in front: such a text would be a second spelling of an id.
+      `0${'1'.padEnd(16, '0')}`,
+      `0${'1'.padEnd(19, '0')}`,
+      `0${DISCORD_OWNER}`,
+      '0'.repeat(17),
       'U0000000001',
       `${DISCORD_OWNER} `,
       ` ${DISCORD_OWNER}`,
@@ -744,6 +751,7 @@ describe("Discord's chat profile: the promises of the type", () => {
         '1',
         `1${'0'.repeat(15)}`,
         `1${'0'.repeat(20)}`,
+        `0${'1'.padEnd(16, '0')}`,
         'U0000000001',
         `${DISCORD_OWNER} `,
         42,
