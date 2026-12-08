@@ -15,7 +15,6 @@ import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import net from 'node:net';
 import { performance } from 'node:perf_hooks';
 import type { Duplex } from 'node:stream';
 import type { WebSocket } from 'ws';
@@ -44,48 +43,8 @@ export const APP_TOKEN = ['xapp', 'test'].join('-');
 
 // ----------------------------------------------------------------------------- loopback guard
 
-/** Connection attempts the loopback guard refused. A test asserts that this stays empty. */
-export const blockedConnections: { host: string; port: number }[] = [];
-
-const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
-
-type ConnectTarget = { local: true } | { local: false; host: string; port: number };
-
-function connectTarget(args: unknown[]): ConnectTarget {
-  // net.connect() hands over an internally normalised [options, callback] array.
-  const first = Array.isArray(args[0]) ? args[0][0] : args[0];
-  if (typeof first === 'object' && first !== null) {
-    const options = first as { path?: unknown; host?: unknown; hostname?: unknown; port?: unknown };
-    if (typeof options.path === 'string') return { local: true };
-    const host = String(options.host ?? options.hostname ?? 'localhost');
-    return { local: LOOPBACK_HOSTS.has(host), host, port: Number(options.port) };
-  }
-  if (typeof first === 'string' && Number.isNaN(Number(first))) return { local: true };
-  const host = typeof args[1] === 'string' ? args[1] : 'localhost';
-  return { local: LOOPBACK_HOSTS.has(host), host, port: Number(first) };
-}
-
-let guardInstalled = false;
-
-/**
- * Refuse every outbound TCP connection of this process that is not loopback, before any DNS lookup,
- * and record the attempt. A client that was built without the fake's URL then fails locally instead
- * of reaching the real service. Stays installed for the life of the process.
- */
-export function installLoopbackGuard(): void {
-  if (guardInstalled) return;
-  guardInstalled = true;
-  const original = net.Socket.prototype.connect as (this: net.Socket, ...args: unknown[]) => net.Socket;
-  const guarded = function guardedConnect(this: net.Socket, ...args: unknown[]): net.Socket {
-    const target = connectTarget(args);
-    if (target.local) return original.apply(this, args);
-    blockedConnections.push({ host: target.host, port: target.port });
-    const error = new Error(`loopback guard refused a connection to ${target.host}:${target.port}`);
-    process.nextTick(() => this.destroy(error));
-    return this;
-  };
-  net.Socket.prototype.connect = guarded as typeof net.Socket.prototype.connect;
-}
+// The guard is a module of its own that every stand-in uses. The tests of Slack import it from here.
+export { blockedConnections, installLoopbackGuard } from './loopback-guard.ts';
 
 // ----------------------------------------------------------------------------- records
 
