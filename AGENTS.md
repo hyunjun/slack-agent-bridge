@@ -16,7 +16,7 @@ machine. One daemon and one Slack app per machine; there is no central server.
 
 1. **No change without tests.** A bug fix starts with a failing test, placed with the module's own
    tests, or under `test/scenarios/regressions/` when the behaviour spans modules.
-2. **Tests are hermetic.** They never call real Slack or a real model. A child process gets an
+2. **Tests are hermetic.** They never call real Slack, real Discord or a real model. A child process gets an
    environment built from an allowlist, never a copy of the parent environment. The one call of a
    real model is `doctor --live`, and it runs only when a person asks for it.
 3. **This repository is public.** Never commit tokens, webhook addresses, real Slack or Discord IDs,
