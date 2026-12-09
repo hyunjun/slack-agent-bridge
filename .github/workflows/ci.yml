@@ -15,7 +15,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
       # A test that needs the OS sandbox fails here instead of being skipped.
       BRIDGE_REQUIRE_SANDBOX: "1"
