@@ -328,3 +328,123 @@ describe('the health file', () => {
     assert.deepEqual(readHealth(file), health());
   });
 });
+
+describe('why a daemon is not connected, in the health file', () => {
+  type Why = NonNullable<Health['why']>;
+
+  /** The time a daemon that waits for session starts waits until, as the file holds a time. */
+  const UNTIL = '2026-01-01T00:05:00.000Z';
+
+  /** Every reason a daemon gives, each beside a state it gives it with. */
+  const REASONS: readonly (readonly [Health['state'], Why])[] = [
+    ['starting', { kind: 'session_starts', until: UNTIL }],
+    ['starting', { kind: 'unreachable' }],
+    ['disconnected', { kind: 'session_starts', until: UNTIL }],
+    ['disconnected', { kind: 'unreachable' }],
+    ['failed', { kind: 'ended', reason: 'token_refused' }],
+  ];
+
+  it('reads back what a daemon waits for, and why its connection ended for good', () => {
+    const file = healthFile(dir);
+    for (const [state, why] of REASONS) {
+      writeHealth(file, health({ state, why }));
+      assert.deepEqual(readHealth(file), health({ state, why }), JSON.stringify(why));
+    }
+    writeHealth(
+      file,
+      health({ state: 'starting', sandbox: 'no sandbox here', why: { kind: 'unreachable' } }),
+    );
+    assert.deepEqual(
+      readHealth(file),
+      health({ state: 'starting', sandbox: 'no sandbox here', why: { kind: 'unreachable' } }),
+    );
+  });
+
+  it('is a member of its own beside the others: a record without it is its five members and a line break, byte for byte, and one with it holds each of them as the record without it does', () => {
+    const file = healthFile(dir);
+    const plain =
+      '{"pid":4242,"version":"0.1.0+abc1234","startedAt":"2026-01-01T00:00:00.000Z","state":"connected","updatedAt":"2026-01-01T00:00:05.000Z"}\n';
+    writeHealth(file, health());
+    assert.equal(readFileSync(file, 'utf8'), plain);
+
+    for (const [state, why] of REASONS) {
+      writeHealth(file, health({ state, why }));
+      const text = readFileSync(file, 'utf8');
+      assert.equal(text, `${JSON.stringify({ ...health({ state }), why })}\n`);
+      // What a reader that does not know the member reads: the members it knows, each unchanged.
+      const { why: written, ...known } = JSON.parse(text);
+      assert.deepEqual(written, why);
+      assert.deepEqual(known, health({ state }));
+    }
+  });
+
+  it('leaves out what is no reason a daemon gives, and reads the rest of the record as it is', () => {
+    const file = healthFile(dir);
+    const none: readonly unknown[] = [
+      null,
+      7,
+      true,
+      'unreachable',
+      [],
+      [{ kind: 'unreachable' }],
+      {},
+      { kind: 7 },
+      { kind: '' },
+      { kind: 'waiting' },
+      { kind: 'Unreachable' },
+      { kind: 'toString' },
+      { kind: ['unreachable'] },
+      { kind: 'session_starts' },
+      { kind: 'session_starts', until: '' },
+      { kind: 'session_starts', until: 1_767_225_900_000 },
+      { kind: 'session_starts', until: null },
+      { kind: 'session_starts', reason: 'token_refused' },
+      { kind: 'ended' },
+      { kind: 'ended', reason: '' },
+      { kind: 'ended', reason: 7 },
+      { kind: 'ended', reason: ['token_refused'] },
+      { kind: 'ended', until: UNTIL },
+      { until: UNTIL },
+      { reason: 'token_refused' },
+    ];
+    for (const why of none) {
+      for (const state of ['starting', 'disconnected', 'failed', 'connected'] as const) {
+        writeFileSync(file, JSON.stringify({ ...health({ state }), why }));
+        assert.deepEqual(readHealth(file), health({ state }), `${state} ${JSON.stringify(why)}`);
+      }
+    }
+  });
+
+  it('keeps of a reason only what a reason of its kind has', () => {
+    const file = healthFile(dir);
+    const rows: readonly (readonly [written: Record<string, unknown>, read: Why])[] = [
+      [
+        { kind: 'session_starts', until: UNTIL, remaining: 99, reason: 'token_refused', token: 'x' },
+        { kind: 'session_starts', until: UNTIL },
+      ],
+      [
+        { kind: 'unreachable', until: UNTIL, reason: 'token_refused', extra: { a: 1 } },
+        { kind: 'unreachable' },
+      ],
+      [
+        { kind: 'ended', reason: 'close_code', closeCode: 4013, until: UNTIL, sentence: 'x' },
+        { kind: 'ended', reason: 'close_code' },
+      ],
+    ];
+    for (const [written, read] of rows) {
+      writeFileSync(file, JSON.stringify({ ...health({ state: 'starting' }), why: written }));
+      assert.deepEqual(readHealth(file), health({ state: 'starting', why: read }), JSON.stringify(written));
+    }
+  });
+
+  it('checks neither what the time nor what the word of a reason says, as it checks no other text of a record', () => {
+    const file = healthFile(dir);
+    for (const why of [
+      { kind: 'session_starts', until: 'soon' },
+      { kind: 'ended', reason: 'a reason of a later release' },
+    ] as const) {
+      writeFileSync(file, JSON.stringify({ ...health({ state: 'starting' }), why }));
+      assert.deepEqual(readHealth(file), health({ state: 'starting', why }));
+    }
+  });
+});

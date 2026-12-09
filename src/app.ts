@@ -22,13 +22,29 @@
  * fails says so in it and writes the reason into the log, whether it fails while the bridge is
  * put together (`startApp` rejects) or on its way to the connection (`ready` rejects).
  *
+ * not connected: where the connection says why it is not up (`ChatHooks.onWait` of `chat.ts`),
+ * the health file says it beside `starting` and beside `disconnected` (`Health.why`): what the
+ * connection waits for, and until when where it names a time. It says so until the connection
+ * says something else or is up. Beside any other state the file says nothing of a wait.
+ *
+ * a connection that ends for good (`ChatHooks.onEnded`): the chat service takes the bridge back
+ * only once a person has repaired something. When that happens while the bridge takes events,
+ * the bridge has failed. The health file says `failed`, and beside it why: that the connection
+ * ended, with the reason the connection gave. The log holds the one sentence of the connection
+ * that says what happened and what a person does about it, and `App.ended` resolves with it:
+ * whoever runs the bridge stops it then, and the stop is the stop of a bridge whose start
+ * failed. When it happens while the start is under way, the start has failed, as every start
+ * that the connection refuses: `ready` rejects with that sentence, and the health file says why
+ * beside `failed` here too.
+ *
  * stop: no more events are taken, the connection is closed, every agent is stopped (and killed
  * after a deadline), what is still to be sent gets a moment to leave, the log is closed, and the
- * health file is removed (a daemon whose start failed leaves it, saying so). A stop that comes
- * before the start is through ends the start as well: no connection is opened and no event is
- * taken after it, and `ready` rejects. Such a stop is not over before what the previous run left
- * running is killed (`createRuntime` waits for the settling that is under way): a daemon that is
- * stopped while it starts does not leave that to the next one.
+ * health file is removed (a daemon that failed leaves it, saying so: one whose start failed, and
+ * one whose connection ended for good). A stop that comes before the start is through ends the
+ * start as well: no connection is opened and no event is taken after it, and `ready` rejects.
+ * Such a stop is not over before what the previous run left running is killed (`createRuntime`
+ * waits for the settling that is under way): a daemon that is stopped while it starts does not
+ * leave that to the next one.
  *
  * Nothing of the process's own environment is read here except through `options.base`, which the
  * caller builds from the few variables the service definition names.
@@ -47,7 +63,13 @@ import { createProcessPort } from './adapters/processes.ts';
 import { probeSandbox, type SandboxCheck } from './adapters/sandbox-probe.ts';
 import { createStore } from './adapters/store-file.ts';
 import { randomIds, systemClock } from './adapters/system.ts';
-import { type ChatOverrides, type ConnectedBot, chatOf } from './chat.ts';
+import {
+  type ChatOverrides,
+  type ConnectedBot,
+  type ConnectionEnd,
+  type ConnectionWait,
+  chatOf,
+} from './chat.ts';
 import {
   bridgePaths,
   CHAT_SERVICES,
@@ -59,7 +81,14 @@ import {
 import type { Bridge } from './core/bridge.ts';
 import { canonicalize, inPlace, isProtected } from './core/paths.ts';
 import type { AgentKind, Inbound } from './core/types.ts';
-import { type Health, type HealthState, healthFile, removeHealth, writeHealth } from './health.ts';
+import {
+  type Health,
+  type HealthState,
+  type HealthWhy,
+  healthFile,
+  removeHealth,
+  writeHealth,
+} from './health.ts';
 import type { AgentDriver } from './ports.ts';
 import { createRuntime } from './runtime.ts';
 
@@ -98,6 +127,15 @@ export type App = {
    */
   ready: Promise<ConnectedBot>;
   /**
+   * Resolves when the connection of the chat service has ended for good while the bridge took
+   * events: with the reason, and with the one sentence that says what happened and what a
+   * person does about it. By then the health file says so and the log holds the sentence; the
+   * bridge is still to be stopped. It never rejects, and stays pending for as long as no such
+   * end comes: an end that comes while the start is under way makes `ready` reject instead.
+   * A stand-in for a bridge may leave it out.
+   */
+  ended?: Promise<ConnectionEnd>;
+  /**
    * Stop for good, in the order the top of this file gives. Can be called at any time, also
    * before `ready` has settled, and more than once: every call gets the same answer.
    * @returns The number of agents that had to be killed.
@@ -109,6 +147,29 @@ export type App = {
    */
   report(what: string, error: unknown): void;
 };
+
+/**
+ * What the health file says beside a state about why the daemon is not connected (`Health.why`).
+ *
+ * Beside `failed`: that the connection ended for good, with its reason, when it did. Beside
+ * `starting` and `disconnected`: what the connection waits for, when it said so, with the time
+ * it waits until as an ISO time. Beside every other state, and where the connection said
+ * nothing, it says nothing. A wait until a time that no date holds is not said.
+ *
+ * @param wait What the connection said last about why it is not up.
+ * @param over How the connection ended for good, once it has.
+ */
+export function healthWhy(
+  state: HealthState,
+  wait: ConnectionWait | undefined,
+  over: ConnectionEnd | undefined,
+): HealthWhy | undefined {
+  if (state === 'failed') return over === undefined ? undefined : { kind: 'ended', reason: over.reason };
+  if ((state !== 'starting' && state !== 'disconnected') || wait === undefined) return undefined;
+  if (wait.kind === 'unreachable') return { kind: 'unreachable' };
+  const until = new Date(wait.until);
+  return Number.isNaN(until.getTime()) ? undefined : { kind: 'session_starts', until: until.toISOString() };
+}
 
 /**
  * Start the bridge of this machine.
@@ -146,7 +207,15 @@ export async function startApp(options: AppOptions): Promise<App> {
   const startedAt = new Date(clock.now()).toISOString();
   const healthPath = healthFile(paths.stateDir);
   let sandboxProblem: string | undefined;
+  /** The state the health file holds. */
+  let fileSays: HealthState = 'starting';
+  /** Why the connection is not up, as it said last; undefined when it said nothing, and once it is up. */
+  let wait: ConnectionWait | undefined;
+  /** How the connection ended for good, once it has. */
+  let over: ConnectionEnd | undefined;
+
   const health = (state: HealthState): void => {
+    fileSays = state;
     const body: Health = {
       pid: process.pid,
       version,
@@ -155,6 +224,8 @@ export async function startApp(options: AppOptions): Promise<App> {
       updatedAt: new Date(clock.now()).toISOString(),
     };
     if (sandboxProblem !== undefined) body.sandbox = sandboxProblem;
+    const why = healthWhy(state, wait, over);
+    if (why !== undefined) body.why = why;
     try {
       (options.overrides?.writeHealth ?? writeHealth)(healthPath, body);
     } catch {
@@ -216,13 +287,30 @@ export async function startApp(options: AppOptions): Promise<App> {
     // failed is left unacknowledged.
     bridgeReady.catch(() => {});
 
+    let announceEnd: (end: ConnectionEnd) => void = () => {};
+    const ended = new Promise<ConnectionEnd>((resolveEnded) => {
+      announceEnd = resolveEnded;
+    });
+
     const adapter = await connect({
       logger,
       onInbound: async (inbound: Inbound) => (await bridgeReady).handle(inbound),
       onConnection: (state) => {
         logger.info(`${service.name} connection changed`, { state });
         connection = state;
+        // A connection that is up waits for nothing.
+        if (state === 'connected') wait = undefined;
         if (takesEvents) health(state);
+      },
+      onWait: (waiting) => {
+        wait = waiting;
+        // Said beside the state the file holds, where that is one a daemon waits in.
+        if (fileSays === 'starting' || fileSays === 'disconnected') health(fileSays);
+      },
+      onEnded: (end) => {
+        over = end;
+        // An end that comes while the start is under way rejects the start, which says the rest.
+        if (takesEvents) endedForGood(end);
       },
       ...(options.overrides === undefined ? {} : { overrides: options.overrides }),
     });
@@ -251,8 +339,26 @@ export async function startApp(options: AppOptions): Promise<App> {
     });
 
     let stopping: Promise<number> | undefined;
-    /** The start failed: the health file keeps saying so, also after the stop. */
+    /**
+     * The start failed, or the connection ended for good: the health file keeps saying so, also
+     * after the stop.
+     */
     let failed = false;
+
+    /**
+     * The connection ended for good while the bridge took events. The health file says that the
+     * bridge failed and why, the log holds the sentence of the connection about it, and whoever
+     * runs the bridge is told, to stop it.
+     */
+    const endedForGood = (end: ConnectionEnd): void => {
+      failed = true;
+      logger.error(`${service.name} connection ended for good`, {
+        reason: end.reason,
+        message: end.sentence,
+      });
+      health('failed');
+      announceEnd(end);
+    };
 
     const ready = (async (): Promise<ConnectedBot> => {
       await runtime.recover();
@@ -285,7 +391,7 @@ export async function startApp(options: AppOptions): Promise<App> {
         logger.info('the bridge has stopped', { killed });
         logger.close();
         // A daemon that stopped in order leaves no health file behind: what it says would be about
-        // a process that is gone. One whose start failed leaves the file, which says so.
+        // a process that is gone. One that failed leaves the file, which says so.
         if (!failed) removeHealth(healthPath);
         return killed;
       })();
@@ -302,7 +408,7 @@ export async function startApp(options: AppOptions): Promise<App> {
       }
     };
 
-    return { ready, stop, report };
+    return { ready, ended, stop, report };
   } catch (error) {
     // Nobody gets an app to stop: what this start opened is closed here.
     startFailed(error);

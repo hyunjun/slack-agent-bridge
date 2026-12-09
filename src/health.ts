@@ -9,6 +9,15 @@
  * socket) is taken for a file that cannot be read, and nothing is read from it. Nor does the
  * writer wait: the temporary file is made anew, and whatever stood under its name (a named pipe,
  * a link) is removed and never opened.
+ *
+ * A daemon that is not connected says why where the connection of its chat service says why
+ * (`why`, `HealthWhy`). Beside `starting` and `disconnected` it says what the daemon waits for:
+ * few session starts are left and it does not connect before a time (`session_starts`), or the
+ * chat service cannot be reached and it keeps trying (`unreachable`). Beside `failed` it says
+ * why the daemon stopped: its connection ended for good (`ended`), with the word of the
+ * connection for the reason. The member is written only when there is something to say. A record
+ * without it is a whole record, and the member changes no other: a reader that does not know it
+ * reads the members it knows.
  */
 
 import { closeSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -17,6 +26,18 @@ import { join } from 'node:path';
 import { readRegularFile } from './config.ts';
 
 export type HealthState = 'starting' | 'connected' | 'disconnected' | 'stopping' | 'failed';
+
+/** Why a daemon is not connected, as the connection of its chat service says it. */
+export type HealthWhy =
+  /** Few session starts are left: the daemon does not connect before `until`, an ISO time. */
+  | { kind: 'session_starts'; until: string }
+  /** The chat service cannot be reached, and the daemon keeps trying. */
+  | { kind: 'unreachable' }
+  /**
+   * The connection ended for good, and the daemon stopped over it: a person has to repair
+   * something before a daemon can connect again. `reason` is the word of the connection for why.
+   */
+  | { kind: 'ended'; reason: string };
 
 export type Health = {
   /** Process id of the daemon that wrote the file. */
@@ -30,6 +51,12 @@ export type Health = {
   updatedAt: string;
   /** Why the sandbox does not work on this machine, when the daemon found that at its start. */
   sandbox?: string;
+  /**
+   * Why the daemon is not connected, where the connection of its chat service says why: what it
+   * waits for beside `starting` and `disconnected`, and why its connection ended for good beside
+   * `failed`. Absent when there is nothing to say.
+   */
+  why?: HealthWhy;
 };
 
 const STATES: readonly string[] = ['starting', 'connected', 'disconnected', 'stopping', 'failed'];
@@ -86,15 +113,30 @@ function isText(value: unknown): value is string {
 }
 
 /**
+ * Why a daemon is not connected, as a record holds it: an object of one of the three kinds, with
+ * the time or the word of its kind as a text that is not empty. Of such an object only what its
+ * kind has is kept. Undefined for anything else.
+ */
+function whyOf(value: unknown): HealthWhy | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const { kind, until, reason } = value as Record<string, unknown>;
+  if (kind === 'session_starts') return isText(until) ? { kind, until } : undefined;
+  if (kind === 'unreachable') return { kind };
+  if (kind === 'ended') return isText(reason) ? { kind, reason } : undefined;
+  return undefined;
+}
+
+/**
  * Read a health file.
  *
  * @returns What the file says, or `undefined` when there is no file, it cannot be read, or it
  *   does not hold a health record: a process id that is a whole number above zero, a known
  *   state, and a version, a start time and a time of writing that are texts and not empty. What
  *   those texts say is not checked, nor whether a process can have that id: whoever shows one of
- *   them or asks the system about the process takes care of that. Fields it does not know are
- *   left out of the result. Never throws, and never waits: what is no regular file cannot be
- *   read, and nothing is read from it.
+ *   them or asks the system about the process takes care of that. The same holds for the time
+ *   and the word of `why`, which is left out when it is no reason of a kind this reader knows.
+ *   Fields it does not know are left out of the result. Never throws, and never waits: what is
+ *   no regular file cannot be read, and nothing is read from it.
  */
 export function readHealth(file: string): Health | undefined {
   let parsed: unknown;
@@ -104,11 +146,13 @@ export function readHealth(file: string): Health | undefined {
     return undefined;
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
-  const { pid, version, startedAt, state, updatedAt, sandbox } = parsed as Record<string, unknown>;
+  const { pid, version, startedAt, state, updatedAt, sandbox, why } = parsed as Record<string, unknown>;
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1) return undefined;
   if (!isText(version) || !isText(startedAt) || !isText(updatedAt)) return undefined;
   if (typeof state !== 'string' || !STATES.includes(state)) return undefined;
   const health: Health = { pid, version, startedAt, state: state as HealthState, updatedAt };
   if (isText(sandbox)) health.sandbox = sandbox;
+  const reason = whyOf(why);
+  if (reason !== undefined) health.why = reason;
   return health;
 }

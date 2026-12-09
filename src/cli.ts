@@ -38,10 +38,16 @@
  *   the shell a person types in can hold credentials. A command that needs `HOME` or `PATH` and
  *   finds it missing, empty or not absolute says so and exits with 1.
  * - `doctor` and `init` need the app manifest of the directory the program lives in
- *   (`manifest/slack-app.json`). When it cannot be read or is no JSON, the command says so and
- *   exits with 1; `init --force` looks for a running daemon before it looks for the manifest.
- *   The manifest is never waited for: what stands in its place and is no regular file (a named
- *   pipe, a device, a socket) cannot be read.
+ *   (`manifest/slack-app.json`) for Slack: it names the scopes the Slack app needs. When it
+ *   cannot be read or is no JSON, the command says so and exits with 1; `init --force` looks
+ *   for a running daemon before it looks for the manifest. On a machine whose configuration
+ *   names Discord (`chatServiceOfFile`) nothing needs those scopes: `doctor` has no row of
+ *   Slack there, and `init` changes nothing there. The two commands do not ask for the manifest
+ *   on such a machine, and a program that has none runs them all the same. What they hand on in
+ *   its place reads the file only when the scopes are asked for after all (`manifestWhenAsked`).
+ *   `init --force` starts a machine over for Slack, whatever its configuration names, and needs
+ *   the manifest as on every machine. The manifest is never waited for: what stands in its
+ *   place and is no regular file (a named pipe, a device, a socket) cannot be read.
  * - Everything the command line says itself is for the person at the terminal, in Korean, one
  *   fact per line (the line of `version` is a name and a number, and a line of `project list`
  *   an alias and a directory). It never holds a token, a key or a value of a secrets file. An
@@ -283,7 +289,14 @@ import {
 } from './adapters/service-systemd.ts';
 import type { TerminalInput } from './adapters/terminal.ts';
 import type { AppOptions } from './app.ts';
-import { bridgePaths, type Config, loadSecrets, readRegularFile, secretValues } from './config.ts';
+import {
+  bridgePaths,
+  type Config,
+  chatServiceOfFile,
+  loadSecrets,
+  readRegularFile,
+  secretValues,
+} from './config.ts';
 import type { AgentKind } from './core/types.ts';
 import { type DaemonHost, EXIT, errorName, LOCK_FILE, runDaemon, runningDaemon } from './daemon.ts';
 import type { DeployDeps } from './deploy.ts';
@@ -973,6 +986,47 @@ function readManifest(root: string): unknown {
   }
 }
 
+/**
+ * The app manifest for a command that is not going to need it: nothing is read now. It holds
+ * the one part of the manifest a command reads, the scopes of the Slack app
+ * (`oauth_config`), and reads the file each time that part is asked for. So a machine that
+ * turns out to need the scopes after all, because its configuration was replaced meanwhile, is
+ * judged by the scopes the manifest names and not by none. A manifest that cannot be read then
+ * names no scope, as `requiredBotScopes` says of every part it cannot read.
+ */
+function manifestWhenAsked(root: string): unknown {
+  return Object.defineProperty({}, 'oauth_config', {
+    enumerable: true,
+    get(): unknown {
+      const manifest = readManifest(root);
+      const holds =
+        typeof manifest === 'object' && manifest !== null && Object.hasOwn(manifest, 'oauth_config');
+      return holds ? (manifest as { oauth_config: unknown }).oauth_config : undefined;
+    },
+  });
+}
+
+/**
+ * Whether the configuration of the machine names Discord. A home directory in which the bridge
+ * cannot name its configuration names no chat service.
+ */
+function namesDiscord(home: string): boolean {
+  try {
+    return chatServiceOfFile(join(bridgePaths(home).configDir, 'config.json')) === 'discord';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The app manifest a command hands on (see the rules for every command in the header): read
+ * now, unless the configuration of the machine names Discord, where nothing needs it.
+ * @throws a `CliError` that says so when the manifest is needed and cannot be read.
+ */
+function manifestFor(root: string, home: string): unknown {
+  return namesDiscord(home) ? manifestWhenAsked(root) : readManifest(root);
+}
+
 /** The modules that do the work of the commands. Each is loaded when a command needs it. */
 export type Modules = {
   doctor(): Promise<Pick<typeof import('./doctor.ts'), 'runDoctor' | 'formatReport'>>;
@@ -1237,7 +1291,7 @@ async function doctorCommand({ io, args }: CommandContext, wiring: Wiring): Prom
     base,
     platform: io.platform,
     nodeVersion: process.versions.node,
-    manifest: readManifest(io.root),
+    manifest: manifestFor(io.root, base.home),
     sandbox: (path) => wiring.sandbox({ path, platform: io.platform }),
     agentVersion: (agent, env) => wiring.agentVersion(agent, env),
     isAlive: (pid) => processExists(pid),
@@ -1291,7 +1345,8 @@ async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promis
       return EXIT.failed;
     }
   }
-  const manifest = readManifest(io.root);
+  // A run that starts the machine over sets it up for Slack, whatever it is set up for now.
+  const manifest = args.includes('--force') ? readManifest(io.root) : manifestFor(io.root, home);
   const [init, terminal, slack] = await Promise.all([
     wiring.modules.init(),
     wiring.modules.terminal(),

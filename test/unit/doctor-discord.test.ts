@@ -747,3 +747,292 @@ describe('the rows of a chat service', () => {
     assert.match(neither.detail ?? '', /"slack" or "discord", and holds neither/);
   });
 });
+
+// ----------------------------------------------------------------------------- why the daemon is not connected
+
+describe('the health check, where the record of the daemon says why it is not connected', () => {
+  type Why = NonNullable<Health['why']>;
+  type Service = { loaded: boolean; running?: boolean; pid?: number; lastExitCode?: number };
+
+  const RUNS: Service = { loaded: true, running: true, pid: PID };
+  const STOPPED: Service = { loaded: true, running: false, lastExitCode: 1 };
+  const NOT_LOADED: Service = { loaded: false };
+
+  /** The time a daemon that waits for session starts waits until, as its record holds it. */
+  const UNTIL = '2026-01-01T00:05:00.000Z';
+
+  const STARTING = '데몬이 시작하는 중입니다.';
+  const DISCONNECTED = '데몬이 Discord와 연결이 끊긴 상태입니다.';
+  const UNREACHABLE = 'Discord에 연결하지 못해 계속 다시 시도하고 있습니다.';
+  const KEEPS_TRYING = '데몬이 스스로 다시 시도하니 네트워크를 확인해 주세요.';
+  const AFTER_THAT_TIME = '그 시각이 지난 뒤 다시 실행해 주세요.';
+  const LOGS = '~/.local/state/slack-agent-bridge/logs 디렉터리의 로그를 확인해 주세요.';
+
+  /** What the check says of few session starts: until when the daemon waits, in the time `shown`. */
+  const fewStarts = (shown: string): string =>
+    `Discord가 하루에 허용하는 세션 시작 횟수가 얼마 남지 않아 ${shown}까지 기다렸다가 연결합니다.`;
+
+  /**
+   * A machine of Discord whose daemon lives and wrote this record, under this service; null for
+   * a run that was given no service.
+   */
+  const recorded = (
+    record: Partial<Health>,
+    service: Service | null = RUNS,
+    options: FixtureOptions = {},
+  ): Fixture =>
+    fixture({
+      ...options,
+      daemon: health(record),
+      deps: { service: service === null ? undefined : { status: async () => service as never } },
+    });
+
+  /** The time the detail of a result names, as the date and the time of day it is written in. */
+  function timeIn(detail: string | undefined): string {
+    const found = /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.exec(detail ?? '');
+    assert.ok(found !== null, `the detail names no time: ${detail}`);
+    return found[0];
+  }
+
+  it('says beside the word that the daemon is starting that few session starts are left and until when it waits, in the time of this machine', async () => {
+    const result = await check(
+      recorded({ state: 'starting', why: { kind: 'session_starts', until: UNTIL } }),
+      'health',
+    );
+    const shown = timeIn(result.detail);
+    assert.deepEqual(result, {
+      id: 'health',
+      title: '데몬 상태',
+      status: 'warn',
+      detail: `${STARTING} ${fewStarts(shown)}`,
+      hint: AFTER_THAT_TIME,
+    });
+    // Read as a time of this machine, what is shown is the time of the record.
+    const [year, month, day, hour, minute, second] = shown.split(/\D/).map(Number);
+    assert.equal(
+      new Date(year ?? 0, (month ?? 0) - 1, day, hour, minute, second).getTime(),
+      Date.parse(UNTIL),
+    );
+  });
+
+  it('shows that time as the clock of the machine shows it, wherever the machine stands', async () => {
+    const zones: readonly (readonly [zone: string, shown: string])[] = [
+      ['Asia/Seoul', '2026-01-01 09:05:00'],
+      ['America/New_York', '2025-12-31 19:05:00'],
+      ['UTC', '2026-01-01 00:05:00'],
+    ];
+    const before = process.env.TZ;
+    try {
+      for (const [zone, shown] of zones) {
+        process.env.TZ = zone;
+        const result = await check(
+          recorded({ state: 'starting', why: { kind: 'session_starts', until: UNTIL } }),
+          'health',
+        );
+        assert.equal(result.detail, `${STARTING} ${fewStarts(shown)}`, zone);
+      }
+    } finally {
+      if (before === undefined) delete process.env.TZ;
+      else process.env.TZ = before;
+    }
+  });
+
+  it('says beside it that Discord cannot be reached and that the daemon keeps trying', async () => {
+    const result = await check(recorded({ state: 'starting', why: { kind: 'unreachable' } }), 'health');
+    assert.deepEqual(
+      [result.status, result.detail, result.hint],
+      ['warn', `${STARTING} ${UNREACHABLE}`, KEEPS_TRYING],
+    );
+  });
+
+  it('says the same beside the word that the daemon is disconnected', async () => {
+    const waiting = await check(
+      recorded({ state: 'disconnected', why: { kind: 'session_starts', until: UNTIL } }),
+      'health',
+    );
+    assert.deepEqual(
+      [waiting.status, waiting.detail, waiting.hint],
+      ['warn', `${DISCONNECTED} ${fewStarts(timeIn(waiting.detail))}`, AFTER_THAT_TIME],
+    );
+    const unreachable = await check(
+      recorded({ state: 'disconnected', why: { kind: 'unreachable' } }),
+      'health',
+    );
+    assert.deepEqual(
+      [unreachable.status, unreachable.detail, unreachable.hint],
+      ['warn', `${DISCONNECTED} ${UNREACHABLE}`, KEEPS_TRYING],
+    );
+  });
+
+  it('says that the daemon waits, and names no time, where the record holds none it can read', async () => {
+    for (const until of ['soon', 'T', '2026-13-45T99:99:99.000Z']) {
+      const result = await check(
+        recorded({ state: 'starting', why: { kind: 'session_starts', until } }),
+        'health',
+      );
+      assert.deepEqual(
+        [result.status, result.detail, result.hint],
+        [
+          'warn',
+          `${STARTING} Discord가 하루에 허용하는 세션 시작 횟수가 얼마 남지 않아 기다렸다가 연결합니다.`,
+          '잠시 뒤 다시 실행해 주세요.',
+        ],
+        until,
+      );
+    }
+  });
+
+  /** The secrets file of the machine, as a hint names it. */
+  const TOKEN_FILE = '~/.config/slack-agent-bridge/discord.env';
+  const THEN_IT_CONNECTS = '고친 뒤 데몬이 다시 시작되면 연결됩니다.';
+
+  /** Each reason for which the connection of Discord ends for good: what the check says happened, and what to do. */
+  const ENDED: readonly (readonly [reason: string, detail: string, hint: string])[] = [
+    [
+      'token_refused',
+      'Discord가 봇 토큰을 거부해 데몬이 멈췄습니다.',
+      `${TOKEN_FILE} 파일의 DISCORD_BOT_TOKEN에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다. ${THEN_IT_CONNECTS}`,
+    ],
+    [
+      'intents_not_allowed',
+      'Discord가 봇이 요청한 인텐트를 허용하지 않아 데몬이 멈췄습니다.',
+      `Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요. ${THEN_IT_CONNECTS}`,
+    ],
+    [
+      'close_code',
+      'Discord가 다시 연결할 수 없다는 코드로 연결을 닫아 데몬이 멈췄습니다.',
+      '브리지를 새 버전으로 업데이트해 주세요. Discord가 이 버전의 연결 방식을 더는 받지 않습니다.',
+    ],
+    [
+      'no_token',
+      '봇 토큰을 Discord에 보낼 수 없어 데몬이 멈췄습니다.',
+      `${TOKEN_FILE} 파일의 DISCORD_BOT_TOKEN 값을 확인해 주세요. ${THEN_IT_CONNECTS}`,
+    ],
+    [
+      'no_identity',
+      'Discord가 봇이 누구인지 알려 주지 않아 데몬이 멈췄습니다.',
+      '데몬을 다시 시작해 주세요. 같은 이유로 또 멈추면 브리지를 새 버전으로 업데이트해야 합니다.',
+    ],
+  ];
+
+  it('says of a daemon whose connection ended for good that it stopped and why, and what to do about that reason, in the place of its words about a start that failed', async () => {
+    for (const [reason, detail, hint] of ENDED) {
+      for (const [service, status] of [
+        [RUNS, 'fail'],
+        [STOPPED, 'warn'],
+        [NOT_LOADED, 'warn'],
+        [null, 'warn'],
+      ] as const) {
+        const result = await check(
+          recorded({ state: 'failed', why: { kind: 'ended', reason } }, service),
+          'health',
+        );
+        assert.deepEqual(
+          result,
+          { id: 'health', title: '데몬 상태', status, detail, hint },
+          `${reason} ${JSON.stringify(service)}`,
+        );
+        // A daemon that stopped over it does not connect again by itself, and no word says that it does.
+        assert.doesNotMatch(`${result.detail} ${result.hint}`, /스스로|시작하지 못했다고|마지막 시작/);
+      }
+    }
+  });
+
+  it('says so whether or not the process of the record still lives: the record says that the daemon failed', async () => {
+    const [reason, detail, hint] = ENDED[0] ?? ['', '', ''];
+    for (const alive of [true, false]) {
+      const machine = recorded({ state: 'failed', why: { kind: 'ended', reason } });
+      machine.deps.isAlive = () => alive;
+      const result = await check(machine, 'health');
+      assert.deepEqual([result.status, result.detail, result.hint], ['fail', detail, hint], String(alive));
+    }
+  });
+
+  it('names a reason it has no words for by its word where that is a plain one, and points to the log', async () => {
+    const rows: readonly (readonly [reason: string, detail: string])[] = [
+      [
+        'a_reason_of_a_later_release',
+        'Discord와 연결이 완전히 끝나 데몬이 멈췄습니다 (a_reason_of_a_later_release).',
+      ],
+      ['a reason of a later release', 'Discord와 연결이 완전히 끝나 데몬이 멈췄습니다.'],
+      ['Token_Refused', 'Discord와 연결이 완전히 끝나 데몬이 멈췄습니다.'],
+      [OWNER, 'Discord와 연결이 완전히 끝나 데몬이 멈췄습니다.'],
+      [`ended_for_${OWNER}`, 'Discord와 연결이 완전히 끝나 데몬이 멈췄습니다.'],
+      [`x${'y'.repeat(40)}`, 'Discord와 연결이 완전히 끝나 데몬이 멈췄습니다.'],
+      ['toString', 'Discord와 연결이 완전히 끝나 데몬이 멈췄습니다.'],
+    ];
+    for (const [reason, detail] of rows) {
+      const report = await runDoctor(recorded({ state: 'failed', why: { kind: 'ended', reason } }).deps);
+      const result = resultOf(report, 'health');
+      assert.deepEqual([result.status, result.detail, result.hint], ['fail', detail, LOGS], reason);
+      assert.doesNotMatch(everythingSaid(report), /\d{17,}/, 'no id of Discord is in a result');
+    }
+  });
+
+  it('says nothing of a reason beside a state it does not belong to: the row is the one of a record without it', async () => {
+    const waits: readonly Why[] = [{ kind: 'session_starts', until: UNTIL }, { kind: 'unreachable' }];
+    const ended: Why = { kind: 'ended', reason: 'token_refused' };
+    const rows: readonly (readonly [Health['state'], readonly Why[]])[] = [
+      ['connected', [...waits, ended]],
+      ['stopping', [...waits, ended]],
+      ['starting', [ended]],
+      ['disconnected', [ended]],
+      ['failed', waits],
+    ];
+    for (const [state, reasons] of rows) {
+      for (const service of [RUNS, NOT_LOADED]) {
+        const plain = await check(recorded({ state }, service), 'health');
+        for (const why of reasons) {
+          const result = await check(recorded({ state, why }, service), 'health');
+          assert.deepEqual(result, plain, `${state} ${JSON.stringify(why)}`);
+        }
+      }
+    }
+  });
+
+  it('says that the daemon is not running, and nothing of what it waited for, once its process is gone', async () => {
+    for (const why of [{ kind: 'session_starts', until: UNTIL }, { kind: 'unreachable' }] as const) {
+      const machine = recorded({ state: 'starting', why });
+      machine.deps.isAlive = () => false;
+      const result = await check(machine, 'health');
+      assert.deepEqual(
+        [result.status, result.detail, result.hint],
+        ['fail', `상태를 기록한 데몬(pid ${PID})이 실행 중이 아닙니다.`, LOGS],
+      );
+    }
+  });
+
+  it('prints the row as one line with what to do below it, as every row', async () => {
+    const report = await runDoctor(recorded({ state: 'starting', why: { kind: 'unreachable' } }).deps);
+    assert.ok(
+      formatReport(report).includes(`\n⚠ 데몬 상태: ${STARTING} ${UNREACHABLE}\n  ${KEEPS_TRYING}\n`),
+      formatReport(report),
+    );
+    const failed = await runDoctor(
+      recorded({ state: 'failed', why: { kind: 'ended', reason: 'close_code' } }).deps,
+    );
+    assert.ok(
+      formatReport(failed).includes(`\n✖ 데몬 상태: ${ENDED[2]?.[1]}\n  ${ENDED[2]?.[2]}\n`),
+      formatReport(failed),
+    );
+    assert.equal(failed.ok, false);
+  });
+
+  it('names the chat service of the machine in these words as well, and has the words about a reason of Discord for a machine of Discord alone', async () => {
+    const ofSlack = (record: Partial<Health>): Fixture =>
+      recorded(record, RUNS, { config: slackConfig(), slackEnv: SLACK_ENV });
+    const unreachable = await check(ofSlack({ state: 'starting', why: { kind: 'unreachable' } }), 'health');
+    assert.deepEqual(
+      [unreachable.status, unreachable.detail, unreachable.hint],
+      ['warn', `${STARTING} Slack에 연결하지 못해 계속 다시 시도하고 있습니다.`, KEEPS_TRYING],
+    );
+    const ended = await check(
+      ofSlack({ state: 'failed', why: { kind: 'ended', reason: 'token_refused' } }),
+      'health',
+    );
+    assert.deepEqual(
+      [ended.status, ended.detail, ended.hint],
+      ['fail', 'Slack과 연결이 완전히 끝나 데몬이 멈췄습니다 (token_refused).', LOGS],
+    );
+  });
+});

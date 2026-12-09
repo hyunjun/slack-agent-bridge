@@ -71,6 +71,17 @@
  *    over the whole run: one that arrives while the bridge is stopping ends the wait unless it is
  *    the first of the run, wherever the earlier ones arrived (before there was an app, as what
  *    began the stop, or during it).
+ * 6. When the bridge says that the connection of its chat service has ended for good
+ *    (`app.ended` resolves), the sentence it says so with is printed, the bridge is stopped
+ *    (`app.stop()`), and the result is `EXIT.failed`. The sentence is one line that says what
+ *    happened and what a person does about it, in fixed words of the connection that hold no
+ *    token and no id (`ConnectionEnd` of `chat.ts`). It is printed without characters that act
+ *    on a terminal, and where the bridge names no sentence, one line says that the connection
+ *    has ended. The service manager starts a fresh daemon after that, and its start fails until
+ *    a person has repaired what the sentence names. An end the bridge reports after a stop has
+ *    begun changes nothing, neither the result nor what is printed: what began the stop has
+ *    decided the result. A bridge that has no word for such an end (`ended` is absent) never
+ *    ends this way, and a word that fails is no end.
  *
  * `runDaemon` never rejects. What it prints is English, without a secret, a token or an
  * identifier of the workspace or a person. It says each thing in one line, with one exception:
@@ -203,14 +214,33 @@ function reasonOf(error: unknown): string {
   return errorName(error);
 }
 
-/** The message of an error as lines fit to print, or one line with its name when it has none. */
-function messageLines(error: unknown): string[] {
-  const message = error instanceof Error ? String(error.message) : '';
-  const lines = message
+/** A text as lines fit to print: without characters that act on a terminal, and without blank lines. */
+function printable(text: string): string[] {
+  return text
     .split(/\r\n|\n|\r/)
     .map((line) => line.replace(CONTROL, '').trimEnd())
     .filter((line) => line.trim() !== '');
+}
+
+/** The message of an error as lines fit to print, or one line with its name when it has none. */
+function messageLines(error: unknown): string[] {
+  const lines = printable(error instanceof Error ? String(error.message) : '');
   return lines.length > 0 ? lines : [`the bridge could not start (${errorName(error)})`];
+}
+
+/**
+ * What a bridge said of the end of its connection as lines fit to print: its sentence, or one
+ * fixed line where it names none. Never throws.
+ */
+function endLines(end: unknown): string[] {
+  let sentence: unknown;
+  try {
+    sentence = (end as { sentence?: unknown } | null | undefined)?.sentence;
+  } catch {
+    sentence = undefined;
+  }
+  const lines = typeof sentence === 'string' ? printable(sentence) : [];
+  return lines.length > 0 ? lines : ['the connection of the chat service has ended for good'];
 }
 
 // ----------------------------------------------------------------------------- lock
@@ -597,6 +627,15 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
       else if (uncaught > 1) giveUp('a second error was not caught while the bridge was stopping');
     };
 
+    /** The bridge says that the connection of its chat service has ended for good. */
+    const onEnded = (end: unknown): void => {
+      // A stop that is under way was asked for by something else, and that decides the result.
+      if (phase !== 'running') return;
+      failed = true;
+      for (const line of endLines(end)) say(line);
+      stop();
+    };
+
     const started = (bridge: App): void => {
       app = bridge;
       phase = 'running';
@@ -608,6 +647,10 @@ export async function runDaemon(options: DaemonOptions): Promise<number> {
         say('the bridge could not start; its log has the reason');
         stop();
       });
+      // So does the word of the bridge about the end of its connection, where it has one: a word
+      // that fails is no end, and no error nothing caught.
+      const ended: unknown = bridge.ended;
+      if (ended !== undefined) Promise.resolve(ended).then(onEnded, () => {});
       if (stopWanted) stop();
     };
 

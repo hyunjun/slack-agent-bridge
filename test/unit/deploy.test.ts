@@ -824,6 +824,32 @@ describe('deploy', () => {
     assert.deepEqual(m.naps, [HEALTH_POLL_MS, HEALTH_POLL_MS, HEALTH_POLL_MS]);
   });
 
+  it(
+    'is not disturbed by what a health file says of why a daemon is not connected: it waits for a daemon that says so as for every daemon that is starting, and goes by the state alone',
+    LIMIT,
+    async () => {
+      const reasons: readonly NonNullable<Health['why']>[] = [
+        { kind: 'session_starts', until: '2026-01-01T00:05:00.000Z' },
+        { kind: 'unreachable' },
+      ];
+      for (const why of reasons) {
+        const waiting: Machine = installed({
+          // The new daemon waits for three looks' time, says why, and connects.
+          reports: (version) =>
+            version === versionOf(NEW) && waiting.naps.length < 3 ? { state: 'starting', why } : {},
+        });
+        assert.deepEqual(await waiting.deploy(), deployed(true), why.kind);
+        assert.deepEqual(waiting.naps, [HEALTH_POLL_MS, HEALTH_POLL_MS, HEALTH_POLL_MS], why.kind);
+
+        // A record that holds such a member is a record like every other: one that says
+        // `connected` is a daemon that is up.
+        const up = installed({ reports: () => ({ why }) });
+        assert.deepEqual(await up.deploy(), deployed(true), why.kind);
+        assert.deepEqual(up.naps, [HEALTH_POLL_MS], 'taken for up at the first look at what it wrote');
+      }
+    },
+  );
+
   it('uses a release that is there with a RELEASE file naming the commit as it is', LIMIT, async () => {
     const m = installed();
     const release = m.addRelease(NEW, '2026-02-02T00:00:00.000Z');

@@ -10,6 +10,8 @@ import { discordProfile } from '../../src/core/profile-discord.ts';
 import { ACTIONS, createRenderer } from '../../src/core/renderer.ts';
 import { CONTINUE_TEXT } from '../../src/core/session.ts';
 import type { SessionRecord } from '../../src/core/types.ts';
+import { STOP_DEADLINE_MS } from '../../src/daemon.ts';
+import type { Health } from '../../src/health.ts';
 import { ANNOUNCE_EVERY_MS, ANNOUNCED_KEY } from '../../src/runtime.ts';
 import { discordSafety } from '../fakes/discord-safety.ts';
 import {
@@ -25,7 +27,14 @@ import {
   skipUnless,
   uniqueSleep,
 } from '../fakes/fake-anthropic.ts';
-import { type FakeRequest, IDS, interactiveComponents, ROUTES } from '../fakes/fake-discord.ts';
+import {
+  answers,
+  type FakeDiscord,
+  type FakeRequest,
+  IDS,
+  interactiveComponents,
+  ROUTES,
+} from '../fakes/fake-discord.ts';
 import { installLoopbackGuard } from '../fakes/loopback-guard.ts';
 import {
   allowedBy,
@@ -1514,6 +1523,749 @@ describe('The daemon on a machine of Discord at its start', () => {
       );
     },
   );
+});
+
+// ----------------------------------------------------------------------------- a connection that is not up, or ends for good
+
+/** How far a time the daemon names may lie from the time a scenario works out for it: a second. */
+const TO_THE_SECOND_MS = 1000;
+
+/**
+ * How long a daemon with no task may take to end once its connection has ended for good: it has
+ * no agent to stop and nothing to send.
+ */
+const ENDS_WITHIN_MS = 10_000;
+
+/**
+ * When the stand-in made one of its records, on the clock of this machine: it times its records
+ * from the moment it was made.
+ */
+function timeOf(fake: FakeDiscord, record: { t: number }): number {
+  return Date.now() - fake.now() + record.t;
+}
+
+/** The lines of a daemon's log about the end of its connection for good, each with its level and what it holds. */
+function endsInLog(machine: Machine): unknown[] {
+  return machine
+    .log()
+    .filter((line) => line.msg === 'discord connection ended for good')
+    .map((line) => [line.level, line.fields]);
+}
+
+/**
+ * What the health file of a daemon says once it says that the daemon waits for session starts,
+ * and the time it names.
+ */
+async function waitingForSessionStarts(
+  machine: Machine,
+  daemon: Daemon,
+): Promise<{ health: Health; until: number }> {
+  const health = await machine.until(() => {
+    const now = machine.health();
+    assert.equal(daemon.exit, undefined, `the daemon ended while it waited\n${machine.report()}`);
+    return now?.pid === daemon.pid && now.why !== undefined ? now : undefined;
+  }, 'the health file to say why the daemon is not connected');
+  assert.ok(health.why?.kind === 'session_starts', machine.report());
+  const until = Date.parse(health.why.until);
+  assert.equal(new Date(until).toISOString(), health.why.until, 'the file holds the time as an ISO time');
+  assert.deepEqual(Object.keys(health), ['pid', 'version', 'startedAt', 'state', 'updatedAt', 'why']);
+  return { health, until };
+}
+
+/**
+ * Holds that doctor says of a daemon that waits for session starts what it says of every daemon
+ * in that state, and behind it that the daemon waits and until when: the time of the health
+ * file, to the second, as the clock of this machine shows it.
+ */
+async function doctorNamesTheTime(machine: Machine, first: string, until: number): Promise<void> {
+  const row = await machine.doctorOnDaemon();
+  const shown = /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.exec(row.detail ?? '')?.[0] ?? '';
+  assert.deepEqual(
+    [row.status, row.detail, row.hint],
+    [
+      'warn',
+      `${first} Discord가 하루에 허용하는 세션 시작 횟수가 얼마 남지 않아 ${shown}까지 기다렸다가 연결합니다.`,
+      '그 시각이 지난 뒤 다시 실행해 주세요.',
+    ],
+  );
+  const [year, month, day, hour, minute, second] = shown.split(/\D/).map(Number);
+  assert.equal(
+    new Date(year ?? 0, (month ?? 0) - 1, day, hour, minute, second).getTime(),
+    Math.floor(until / 1000) * 1000,
+    'read as a time of this machine, what doctor shows is the time of the file',
+  );
+}
+
+describe('The daemon on a machine of Discord whose connection is not up', () => {
+  it(
+    'With too few session starts left to identify, the health file of the daemon says beside the word that it is starting that it waits for session starts and until when, to the second, and doctor says so in the time of this machine; the file never names a time that has passed: when the time has come, the daemon asks Discord again and opens its connection by itself, and from then on neither the file nor doctor says anything of a wait, while nothing is connected yet and once it is.',
+    NO_AGENT,
+    async (t) => {
+      const machine = await bench.machine(t);
+      const { fake } = machine.chat;
+      // Discord says once that too few session starts are left for this bot, and that the limit
+      // resets in four seconds. The daemon waits for that, and a second more. Asked again, Discord
+      // has every session start of the day: so the wait does not depend on how soon the daemon asks.
+      const resetAfterMs = 4000;
+      const waitMs = resetAfterMs + 1000;
+      fake.script(ROUTES.gatewayBot, async (_request, next) => {
+        const own = await next();
+        const body = own.json as { session_start_limit: Record<string, number> };
+        const limit = { ...body.session_start_limit, remaining: 50, reset_after: resetAfterMs };
+        return { ...own, json: { ...body, session_start_limit: limit } };
+      });
+      // Discord takes the connection the daemon opens when its wait is over and says nothing on
+      // it until the scenario lets it: meanwhile the daemon is connecting, and waits for nothing.
+      fake.helloOnConnect = false;
+
+      const daemon = machine.launch();
+      const { health: waiting, until } = await waitingForSessionStarts(machine, daemon);
+
+      assert.equal(waiting.state, 'starting');
+      const [asked] = fake.calls(ROUTES.gatewayBot);
+      assert.ok(asked !== undefined, 'the daemon asked how many session starts are left');
+      const answered = timeOf(fake, asked);
+      assert.ok(
+        Math.abs(until - (answered + waitMs)) <= TO_THE_SECOND_MS,
+        `the daemon says that it waits until ${until - answered} ms after Discord answered`,
+      );
+      assert.deepEqual([fake.connections.length, fake.identifies.length], [0, 0]);
+      await doctorNamesTheTime(machine, '데몬이 시작하는 중입니다.', until);
+
+      // Whoever looks at the file, at any moment: a time it names lies ahead. Once the time has
+      // come the file names none, and says what it says of every daemon that is starting.
+      const over = await machine.until(() => {
+        const now = machine.health();
+        assert.equal(daemon.exit, undefined, `the daemon ended while it waited\n${machine.report()}`);
+        if (now === undefined || now.why === undefined) return now;
+        assert.ok(
+          now.why.kind === 'session_starts' && Date.parse(now.why.until) > Date.now() - TO_THE_SECOND_MS,
+          `the health file names a time that has passed: ${JSON.stringify(now.why)}`,
+        );
+        return undefined;
+      }, 'the health file to say nothing of the wait any more');
+      assert.ok(Date.now() >= until - 250, 'the file said nothing of the wait before the time it had named');
+      assert.deepEqual({ pid: over.pid, state: over.state }, { pid: daemon.pid, state: 'starting' });
+
+      // At that time the daemon asked again, as it had said, and opened its connection: nobody
+      // had to start it again. Discord has said nothing on the connection yet.
+      const again = await machine.until(() => fake.calls(ROUTES.gatewayBot)[1], 'the daemon to ask again');
+      const askedAgain = timeOf(fake, again);
+      assert.ok(
+        askedAgain >= until - 250 && askedAgain <= until + TO_THE_SECOND_MS,
+        `the daemon asked again ${askedAgain - until} ms after the time it had named`,
+      );
+      assert.equal(await fake.waitForConnections(1, WAIT_MS), true, 'the daemon opened no connection');
+      assert.equal(fake.identifies.length, 0);
+      const connecting = await machine.doctorOnDaemon();
+      assert.deepEqual(
+        [connecting.status, connecting.detail, connecting.hint],
+        ['warn', '데몬이 시작하는 중입니다.', '잠시 뒤 다시 실행해 주세요.'],
+      );
+      assert.equal(machine.health()?.why, undefined);
+
+      // Discord greets the daemon: it identifies and is connected.
+      fake.sendHello();
+      const connected = await machine.connected(daemon);
+      assert.equal(connected.why, undefined, 'a daemon that is connected waits for nothing');
+      assert.deepEqual(
+        fake.identifies.map((identify) => identify.outcome),
+        ['ready'],
+      );
+      const up = await machine.doctorOnDaemon();
+      assert.deepEqual(
+        [up.status, up.detail, up.hint],
+        ['ok', `Discord에 연결되어 있습니다 (pid ${daemon.pid}, 버전 ${VERSION}).`, undefined],
+      );
+
+      assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
+      assert.deepEqual(machine.stateEntries(), ['logs', 'state.json']);
+      await machine.until(
+        () => machine.running().length === 0,
+        'every process of the machine to be gone',
+        PROCESSES_EVERY_MS,
+      );
+    },
+  );
+
+  it(
+    'With six hundred, with four hundred and ninety-nine and with ninety-nine session starts left, the health file names the time the daemon waits until, to the second: thirty seconds, five minutes, and the reset of the limit with a second more, each counted from the answer of Discord; the time lies ahead, doctor shows it as the clock of this machine does, no session start is spent, and a daemon that is stopped while it waits takes its file with it.',
+    NO_AGENT,
+    async (t) => {
+      const machine = await bench.machine(t);
+      const { fake } = machine.chat;
+      // When the limit resets, as Discord says with the limit: in an hour.
+      const resetAfterMs = 3_600_000;
+      // How many session starts are left, and how long the daemon waits with them, given in how
+      // long Discord said that the limit resets.
+      const rows: readonly (readonly [left: number, waitMs: (resetAfter: number) => number])[] = [
+        [600, () => 30_000],
+        [499, () => 300_000],
+        [99, (resetAfter) => resetAfter + 1000],
+      ];
+
+      for (const [left, waitOf] of rows) {
+        fake.setSessionStarts({ remaining: left, resetAfterMs });
+        const mark = fake.calls(ROUTES.gatewayBot).length;
+        const daemon = machine.launch();
+        const { health, until } = await waitingForSessionStarts(machine, daemon);
+
+        const asked = fake.calls(ROUTES.gatewayBot)[mark];
+        assert.ok(asked !== undefined, `${left} left: the daemon asked how many session starts are left`);
+        const answer = asked.response?.body as
+          | { session_start_limit?: { remaining?: number; reset_after?: number } }
+          | undefined;
+        const limit = answer?.session_start_limit;
+        assert.equal(limit?.remaining, left);
+        const waitMs = waitOf(limit?.reset_after ?? Number.NaN);
+        const expected = timeOf(fake, asked) + waitMs;
+        assert.ok(
+          Math.abs(until - expected) <= TO_THE_SECOND_MS,
+          `${left} left: the daemon names a time ${until - expected} ms from the one it waits until`,
+        );
+        assert.ok(until > Date.now(), `${left} left: the time has passed`);
+        assert.equal(health.state, 'starting', `${left} left`);
+        await doctorNamesTheTime(machine, '데몬이 시작하는 중입니다.', until);
+        await fake.barrier();
+        assert.deepEqual([fake.connections.length, fake.identifies.length], [0, 0], `${left} left`);
+
+        assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER, `${left} left`);
+        assert.deepEqual([daemon.stdout, daemon.stderr], ['', ''], `${left} left`);
+        assert.equal(machine.health(), undefined, `${left} left: the health file stayed`);
+        assert.equal(fake.sessionStartLimit.remaining, left, `${left} left: a session start was spent`);
+      }
+      assert.deepEqual(machine.chat.messages(), []);
+      await machine.until(
+        () => machine.running().length === 0,
+        'every process of the machine to be gone',
+        PROCESSES_EVERY_MS,
+      );
+    },
+  );
+
+  it(
+    'While Discord cannot be reached at the start, the health file of the daemon says so beside the word that it is starting, and doctor says that the daemon keeps trying and what to look at; the daemon asks again by itself, connects once Discord answers, and neither says anything of it any more.',
+    NO_AGENT,
+    async (t) => {
+      const machine = await bench.machine(t);
+      const { fake } = machine.chat;
+      // Discord cannot be asked who the bot is: the first question gets no answer, the second a
+      // failure of Discord's own. The third is answered.
+      fake.script(ROUTES.currentUser, () => answers.reset());
+      fake.script(ROUTES.currentUser, () => answers.serverError(503));
+
+      const daemon = machine.launch();
+      const waiting = await machine.until(() => {
+        const now = machine.health();
+        assert.equal(daemon.exit, undefined, `the daemon ended while it asked\n${machine.report()}`);
+        return now?.pid === daemon.pid && now.why !== undefined ? now : undefined;
+      }, 'the health file to say why the daemon is not connected');
+
+      assert.deepEqual(
+        { state: waiting.state, why: waiting.why },
+        { state: 'starting', why: { kind: 'unreachable' } },
+      );
+      const row = await machine.doctorOnDaemon();
+      assert.deepEqual(
+        [row.status, row.detail, row.hint],
+        [
+          'warn',
+          '데몬이 시작하는 중입니다. Discord에 연결하지 못해 계속 다시 시도하고 있습니다.',
+          '데몬이 스스로 다시 시도하니 네트워크를 확인해 주세요.',
+        ],
+      );
+      assert.deepEqual([fake.connections.length, fake.identifies.length], [0, 0]);
+
+      // Nobody starts it again: it asks until Discord answers, and connects.
+      const connected = await machine.connected(daemon);
+      assert.equal(connected.why, undefined, 'a daemon that is connected waits for nothing');
+      await fake.barrier();
+      assert.deepEqual(
+        fake.calls(ROUTES.currentUser).map((request) => request.responded),
+        ['reset', 503, 200],
+      );
+      assert.deepEqual(
+        fake.identifies.map((identify) => identify.outcome),
+        ['ready'],
+      );
+      const up = await machine.doctorOnDaemon();
+      assert.deepEqual(
+        [up.status, up.detail, up.hint],
+        ['ok', `Discord에 연결되어 있습니다 (pid ${daemon.pid}, 버전 ${VERSION}).`, undefined],
+      );
+
+      assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
+      assert.deepEqual(machine.stateEntries(), ['logs', 'state.json']);
+      assert.deepEqual(tokenIn(machine.logText()), [], 'the log holds the token of the bot');
+      await machine.until(
+        () => machine.running().length === 0,
+        'every process of the machine to be gone',
+        PROCESSES_EVERY_MS,
+      );
+    },
+  );
+
+  it(
+    'A connection that only drops and comes back does not end the daemon: cut without a word, and then closed with a code after which a new session is started, the daemon says each time that it is disconnected and then that it is connected again, runs on, says nothing on its error output and nothing of an end, and stops in order when it is told to.',
+    NO_AGENT,
+    async (t) => {
+      // The scenario is about a daemon that connects again, and not about how soon Discord takes
+      // a second Identify: the stand-in takes one at once.
+      const machine = await bench.machine(t, { discord: { identifyWindowMs: 0 } });
+      const { fake } = machine.chat;
+      const daemon = await machine.start();
+      const changes = (): unknown[] =>
+        machine
+          .log()
+          .filter((line) => line.msg === 'discord connection changed')
+          .map((line) => line.fields?.state);
+      // How the connection is lost, and what the daemon sends to have one again: a Resume of the
+      // session it had, or the Identify of a new one.
+      const drops: readonly (readonly [
+        what: string,
+        drop: () => void,
+        resumes: number,
+        identifies: number,
+      ])[] = [
+        ['the connection is cut without a close', () => fake.cutConnection(), 1, 1],
+        [
+          'Discord closes it with the code for a session that timed out',
+          () => fake.closeConnection(4009),
+          1,
+          2,
+        ],
+      ];
+
+      for (const [index, [what, drop, resumes, identifies]] of drops.entries()) {
+        drop();
+        await machine.until(() => {
+          assert.equal(daemon.exit, undefined, `${what}: the daemon ended\n${machine.report()}`);
+          return changes().length === 3 + 2 * index ? true : undefined;
+        }, `the daemon to be connected again (${what})`);
+        assert.deepEqual(changes().slice(-2), ['disconnected', 'connected'], what);
+        const health = await machine.connected(daemon);
+        assert.equal(health.why, undefined, what);
+        assert.deepEqual([fake.resumes.length, fake.identifies.length], [resumes, identifies], what);
+      }
+
+      assert.deepEqual(endsInLog(machine), []);
+      assert.equal(daemon.exit, undefined, 'the daemon ended');
+      const up = await machine.doctorOnDaemon();
+      assert.deepEqual(
+        [up.status, up.detail],
+        ['ok', `Discord에 연결되어 있습니다 (pid ${daemon.pid}, 버전 ${VERSION}).`],
+      );
+      assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
+      assert.deepEqual(machine.stateEntries(), ['logs', 'state.json']);
+      await machine.until(
+        () => machine.running().length === 0,
+        'every process of the machine to be gone',
+        PROCESSES_EVERY_MS,
+      );
+    },
+  );
+});
+
+/**
+ * A close code of the gateway that forbids a reconnect, as a scenario plays the reason for it:
+ * what the daemon says of it, and what the starts of a service manager come to until it is
+ * repaired.
+ */
+type Ending = {
+  code: number;
+  /** The word of the connection for the reason, as the health file holds it. */
+  reason: string;
+  /**
+   * The one sentence about it: what the gateway client says of the close code, and behind it
+   * what the adapter tells a person to do.
+   */
+  sentence: string;
+  /** What doctor says of a daemon that stopped over it: what happened, and what to do. */
+  doctor: readonly [detail: string, hint: string];
+  /**
+   * Makes Discord what it is when it closes with that code, for the starts that follow as well,
+   * and returns what repairs it.
+   */
+  arrange(machine: Machine): () => void;
+  /** What a start asks of Discord while that is so, before it fails. */
+  asks: readonly string[];
+  /** How many session starts such a start spends. */
+  spends: 0 | 1;
+  /** How the one sentence in the log of such a start begins. */
+  says: RegExp;
+  /** Whether such a start is one whose connection ended, which its health file then says. */
+  endsAgain: boolean;
+};
+
+/** What the adapter tells a person to do about a code that says Discord no longer takes the way the bridge connects. */
+const UPDATE_THE_BRIDGE = 'update the bridge: Discord no longer takes the way it connects';
+
+/**
+ * Such a code. Nothing Discord answers over HTTP says that it is to come, so every start goes as
+ * far as the gateway, which closes with the code again: in answer to the Identify, which the
+ * stand-in counts as a session start, or as soon as a connection is opened, before anything is
+ * sent on it, as Discord closes one that asks for a version of the gateway it does not have.
+ */
+function closeCode(code: number, closes: 'the Identify' | 'the connection'): Ending {
+  const sentence = `Discord closed the gateway connection with a code that forbids a reconnect (close code ${code}): ${UPDATE_THE_BRIDGE}`;
+  return {
+    code,
+    reason: 'close_code',
+    sentence,
+    doctor: [
+      'Discord가 다시 연결할 수 없다는 코드로 연결을 닫아 데몬이 멈췄습니다.',
+      '브리지를 새 버전으로 업데이트해 주세요. Discord가 이 버전의 연결 방식을 더는 받지 않습니다.',
+    ],
+    arrange(machine) {
+      const { fake } = machine.chat;
+      // Discord takes the way the bridge connects again once this is undone.
+      if (closes === 'the connection') return fake.onConnect((connection) => connection.close(code));
+      for (let start = 1; start <= STARTS; start += 1) fake.nextIdentify({ close: code });
+      // Each start uses one of them up: there is nothing to undo.
+      return () => {};
+    },
+    asks: [ROUTES.currentUser, ROUTES.currentApplication, ROUTES.channel, ROUTES.gatewayBot],
+    spends: closes === 'the Identify' ? 1 : 0,
+    says: new RegExp(
+      `^Discord closed the gateway connection .* \\(close code ${code}\\): update the bridge: `,
+    ),
+    endsAgain: true,
+  };
+}
+
+/** As after a reset of the token: Discord takes another one than `discord.env` holds. */
+const TOKEN_REFUSED: Ending = {
+  code: 4004,
+  reason: 'token_refused',
+  sentence:
+    'Discord refused the bot token (close code 4004): give the bridge a valid token of the bot and start it again',
+  doctor: [
+    'Discord가 봇 토큰을 거부해 데몬이 멈췄습니다.',
+    '~/.config/slack-agent-bridge/discord.env 파일의 DISCORD_BOT_TOKEN에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다. 고친 뒤 데몬이 다시 시작되면 연결됩니다.',
+  ],
+  arrange(machine) {
+    const { fake } = machine.chat;
+    const taken = fake.botToken;
+    fake.botToken = 'the token Discord made when it reset the one of this machine';
+    return () => {
+      fake.botToken = taken;
+    };
+  },
+  asks: [ROUTES.currentUser],
+  spends: 0,
+  says: /^Discord refused the bot token: /,
+  endsAgain: false,
+};
+
+/** The switch for the content of messages was turned off for the application. */
+const INTENT_SWITCHED_OFF: Ending = {
+  code: 4014,
+  reason: 'intents_not_allowed',
+  sentence:
+    'Discord does not allow an intent the bot asks for: it is not switched on for the application (close code 4014): switch on Message Content Intent on the Bot page of the application in the Developer Portal and start the bridge again',
+  doctor: [
+    'Discord가 봇이 요청한 인텐트를 허용하지 않아 데몬이 멈췄습니다.',
+    'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요. 고친 뒤 데몬이 다시 시작되면 연결됩니다.',
+  ],
+  arrange(machine) {
+    const { world } = machine.chat.fake;
+    const allowed = world.privilegedIntents;
+    world.privilegedIntents = 0;
+    return () => {
+      world.privilegedIntents = allowed;
+    };
+  },
+  asks: [ROUTES.currentUser, ROUTES.currentApplication],
+  spends: 0,
+  says: /^the application may not read what a message holds: its Message Content Intent is switched off, /,
+  endsAgain: false,
+};
+
+/** Every close code after which the gateway client does not connect again. */
+const ENDINGS: readonly Ending[] = [
+  TOKEN_REFUSED,
+  closeCode(4010, 'the Identify'),
+  closeCode(4011, 'the Identify'),
+  closeCode(4012, 'the connection'),
+  closeCode(4013, 'the Identify'),
+  INTENT_SWITCHED_OFF,
+];
+
+describe('The daemon on a machine of Discord whose connection ends for good', () => {
+  for (const ending of ENDINGS) {
+    const { code, reason, sentence } = ending;
+    it(
+      `When Discord closes the gateway with ${code} while the daemon runs and has no task, the daemon ends in order with 1 within ten seconds: the one sentence that says what happened and what to do is its error output and stands in its log, it has asked Discord for nothing more, its health file says that it failed and why, and doctor says that it stopped for that reason and what to do, and not that it connects again by itself; started again three times, as a service manager starts it in half a minute, it fails each time and spends ${ending.spends === 0 ? 'no session start' : 'one session start each time and no more'}; and once that is repaired, the next start comes up by itself.`,
+      NO_AGENT,
+      async (t) => {
+        // The scenario is about a connection that ends, and not about how soon Discord takes a
+        // second Identify: the stand-in takes one at once.
+        const machine = await bench.machine(t, { discord: { identifyWindowMs: 0 } });
+        const { fake } = machine.chat;
+        const first = await machine.start();
+        const word = await machine.until(() => machine.chat.top()[0], 'the word that the bridge is up');
+        await fake.barrier();
+        const quiet = fake.requests.length;
+
+        const repair = ending.arrange(machine);
+        fake.closeConnection(code);
+
+        assert.deepEqual(await first.exited(ENDS_WITHIN_MS), FAILED);
+        assert.deepEqual([first.stdout, first.stderr], ['', `${sentence}\n`]);
+        const failed = machine.health();
+        assert.deepEqual(
+          { pid: failed?.pid, version: failed?.version, state: failed?.state, why: failed?.why },
+          { pid: first.pid, version: VERSION, state: 'failed', why: { kind: 'ended', reason } },
+        );
+        assert.equal(existsSync(machine.files.lock), false);
+        assert.deepEqual(machine.stateEntries(), ['health.json', 'logs', 'state.json']);
+        // The log holds the sentence once. What the bridge itself says there ends as it does for
+        // every daemon that is stopped: that its connection is gone, why, and the stop.
+        assert.deepEqual(endsInLog(machine), [['error', { reason, message: sentence }]]);
+        const said = machine
+          .log()
+          .map((line) => line.msg)
+          .filter((msg) => /^the bridge |^discord connection /.test(msg));
+        assert.deepEqual(said.slice(-4), [
+          'discord connection changed',
+          'discord connection ended for good',
+          'the bridge is stopping',
+          'the bridge has stopped',
+        ]);
+        assert.deepEqual(tokenIn(machine.logText()), [], 'the log holds the token of the bot');
+        assert.equal(await fake.waitForNoConnections(WAIT_MS), true, 'the connection was closed');
+        // It told nobody in the server, and asked Discord for nothing on its way out.
+        await fake.barrier();
+        assert.deepEqual(fake.requests.slice(quiet), []);
+        // No service manager is asked here, so the row warns where it fails beside a service that runs.
+        const stopped = await machine.doctorOnDaemon();
+        assert.deepEqual([stopped.status, stopped.detail, stopped.hint], ['warn', ...ending.doctor]);
+
+        // A service manager starts the daemon again and again. Each start asks Discord the same
+        // questions and ends over the same thing.
+        const mark = { requests: fake.requests.length, identifies: fake.identifies.length };
+        for (let start = 1; start <= STARTS; start += 1) {
+          const again = machine.launch();
+          assert.deepEqual(await again.exited(), FAILED, `start ${start}`);
+          assert.deepEqual([again.stdout, again.stderr], ['', COULD_NOT_START], `start ${start}`);
+          assert.equal(
+            fake.identifies.length,
+            mark.identifies + ending.spends * start,
+            `start ${start}: the session starts the daemons spent`,
+          );
+          const health = machine.health();
+          // A start that Discord refused over HTTP is no connection that ended: the file says
+          // that the start failed, and the log why. A start whose Identify is closed with the
+          // code is one, and its file names the reason again.
+          assert.deepEqual(
+            { pid: health?.pid, state: health?.state, why: health?.why },
+            {
+              pid: again.pid,
+              state: 'failed',
+              why: ending.endsAgain ? { kind: 'ended', reason } : undefined,
+            },
+            `start ${start}`,
+          );
+          assert.equal(existsSync(machine.files.lock), false, `start ${start}`);
+        }
+        await fake.barrier();
+        assert.deepEqual(
+          fake.requests.slice(mark.requests).map((request) => request.route),
+          Array.from({ length: STARTS }, () => ending.asks).flat(),
+        );
+        assert.deepEqual(
+          failedStarts(machine).map((said) => ending.says.test(said)),
+          Array.from({ length: STARTS }, () => true),
+          machine.report(),
+        );
+        assert.equal(
+          endsInLog(machine).length,
+          1,
+          'only the daemon that was connected said that its connection ended',
+        );
+
+        // That is repaired. The next start of the service manager connects, and nothing says
+        // that anything is wrong any more.
+        repair();
+        const repaired = await machine.start();
+        assert.equal(machine.health()?.why, undefined);
+        const up = await machine.doctorOnDaemon();
+        assert.deepEqual(
+          [up.status, up.detail],
+          ['ok', `Discord에 연결되어 있습니다 (pid ${repaired.pid}, 버전 ${VERSION}).`],
+        );
+        assert.equal(
+          fake.identifies.length,
+          mark.identifies + ending.spends * STARTS + 1,
+          'the repaired start is one session start',
+        );
+
+        assert.deepEqual(await machine.stop(repaired), STOPPED_IN_ORDER);
+        assert.equal(repaired.stderr, '');
+        assert.deepEqual(machine.stateEntries(), ['logs', 'state.json']);
+        // The bridge said that it is up once, and nothing of its trouble in the server.
+        assert.deepEqual(
+          machine.chat.messages().map((message) => message.id),
+          [word.id],
+          machine.report(),
+        );
+        assert.deepEqual(machine.chat.amiss(), []);
+        await machine.until(
+          () => machine.running().length === 0,
+          'every process of the machine to be gone',
+          PROCESSES_EVERY_MS,
+        );
+      },
+    );
+  }
+
+  // The same in the middle of a turn, where Discord still takes what the bridge sends and where
+  // it does not: what a stop has to say in the thread of the task is said when it can be sent.
+  const midTurn: readonly (readonly [ending: Ending, sendable: boolean, tells: string])[] = [
+    [
+      INTENT_SWITCHED_OFF,
+      true,
+      'Discord still takes what the bot sends, so the thread of the task is told in that stop, once, that the task was stopped and how it goes on, and the daemon that starts once the switch is repaired says nothing more there',
+    ],
+    [
+      TOKEN_REFUSED,
+      false,
+      'Discord takes nothing with that token, so the thread of the task is told nothing: what the stop had to say stays in the state file, no daemon whose start fails says it, and the daemon that starts once the token is repaired says it, once',
+    ],
+  ];
+  for (const [ending, sendable, tells] of midTurn) {
+    const { code, reason, sentence } = ending;
+    it(`When Discord closes the gateway with ${code} in the middle of a turn, the daemon stops the agent of the turn and its command before it ends, as at every stop, and ends within the time a stop is given: it exits with 1 and the sentence, no process of it stays, the session is at rest, and its health file says that it failed and why; ${tells}.`, {
+      timeout: STOP_DEADLINE_MS + 90_000,
+      skip: needsSandbox,
+    }, async (t) => {
+      const machine = await bench.machine(t, { discord: { identifyWindowMs: 0 } });
+      const { fake } = machine.chat;
+      // A command that outlives the scenario unless somebody ends it. An agent with such a command
+      // goes on when its daemon is gone, so nothing but a stop in order removes the two.
+      const nap = uniqueSleep(sendable ? '60.9' : '60.8');
+      const long = call('Bash', { command: nap.command, description: 'a long job' });
+      machine.script(() => long);
+      const daemon = await machine.start();
+
+      // In automatic mode a command inside the sandbox runs without a question.
+      const task = machine.owner.write('auto: Please run the long job, heron-4801.');
+      const sleeping = await machine.until(
+        () => daemon.descendants().find((row) => row.command === nap.command),
+        'the command to run',
+        PROCESSES_EVERY_MS,
+      );
+      const activity = await messageOffering(machine, task, ACTIONS.stop, 'the message of the turn');
+      const running = machine.session();
+      assert.ok(running !== undefined);
+      const below = daemon.descendants();
+      const [agent] = agentsOf(daemon);
+      assert.ok(agent !== undefined, 'the agent runs below the daemon');
+      const started = [agent, ...descendantsOf(agent.pid, below)];
+      assert.ok(
+        started.some((row) => row.pid === sleeping.pid),
+        'the command runs below the agent',
+      );
+      await fake.barrier();
+      const before = { thread: machine.chat.thread(task), requests: fake.requests.length };
+
+      const repair = ending.arrange(machine);
+      fake.closeConnection(code);
+
+      // The daemon gets what its own deadline gives a stop, and a little more to end the process.
+      assert.deepEqual(await daemon.exited(STOP_DEADLINE_MS + 15_000), FAILED);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', `${sentence}\n`]);
+      // No process that descended from the daemon is left: the agent and its command ended before
+      // the daemon did.
+      assert.deepEqual(
+        stillRunning(started),
+        [],
+        'the daemon ended and left its agent or the command running',
+      );
+      await machine.until(
+        () => machine.running().length === 0,
+        'every process of the daemon to be gone',
+        PROCESSES_EVERY_MS,
+      );
+      // Its lock is gone and the session is at rest, as after a stop a signal asked for. Its health
+      // file stays, and says why this daemon is not there.
+      assert.deepEqual(machine.stateEntries(), ['claude-home', 'health.json', 'logs', 'state.json']);
+      const record = machine.session();
+      assert.deepEqual(
+        { phase: record?.phase, groups: record?.processGroups, turnOpen: record?.turnOpen },
+        { phase: 'dormant', groups: [], turnOpen: undefined },
+      );
+      const health = machine.health();
+      assert.deepEqual(
+        { pid: health?.pid, state: health?.state, why: health?.why },
+        { pid: daemon.pid, state: 'failed', why: { kind: 'ended', reason } },
+      );
+      assert.deepEqual(endsInLog(machine), [['error', { reason, message: sentence }]]);
+      machine.model.assertReceivedModelRequest();
+
+      // What the stop had to say in the thread: the last state of the message of the turn, and
+      // that the task was stopped, with the way on and a mention of the owner.
+      await fake.barrier();
+      const sent = fake.requests.slice(before.requests).map((request) => request.responded);
+      const notice = shownAs(discord.withMention(discord.stoppedCard('shutdown', running.id, 0), IDS.owner));
+      /** The thread as it stands once it was told: the message of the turn offers no stop, and the notice stands behind it. */
+      const told = (): boolean => {
+        const [, turn, last, ...rest] = machine.chat.thread(task);
+        return (
+          turn?.id === activity.id &&
+          turn.buttons.length === 0 &&
+          last !== undefined &&
+          isDeepStrictEqual(contentShown(last), notice) &&
+          rest.length === 0
+        );
+      };
+      if (sendable) {
+        // Discord took each of them, and the thread holds it: nothing is left to be said.
+        assert.ok(sent.length > 0 && sent.every((status) => status === 200), JSON.stringify(sent));
+        assert.ok(told(), machine.report());
+        assert.deepEqual(machine.state()?.pendingPosts, []);
+      } else {
+        // Discord refused each of them, as it refuses everything with that token: the thread
+        // stands as it stood, and what was to be said is kept.
+        assert.ok(sent.length > 0 && sent.every((status) => status === 401), JSON.stringify(sent));
+        assert.deepEqual(machine.chat.thread(task), before.thread);
+        assert.ok((machine.state()?.pendingPosts.length ?? 0) > 0, 'nothing is kept for the next start');
+      }
+
+      // The service manager starts the daemon again: the start fails as it does while nothing is
+      // repaired, and says nothing in the server.
+      const thread = machine.chat.thread(task);
+      const again = machine.launch();
+      assert.deepEqual(await again.exited(), FAILED);
+      assert.deepEqual([again.stdout, again.stderr], ['', COULD_NOT_START]);
+      await fake.barrier();
+      assert.deepEqual(machine.chat.thread(task), thread);
+
+      // That is repaired, and the next start connects. It answers a command typed into the thread
+      // behind everything it has to say there itself: once the answer stands, the thread holds
+      // all it will hold of the stop, which is the notice, once.
+      repair();
+      const next = await machine.start();
+      machine.owner.reply(task, '!version');
+      const version = await machine.until(
+        () => machine.chat.thread(task).find((message) => message.text.includes(VERSION)),
+        'the next daemon to answer in the thread',
+      );
+      const [, turn, last, answer, ...rest] = machine.chat.thread(task);
+      assert.deepEqual([turn?.id, turn?.buttons], [activity.id, []], machine.report());
+      assert.ok(last !== undefined && isDeepStrictEqual(contentShown(last), notice), machine.report());
+      assert.deepEqual(last.notifies, THE_OWNER_ALONE);
+      assert.deepEqual([answer?.id, rest], [version.id, []], machine.report());
+      assert.deepEqual(machine.state()?.pendingPosts, []);
+
+      assert.deepEqual(await machine.stop(next), STOPPED_IN_ORDER);
+      assert.equal(next.stderr, '');
+      assert.deepEqual(machine.chat.amiss(), []);
+    });
+  }
 });
 
 // ----------------------------------------------------------------------------- the program the scenarios start

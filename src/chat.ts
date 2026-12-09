@@ -45,6 +45,32 @@
  * The adapter of a chat service is loaded when its connection is made, and only then: a machine
  * loads the adapter of the chat service it is configured for and nothing of the other one, and
  * a module that asks this one for a chat profile or a name loads no client at all.
+ *
+ * What a connection says of itself, beside whether it is up (`onConnection`), only the
+ * connection of Discord says:
+ *
+ * - why it is not up (`onWait`). Few session starts are left, and its gateway client does not
+ *   identify before a time (`session_starts`). Or Discord could not be asked a question of the
+ *   start, and the adapter asks again (`unreachable`). What it said holds until it says
+ *   something else, and until it is connected: a connection that is up waits for nothing, and
+ *   says so by being up. When the time it waits until has come, and when the gateway client
+ *   goes on without a connection, it says that it waits for nothing it knows of any more: the
+ *   time it names is never one that has passed;
+ * - that it has ended for good (`onEnded`), once, after it said that it is not connected: with
+ *   the reason, and with one sentence that says what happened and what a person does about it.
+ *   The sentence is the one a start that such an end rejects is rejected with: the words of the
+ *   gateway client for the end, and behind them the advice of the adapter.
+ *
+ * The connection of Slack says neither: its client connects again by itself for as long as it
+ * runs, and there is no end of it that a person would have to repair.
+ *
+ * Of these, the Discord adapter hands on through a callback that its connection ended, and the
+ * reason. The rest it says in its log and nowhere else: what a person does about the end, that
+ * a question of its start could not be asked, and, in the lines of its gateway client, that the
+ * client waits before it identifies and for how long. This module reads those lines where they
+ * are said (`DISCORD_LOG`), on their way into the log, which gets every line as it was said. No
+ * line says that such a wait is over: this module counts the time the line named, on the clock
+ * the adapter counts it on.
  */
 
 import type { ChatServiceName, Config, DiscordConfig, SlackConfig } from './config.ts';
@@ -52,7 +78,7 @@ import type { OwnerIdentity } from './core/authz.ts';
 import { type ChatProfile, slackProfile } from './core/profile.ts';
 import { discordProfile } from './core/profile-discord.ts';
 import type { Inbound } from './core/types.ts';
-import type { ChatPort, Logger } from './ports.ts';
+import type { ChatPort, Clock, Logger } from './ports.ts';
 
 /** The secrets file of each chat service, by its name beside `config.json`. Frozen. */
 export const SECRETS_FILES: Readonly<Record<ChatServiceName, string>> = Object.freeze({
@@ -83,6 +109,24 @@ export type ConnectedBot = {
 /** Whether a connection that delivers events is up. */
 export type ConnectionState = 'connected' | 'disconnected';
 
+/** Why a connection is not up, as far as its adapter knows why. */
+export type ConnectionWait =
+  /** Few session starts are left: nothing is connected before `until`, in epoch milliseconds. */
+  | { kind: 'session_starts'; until: number }
+  /** The chat service cannot be reached, and the adapter keeps trying. */
+  | { kind: 'unreachable' };
+
+/** A connection that has ended for good: none is made again before a person has repaired something. */
+export type ConnectionEnd = {
+  /** The word of the adapter for why the connection ended. */
+  reason: string;
+  /**
+   * What happened and what a person does about it: one English sentence of the adapter's own,
+   * which holds no token and no id.
+   */
+  sentence: string;
+};
+
 /**
  * Where the clients of a chat service go in place of the real service. Production names none; a
  * test of the whole bridge names a stand-in on this machine.
@@ -107,6 +151,19 @@ export type ChatHooks = {
   onInbound(inbound: Inbound): Promise<void>;
   /** Called when the connection state changes. */
   onConnection(state: ConnectionState): void;
+  /**
+   * Called when the connection says why it is not up, and with nothing when what it said last
+   * holds no longer while it is still not up. Never called with the same thing twice in a row,
+   * and not for a connection that comes up: `onConnection` says that. What it throws changes
+   * nothing of what the connection does. See the top of this file for which connection says it.
+   */
+  onWait?(wait: ConnectionWait | undefined): void;
+  /**
+   * Called once when the connection has ended for good, after `onConnection` heard that it is
+   * not connected. An end that comes while `start()` is under way rejects that start as well,
+   * with the sentence of the end. See the top of this file for which connection says it.
+   */
+  onEnded?(end: ConnectionEnd): void;
   overrides?: ChatOverrides;
 };
 
@@ -200,6 +257,155 @@ function slackOf(config: SlackConfig): ChatService {
   };
 }
 
+/**
+ * The lines of the log in which the Discord adapter and its gateway client say what they hand on
+ * through no callback (see the top of this file), each by its sentence.
+ */
+const DISCORD_LOG = Object.freeze({
+  /** `adapters/discord.ts`: the connection ended for good. Its field `repair` says what a person does about it. */
+  ended: 'discord: the connection has ended for good and is not made again',
+  /** `adapters/discord.ts`: a question of the start could not be asked, and is asked again. */
+  notAsked: 'discord: Discord could not be asked; the start goes on trying',
+  /**
+   * `adapters/discord-gateway-state.ts`: the gateway client waits before it identifies. The field
+   * `waitMs` of either line says for how long, from the moment the line is said.
+   */
+  waits: Object.freeze([
+    'discord gateway: too few session starts are left; waiting for the limit to reset',
+    'discord gateway: session starts are running low; waiting before the Identify',
+  ]),
+  /** How every line of the gateway client begins. */
+  gatewayClient: 'discord gateway: ',
+});
+
+/** What `chat.ts` says in the log itself when the listener for a wait throws. */
+const WAIT_LISTENER_FAILED = 'discord: the callback for a wait of the connection failed';
+
+/** What is read out of the log of the Discord adapter, for the connection this module makes of it. */
+export type DiscordLog = {
+  /** The logger the adapter is handed: every line goes on into the log as it was said. */
+  logger: Logger;
+  /** The connection is up. Whatever it waited for is over, and it says so by being up. */
+  connected(): void;
+  /** The connection was stopped. Nothing is said of a wait any more, and no time is counted. */
+  stopped(): void;
+  /**
+   * The one sentence about an end of the connection: `happened`, and behind it what the adapter
+   * told a person to do about the end, once its line about the end has said so. Until then it is
+   * `happened` alone.
+   */
+  endSentence(happened: string): string;
+};
+
+/**
+ * Read what the Discord adapter says in its log and through no callback, by the rules at the top
+ * of this file, on the way into `logger`. The connection of Discord is made with it
+ * (`ChatService.connector`).
+ *
+ * `onWait` hears why the connection is not up: that Discord cannot be reached when the adapter
+ * says that a question of its start could not be asked, and the time the gateway client waits
+ * until when it says that it waits before it identifies, which is the time the line is said
+ * and the wait it names. When that time has come, `onWait` hears that nothing is waited for any
+ * more: the gateway client goes on then, and says so in no line. Any other line of the gateway
+ * client says that the client has gone on as well. `onWait` never hears the same thing twice in
+ * a row, and nothing once the connection was stopped. What it throws is said in the log in one
+ * fixed line, behind the line that was read, and changes nothing else. A line is read also when
+ * the log fails to take it: that failure reaches whoever wrote the line, as it would without
+ * the reading.
+ *
+ * @param clock Tells the time a wait is said at, and counts the time it names: the clock the
+ *   adapter counts its own waits on. No timer of it is left once the connection is up, was
+ *   stopped, or waits for nothing.
+ */
+export function readingDiscordLog(
+  logger: Logger,
+  onWait: (wait: ConnectionWait | undefined) => void,
+  clock: Pick<Clock, 'now' | 'after'>,
+): DiscordLog {
+  /** What `onWait` heard last, as text; the empty text for nothing. */
+  let heard = '';
+  let repair: string | undefined;
+  let stopped = false;
+  /** Gives up the timer that counts the time of the wait that was said last, while one does. */
+  let giveUp: (() => void) | undefined;
+
+  /** Count the time of a wait no longer: something else has taken the place of that wait. */
+  const stopCounting = (): void => {
+    giveUp?.();
+    giveUp = undefined;
+  };
+
+  /**
+   * @param forMs For how long what is said holds, where it names a time: when that has passed,
+   *   nothing is waited for any more.
+   */
+  const say = (wait: ConnectionWait | undefined, forMs?: number): void => {
+    if (stopped) return;
+    const text = wait === undefined ? '' : JSON.stringify(wait);
+    if (text === heard) return;
+    stopCounting();
+    heard = text;
+    if (forMs !== undefined) {
+      giveUp = clock.after(forMs, () => {
+        giveUp = undefined;
+        say(undefined);
+      });
+    }
+    try {
+      onWait(wait);
+    } catch {
+      try {
+        logger.error(WAIT_LISTENER_FAILED);
+      } catch {
+        // There is nowhere left to say it.
+      }
+    }
+  };
+
+  const read = (message: string, fields: Record<string, unknown> | undefined): void => {
+    if (message === DISCORD_LOG.ended) {
+      if (typeof fields?.repair === 'string' && fields.repair !== '') repair = fields.repair;
+      return;
+    }
+    if (message === DISCORD_LOG.notAsked) {
+      say({ kind: 'unreachable' });
+      return;
+    }
+    if (!message.startsWith(DISCORD_LOG.gatewayClient)) return;
+    const waitMs = DISCORD_LOG.waits.includes(message) ? fields?.waitMs : undefined;
+    if (typeof waitMs === 'number' && Number.isFinite(waitMs) && waitMs >= 0) {
+      say({ kind: 'session_starts', until: clock.now() + waitMs }, waitMs);
+      return;
+    }
+    // The gateway client has gone on: what kept the connection waiting no longer does.
+    say(undefined);
+  };
+
+  const line =
+    (level: 'info' | 'warn' | 'error') =>
+    (message: string, fields?: Record<string, unknown>): void => {
+      try {
+        logger[level](message, fields);
+      } finally {
+        // Read also when the log did not take the line: what the adapter said, it said.
+        read(message, fields);
+      }
+    };
+
+  return {
+    logger: { info: line('info'), warn: line('warn'), error: line('error') },
+    connected() {
+      stopCounting();
+      heard = '';
+    },
+    stopped() {
+      stopCounting();
+      stopped = true;
+    },
+    endSentence: (happened) => (repair === undefined ? happened : `${happened}: ${repair}`),
+  };
+}
+
 function discordOf(config: DiscordConfig): ChatService {
   const { guildId, channelId, ownerUserId, applicationId } = config.discord;
   const ownerOf = (bot: ConnectedBot): OwnerIdentity => {
@@ -217,32 +423,52 @@ function discordOf(config: DiscordConfig): ChatService {
     ownerOf,
     connector(secrets, file) {
       const token = required(secrets, DISCORD_BOT_TOKEN, file);
-      return async ({ logger, onInbound, onConnection, overrides }) => {
+      return async ({ logger, onInbound, onConnection, onWait, onEnded, overrides }) => {
         const { createDiscordAdapter } = await import('./adapters/discord.ts');
+        const { GatewayEndedError } = await import('./adapters/discord-gateway.ts');
+        const { systemClock } = await import('./adapters/system.ts');
+        // The clock the adapter counts its waits on, where it is handed none.
+        const said = readingDiscordLog(logger, (wait) => onWait?.(wait), systemClock());
         const adapter = createDiscordAdapter({
           token: () => token,
           guildId,
           channelId,
           ownerUserId,
-          logger,
+          logger: said.logger,
           ...(overrides?.discordRestBaseUrl === undefined
             ? {}
             : { restBaseUrl: overrides.discordRestBaseUrl }),
           onInbound,
-          onConnection,
+          onConnection: (state) => {
+            if (state === 'connected') said.connected();
+            onConnection(state);
+          },
+          onEnded: (end) => {
+            // The sentence a start that this end rejects is rejected with: what the gateway client
+            // says of the end, and behind it what the adapter tells a person to do.
+            const happened = new GatewayEndedError(end.reason, end.closeCode).message;
+            onEnded?.({ reason: end.reason, sentence: said.endSentence(happened) });
+          },
           // The same judgement as `ownerOf`, made before the gateway is connected: a start with
           // the token of another application spends no session start, however often it is made.
           judgeBot: (bot) => {
             ownerOf({ teamId: guildId, appId: bot.applicationId, botUserId: bot.botUserId });
           },
         });
+        let started = false;
         return {
           chat: adapter.chat,
           async start() {
+            started = true;
             const bot = await adapter.start();
             return { teamId: bot.guildId, appId: bot.applicationId, botUserId: bot.botUserId };
           },
-          stop: () => adapter.stop(),
+          stop() {
+            // A stop before the start does nothing: a connection that is started after it says
+            // what it waits for.
+            if (started) said.stopped();
+            return adapter.stop();
+          },
         };
       };
     },

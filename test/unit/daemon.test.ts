@@ -2812,3 +2812,399 @@ describe('every order of events', { timeout: 300_000 }, () => {
     }
   });
 });
+
+// ----------------------------------------------------------------------------- a connection that ends for good
+
+describe('a bridge whose connection ends for good', { timeout: 30_000 }, () => {
+  /** What a bridge says of such an end: the reason, and the sentence of its connection. */
+  const END = {
+    reason: 'token_refused',
+    sentence:
+      'Discord refused the bot token (close code 4004): give the bridge a valid token of the bot and start it again',
+  };
+
+  /** What the daemon prints where a bridge names no sentence. */
+  const NO_SENTENCE = 'the connection of the chat service has ended for good';
+
+  type Ending = Run & {
+    /** Settles what the bridge says about the end of its connection. */
+    ending: PromiseWithResolvers<unknown>;
+    /** The bridge of the run, with its word about the end of its connection. */
+    app: App;
+  };
+
+  /** Start a daemon whose bridge can say that its connection has ended for good. */
+  function launchEnding(fields: HostFields = {}): Ending {
+    const run = launch(fields);
+    const ending = Promise.withResolvers<unknown>();
+    return { ...run, ending, app: { ...run.bridge.app, ended: ending.promise as App['ended'] } };
+  }
+
+  /** Such a daemon once its bridge has started and is ready. */
+  async function runningEnding(fields: HostFields = {}): Promise<Ending> {
+    const run = launchEnding(fields);
+    await settle();
+    run.starting.resolve(run.app);
+    run.bridge.ready.resolve(IDENTITY);
+    await settle();
+    return run;
+  }
+
+  it('stops the bridge once and fails, and prints the sentence the bridge says so with', async () => {
+    const run = await runningEnding();
+    run.ending.resolve(END);
+    await settle();
+
+    assert.equal(run.bridge.stops(), 1);
+    assert.equal(run.code(), undefined, 'the daemon waits for the stop');
+    assert.equal(existsSync(run.lockFile), true, 'the lock is held until the bridge has stopped');
+    assert.deepEqual(run.lines, [END.sentence]);
+    run.bridge.stopped.resolve(0);
+    assert.equal(await ended(run), EXIT.failed);
+    assert.deepEqual(run.lines, [END.sentence]);
+    assert.deepEqual(run.bridge.reports, [], 'the bridge has logged the end itself');
+    assert.equal(run.clock.pending(), 0, 'the deadline of the stop is called off');
+    assert.equal(existsSync(run.lockFile), false);
+  });
+
+  it('does so before the bridge is ready as well, and lets a bridge that then fails to become ready change nothing', async () => {
+    const run = launchEnding();
+    await settle();
+    run.starting.resolve(run.app);
+    await settle();
+    run.ending.resolve(END);
+    await settle();
+    assert.equal(run.bridge.stops(), 1);
+
+    // Closing the connection makes the start that was under way reject.
+    run.bridge.ready.reject(new Error(`not ready ${MARKER}`));
+    await settle();
+    run.bridge.stopped.resolve(0);
+    assert.equal(await ended(run), EXIT.failed);
+    assert.deepEqual(run.lines, [END.sentence]);
+    assert.equal(run.bridge.stops(), 1);
+  });
+
+  it('does so for an end the bridge had reported before it was handed over', async () => {
+    const run = launchEnding();
+    await settle();
+    run.ending.resolve(END);
+    run.starting.resolve(run.app);
+    await settle();
+
+    assert.equal(run.bridge.stops(), 1);
+    run.bridge.stopped.resolve(0);
+    assert.equal(await ended(run), EXIT.failed);
+    assert.deepEqual(run.lines, [END.sentence]);
+  });
+
+  it('prints such a sentence one line at a time, without characters that act on a terminal', async () => {
+    const run = await runningEnding();
+    run.ending.resolve({ reason: 'x', sentence: 'first\r\nsecond \u001b[31mred\u0007 \n\n   \rthird\u0000' });
+    run.bridge.stopped.resolve(0);
+
+    assert.equal(await ended(run), EXIT.failed);
+    assert.deepEqual(run.lines, ['first', 'second [31mred', 'third']);
+  });
+
+  describe('says in one fixed line that the connection has ended where the bridge names no sentence', () => {
+    const cases: readonly (readonly [string, unknown])[] = [
+      ['nothing', undefined],
+      ['null', null],
+      ['an end without a sentence', { reason: MARKER }],
+      ['a sentence that is empty', { reason: MARKER, sentence: '' }],
+      ['a sentence that is blank', { reason: MARKER, sentence: ' \n\t ' }],
+      ['a sentence that is no text', { reason: MARKER, sentence: { toString: () => MARKER } }],
+      ['a text in the place of an end', `a text ${MARKER}`],
+      ['an error in the place of an end', new Error(MARKER)],
+    ];
+    for (const [name, end] of cases) {
+      it(name, async () => {
+        const run = await runningEnding();
+        run.ending.resolve(end);
+        run.bridge.stopped.resolve(0);
+
+        assert.equal(await ended(run), EXIT.failed);
+        assert.deepEqual(run.lines, [NO_SENTENCE]);
+        assert.equal(run.bridge.stops(), 1);
+      });
+    }
+  });
+
+  it('gives up on the stop at the deadline, as on every stop', async () => {
+    const run = await runningEnding();
+    run.ending.resolve(END);
+    await settle();
+    assert.equal(run.clock.pending(), 1);
+
+    run.clock.advance(STOP_DEADLINE_MS);
+    assert.equal(await ended(run), EXIT.failed);
+    assert.deepEqual(run.lines, [
+      END.sentence,
+      `the bridge did not stop within ${STOP_DEADLINE_MS / 1000} seconds`,
+    ]);
+    assert.equal(existsSync(run.lockFile), false);
+  });
+
+  describe('lets an end that the bridge reports after a stop has begun change neither the result nor what is printed', () => {
+    const begun: readonly (readonly [string, (run: Ending) => void, number, readonly string[]])[] = [
+      ['a signal began the stop', (run) => run.signal(), EXIT.ok, []],
+      ['an error nothing caught began the stop', (run) => run.uncaught(new Error(MARKER)), EXIT.failed, []],
+      [
+        'a bridge that failed to become ready began the stop',
+        (run) => run.bridge.ready.reject(new Error(MARKER)),
+        EXIT.failed,
+        ['the bridge could not start; its log has the reason'],
+      ],
+    ];
+    for (const [name, begin, code, lines] of begun) {
+      it(name, async () => {
+        const run = launchEnding();
+        await settle();
+        run.starting.resolve(run.app);
+        await settle();
+        begin(run);
+        await settle();
+        assert.equal(run.bridge.stops(), 1);
+
+        run.ending.resolve(END);
+        await settle();
+        assert.equal(run.code(), undefined, 'the stop is still waited for');
+        assert.equal(run.bridge.stops(), 1);
+        run.bridge.stopped.resolve(0);
+        assert.equal(await ended(run), code, 'what began the stop has decided the result');
+        assert.deepEqual(run.lines, lines, 'no line says that the connection has ended');
+      });
+    }
+
+    it('also when the stop was wanted before there was a bridge', async () => {
+      const run = launchEnding();
+      await settle();
+      run.signal();
+      run.ending.resolve(END);
+      run.starting.resolve(run.app);
+      await settle();
+
+      assert.equal(run.bridge.stops(), 1);
+      run.bridge.stopped.resolve(0);
+      assert.equal(await ended(run), EXIT.ok);
+      assert.deepEqual(run.lines, []);
+    });
+
+    it('and when it reports it only after the daemon has ended', async () => {
+      const run = await runningEnding();
+      run.signal();
+      run.bridge.stopped.resolve(0);
+      assert.equal(await ended(run), EXIT.ok);
+
+      run.ending.resolve(END);
+      await settle();
+      assert.deepEqual(run.lines, []);
+      assert.equal(run.code(), EXIT.ok);
+      assert.equal(run.bridge.stops(), 1);
+    });
+  });
+
+  it('takes a word about the end that fails for no end, and for no error nothing caught: the bridge runs on', async () => {
+    const run = await runningEnding();
+    run.ending.reject(new Error(MARKER));
+    await settle();
+
+    assert.equal(run.bridge.stops(), 0);
+    assert.equal(run.code(), undefined);
+    assert.deepEqual(run.lines, []);
+    assert.deepEqual(run.bridge.reports, []);
+
+    run.signal();
+    run.bridge.stopped.resolve(0);
+    assert.equal(await ended(run), EXIT.ok);
+  });
+
+  it('runs a bridge that has no word for such an end as it runs every bridge', async () => {
+    const run = await running();
+    assert.equal('ended' in run.bridge.app, false, 'the bridge of the other tests has none');
+    await settle();
+    assert.equal(run.bridge.stops(), 0);
+    assert.equal(run.code(), undefined);
+
+    run.signal();
+    run.bridge.stopped.resolve(0);
+    assert.equal(await ended(run), EXIT.ok);
+    assert.deepEqual(run.lines, []);
+  });
+
+  /**
+   * Every order of the events of a daemon, with the end of the connection among them: the daemon
+   * as the header describes it, in as few words as possible, as in the test of every order of
+   * events above, and one event more.
+   */
+  describe('in every order with the other events', { timeout: 300_000 }, () => {
+    type EndStep = Step | 'the connection ends';
+
+    type Model = {
+      phase: 'starting' | 'running' | 'stopping' | 'over';
+      failed: boolean;
+      stopWanted: boolean;
+      uncaught: number;
+      stops: number;
+      reports: number;
+      /** How often the daemon printed the sentence of the end. */
+      sentences: number;
+      hasBridge: boolean;
+      startSettled: boolean;
+      readySettled: boolean;
+      stopSettled: boolean;
+      endSettled: boolean;
+    };
+
+    const fresh = (): Model => ({
+      phase: 'starting',
+      failed: false,
+      stopWanted: false,
+      uncaught: 0,
+      stops: 0,
+      reports: 0,
+      sentences: 0,
+      hasBridge: false,
+      startSettled: false,
+      readySettled: false,
+      stopSettled: false,
+      endSettled: false,
+    });
+
+    const follow = (model: Model, step: EndStep): void => {
+      const stop = (): void => {
+        if (model.phase !== 'running') return;
+        model.phase = 'stopping';
+        model.stops += 1;
+      };
+      const end = (failed: boolean): void => {
+        if (model.phase === 'over') return;
+        if (failed) model.failed = true;
+        model.phase = 'over';
+      };
+      /** The bridge said that its connection ended: only a bridge that runs is stopped over it. */
+      const connectionEnded = (): void => {
+        if (model.phase !== 'running') return;
+        model.failed = true;
+        model.sentences += 1;
+        stop();
+      };
+      switch (step) {
+        case 'a signal':
+          if (model.phase === 'starting') model.stopWanted = true;
+          else stop();
+          break;
+        case 'an error nothing caught':
+          model.uncaught += 1;
+          if (model.hasBridge) model.reports += 1;
+          if (model.phase === 'over') break;
+          model.failed = true;
+          if (model.phase === 'starting') model.stopWanted = true;
+          else if (model.phase === 'running') stop();
+          else if (model.uncaught > 1) end(true);
+          break;
+        case 'start resolves':
+          model.startSettled = true;
+          model.hasBridge = true;
+          model.phase = 'running';
+          // A stop that was wanted before comes first: an end the bridge had reported by then is
+          // heard a moment later, and finds the bridge stopping.
+          if (model.stopWanted) stop();
+          else if (model.endSettled) connectionEnded();
+          break;
+        case 'start rejects':
+          model.startSettled = true;
+          end(true);
+          break;
+        case 'ready resolves':
+          model.readySettled = true;
+          break;
+        case 'ready rejects':
+          model.readySettled = true;
+          if (model.phase === 'running') {
+            model.failed = true;
+            stop();
+          }
+          break;
+        case 'stop resolves':
+          model.stopSettled = true;
+          end(false);
+          break;
+        case 'stop rejects':
+          model.stopSettled = true;
+          end(true);
+          break;
+        case 'the deadline passes':
+          end(true);
+          break;
+        case 'the connection ends':
+          model.endSettled = true;
+          if (model.hasBridge) connectionEnded();
+          break;
+      }
+    };
+
+    /** The events that can happen next: only what the test could really do to a daemon in that state. */
+    const possible = (model: Model): EndStep[] => {
+      const steps: EndStep[] = ['a signal', 'an error nothing caught'];
+      if (!model.startSettled) steps.push('start resolves', 'start rejects');
+      if (model.hasBridge && !model.readySettled) steps.push('ready resolves', 'ready rejects');
+      if (model.stops > 0 && !model.stopSettled) steps.push('stop resolves', 'stop rejects');
+      if (model.phase === 'stopping') steps.push('the deadline passes');
+      // The bridge of the test exists from the first moment, so its word can be settled at any time.
+      if (!model.endSettled) steps.push('the connection ends');
+      return steps;
+    };
+
+    const perform = (run: Ending, step: EndStep): void => {
+      if (step === 'the connection ends') run.ending.resolve(END);
+      else if (step === 'start resolves') run.starting.resolve(run.app);
+      else act(run, step);
+    };
+
+    it('of five events with such an end among them: one stop at most, the exit code of the header, the sentence once at most, the lock gone exactly at the end', async () => {
+      const home = newHome();
+      const stateDir = bridgePaths(home).stateDir;
+      const sequences: EndStep[][] = [];
+      const extend = (steps: EndStep[], model: Model): void => {
+        if (steps.length === 5) {
+          if (steps.includes('the connection ends')) sequences.push(steps);
+          return;
+        }
+        for (const step of possible(model)) {
+          const next = { ...model };
+          follow(next, step);
+          extend([...steps, step], next);
+        }
+      };
+      extend([], fresh());
+      assert.ok(sequences.length > 1000, `only ${sequences.length} sequences`);
+
+      for (const steps of sequences) {
+        rmSync(stateDir, { recursive: true, force: true });
+        const run = launchEnding({ home });
+        await settle();
+        const model = fresh();
+        for (const [index, step] of steps.entries()) {
+          perform(run, step);
+          follow(model, step);
+          await settle();
+          const where = `after step ${index + 1} of: ${steps.join(', ')}`;
+          const over = model.phase === 'over';
+          assert.equal(run.code(), over ? (model.failed ? EXIT.failed : EXIT.ok) : undefined, where);
+          assert.equal(run.bridge.stops(), model.stops, `stops ${where}`);
+          assert.equal(run.bridge.reports.length, model.reports, `reports ${where}`);
+          assert.equal(
+            run.lines.filter((line) => line === END.sentence).length,
+            model.sentences,
+            `the sentence ${where}`,
+          );
+          assert.equal(existsSync(run.lockFile), !over, `the lock ${where}`);
+          assert.equal(run.clock.pending(), model.phase === 'stopping' ? 1 : 0, `timers ${where}`);
+        }
+        assertNothingPrintedHoldsTheMarker(run.lines);
+      }
+    });
+  });
+});

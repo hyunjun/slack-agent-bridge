@@ -27,6 +27,10 @@
  * moment. A daemon that refuses an event leaves no record at the stand-in; `Machine.caughtUp`
  * is the wait for that: Discord's own word of how far its client has read.
  *
+ * What `doctor` says of a daemon is the row of the real checks about the health file the daemon
+ * wrote, run in the test process (`Machine.doctorOnDaemon`). The command itself is not started:
+ * it would ask the service manager of the account the tests run as.
+ *
  * Nothing stays behind. `Bench.machine` ties the end of a machine to the end of its scenario,
  * however that ends: every process the machine started is killed, the stand-ins are closed and
  * the root is removed. What is still there afterwards is a finding, and so are a daemon that
@@ -56,10 +60,12 @@ import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 
+import { processExists } from '../../src/cli.ts';
 import { bridgePaths } from '../../src/config.ts';
 import { discordProfile } from '../../src/core/profile-discord.ts';
 import type { Card, SessionRecord } from '../../src/core/types.ts';
 import { LOCK_FILE } from '../../src/daemon.ts';
+import { type CheckResult, runDoctor } from '../../src/doctor.ts';
 import { type Health, healthFile, readHealth } from '../../src/health.ts';
 import {
   claudeScratchName,
@@ -847,6 +853,30 @@ export class Machine {
   /** What the health file says; undefined when there is none or it holds no health record. */
   health(): Health | undefined {
     return readHealth(this.files.health);
+  }
+
+  /**
+   * What `doctor` says of the daemon of this machine at this moment: the row of the real checks
+   * about the health file, run in this process on the home directory of the machine. The run is
+   * given no service manager, no network and no real turn, and it is told that the sandbox works
+   * and the pinned binary answers: the row about the daemon reads none of that, and asks the
+   * system only whether the process of the record exists.
+   */
+  async doctorOnDaemon(): Promise<CheckResult> {
+    const report = await runDoctor({
+      home: this.home,
+      base: { path: TEST_PATH, home: this.home, tmpdir: this.tmp },
+      platform: process.platform,
+      nodeVersion: process.versions.node,
+      manifest: undefined,
+      sandbox: async () => ({ ok: true }),
+      agentVersion: () => ({ pinned: '0.0.0', reported: async () => '0.0.0' }),
+      isAlive: (pid) => processExists(pid),
+      isProgram: () => true,
+    });
+    const row = report.checks.find((check) => check.id === 'health');
+    assert.ok(row !== undefined, 'the report has a row about the daemon');
+    return row;
   }
 
   /** The text of the log; empty when there is none. */

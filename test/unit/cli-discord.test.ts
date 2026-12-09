@@ -5,8 +5,9 @@
  * No command here gets as far as a connection. And `doctor`, run in this process with the checks
  * that need a program of the system and the real turn replaced: in the form a deploy runs it
  * passes and loads no check of Slack, and with `--live` the real turn is handed the
- * configuration of the machine. Everything else about the command line is held by
- * `test/unit/cli.test.ts`.
+ * configuration of the machine. Neither `doctor` nor `init` asks for the app manifest of Slack
+ * on such a machine, and both ask for it on every other. Everything else about the command
+ * line is held by `test/unit/cli.test.ts`.
  */
 
 import assert from 'node:assert/strict';
@@ -23,10 +24,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, it } from 'node:test';
 
+import { requiredBotScopes } from '../../src/adapters/slack-check.ts';
 import { type CliIo, createCommands, main, processWiring, type Wiring } from '../../src/cli.ts';
 import { bridgePaths } from '../../src/config.ts';
+import type { DoctorDeps } from '../../src/doctor.ts';
 
 const REPO = join(import.meta.dirname, '..', '..');
 const CLI = join(REPO, 'src', 'cli.ts');
@@ -172,6 +176,7 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
   async function doctor(
     args: readonly string[],
     home: string,
+    program: { root?: string; handed?: DoctorDeps[] } = {},
   ): Promise<{ code: number; out: string[]; err: string[]; asked: string[]; turns: Turn[] }> {
     const asked: string[] = [];
     const turns: Turn[] = [];
@@ -190,6 +195,17 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
       }),
       modules: {
         ...real.modules,
+        // The real checks, with a look at what the command line hands them.
+        doctor: async () => {
+          const checks = await real.modules.doctor();
+          return {
+            ...checks,
+            runDoctor: (deps) => {
+              program.handed?.push(deps);
+              return checks.runDoctor(deps);
+            },
+          };
+        },
         slackCheck: async () => {
           asked.push('the check of Slack');
           throw new Error('Slack is not asked on a machine of Discord');
@@ -211,7 +227,7 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
       print: (line) => out.push(line),
       printError: (line) => err.push(line),
       isTerminal: false,
-      root: REPO,
+      root: program.root ?? REPO,
       platform: 'darwin',
     };
     const code = await main(io, createCommands(wiring));
@@ -303,5 +319,193 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
       stderr: `${join(configDir, 'discord.env')} does not set DISCORD_BOT_TOKEN\n`,
     });
     assert.deepEqual(namesIn(stateDir), []);
+  });
+
+  // --------------------------------------------------------------------------- the app manifest of Slack
+
+  /** What `doctor` and `init` say when they need the app manifest of Slack and cannot read it. */
+  const NO_MANIFEST = 'manifest/slack-app.json을 읽을 수 없습니다. 설치가 온전한지 확인해 주세요.';
+
+  /** What `init` says of a machine of Discord, and of a machine that is set up for Slack. */
+  const INIT_ON_DISCORD =
+    '이 머신은 Discord로 설정되어 있는데, init은 아직 Discord를 설정하지 못해 아무것도 바꾸지 않았으니 설정을 바꾸려면 설정 디렉터리(~/.config/slack-agent-bridge)의 config.json, discord.env, agent.env를 직접 고쳐 주세요.\n';
+
+  /** The scopes the app manifest of these tests names. */
+  const SCOPES = ['chat:write', 'im:history'];
+
+  /** A directory a program could live in that holds no app manifest: a package and nothing else. */
+  function programWithoutManifest(): string {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-cli-discord-root-')));
+    scratches.push(root);
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ version: '1.2.3' }));
+    return root;
+  }
+
+  /** Put the app manifest of Slack into the directory of a program. */
+  function putManifest(root: string): void {
+    mkdirSync(join(root, 'manifest'), { recursive: true });
+    writeFileSync(
+      join(root, 'manifest', 'slack-app.json'),
+      JSON.stringify({ oauth_config: { scopes: { bot: SCOPES } } }),
+    );
+  }
+
+  /**
+   * Run `init` through the command line in this process, with the real conversation on streams
+   * of the test: no input ever comes, and what the conversation says is collected.
+   */
+  async function init(
+    args: readonly string[],
+    home: string,
+    root: string,
+  ): Promise<{ code: number; said: string; out: string[]; err: string[]; askedAboutDaemon: number }> {
+    const input = new PassThrough();
+    input.end();
+    const output = new PassThrough();
+    let said = '';
+    output.setEncoding('utf8').on('data', (chunk: string) => {
+      said += chunk;
+    });
+    let askedAboutDaemon = 0;
+    const wiring: Wiring = {
+      ...processWiring(),
+      daemon: async () => {
+        askedAboutDaemon += 1;
+        return undefined;
+      },
+      terminal: () => ({ input, output }),
+    };
+    const out: string[] = [];
+    const err: string[] = [];
+    const io: CliIo = {
+      argv: ['init', ...args],
+      env: { HOME: home, PATH: '/usr/bin:/bin', TMPDIR: join(home, 'tmp') },
+      print: (line) => out.push(line),
+      printError: (line) => err.push(line),
+      isTerminal: false,
+      root,
+      platform: 'darwin',
+    };
+    const code = await main(io, createCommands(wiring));
+    return { code, said, out, err, askedAboutDaemon };
+  }
+
+  it('doctor: does not ask for the app manifest of Slack: a program that has none checks the machine as one that has it', async () => {
+    const { home } = complete();
+
+    const without = await doctor(['--fit'], home, { root: programWithoutManifest() });
+
+    assert.equal(without.code, 0);
+    assert.deepEqual(without.err, []);
+    assert.deepEqual(without, await doctor(['--fit'], home));
+    // Also in the form a person runs, which looks at the daemon: the whole report is printed,
+    // and no line asks for the manifest.
+    const plain = await doctor(['--offline'], home, { root: programWithoutManifest() });
+    assert.deepEqual(plain.err, []);
+    assert.deepEqual(plain.out.slice(0, 8), FITS.slice(0, 8));
+    assert.ok(plain.out.includes('⚠ 데몬 상태: 데몬이 남긴 상태 기록이 없습니다.'), plain.out.join('\n'));
+    assert.match(plain.out.at(-1) ?? '', /^실패 \d+건, 경고 \d+건$/);
+    assert.equal(plain.out.join('\n').includes('manifest'), false);
+  });
+
+  it('doctor: hands the checks a manifest that is read when its scopes are asked for and not before, which no check of such a machine does', async () => {
+    const { home } = complete();
+    const root = programWithoutManifest();
+    const handed: DoctorDeps[] = [];
+
+    const ran = await doctor(['--fit'], home, { root, handed });
+
+    assert.equal(ran.code, 0);
+    const [deps] = handed;
+    assert.ok(deps !== undefined, 'the checks were run');
+    // What cannot be read names no scope, as every manifest that cannot be read.
+    assert.deepEqual(requiredBotScopes(deps.manifest), []);
+    // The file appears afterwards, and is read when the scopes are asked for.
+    putManifest(root);
+    assert.deepEqual(requiredBotScopes(deps.manifest), SCOPES);
+  });
+
+  it('init: does not ask for it either: a program that has none says that it cannot set Discord up, changes nothing and exits with 0', async () => {
+    const { home, configDir } = machine();
+
+    assert.deepEqual(await init([], home, programWithoutManifest()), {
+      code: 0,
+      said: INIT_ON_DISCORD,
+      out: [],
+      err: [],
+      askedAboutDaemon: 0,
+    });
+    assert.deepEqual(namesIn(configDir), ['config.json']);
+    assert.equal(readFileSync(join(configDir, 'config.json'), 'utf8'), CONFIG);
+  });
+
+  it('init --force: starts the machine over for Slack and needs the manifest for that: a program that has none says so, asks nothing and exits with 1', async () => {
+    const { home, configDir } = machine();
+
+    assert.deepEqual(await init(['--force'], home, programWithoutManifest()), {
+      code: 1,
+      said: '',
+      out: [],
+      err: [NO_MANIFEST],
+      askedAboutDaemon: 1,
+    });
+    assert.equal(readFileSync(join(configDir, 'config.json'), 'utf8'), CONFIG);
+  });
+
+  describe('on a machine that is not one of Discord, doctor and init ask for the app manifest of Slack: a program that has none says so and exits with 1', () => {
+    const slack = { teamId: 'T0000000701', ownerUserId: 'U0000000701' };
+    const ofSlack = JSON.stringify({ ...JSON.parse(CONFIG), discord: undefined, slack });
+    /** The configuration of a machine, by what it says of its chat service; null for a machine without one. */
+    const machines: readonly (readonly [what: string, config: string | null])[] = [
+      ['a configuration that names Slack', ofSlack],
+      ['no configuration', null],
+      [
+        'a configuration that holds the sections of both chat services',
+        JSON.stringify({ ...JSON.parse(CONFIG), slack }),
+      ],
+      [
+        'a configuration that holds the section of neither',
+        JSON.stringify({ ...JSON.parse(CONFIG), discord: undefined }),
+      ],
+      ['a configuration that is no JSON', '{ "discord": '],
+    ];
+    for (const [what, config] of machines) {
+      it(what, async () => {
+        const { home, configDir } = machine();
+        if (config === null) rmSync(join(configDir, 'config.json'));
+        else writeFileSync(join(configDir, 'config.json'), config);
+        // The token file of Discord beside it makes no machine of Discord.
+        secrets(join(configDir, 'discord.env'), `DISCORD_BOT_TOKEN=${TOKEN}\n`);
+        const before = namesIn(configDir);
+
+        for (const args of [[], ['--offline'], ['--fit']]) {
+          const checked = await doctor(args, home, { root: programWithoutManifest() });
+          assert.deepEqual([checked.code, checked.out, checked.err], [1, [], [NO_MANIFEST]], args.join(' '));
+        }
+        const asked = await init([], home, programWithoutManifest());
+        assert.deepEqual([asked.code, asked.said, asked.out, asked.err], [1, '', [], [NO_MANIFEST]]);
+        assert.deepEqual(namesIn(configDir), before);
+      });
+    }
+
+    it('a home directory in which the bridge cannot name its configuration: with the manifest, doctor checks what it can and prints its report', async () => {
+      const { home } = machine();
+      // The same directory under a name with a step back in it, which the bridge takes for no home.
+      const roundabout = `${home}/tmp/..`;
+
+      const without = await doctor(['--fit'], roundabout, { root: programWithoutManifest() });
+      assert.deepEqual([without.code, without.out, without.err], [1, [], [NO_MANIFEST]]);
+
+      const root = programWithoutManifest();
+      putManifest(root);
+      const checked = await doctor(['--fit'], roundabout, { root });
+      assert.equal(checked.code, 1);
+      assert.deepEqual(checked.err, []);
+      assert.match(checked.out.at(-1) ?? '', /^실패 [1-9]\d*건, 경고 \d+건$/);
+      assert.ok(
+        checked.out.includes('✖ 설정 파일: 검사를 실행하지 못했습니다 (Error).'),
+        checked.out.join('\n'),
+      );
+    });
   });
 });
