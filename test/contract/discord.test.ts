@@ -866,6 +866,75 @@ describe('Discord adapter: connecting', () => {
   );
 
   it(
+    'asks its caller about the bot once, when the HTTP API has said who it is and before anything else is asked, and goes on when the caller takes it',
+    LIMIT,
+    async (t) => {
+      const judged: [bot: unknown, requestsByThen: string[]][] = [];
+      const harness = await setup(t, {
+        adapter: {
+          judgeBot: (bot) => {
+            judged.push([bot, paths(harness.fake)]);
+          },
+        },
+      });
+
+      await harness.adapter.start();
+
+      assert.deepEqual(judged, [
+        [{ botUserId: IDS.bot, applicationId: IDS.application }, ['GET /users/@me', 'GET /applications/@me']],
+      ]);
+      assert.equal(harness.fake.identifies.length, 1);
+    },
+  );
+
+  it(
+    'ends the start with what its caller throws about the bot: the channel is not asked for, nothing is opened and no session start is spent, and no thread can be reached with that token',
+    LIMIT,
+    async (t) => {
+      const refused = new Error('the bot is not the one of this machine');
+      const { fake, adapter, states } = await setup(t, {
+        adapter: {
+          judgeBot: () => {
+            throw refused;
+          },
+        },
+      });
+      const before = fake.sessionStartLimit.remaining;
+
+      assert.equal(await rejection(adapter.start()), refused);
+      await fake.barrier();
+
+      assert.deepEqual(paths(fake), ['GET /users/@me', 'GET /applications/@me']);
+      assert.deepEqual(
+        [fake.connections.length, fake.identifies.length, fake.sessionStartLimit.remaining],
+        [0, 0, before],
+      );
+      assert.deepEqual(states.items, []);
+      // The adapter has not learned who the bot is: a post into a thread makes no request.
+      const failure = await chatFailure(
+        adapter.chat.post({ channel: IDS.channel, threadTs: made(1) }, { kind: 'markdown', text: 'a word' }),
+      );
+      assert.equal(failure.code, 'unavailable');
+      assert.deepEqual(paths(fake), ['GET /users/@me', 'GET /applications/@me']);
+    },
+  );
+
+  it(
+    'ends the start, without opening anything, when what it was handed to judge the bot with is no function',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter } = await setup(t, {
+        adapter: { judgeBot: 'not a function' as unknown as () => void },
+      });
+
+      assert.ok((await rejection(adapter.start())) instanceof TypeError);
+      await fake.barrier();
+
+      assert.deepEqual([fake.connections.length, fake.identifies.length], [0, 0]);
+    },
+  );
+
+  it(
     'goes on only when the machine channel is a text channel of the configured server that the bot can see',
     LIMIT,
     async (t) => {

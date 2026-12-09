@@ -1,8 +1,9 @@
 /**
  * The fake chat made for another chat profile than Slack's, the toy's and Discord's: it holds
- * what it is sent to that chat profile's limits and to the judge of its rules. What the fake
- * does for Slack, which is what it does when it is handed no chat profile, is held by
- * `test/unit/fakes.test.ts`.
+ * what it is sent to that chat profile's limits and to the judge of its rules. And the fake chat
+ * that is told what a place of its chat service is: it takes those places and no others. What
+ * the fake does for Slack, which is what it does when it is handed no chat profile and told no
+ * place, is held by `test/unit/fakes.test.ts`.
  */
 
 import assert from 'node:assert/strict';
@@ -496,5 +497,56 @@ describe("a fake chat for Discord's chat profile", () => {
       'card line 2 holds asterisks that do not open and close bold',
       'card line 2 holds an "@" that has no backslash in front of it',
     ]);
+  });
+});
+
+describe('a fake chat that is told what a place of its chat service is', () => {
+  /** The conversation of the owner that the configuration of a machine of Discord names: an id of 18 digits. */
+  const MACHINE_CHANNEL = '100000000000000009';
+  const isTheMachineChannel = (channel: string): boolean => channel === MACHINE_CHANNEL;
+
+  function told(): FakeChat {
+    return new FakeChat(new ManualClock(), DISCORD_OWNER, discordProfile, discordSafety, isTheMachineChannel);
+  }
+
+  it('takes such a place in every call', async () => {
+    const chat = told();
+    const posted = await chat.post({ channel: MACHINE_CHANNEL }, md('the bridge is up'));
+    assert.equal(posted.channel, MACHINE_CHANNEL);
+    await chat.update(posted, md('the bridge is still up'));
+    await chat.react(posted, 'eyes');
+    await chat.upload({ channel: MACHINE_CHANNEL, threadTs: posted.ts }, { name: 'notes.md', content: 'x' });
+    assert.deepEqual(
+      chat.calls().map((call) => [call.method, call.error]),
+      [
+        ['post', undefined],
+        ['update', undefined],
+        ['react', undefined],
+        ['upload', undefined],
+      ],
+    );
+    chat.assertClean();
+  });
+
+  it('refuses every other place before anything is sent, a place of Slack included', async () => {
+    const chat = told();
+    const posted = await chat.post({ channel: MACHINE_CHANNEL }, md('the bridge is up'));
+    const elsewhere = { channel: CHANNEL, ts: posted.ts };
+    const reason = 'channel is not the id of a conversation';
+    await assertRejected(chat.post({ channel: CHANNEL }, md('x')), reason);
+    await assertRejected(chat.update(elsewhere, md('x')), reason);
+    await assertRejected(chat.react(elsewhere, 'eyes'), reason);
+    await assertRejected(chat.upload({ channel: CHANNEL }, { name: 'notes.md', content: 'x' }), reason);
+    await assertRejected(chat.post({ channel: DISCORD_STRANGER }, md('x')), reason);
+    assert.equal(chat.topLevel(MACHINE_CHANNEL).length, 1);
+  });
+
+  it("keeps Slack's shape of a place when it is told none, under every chat profile", async () => {
+    const chat = new FakeChat(new ManualClock(), DISCORD_OWNER, discordProfile, discordSafety);
+    await chat.post({ channel: CHANNEL }, md('the bridge is up'));
+    await assertRejected(
+      chat.post({ channel: MACHINE_CHANNEL }, md('x')),
+      'channel is not the id of a conversation',
+    );
   });
 });

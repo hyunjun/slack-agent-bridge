@@ -18,11 +18,16 @@
  * # What every form does first
  *
  * The configuration is read as the daemon reads it: `config.json` is read without ever being
- * waited for (`readRegularFile`), parsed as JSON and checked with `parseConfig`. Where there is
+ * waited for (`readRegularFile`), parsed as JSON and checked with `parseConfig`, as the
+ * configuration of whichever chat service it names. The section of that chat service, `slack`
+ * or `discord`, is nothing a form works on: every form leaves it as it found it. Where there is
  * no file, the form says so and names `init`. Where what is there cannot be read as a
  * configuration (it cannot be opened, is no regular file, is no JSON, or breaks a rule of the
  * configuration), the form says which of these it is and names `doctor`, which says what is
- * wrong, and `init --force`. Nothing is changed in either case.
+ * wrong, and `init --force`. It names `doctor` alone where the file that breaks a rule says
+ * that the machine is one of Discord (`chatServiceOf`): `init` sets a machine up for Slack, and
+ * `init --force` would start that machine over for another chat service than its own. Nothing
+ * is changed in either case.
  *
  * # `addProject`: `project add <directory> [alias]`
  *
@@ -241,7 +246,9 @@ import {
   AMBIGUOUS_ALIASES,
   aliasFromPath,
   bridgePaths,
+  CHAT_SERVICES,
   ConfigError,
+  chatServiceOf,
   NotRegularFileError,
   parseConfig,
   RESERVED_ALIASES,
@@ -291,6 +298,9 @@ const SAY = {
   unreadable: (why: string): string =>
     `config.json을 설정으로 읽을 수 없습니다 (${why}). ` +
     'doctor 명령으로 원인을 확인해 고치거나 init --force로 다시 설정해 주세요.',
+  /** The same of a machine `init` cannot set up again: what to do is to repair the file. */
+  unreadableByHand: (why: string): string =>
+    `config.json을 설정으로 읽을 수 없습니다 (${why}). doctor 명령으로 원인을 확인해 고쳐 주세요.`,
   notAFile: '일반 파일이 아님',
   notJson: 'JSON이 아님',
   brokenRules: (count: number): string => `규칙에 맞지 않는 항목 ${count}건`,
@@ -443,10 +453,12 @@ function readConfiguration(home: string): Configuration | { line: string } {
   }
   let config: Config;
   try {
-    config = parseConfig(json, { home });
+    config = parseConfig(json, { home }, CHAT_SERVICES);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
-    return { line: SAY.unreadable(SAY.brokenRules(error.issues.length)) };
+    const why = SAY.brokenRules(error.issues.length);
+    // `init --force` would start a machine of Discord over for Slack: its line does not name it.
+    return { line: chatServiceOf(json) === 'discord' ? SAY.unreadableByHand(why) : SAY.unreadable(why) };
   }
   // A configuration `parseConfig` takes is an object, and so is what it holds under `projects`.
   return { file, text, json: json as Record<string, unknown>, config };
@@ -801,7 +813,7 @@ function add(deps: ProjectDeps, directory: string, alias: string | undefined): P
     projects: { ...writtenProjects(configuration), [name]: { path } },
   });
   try {
-    parseConfig(JSON.parse(text), { home });
+    parseConfig(JSON.parse(text), { home }, CHAT_SERVICES);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     const keys = error.issues.map((issue) => issue.key);
@@ -881,7 +893,7 @@ function remove(home: string, alias: string): ProjectResult {
   const kept = Object.entries(writtenProjects(configuration)).filter(([key]) => key !== alias);
   const text = textOf({ ...configuration.json, projects: Object.fromEntries(kept) });
   try {
-    parseConfig(JSON.parse(text), { home });
+    parseConfig(JSON.parse(text), { home }, CHAT_SERVICES);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     // Nothing but the project was taken out, so all the configuration can miss is what named it.
@@ -921,7 +933,7 @@ function rename(home: string, alias: string, to: string): ProjectResult {
     ...(defaults.project === alias ? { defaults: { ...defaults, project: to } } : {}),
   });
   try {
-    parseConfig(JSON.parse(text), { home });
+    parseConfig(JSON.parse(text), { home }, CHAT_SERVICES);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     const keys = error.issues.map((issue) => issue.key);
@@ -991,7 +1003,7 @@ function move(deps: ProjectDeps, alias: string, directory: string): ProjectResul
   );
   const text = textOf({ ...configuration.json, projects: Object.fromEntries(projects) });
   try {
-    parseConfig(JSON.parse(text), { home });
+    parseConfig(JSON.parse(text), { home }, CHAT_SERVICES);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     // Only the directory was changed, so only the directory can be refused.
@@ -1032,7 +1044,7 @@ function setDefault(home: string, alias: string): ProjectResult {
   const defaults = configuration.json.defaults as Readonly<Record<string, unknown>>;
   const text = textOf({ ...configuration.json, defaults: { ...defaults, project: alias } });
   // The alias is one of a project the configuration holds, so nothing of it can be refused.
-  parseConfig(JSON.parse(text), { home });
+  parseConfig(JSON.parse(text), { home }, CHAT_SERVICES);
 
   const failure = replaceConfiguration(configuration, text);
   if (failure !== undefined) return refused(failure);

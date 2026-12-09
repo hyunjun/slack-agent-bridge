@@ -1,20 +1,24 @@
 /**
- * The bridge of one machine, put together: configuration and secrets, the store, the Slack
- * connection, the agent drivers, and the core that sits between them.
+ * The bridge of one machine, put together: configuration and secrets, the store, the connection
+ * to the chat service, the agent drivers, and the core that sits between them.
  *
  * This file decides nothing about what a session does. It reads what the machine's owner
  * configured, builds every port from it, hands them to `createRuntime` (`runtime.ts`), which
- * puts the core together, and starts and stops everything in the right order. With the ports it
- * hands over the chat profile of the chat service they speak to, Slack's (`slackProfile`): this
- * is the one place where the wiring of the daemon names a chat profile.
+ * puts the core together, and starts and stops everything in the right order.
+ *
+ * It names no chat service. Which one the machine has, the configuration says, and `chatOf`
+ * (`chat.ts`) turns that into what this file needs of it: the name of its secrets file, which
+ * is the one such file of a chat service that is read here, the connection its tokens make, and
+ * its name for a line of the log. `createRuntime` takes the rest of it from the configuration
+ * in the same way.
  *
  * start: the log is opened first, and a log that cannot be written ends the start with nothing
  * else done. What the previous run left is settled before the first event is taken; events that
  * arrive while that is under way wait. The health file says `connected` only once the bridge
- * takes events. Nothing is sent to Slack before the connection has said
- * that the tokens belong to the workspace the configuration names (`createRuntime` holds it
- * back): a start that fails there has said nothing with them, and what the previous run left to
- * say is still in the store for a start that can work. From the moment the health file exists, a start that
+ * takes events. Nothing is sent to chat before the connection has said that its bot is the one
+ * the configuration names (`createRuntime` holds it back): a start that fails there has said
+ * nothing with the tokens of that bot, and what the previous run left to say is still in the
+ * store for a start that can work. From the moment the health file exists, a start that
  * fails says so in it and writes the reason into the log, whether it fails while the bridge is
  * put together (`startApp` rejects) or on its way to the connection (`ready` rejects).
  *
@@ -41,13 +45,19 @@ import { createFileLogger, type FileLogger } from './adapters/logger.ts';
 import { createPathIo } from './adapters/path-io.ts';
 import { createProcessPort } from './adapters/processes.ts';
 import { probeSandbox, type SandboxCheck } from './adapters/sandbox-probe.ts';
-import { createSlackAdapter, type SlackIdentity } from './adapters/slack.ts';
 import { createStore } from './adapters/store-file.ts';
 import { randomIds, systemClock } from './adapters/system.ts';
-import { bridgePaths, type Config, loadSecrets, readConfigFile, secretValues } from './config.ts';
+import { type ChatOverrides, type ConnectedBot, chatOf } from './chat.ts';
+import {
+  bridgePaths,
+  CHAT_SERVICES,
+  type Config,
+  loadSecrets,
+  readConfigFile,
+  secretValues,
+} from './config.ts';
 import type { Bridge } from './core/bridge.ts';
 import { canonicalize, inPlace, isProtected } from './core/paths.ts';
-import { slackProfile } from './core/profile.ts';
 import type { AgentKind, Inbound } from './core/types.ts';
 import { type Health, type HealthState, healthFile, removeHealth, writeHealth } from './health.ts';
 import type { AgentDriver } from './ports.ts';
@@ -66,14 +76,14 @@ export type AppOptions = {
   mirror?: (line: string) => void;
   /**
    * Replacements for tests of the whole bridge. Production passes none.
-   * - `slackApiUrl`: a local fake of the Slack API.
+   * - the members of `ChatOverrides` (`chat.ts`): the address of a local stand-in for the chat
+   *   service, in place of the real one.
    * - `agentEnvironment`: the environment of agent processes, to point them at a fake model.
    * - `sandbox`: the result of the sandbox check, to skip the real one.
    * - `drivers`: agent drivers to use instead of the real ones.
    * - `writeHealth`: writes the health file in place of `writeHealth`, to see every state.
    */
-  overrides?: {
-    slackApiUrl?: string;
+  overrides?: ChatOverrides & {
     agentEnvironment?: typeof agentEnvironment;
     sandbox?: SandboxCheck;
     drivers?: Partial<Record<AgentKind, AgentDriver>>;
@@ -82,8 +92,11 @@ export type AppOptions = {
 };
 
 export type App = {
-  /** Resolves when the bridge is connected and takes events; rejects when it could not start. */
-  ready: Promise<SlackIdentity>;
+  /**
+   * Resolves when the bridge is connected and takes events, with who its bot is; rejects when it
+   * could not start.
+   */
+  ready: Promise<ConnectedBot>;
   /**
    * Stop for good, in the order the top of this file gives. Can be called at any time, also
    * before `ready` has settled, and more than once: every call gets the same answer.
@@ -97,12 +110,6 @@ export type App = {
   report(what: string, error: unknown): void;
 };
 
-function required(secrets: Readonly<Record<string, string>>, name: string, file: string): string {
-  const value = secrets[name];
-  if (typeof value !== 'string' || value === '') throw new Error(`${file} does not set ${name}`);
-  return value;
-}
-
 /**
  * Start the bridge of this machine.
  *
@@ -115,18 +122,19 @@ function required(secrets: Readonly<Record<string, string>>, name: string, file:
 export async function startApp(options: AppOptions): Promise<App> {
   const { home, base, version } = options;
   const paths = bridgePaths(home);
-  const config: Config = readConfigFile(join(paths.configDir, 'config.json'), { home });
-  const slackFile = join(paths.configDir, 'slack.env');
-  const slackSecrets = loadSecrets(slackFile);
+  const config: Config = readConfigFile(join(paths.configDir, 'config.json'), { home }, CHAT_SERVICES);
+  const service = chatOf(config);
+  // The secrets file of the machine's own chat service, and of no other.
+  const chatFile = join(paths.configDir, service.secretsFile);
+  const chatSecrets = loadSecrets(chatFile);
   const agentSecrets = loadSecrets(join(paths.configDir, 'agent.env'));
-  const botToken = required(slackSecrets, 'SLACK_BOT_TOKEN', slackFile);
-  const appToken = required(slackSecrets, 'SLACK_APP_TOKEN', slackFile);
+  const connect = service.connector(chatSecrets, chatFile);
 
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   const logger: FileLogger = createFileLogger({
     file: join(paths.stateDir, 'logs', 'bridge.log'),
     // What the secrets files hold that is no secret (a region, a model id) stays readable.
-    secrets: [...secretValues(slackSecrets), ...secretValues(agentSecrets)],
+    secrets: [...secretValues(chatSecrets), ...secretValues(agentSecrets)],
     ...(options.mirror === undefined ? {} : { mirror: options.mirror }),
   });
   // A daemon without a log would connect, take events and leave nothing to read when something
@@ -193,8 +201,8 @@ export async function startApp(options: AppOptions): Promise<App> {
     };
 
     // The health file says what the connection says only once the bridge takes events: a start
-    // whose tokens belong to another workspace is connected for a moment, and whoever waits for
-    // the file to say `connected` (the deploy) must not take that moment for a bridge that works.
+    // whose bot is not the configured one is connected for a moment, and whoever waits for the
+    // file to say `connected` (the deploy) must not take that moment for a bridge that works.
     let connection: 'connected' | 'disconnected' = 'disconnected';
     let takesEvents = false;
 
@@ -208,17 +216,15 @@ export async function startApp(options: AppOptions): Promise<App> {
     // failed is left unacknowledged.
     bridgeReady.catch(() => {});
 
-    const adapter = createSlackAdapter({
-      botToken,
-      appToken,
+    const adapter = await connect({
       logger,
-      ...(options.overrides?.slackApiUrl === undefined ? {} : { slackApiUrl: options.overrides.slackApiUrl }),
       onInbound: async (inbound: Inbound) => (await bridgeReady).handle(inbound),
       onConnection: (state) => {
-        logger.info('slack connection changed', { state });
+        logger.info(`${service.name} connection changed`, { state });
         connection = state;
         if (takesEvents) health(state);
       },
+      ...(options.overrides === undefined ? {} : { overrides: options.overrides }),
     });
 
     const awake = createAwakePort({ logger });
@@ -238,7 +244,6 @@ export async function startApp(options: AppOptions): Promise<App> {
       logger,
       drivers,
       processes: createProcessPort(),
-      profile: slackProfile,
       ...(awake === undefined ? {} : { awake }),
       ...(options.overrides?.agentEnvironment === undefined
         ? {}
@@ -249,7 +254,7 @@ export async function startApp(options: AppOptions): Promise<App> {
     /** The start failed: the health file keeps saying so, also after the stop. */
     let failed = false;
 
-    const ready = (async (): Promise<SlackIdentity> => {
+    const ready = (async (): Promise<ConnectedBot> => {
       await runtime.recover();
       // The start does not go on behind a stop. A stop that came meanwhile found no connection to
       // close: the adapter does nothing before its start, and would connect now, with nothing left

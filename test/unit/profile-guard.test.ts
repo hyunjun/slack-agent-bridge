@@ -12,13 +12,17 @@
  *    holds one of the numbers that say how much text fits into a message of Slack: a Markdown
  *    message and the code of a card, a card, a line, a piece of an answer. A line that names a
  *    time may hold such a number.
- * C. The first link. `startApp` hands Slack's chat profile to `createRuntime`. Nothing that runs
- *    can show this while Slack's is the only chat profile and the one a caller gets when it
- *    names none, so it is held as text.
+ * C. The first link. The daemon names its chat profiles in one module, `src/chat.ts`: Slack's
+ *    and Discord's, each once, as the chat profile of its chat service. `createRuntime` takes
+ *    the chat profile of the chat service its configuration names from there, in one place,
+ *    unless its caller hands it another; `startApp` hands it none. The two modules that put the
+ *    daemon together, `src/app.ts` and `src/runtime.ts`, name no chat service, in code or in
+ *    comment. That a runtime writes for the chat service of its configuration is shown by a
+ *    runtime that runs (`test/unit/profile-wiring.test.ts`); who names what is held here as text.
  * D. Discord. Its chat profile (`src/core/profile-discord.ts`) is the one place of the core where
  *    a size, a sign or a sentence of Discord is written, beside the flavour of the neutraliser
- *    for it. No module imports that chat profile but the Discord adapter may, since nothing is
- *    wired for Discord yet, and its neutraliser is imported by its chat profile alone. The
+ *    for it. No module imports that chat profile but `src/chat.ts`, where the daemon names it,
+ *    and the Discord adapter, and its neutraliser is imported by its chat profile alone. The
  *    Discord adapter may import the judges of `cards.ts` as the Slack adapter does, and names
  *    the limits of Discord's chat profile in every call of one: a judge that is handed none
  *    judges by Slack's. No line of code of the core and its wiring writes a sign of Discord (a
@@ -162,7 +166,7 @@ const RULES: readonly Rule[] = [
     name: 'slackProfile',
     from: 'src/core/profile.ts',
     by: [
-      'src/app.ts',
+      'src/chat.ts',
       'src/core/answer.ts',
       'src/core/cards.ts',
       'src/core/chunk.ts',
@@ -177,8 +181,14 @@ const RULES: readonly Rule[] = [
   {
     name: 'profileOr',
     from: 'src/core/profile.ts',
-    by: ['src/core/bridge.ts', 'src/core/renderer.ts', 'src/runtime.ts'],
-    why: "a caller that names no chat profile gets Slack's in these three places",
+    by: ['src/core/bridge.ts', 'src/core/renderer.ts'],
+    why: "a caller that names no chat profile gets Slack's in these two places",
+  },
+  {
+    name: 'chatOf',
+    from: 'src/chat.ts',
+    by: ['src/app.ts', 'src/live-check.ts', 'src/runtime.ts'],
+    why: 'the chat service of a machine, and with it its chat profile, is asked for where the daemon is put together and where the live check does as the daemon does',
   },
   {
     name: 'rendererOr',
@@ -263,9 +273,9 @@ const RULES: readonly Rule[] = [
   {
     name: 'discordProfile',
     from: DISCORD_PROFILE,
-    by: [],
+    by: ['src/chat.ts'],
     discord: true,
-    why: "nothing is wired for Discord yet, so no module of the core and no wiring names Discord's chat profile",
+    why: 'the one place the daemon names its chat profile',
   },
   {
     name: 'neutralizeDiscordMarkdown',
@@ -339,16 +349,20 @@ describe('who imports what of the chat profile', () => {
   }
 });
 
+/** The module in which the daemon names its chat services and their chat profiles. */
+const CHAT = 'src/chat.ts';
+
 /**
  * The modules whose code is scanned: the core, without the three that are a chat service's by
  * their purpose (Slack's chat profile, Discord's, and the neutraliser with its two flavours), and
- * its wiring.
+ * its wiring. The module that names the chat services is wiring as well: it names them, and
+ * writes no sign and no size of either.
  */
 function scanned(): string[] {
   const core = sourceFiles('src/core').filter(
     (file) => file !== 'src/core/profile.ts' && file !== NEUTRALISER && file !== DISCORD_PROFILE,
   );
-  return [...core, 'src/runtime.ts', 'src/app.ts', 'src/ports.ts', 'src/adapters/launch.ts'];
+  return [...core, 'src/runtime.ts', 'src/app.ts', CHAT, 'src/ports.ts', 'src/adapters/launch.ts'];
 }
 
 /** The signs of Slack that no code of the core writes itself. */
@@ -690,13 +704,53 @@ describe('what the code of the core and its wiring writes of Discord', () => {
 });
 
 describe('the first link of the wiring', () => {
-  it("startApp hands Slack's chat profile to createRuntime, in its one call of it", () => {
+  /** The lines of code of a module that hold a name, without what the module takes from others. */
+  function linesNaming(file: string, name: string): string[] {
+    return bodyOf(file)
+      .split('\n')
+      .filter((line) => new RegExp(`\\b${name}\\b`).test(line))
+      .map((line) => line.trim());
+  }
+
+  it('src/chat.ts names the chat profile of each chat service once, as the chat profile of that chat service', () => {
+    assert.ok(sourceFiles().includes(CHAT), `${CHAT} is no more: the guard is stale`);
+    assert.ok(scanned().includes(CHAT), 'its code is scanned for signs and sizes as the wiring it is');
+    assert.deepEqual(linesNaming(CHAT, 'slackProfile'), ['profile: slackProfile,']);
+    assert.deepEqual(linesNaming(CHAT, 'discordProfile'), ['profile: discordProfile,']);
+  });
+
+  it('createRuntime takes the chat service of its configuration in one place, and its chat profile unless it is handed another', () => {
+    const code = bodyOf('src/runtime.ts');
+    assert.deepEqual(usesOf(code, 'chatOf'), [['config']], 'the runtime asks for its chat service once');
+    assert.deepEqual(linesNaming('src/runtime.ts', 'chatOf'), ['const service = chatOf(config);']);
+    assert.match(code, /^ {2}const profile = parts\.profile \?\? service\.profile;$/m);
+    assert.deepEqual(
+      linesNaming('src/runtime.ts', 'parts\\.profile'),
+      ['const profile = parts.profile ?? service.profile;'],
+      'the chat profile a caller hands in is read in that one line',
+    );
+  });
+
+  it('startApp hands createRuntime no chat profile, in its one call of it: the runtime takes the one of the configuration', () => {
     const code = codeLines('src/app.ts')
       .map(([, line]) => line)
       .join('\n');
     const calls = [...code.matchAll(/\bcreateRuntime\(\{([\s\S]*?)\}\);/g)];
     assert.equal(calls.length, 1, 'startApp puts one runtime together');
-    assert.match(calls[0]?.[1] ?? '', /^\s*profile: slackProfile,$/m);
+    assert.match(calls[0]?.[1] ?? '', /^\s*config,$/m);
+    assert.doesNotMatch(calls[0]?.[1] ?? '', /profile/i);
+  });
+
+  it('src/app.ts and src/runtime.ts name no chat service, in code or in comment', () => {
+    for (const file of ['src/app.ts', 'src/runtime.ts']) {
+      const naming = read(file)
+        .split('\n')
+        .flatMap((line, index) => (/slack|discord/i.test(line) ? [`${file}:${index + 1}`] : []));
+      assert.deepEqual(naming, [], 'a chat service is named in src/chat.ts, and nowhere in the wiring');
+    }
+    // The scan finds a name where one stands: in the module that names both.
+    assert.match(read(CHAT), /slack/i);
+    assert.match(read(CHAT), /discord/i);
   });
 
   it('no other module under src/ puts a runtime together', () => {

@@ -17,15 +17,18 @@
  * # Checks
  *
  * `runDoctor` runs the checks below in this order and reports every one of them; `service.boot`
- * is a check of Linux alone, and the report of any other platform has no row for it. A check never
- * stops another: one that cannot run because an earlier one failed is reported as `skip` with the
- * reason, and one that throws is reported as `fail` with the name of the error, never its message.
+ * is a check of Linux alone, and the report of any other platform has no row for it, and a check
+ * of one chat service has no row in the report of a machine of the other ("The chat service"
+ * below). A check never stops another: one that cannot run because an earlier one failed is
+ * reported as `skip` with the reason, and one that throws is reported as `fail` with the name of
+ * the error, never its message.
  *
  * | id              | passes when                                                                    | otherwise |
  * | --------------- | ------------------------------------------------------------------------------ | --------- |
  * | `node`          | the Node version is `MIN_NODE_MAJOR` or newer                                  | fail      |
- * | `config`        | `config.json` is read and valid (`readConfigFile`)                             | fail, with every issue the reader names |
+ * | `config`        | `config.json` is read and valid (`readConfigFile`, for either chat service)    | fail, with every issue the reader names |
  * | `secrets.slack` | `slack.env` is read (`loadSecrets`) and holds `SLACK_BOT_TOKEN` shaped like a bot token and `SLACK_APP_TOKEN` shaped like an app token | fail |
+ * | `secrets.discord` | `discord.env` is read (`loadSecrets`) and holds `DISCORD_BOT_TOKEN` with a value the adapter of the daemon sends (`isSendableToken`): not empty, and written in visible ASCII characters alone, so without white space | fail |
  * | `secrets.agent` | `agent.env` is read and `agentEnvironment` builds an environment from it for every configured agent this version runs | fail; also when a credential of Bedrock that the file holds is not written in visible ASCII characters alone (`isCredentialText`): the variable is named, never its value. `warn` when it builds but names no Bedrock credential (`AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` with `AWS_SECRET_ACCESS_KEY`): a machine may get credentials another way |
  * | `state`         | the state directory is absent or is a directory only the owner can enter, and `inspectStateFile` accepts `state.json` | fail |
  * | `projects`      | every project of the configuration opens (`createProjects(...).open`: its working directory and every extra directory its commands may write to are places the bridge takes) and its directory can be listed | fail, naming each alias with the reason |
@@ -42,6 +45,27 @@
  * `live.claude` need the configuration; `slack.bot` and `slack.app` need the Slack secrets;
  * `live.claude` needs the agent secrets, the sandbox and the binary. `agent.claude` is skipped
  * when the configuration is read and names no `claude` agent.
+ *
+ * The chat service: a machine has one, and its report has the rows of that one. `secrets.slack`,
+ * `slack.bot` and `slack.app` are the rows of a machine whose configuration names Slack.
+ * `secrets.discord` is the row of a machine whose configuration names Discord, and stands where
+ * `secrets.slack` stands in the report of the other: such a machine reads `discord.env` and no
+ * `slack.env`, and nothing is asked of Discord. Every other row is in both reports, and says
+ * the same in both, but for `health`, which names the chat service of the machine where it
+ * speaks of the daemon's connection, and for two hints of `secrets.agent` (below). Which chat
+ * service a machine has, the check `config` finds, and the rows of a chat service stand behind
+ * it: it is the one the configuration names, also where the configuration breaks a rule, as
+ * long as the file holds the section of exactly one (`chatServiceOfFile`). Where the file does
+ * not say (it is not there, cannot be read as JSON, or holds both sections or neither), the
+ * report has the rows of Slack.
+ *
+ * Two more things hold of a machine of Discord. Whether the value of its token is one the
+ * daemon can use, the row `secrets.discord` asks the judge the Discord adapter sends a token
+ * by (`isSendableToken`), and has no judgement of its own: what the row passes, the daemon does
+ * not refuse as no token. And no hint names `init`, which sets a machine up for Slack alone
+ * (`init.ts`): the two hints of `secrets.agent` that name it on a machine of Slack say only
+ * what to do with the file there, because `init` changes nothing on such a machine and
+ * `init --force` would start it over for Slack.
  *
  * The clock: the bridge does not carry out a message that reaches it more than 30 seconds after
  * it was sent, judged by this machine's clock (`LATE_MS` in `core/bridge.ts`). A clock that runs
@@ -109,7 +133,8 @@
  * `detail` and `hint` are Korean sentences for the owner of the machine. They may name aliases,
  * file names, versions, scopes, a process id and error codes. They never hold a token, a key or
  * any other secret of a secrets file (every value `secretValues` returns for it), the content of
- * a line of such a file, or an identifier of the workspace or of a person. What a secrets file
+ * a line of such a file, or an identifier of the workspace or of a person: of the configuration
+ * of a machine of Discord, none of its four ids. What a secrets file
  * holds that is no secret (a region, a model id, the name of a profile) is not struck out: it
  * would take the same letters out of the paths and names a result is made of. A path below the
  * home directory is written with `~`.
@@ -122,6 +147,7 @@
 import { opendirSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
+import { isSendableToken } from './adapters/discord-rest-shape.ts';
 import type { BaseEnv } from './adapters/env.ts';
 import { buildChildEnv } from './adapters/env.ts';
 import { agentEnvironment, createProjects, type LaunchDeps, LaunchError } from './adapters/launch.ts';
@@ -133,10 +159,13 @@ import { installedProgram as installedUnit, SystemdError } from './adapters/serv
 import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './adapters/slack-check.ts';
 import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
 import { inspectStateFile, StateFileError, type StateSummary } from './adapters/store-file.ts';
-import type { Config } from './config.ts';
+import { DISCORD_BOT_TOKEN, SECRETS_FILES } from './chat.ts';
+import type { ChatServiceName, Config } from './config.ts';
 import {
   bridgePaths,
+  CHAT_SERVICES,
   ConfigError,
+  chatServiceOfFile,
   isCredentialText,
   loadSecrets,
   readConfigFile,
@@ -219,7 +248,10 @@ export type DoctorDeps = {
      */
     linger?: { on(): Promise<boolean | undefined>; command: string };
   };
-  /** Asks Slack. Absent for a run that must not use the network. */
+  /**
+   * Asks Slack. Absent for a run that must not use the network. Nothing is asked through it on a
+   * machine whose chat service is Discord.
+   */
   slack?: {
     askBotToken(botToken: string): Promise<BotTokenAnswer>;
     askAppToken(appToken: string): Promise<AppTokenAnswer>;
@@ -363,6 +395,11 @@ function strikeFor(values: readonly unknown[]): (text: string) => string {
 type Machine = {
   deps: DoctorDeps;
   config?: Config;
+  /**
+   * The chat service of the machine, once the check of the configuration found which one it
+   * names. A run that did not find it takes the machine for one of Slack (`serviceOf`).
+   */
+  chat?: ChatServiceName;
   /** The two tokens of `slack.env`, once they have their shapes. */
   tokens?: { bot: string; app: string };
   /** The content of `agent.env`, once an agent environment was built from it. */
@@ -393,6 +430,23 @@ function configFile(machine: Machine, name: string): string {
 }
 
 /**
+ * The chat service whose rows a run reports and whose name it says: the one the check of the
+ * configuration found, and Slack where it found none.
+ */
+function serviceOf(machine: Machine): ChatServiceName {
+  return machine.chat ?? 'slack';
+}
+
+/**
+ * Whether `init` can set this machine up, and so whether a hint may name it. `init` sets a
+ * machine up for Slack and for no other chat service yet: of any other it changes nothing, and
+ * `init --force` would start the machine over for Slack (`init.ts`).
+ */
+function initSetsUp(machine: Machine): boolean {
+  return serviceOf(machine) === 'slack';
+}
+
+/**
  * Text a file or a dependency handed over, as a result quotes it: without what the run has read
  * so far that no result may hold, on one line, cut to `max`.
  */
@@ -420,13 +474,23 @@ function checkConfig(machine: Machine): Outcome {
   const file = configFile(machine, 'config.json');
   let config: Config;
   try {
-    config = readConfigFile(file, { home });
+    config = readConfigFile(file, { home }, CHAT_SERVICES);
   } catch (error) {
-    if (error instanceof ConfigError) return unusableConfig(machine, error, file);
-    throw error;
+    if (!(error instanceof ConfigError)) throw error;
+    // A configuration that breaks a rule still says which chat service the machine is meant for.
+    const named = chatServiceOfFile(file);
+    if (named !== undefined) machine.chat = named;
+    return unusableConfig(machine, error, file);
   }
   machine.config = config;
-  machine.struck.push(config.slack.teamId, config.slack.ownerUserId, config.slack.logChannelId);
+  if ('discord' in config) {
+    machine.chat = 'discord';
+    const { guildId, channelId, ownerUserId, applicationId } = config.discord;
+    machine.struck.push(guildId, channelId, ownerUserId, applicationId);
+  } else {
+    machine.chat = 'slack';
+    machine.struck.push(config.slack.teamId, config.slack.ownerUserId, config.slack.logChannelId);
+  }
   return ok(file);
 }
 
@@ -481,13 +545,14 @@ const LINE_PROBLEMS: readonly (readonly [RegExp, string])[] = [
 /**
  * Read a secrets file as the daemon does. The secrets it holds (`secretValues`) are struck out of
  * every result from here on; what it holds that is no secret is left in the words of a result.
+ * @param missing What to do about a file that is not there, where `init` does not make it.
  */
-function readSecrets(machine: Machine, file: string): SecretsRead {
+function readSecrets(machine: Machine, file: string, missing?: string): SecretsRead {
   let values: Record<string, string>;
   try {
     values = loadSecrets(file);
   } catch (error) {
-    return { ok: false, outcome: unreadableSecrets(error, file) };
+    return { ok: false, outcome: unreadableSecrets(error, file, missing) };
   }
   machine.struck.push(...secretValues(values));
   return { ok: true, values };
@@ -497,15 +562,19 @@ function readSecrets(machine: Machine, file: string): SecretsRead {
  * Why a secrets file cannot be read, in the reader's own terms: the system's code, the mode, or
  * the number of the line and the kind of mistake. Nothing of the message itself is passed on, not
  * even the name a line sets twice: a line that holds only a key can read like `KEY=`.
+ * @param missing The hint for a file that is not there; the one that names `init` by default.
  * @throws what was thrown, when it is nothing the reader is known to say.
  */
-function unreadableSecrets(error: unknown, file: string): Outcome {
+function unreadableSecrets(error: unknown, file: string, missing?: string): Outcome {
   const name = basename(file);
   // The path is taken out first, so that no part of it is read as a part of the message.
   const said = error instanceof Error ? error.message.replaceAll(file, '(file)') : '';
   const code = /^cannot open secrets file \(file\): ([A-Za-z0-9_]+)$/.exec(said)?.[1];
   if (code === 'ENOENT') {
-    return fail(`${name} 파일이 없습니다.`, `init 명령을 실행하거나 ${file} 파일을 만들어 주세요.`);
+    return fail(
+      `${name} 파일이 없습니다.`,
+      missing ?? `init 명령을 실행하거나 ${file} 파일을 만들어 주세요.`,
+    );
   }
   if (code !== undefined) {
     return fail(`${name} 파일을 열 수 없습니다 (${code}).`, `${file} 파일의 소유자와 권한을 확인해 주세요.`);
@@ -560,6 +629,36 @@ function checkSlackSecrets(machine: Machine): Outcome {
   return ok(file);
 }
 
+/**
+ * The row of `discord.env`, in the manner of the row of `slack.env`: the file is read as the
+ * daemon reads it and holds the one variable of the bot's token. Discord issues a token without
+ * a prefix to know it by, so what can be said of its value without asking Discord is that it is
+ * there and is one the adapter of the daemon sends (`isSendableToken`): visible ASCII characters
+ * alone. White space, a character nobody sees that a paste brought along and a letter of another
+ * script make a value the daemon refuses as no token before it asks Discord anything, so the
+ * row fails for exactly those. `init` does not make this file, so no hint of this row names
+ * `init`.
+ */
+function checkDiscordSecrets(machine: Machine): Outcome {
+  const file = configFile(machine, SECRETS_FILES.discord);
+  const put = `${file} 파일에 ${DISCORD_BOT_TOKEN}=<봇 토큰> 한 줄을 넣어 주세요.`;
+  const read = readSecrets(
+    machine,
+    file,
+    `${file} 파일을 만들고 ${DISCORD_BOT_TOKEN}=<봇 토큰> 한 줄을 넣어 주세요.`,
+  );
+  if (!read.ok) return read.outcome;
+  const token = read.values[DISCORD_BOT_TOKEN];
+  if (token === undefined || token === '') return fail(`${DISCORD_BOT_TOKEN} 값이 없습니다.`, put);
+  if (!isSendableToken(token)) {
+    return fail(
+      `${DISCORD_BOT_TOKEN} 값에 공백이나 보이지 않는 문자, 또는 토큰에 쓰이지 않는 문자가 섞여 있습니다.`,
+      put,
+    );
+  }
+  return ok(file);
+}
+
 /** The variables of `agent.env` that carry a credential of Amazon Bedrock. */
 const BEDROCK_CREDENTIALS: readonly string[] = [
   'AWS_BEARER_TOKEN_BEDROCK',
@@ -597,7 +696,9 @@ function refusedEnvironment(error: unknown, file: string): Outcome {
 function checkAgentSecrets(machine: Machine): Outcome {
   const config = configOf(machine);
   const file = configFile(machine, 'agent.env');
-  const read = readSecrets(machine, file);
+  // Where `init` cannot set the machine up, a hint says what to do with the file and no more.
+  const byInit = initSetsUp(machine);
+  const read = readSecrets(machine, file, byInit ? undefined : `${file} 파일을 만들어 주세요.`);
   if (!read.ok) return read.outcome;
   let credential = true;
   for (const agent of AGENTS_RUN) {
@@ -620,7 +721,9 @@ function checkAgentSecrets(machine: Machine): Outcome {
   if (unwritten !== undefined) {
     return fail(
       `agent.env 파일의 ${unwritten} 값에 공백이나 보이지 않는 문자, 또는 키에 쓰이지 않는 문자가 섞여 있습니다.`,
-      `${file} 파일의 그 줄을 고치거나 init --force로 키를 다시 넣어 주세요.`,
+      byInit
+        ? `${file} 파일의 그 줄을 고치거나 init --force로 키를 다시 넣어 주세요.`
+        : `${file} 파일의 그 줄을 고쳐 주세요.`,
     );
   }
   if (credential) return ok(file);
@@ -987,18 +1090,32 @@ function bringUpHint(deps: DoctorDeps): string | undefined {
   return 'deploy로 릴리스를 만든 다음 service install로 서비스를 등록해 시작해 주세요. 직접 실행하려면 node src/cli.ts run을 쓰면 됩니다.';
 }
 
-/** What a daemon that lives and is not connected is doing, and what to do about it. */
-const NOT_CONNECTED: Readonly<Record<string, readonly [detail: string, hint: string]>> = {
-  starting: ['데몬이 시작하는 중입니다.', '잠시 뒤 다시 실행해 주세요.'],
-  disconnected: [
-    '데몬이 Slack과 연결이 끊긴 상태입니다.',
-    '데몬이 스스로 다시 연결하니 네트워크를 확인해 주세요.',
-  ],
-  stopping: ['데몬이 멈추는 중입니다.', '잠시 뒤 다시 실행해 주세요.'],
+/**
+ * How the health check names the chat service of the machine: as what the daemon's connection
+ * is with, and as what the daemon is connected to.
+ */
+const CONNECTION: Readonly<Record<ChatServiceName, { with: string; to: string }>> = {
+  slack: { with: 'Slack과', to: 'Slack에' },
+  discord: { with: 'Discord와', to: 'Discord에' },
 };
+
+/** What a daemon that lives and is not connected is doing, and what to do about it. */
+function notConnected(
+  chat: ChatServiceName,
+): Readonly<Record<string, readonly [detail: string, hint: string]>> {
+  return {
+    starting: ['데몬이 시작하는 중입니다.', '잠시 뒤 다시 실행해 주세요.'],
+    disconnected: [
+      `데몬이 ${CONNECTION[chat].with} 연결이 끊긴 상태입니다.`,
+      '데몬이 스스로 다시 연결하니 네트워크를 확인해 주세요.',
+    ],
+    stopping: ['데몬이 멈추는 중입니다.', '잠시 뒤 다시 실행해 주세요.'],
+  };
+}
 
 function checkHealth(machine: Machine): Outcome {
   const { deps, service } = machine;
+  const chat = serviceOf(machine);
   const { stateDir } = bridgePaths(deps.home);
   const health = readHealth(healthFile(stateDir));
   const bringUp = bringUpHint(deps);
@@ -1023,9 +1140,12 @@ function checkHealth(machine: Machine): Outcome {
     const detail = `상태를 기록한 데몬(pid ${health.pid})이 실행 중이 아닙니다.`;
     return serviceRuns ? fail(detail, logs) : warn(detail, start);
   }
-  const waiting = Object.hasOwn(NOT_CONNECTED, health.state) ? NOT_CONNECTED[health.state] : undefined;
+  const states = notConnected(chat);
+  const waiting = Object.hasOwn(states, health.state) ? states[health.state] : undefined;
   if (waiting !== undefined) return warn(waiting[0], waiting[1]);
-  return ok(`Slack에 연결되어 있습니다 (pid ${health.pid}, 버전 ${word(health.version, 60)}).`);
+  return ok(
+    `${CONNECTION[chat].to} 연결되어 있습니다 (pid ${health.pid}, 버전 ${word(health.version, 60)}).`,
+  );
 }
 
 // ----------------------------------------------------------------------------- slack
@@ -1091,7 +1211,7 @@ async function checkBotToken(machine: Machine): Promise<Outcome> {
   const notes: string[] = [];
   if (config === undefined) {
     notes.push('워크스페이스는 설정을 읽지 못해 비교하지 않았습니다.');
-  } else if (answer.teamId !== config.slack.teamId) {
+  } else if (!('slack' in config) || answer.teamId !== config.slack.teamId) {
     findings.push({
       status: 'fail',
       detail: '토큰이 설정에 적힌 워크스페이스의 것이 아닙니다.',
@@ -1195,6 +1315,11 @@ type Check = {
   ofDaemon?: true;
   /** The check is one of this platform alone: the report of any other has no row for it. */
   on?: NodeJS.Platform;
+  /**
+   * The check is one of this chat service alone: the report of a machine of the other has no row
+   * for it. Such a check stands behind `config`, which finds the chat service of the machine.
+   */
+  of?: ChatServiceName;
   /** What the check has found when it passes or only warns. */
   finds?: Fact;
   run(machine: Machine): Outcome | Promise<Outcome>;
@@ -1208,9 +1333,11 @@ const CHECKS: readonly Check[] = [
     id: 'secrets.slack',
     title: 'Slack 토큰 파일',
     needs: [],
+    of: 'slack',
     finds: 'slack secrets',
     run: checkSlackSecrets,
   },
+  { id: 'secrets.discord', title: 'Discord 토큰 파일', needs: [], of: 'discord', run: checkDiscordSecrets },
   {
     id: 'secrets.agent',
     title: '에이전트 자격증명 파일',
@@ -1233,8 +1360,22 @@ const CHECKS: readonly Check[] = [
     run: checkBoot,
   },
   { id: 'health', title: '데몬 상태', needs: [], ofDaemon: true, run: checkHealth },
-  { id: 'slack.bot', title: 'Slack 봇 토큰', needs: ['slack secrets'], asks: 'slack', run: checkBotToken },
-  { id: 'slack.app', title: 'Slack 앱 토큰', needs: ['slack secrets'], asks: 'slack', run: checkAppToken },
+  {
+    id: 'slack.bot',
+    title: 'Slack 봇 토큰',
+    needs: ['slack secrets'],
+    asks: 'slack',
+    of: 'slack',
+    run: checkBotToken,
+  },
+  {
+    id: 'slack.app',
+    title: 'Slack 앱 토큰',
+    needs: ['slack secrets'],
+    asks: 'slack',
+    of: 'slack',
+    run: checkAppToken,
+  },
   {
     id: 'live.claude',
     title: 'Claude 실제 응답',
@@ -1284,10 +1425,15 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   const machine: Machine = { deps, struck: [] };
   const found = new Set<Fact>();
   const outcomes: Outcome[] = [];
-  // A check of one platform alone has no row in the report of another.
   const platform: unknown = (deps as { platform?: unknown } | null)?.platform;
-  const checksRun = CHECKS.filter((check) => check.on === undefined || check.on === platform);
-  for (const check of checksRun) {
+  const checksRun: Check[] = [];
+  for (const check of CHECKS) {
+    // A check of one platform alone has no row in the report of another, and a check of one chat
+    // service none in the report of a machine of the other. Which chat service the machine has
+    // is known by the time such a check has its turn: it stands behind the check that finds it.
+    if (check.on !== undefined && check.on !== platform) continue;
+    if (check.of !== undefined && check.of !== serviceOf(machine)) continue;
+    checksRun.push(check);
     const outcome = await outcomeOf(check, machine, found);
     if (check.finds !== undefined && (outcome.status === 'ok' || outcome.status === 'warn')) {
       found.add(check.finds);

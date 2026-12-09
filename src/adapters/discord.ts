@@ -36,6 +36,12 @@
  * Each of these sentences says what is wrong and, behind it, what a person does about it. Where
  * Discord refused the question, what it refused it with follows in brackets.
  *
+ * The caller may judge the bot as well (`judgeBot`). It is asked once, when the first two
+ * answers have said who the bot is and which application it belongs to, before the flags of
+ * the application are read and the machine channel is asked for. What it throws ends the start,
+ * which rejects with that. So a bot the caller does not take is refused before the gateway is
+ * connected: it costs no session start, however often the start is made again.
+ *
  * While Discord cannot be reached (no answer, a failure on its side, a rate limit) the question
  * is asked again, after a wait that grows as the waits of the gateway client grow, for as long
  * as it takes: `start()` stays pending. Every question is one request, and a question that was
@@ -289,6 +295,13 @@ export type DiscordAdapterOptions = {
   onConnection?(state: ConnectionState): void;
   /** Called once when the connection has ended for good: a person has to repair something. */
   onEnded?(end: DiscordEnd): void;
+  /**
+   * Judges the bot the token belongs to. `start()` calls it once, when the HTTP API has said who
+   * the bot is and which application it belongs to, before it asks for the machine channel and
+   * before it connects to the gateway. What it throws ends the start, which rejects with that:
+   * nothing is opened for a bot the caller does not take, and no session start is spent on one.
+   */
+  judgeBot?(bot: { botUserId: string; applicationId: string }): void;
   /** The clock of every wait and timer of the adapter; the system's by default. */
   clock?: Pick<Clock, 'now' | 'after'>;
   /**
@@ -331,9 +344,10 @@ export type DiscordAdapter = {
    *
    * While Discord cannot be reached this keeps trying and stays pending. It rejects with one
    * sentence when a person has to repair something first: that is also so when the gateway
-   * client ended for good, whose `GatewayEndedError` is then the cause of the rejection. And it
-   * rejects when `stop()` is called before it is done. It can be called once: an adapter that
-   * was started cannot be started again, whatever became of the start.
+   * client ended for good, whose `GatewayEndedError` is then the cause of the rejection. It
+   * rejects with what `judgeBot` threw when the caller does not take the bot. And it rejects
+   * when `stop()` is called before it is done. It can be called once: an adapter that was
+   * started cannot be started again, whatever became of the start.
    */
   start(): Promise<DiscordIdentity>;
   /**
@@ -1035,6 +1049,8 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
     const application = await ask(() => rest.currentApplication());
     if (!application.ok) throw refusal(application.failure, REFUSED.application);
     if (!isDiscordId(application.value.id)) throw new Error(REFUSED.application);
+    // Whose bot this is comes before what it may do: the caller refuses one that is not its own.
+    options.judgeBot?.({ botUserId: user.value.id, applicationId: application.value.id });
     if (!showsMessageContent(application.value)) throw new Error(REFUSED.content);
 
     const channel = await ask(() => rest.channel(channelId));

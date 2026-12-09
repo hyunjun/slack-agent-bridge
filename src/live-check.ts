@@ -9,7 +9,9 @@
  * What `liveTurn` does:
  * 1. Builds what a session of the default project would be opened with: the working directory
  *    (`createProjects`), fence, model, instructions and environment (`createLaunch`), from the
- *    configuration and `agent.env` exactly as the daemon does. Then it sets
+ *    configuration and `agent.env` exactly as the daemon does. The instructions tell the agent
+ *    how chat shows what it writes in the words of the chat service the configuration names
+ *    (the formatting rule of its chat profile, `chatOf`), as the daemon's do. Then it sets
  *    `CLAUDE_CODE_MAX_RETRIES` to `LIVE_MAX_RETRIES` in that environment, whatever `agent.env`
  *    says.
  * 2. Opens the agent with the real driver (`createClaudeDriver`) in ask mode, with a
@@ -55,6 +57,7 @@ import { createClaudeDriver } from './adapters/claude.ts';
 import type { BaseEnv } from './adapters/env.ts';
 import { createLaunch, createProjects, type LaunchDeps, LaunchError } from './adapters/launch.ts';
 import { createPathIo } from './adapters/path-io.ts';
+import { chatOf } from './chat.ts';
 import type { Config } from './config.ts';
 import type { PathIo } from './core/paths.ts';
 import { canonicalize, inPlace, isProtected } from './core/paths.ts';
@@ -225,7 +228,16 @@ function prepare(agent: AgentKind, config: Config, deps: LiveCheckDeps): { launc
   const { home, base, agentSecrets, logger } = deps;
   try {
     const io = createPathIo({ home });
-    const launchDeps: LaunchDeps = { config, env: { home }, io, base, agentSecrets, logger };
+    const launchDeps: LaunchDeps = {
+      config,
+      env: { home },
+      io,
+      base,
+      agentSecrets,
+      logger,
+      // The rule of the chat profile the daemon of this machine writes under.
+      formattingRule: chatOf(config).profile.formattingRule,
+    };
     const projects = createProjects(launchDeps);
     const project = projects.defaultAlias;
     const built = createLaunch(launchDeps)(recordOf(agent, project, projects.open(project).cwd));

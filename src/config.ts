@@ -1,8 +1,18 @@
 /**
- * Per-machine configuration: the shape of `config.json`, the rule of a project's alias and the
- * alias a directory gets when nobody names one, the bridge's own directories, the paths no
- * agent may touch, the secrets files with what in them is a secret, and `readRegularFile`, the
- * way to read a file that is known by its name without ever waiting for it.
+ * Per-machine configuration: the shape of `config.json` and the chat service it names, the rule
+ * of a project's alias and the alias a directory gets when nobody names one, the bridge's own
+ * directories, the paths no agent may touch, the secrets files with what in them is a secret,
+ * and `readRegularFile`, the way to read a file that is known by its name without ever waiting
+ * for it.
+ *
+ * A machine has one chat service, and `config.json` names it by the section it holds for it:
+ * `slack` or `discord` (`CHAT_SERVICES`), one of the two and never both. A reader of the
+ * configuration says which chat services it takes. One that does not say takes Slack alone: for
+ * it the section `slack` has to be there, and a `discord` section is an unknown key. The daemon
+ * and the commands that work on the configuration of the machine they run on take both
+ * (`parseConfig`). The section `discord` names four things by their ids, the server, the machine
+ * channel, the owner and the application, and the owner and the application are the id of
+ * nothing else it names (`DISCORD_APART`).
  *
  * Path checks here are lexical: they compare expanded absolute paths segment by segment when the
  * configuration is validated. Resolving symbolic links at run time belongs to `core/paths.ts`.
@@ -13,7 +23,9 @@
  * through `readRegularFile`: the state file, the health file, the `RELEASE` file, `package.json`
  * and the app manifest of a release, the `package.json` of a pinned agent package, and a person's
  * Claude Code settings. The function lives in this module because every one of those modules may
- * import this one, and this one imports none of them: nothing of the bridge but a type.
+ * import this one, and this one imports none of them: of the bridge it takes a type, and the
+ * judge of an id of Discord (`isDiscordId` of `adapters/discord-place.ts`), a module that takes
+ * nothing but types itself.
  *
  * No error repeats a value of a file. For `config.json` an error names the file and the keys; for
  * a secrets file it names the file and the numbers of lines and no key, because a value on a line
@@ -25,9 +37,22 @@ import { closeSync, constants, fstatSync, openSync, readFileSync, statSync } fro
 
 import { z } from 'zod';
 
+import { isDiscordId } from './adapters/discord-place.ts';
 import type { Fence } from './core/types.ts';
 
 // ----------------------------------------------------------------------------- schema
+
+/**
+ * The chat services a machine can be configured for, each by the name of its section of
+ * `config.json`. Frozen. A reader that takes both names them in this order.
+ */
+export const CHAT_SERVICES = Object.freeze(['slack', 'discord'] as const);
+
+/** One of the chat services: the name of its section of `config.json`. */
+export type ChatServiceName = (typeof CHAT_SERVICES)[number];
+
+/** What a reader of the configuration takes when it does not say: Slack, and no other chat service. */
+const SLACK_ALONE: readonly ChatServiceName[] = Object.freeze(['slack'] as const);
 
 /** Words that select an agent or a mode in a message, so no project may use them as its alias. Frozen. */
 export const RESERVED_ALIASES: readonly string[] = Object.freeze(['claude', 'codex', 'ask', 'auto']);
@@ -182,30 +207,70 @@ const notifySchema = z.strictObject({
   mentionAfterSec: waitSchema(0, DAY_SEC, 'seconds (1 day)').default(60),
 });
 
+const machineSchema = z.strictObject({
+  /**
+   * Shown in every card and named in the agents' instructions: at most 40 characters on one
+   * line, without white space at either end, and without a control character, a Unicode line or
+   * paragraph separator, or a format character.
+   */
+  name: z.string().max(40).regex(NAME_PATTERN, 'must be a short single-line name'),
+});
+
+const slackSchema = z.strictObject({
+  teamId: z.string().regex(/^T[A-Z0-9]{8,}$/, 'must be a Slack workspace id such as "T0000000001"'),
+  ownerUserId: z.string().regex(/^[UW][A-Z0-9]{8,}$/, 'must be a Slack user id such as "U0000000001"'),
+  logChannelId: z
+    .string()
+    .regex(/^[CG][A-Z0-9]{8,}$/, 'must be a Slack channel id such as "C0000000001", or null')
+    .nullable()
+    .default(null),
+});
+
+/** What is said of a value that is no id of Discord, whatever is wrong with it. */
+const DISCORD_ID_RULE = 'must be a Discord id in quotes: 17 to 20 digits, the first of them no zero';
+
 /**
- * Shape of `config.json`. It holds no secrets. Unknown keys are errors, so a misspelled setting is
- * reported instead of ignored. The schema alone does not make a configuration safe to use: alias
- * names, references between sections and every path rule are checked by `parseConfig`, which also
- * makes the paths absolute.
+ * An id of Discord, as `isDiscordId` judges it. It is written as text: a number of that many
+ * digits does not survive being read as a number of JSON.
  */
-export const configSchema = z.strictObject({
-  machine: z.strictObject({
-    /**
-     * Shown in every card and named in the agents' instructions: at most 40 characters on one
-     * line, without white space at either end, and without a control character, a Unicode line or
-     * paragraph separator, or a format character.
-     */
-    name: z.string().max(40).regex(NAME_PATTERN, 'must be a short single-line name'),
-  }),
-  slack: z.strictObject({
-    teamId: z.string().regex(/^T[A-Z0-9]{8,}$/, 'must be a Slack workspace id such as "T0000000001"'),
-    ownerUserId: z.string().regex(/^[UW][A-Z0-9]{8,}$/, 'must be a Slack user id such as "U0000000001"'),
-    logChannelId: z
-      .string()
-      .regex(/^[CG][A-Z0-9]{8,}$/, 'must be a Slack channel id such as "C0000000001", or null')
-      .nullable()
-      .default(null),
-  }),
+const discordIdSchema = z.string(DISCORD_ID_RULE).refine(isDiscordId, DISCORD_ID_RULE);
+
+const discordSchema = z.strictObject({
+  /** The owner's server. For the bridge it is what the workspace is on Slack. */
+  guildId: discordIdSchema,
+  /** The machine channel: the one text channel of this machine in that server. */
+  channelId: discordIdSchema,
+  /** The owner: the one user this machine obeys. */
+  ownerUserId: discordIdSchema,
+  /** The application the bot of this machine belongs to. */
+  applicationId: discordIdSchema,
+});
+
+type DiscordKey = keyof z.output<typeof discordSchema>;
+
+/**
+ * The ids of the section `discord` that are the id of nothing else the section names: each key
+ * with the keys it is held apart from.
+ *
+ * documented: reference (Snowflakes): an id is "guaranteed to be unique across all of Discord,
+ * except in some unique scenarios in which child objects share their parent's ID". The owner is
+ * a person, and is neither the server, a channel of it nor the application; the application is
+ * no child of a server or of a channel. So an owner or an application that has the id of
+ * another key was pasted into the wrong place. Such a machine would not say so: with the id of
+ * something else for its owner it starts, and obeys nobody.
+ *
+ * The machine channel is a child of its server and is held apart from nothing. recalled, to be
+ * measured: the first channel of a server that was made before 2017 has the id of the server.
+ * A bot has the id of its application as well (`DiscordIdentity` of `adapters/discord.ts`), and
+ * the configuration names no bot.
+ */
+const DISCORD_APART: readonly (readonly [key: DiscordKey, from: readonly DiscordKey[]])[] = [
+  ['ownerUserId', ['guildId', 'channelId', 'applicationId']],
+  ['applicationId', ['guildId', 'channelId']],
+];
+
+/** What every configuration holds beside its machine and the section of its chat service. */
+const sharedSections = {
   defaults: z.strictObject({
     agent: z.enum(['claude', 'codex']),
     project: z.string(),
@@ -217,10 +282,49 @@ export const configSchema = z.strictObject({
   }),
   limits: limitsSchema.prefault({}),
   notify: notifySchema.prefault({}),
+};
+
+/**
+ * Shape of the `config.json` of a machine whose chat service is Slack. It holds no secrets.
+ * Unknown keys are errors, so a misspelled setting is reported instead of ignored. The schema
+ * alone does not make a configuration safe to use: alias names, references between sections and
+ * every path rule are checked by `parseConfig`, which also makes the paths absolute.
+ */
+export const configSchema = z.strictObject({ machine: machineSchema, slack: slackSchema, ...sharedSections });
+
+/**
+ * Shape of the `config.json` of a machine whose chat service is Discord: the same, with the
+ * section `discord` in the place of `slack`. Its four ids are all required.
+ */
+const discordConfigSchema = z.strictObject({
+  machine: machineSchema,
+  discord: discordSchema,
+  ...sharedSections,
 });
 
-/** A validated configuration. Project paths and `allowWrite` entries are absolute. */
-export type Config = z.output<typeof configSchema>;
+/** A configuration without the section of a chat service: what is left when it names none, or two. */
+const sharedSchema = z.strictObject({ machine: machineSchema, ...sharedSections });
+
+/** The shape of a configuration by the chat service it names. */
+const SCHEMAS = { slack: configSchema, discord: discordConfigSchema } as const;
+
+/** A validated configuration of a machine whose chat service is Slack. */
+export type SlackConfig = z.output<typeof configSchema>;
+
+/** A validated configuration of a machine whose chat service is Discord. */
+export type DiscordConfig = z.output<typeof discordConfigSchema>;
+
+/**
+ * A validated configuration. Project paths and `allowWrite` entries are absolute. It holds the
+ * section of one chat service, `slack` or `discord`, and no key of the other.
+ */
+export type Config = SlackConfig | DiscordConfig;
+
+/** A validated configuration that names one of the chat services `Service`. */
+export type ConfigOf<Service extends ChatServiceName> = {
+  slack: SlackConfig;
+  discord: DiscordConfig;
+}[Service];
 
 /** One entry of `projects`. */
 export type ProjectConfig = Config['projects'][string];
@@ -603,6 +707,28 @@ function secretNameProblem(entry: string): string | undefined {
   return undefined;
 }
 
+/** Keys as a message lists them: `a`, `a or b`, `a, b or c`. */
+function oneOf(keys: readonly string[]): string {
+  const last = keys.at(-1) ?? '';
+  return keys.length < 2 ? last : `${keys.slice(0, -1).join(', ')} or ${last}`;
+}
+
+/**
+ * What is wrong between the ids of a section `discord`: an id that another key holds as well,
+ * where the two name different things (`DISCORD_APART`). One issue for each such key, which
+ * names the keys that hold the same id and never the id. None for a configuration of Slack.
+ */
+function sameIdIssues(config: Config): ConfigIssue[] {
+  if (!('discord' in config)) return [];
+  const section = config.discord;
+  return DISCORD_APART.flatMap(([key, from]) => {
+    const same = from.filter((other) => section[other] === section[key]);
+    if (same.length === 0) return [];
+    const named = oneOf(same.map((other) => `discord.${other}`));
+    return [{ key: `discord.${key}`, message: `must not be the same id as ${named}` }];
+  });
+}
+
 function referenceIssues(config: Config): ConfigIssue[] {
   const issues: ConfigIssue[] = [];
   if (!Object.hasOwn(config.projects, config.defaults.project)) {
@@ -645,15 +771,68 @@ function resolveProject(
   return resolved;
 }
 
+/** Whether a value of JSON is an object with keys: no array, no null. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The chat services whose sections a value of JSON holds, of those a reader takes, in the reader's order. */
+function sectionsNamed(json: unknown, services: readonly ChatServiceName[]): ChatServiceName[] {
+  return isRecord(json) ? services.filter((service) => Object.hasOwn(json, service)) : [];
+}
+
+/**
+ * The chat service by whose shape a configuration is read: the one whose section it holds.
+ *
+ * A reader that takes one chat service reads every configuration by the shape of that one, which
+ * says what is wrong with a configuration that has no such section, or the section of the other.
+ * So does a reader of both for what is no object of JSON, by the shape of the first it names.
+ *
+ * @throws `ConfigError` when the reader takes both chat services and the configuration holds
+ *   both sections, or neither: one issue under `(config)` that names the two sections, and
+ *   behind it every issue of the rest of the configuration. A plain `Error` when the reader
+ *   takes no chat service at all.
+ */
+function serviceNamed(json: unknown, services: readonly ChatServiceName[]): ChatServiceName {
+  const taken = [...new Set(services)];
+  const [first] = taken;
+  if (first === undefined) throw new Error('a reader of the configuration takes at least one chat service');
+  const named = sectionsNamed(json, taken);
+  if (!isRecord(json) || taken.length === 1 || named.length === 1) return named[0] ?? first;
+  const sections = taken.map((service) => `"${service}"`).join(' or ');
+  const rest = sharedSchema.safeParse(
+    Object.fromEntries(Object.entries(json).filter(([key]) => !named.some((service) => service === key))),
+  );
+  throw new ConfigError([
+    {
+      key: '(config)',
+      message: `must hold the section of one chat service, ${sections}, and holds ${named.length === 0 ? 'neither' : 'both'}`,
+    },
+    ...(rest.success ? [] : shapeIssues(rest.error)),
+  ]);
+}
+
 /**
  * Validate a parsed `config.json` and return it with defaults applied and every project path and
  * `allowWrite` entry absolute ("~" expands to `env.home`).
+ *
+ * `services` are the chat services the caller takes (`CHAT_SERVICES` for both). The
+ * configuration is read by the shape of the one whose section it holds, and the section of a
+ * chat service the caller does not take is an unknown key. A caller that takes both gets a
+ * configuration with the section of exactly one: a configuration that holds both sections, or
+ * neither, is rejected under the key `(config)`, in a message that names the two. A caller that
+ * leaves `services` out takes Slack alone. A list without a chat service is a mistake of the
+ * caller, and throws a plain `Error`.
  *
  * Defaults: `projects.<alias>.instructions` is true, and the limits and the mention delay have the
  * values shown in `config.example.json`. A project without `secretNames` keeps that key absent and
  * gets `DEFAULT_SECRET_NAMES` from `fenceFor`.
  *
  * Throws `ConfigError` naming each offending key. Beyond the shape it rejects:
+ * - in the section `discord`, an `ownerUserId` that is the id another key of the section holds,
+ *   and an `applicationId` that is the `guildId` or the `channelId`: the owner and the
+ *   application are the id of nothing else (`DISCORD_APART`). The machine channel may have the id
+ *   of its server;
  * - an alias that is not lower-case letters, digits, "-" or "_" starting with a letter or digit, that
  *   is a reserved word (`RESERVED_ALIASES`), that consists only of digits, or that is a word ordinary
  *   text puts before a colon (`AMBIGUOUS_ALIASES`);
@@ -677,13 +856,23 @@ function resolveProject(
  * Messages name the key and the rule. They never repeat a value from the configuration. The input
  * is not modified.
  */
-export function parseConfig(json: unknown, env: ConfigEnv): Config {
+export function parseConfig(json: unknown, env: ConfigEnv): SlackConfig;
+export function parseConfig<Service extends ChatServiceName>(
+  json: unknown,
+  env: ConfigEnv,
+  services: readonly Service[],
+): ConfigOf<Service>;
+export function parseConfig(
+  json: unknown,
+  env: ConfigEnv,
+  services: readonly ChatServiceName[] = SLACK_ALONE,
+): Config {
   const home = normalizeHome(env.home);
-  const shape = configSchema.safeParse(json);
+  const shape = SCHEMAS[serviceNamed(json, services)].safeParse(json);
   if (!shape.success) throw new ConfigError(shapeIssues(shape.error));
 
-  const config = shape.data;
-  const issues = [...aliasIssues(json), ...referenceIssues(config)];
+  const config: Config = shape.data;
+  const issues = [...sameIdIssues(config), ...aliasIssues(json), ...referenceIssues(config)];
   const projects = Object.fromEntries(
     Object.entries(config.projects).map(([alias, project]) => [
       alias,
@@ -695,7 +884,8 @@ export function parseConfig(json: unknown, env: ConfigEnv): Config {
 }
 
 /**
- * Read `config.json` from disk: read the file, parse it as JSON and validate it with `parseConfig`.
+ * Read `config.json` from disk: read the file, parse it as JSON and validate it with `parseConfig`,
+ * for the chat services the caller takes (`services`; Slack alone for a caller that names none).
  * A byte order mark at the start is tolerated.
  *
  * Throws `ConfigError` with `file` set when the file cannot be read (the system's error code is
@@ -709,14 +899,50 @@ export function parseConfig(json: unknown, env: ConfigEnv): Config {
  * It never waits for the file: what is no regular file (a named pipe, a device, a socket) is
  * refused before anything is read from it.
  */
-export function readConfigFile(file: string, env: ConfigEnv): Config {
+export function readConfigFile(file: string, env: ConfigEnv): SlackConfig;
+export function readConfigFile<Service extends ChatServiceName>(
+  file: string,
+  env: ConfigEnv,
+  services: readonly Service[],
+): ConfigOf<Service>;
+export function readConfigFile(
+  file: string,
+  env: ConfigEnv,
+  services: readonly ChatServiceName[] = SLACK_ALONE,
+): Config {
   normalizeHome(env.home);
   const json = parseJsonText(readText(file), file);
   try {
-    return parseConfig(json, env);
+    return parseConfig(json, env, services);
   } catch (error) {
     if (error instanceof ConfigError) throw new ConfigError(error.issues, file);
     throw error;
+  }
+}
+
+/**
+ * The chat service a parsed `config.json` names: the one whose section it holds, when it holds
+ * the section of exactly one. Undefined when it holds both sections or neither, and for what is
+ * no object of JSON.
+ *
+ * Nothing else of the value is checked: this is the question of a caller that has to tell the
+ * chat service of a machine also where its configuration breaks a rule. It never throws.
+ */
+export function chatServiceOf(json: unknown): ChatServiceName | undefined {
+  const named = sectionsNamed(json, CHAT_SERVICES);
+  return named.length === 1 ? named[0] : undefined;
+}
+
+/**
+ * The chat service the `config.json` at `file` names (`chatServiceOf` of what it holds).
+ * Undefined as well when the file cannot be read or is no JSON. It never waits for the file and
+ * never throws.
+ */
+export function chatServiceOfFile(file: string): ChatServiceName | undefined {
+  try {
+    return chatServiceOf(JSON.parse(readRegularFile(file).replace(/^\uFEFF/, '')));
+  } catch {
+    return undefined;
   }
 }
 

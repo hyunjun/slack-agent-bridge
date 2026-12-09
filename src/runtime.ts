@@ -2,17 +2,22 @@
  * The session runtime of one machine, put together from its ports: the outbox, the session
  * runner and the bridge, with the configuration turned into what each of them needs.
  *
- * `startApp` (`app.ts`) builds the ports from the machine (the Slack connection, the state file,
- * the agent drivers) and hands them here; the scenario tests hand in stand-ins. Everything
- * between the ports is the same code in both, so what the scenarios show holds for the daemon.
+ * `startApp` (`app.ts`) builds the ports from the machine (the connection to the chat service,
+ * the state file, the agent drivers) and hands them here; the scenario tests hand in stand-ins.
+ * Everything between the ports is the same code in both, so what the scenarios show holds for
+ * the daemon.
  *
- * The runtime writes for one chat profile (`core/profile.ts`), which `startApp` names; a caller
- * that names none gets Slack's. It is read here once and handed on from here: its renderer to
- * the session runner and the bridge, whether the id of a message is a time to the bridge, its
- * pace to the outbox, and what it has an agent told about formatting to what an agent is opened
- * with. Nothing behind the runtime names a chat profile of its own. The bridge is told that the
- * id of a message is a time only where the chat profile says exactly that: one that does not
- * say has no id read as a time.
+ * Which chat service the machine has, its configuration says, and the runtime reads it once
+ * (`chatOf` of `chat.ts`): who the owner is, where the owner is spoken to outside a task, which
+ * bot may connect, and the chat profile. It names no chat service itself.
+ *
+ * The runtime writes for one chat profile (`core/profile.ts`): the one of the chat service the
+ * configuration names, unless its caller names another. It is read here once and handed on from
+ * here: its renderer to the session runner and the bridge, whether the id of a message is a time
+ * to the bridge, its pace to the outbox, and what it has an agent told about formatting to what
+ * an agent is opened with. Nothing behind the runtime names a chat profile of its own. The
+ * bridge is told that the id of a message is a time only where the chat profile says exactly
+ * that: one that does not say has no id read as a time.
  *
  * The life of a runtime, in order:
  *
@@ -22,15 +27,18 @@
  *    running is killed at once, whatever the chat service does. It comes before the first event
  *    is taken. Nothing is sent to chat yet: every request to the chat port waits for step 3, in
  *    the order it was made, and what is to be kept is in the store meanwhile.
- * 3. `open(identity)`, once the connection says who the app is, makes the bridge: from here on
- *    events can be handed to it, and what waited for chat leaves. It throws when the tokens
- *    belong to another workspace than the configuration names; nothing is taken then and
- *    nothing is ever sent with those tokens: what the previous run left to say stays in the
- *    store, for a start that can work. The bridge takes up the tasks the previous run left
+ * 3. `open(identity)`, once the connection says who the bot is, makes the bridge: from here on
+ *    events can be handed to it, and what waited for chat leaves. It throws when the bot that
+ *    connected is not the one the configuration names (`ChatService.ownerOf`); nothing is taken
+ *    then and nothing is ever sent with its tokens: what the previous run left to say stays in
+ *    the store, for a start that can work. The bridge takes up the tasks the previous run left
  *    waiting for their project: each has the lifetime of an approval (`limits.approvalTtlSec`),
- *    counted from the message that asked for it. The owner is told that the bridge is up, in the
- *    conversation of their direct messages with the bot, once the bridge knows which that is
- *    (from the first direct message on), and at most once in `ANNOUNCE_EVERY_MS`.
+ *    counted from the message that asked for it. The owner is told that the bridge is up, at
+ *    most once in `ANNOUNCE_EVERY_MS`, in the conversation the bridge speaks to the owner in
+ *    outside a task (`ChatService.ownerChannel`). Where the configuration names that
+ *    conversation, the owner is told from the first start on. Where it does not, it is the
+ *    conversation of the owner's direct messages with the bot, and the owner is told once the
+ *    bridge knows which that is: from the first direct message on.
  * 4. `close()`: the bridge takes no more events, and the timers of the tasks that wait for their
  *    project are stopped. The caller closes the connection after it.
  * 5. `stop()`: every agent is stopped, and killed when it has not ended after
@@ -68,13 +76,13 @@ import {
   LaunchError,
 } from './adapters/launch.ts';
 import type { SandboxCheck } from './adapters/sandbox-probe.ts';
-import type { SlackIdentity } from './adapters/slack.ts';
 import { sha256 } from './adapters/system.ts';
+import { type ConnectedBot, chatOf } from './chat.ts';
 import { type Config, defaultMaxRunningTurns } from './config.ts';
 import { type Bridge, createBridge, OWNER_DM_KEY, type Projects } from './core/bridge.ts';
 import { createOutbox, type Outbox } from './core/outbox.ts';
 import type { PathIo } from './core/paths.ts';
-import { type ChatProfile, profileOr } from './core/profile.ts';
+import type { ChatProfile } from './core/profile.ts';
 import { cardMessage, createRenderer } from './core/renderer.ts';
 import { createSessions, type Launch, type Sessions, type SessionsDeps } from './core/sessions.ts';
 import type { AgentKind, SessionRecord } from './core/types.ts';
@@ -89,10 +97,10 @@ export const SHUTDOWN_AGENTS_MS = 40_000;
 
 /**
  * How long messages that are still waiting get to leave when the bridge shuts down. It is sized
- * for the pace of Slack's chat profile: one message a second goes into a conversation, and a
- * session whose turn was cut says up to three things (the last state of its activity message,
- * that it was stopped, its control card), so this is room for the sessions of a machine that
- * runs four turns at once.
+ * for the pace of the chat profiles the daemon names: one message a second goes into a
+ * conversation, and a session whose turn was cut says up to three things (the last state of its
+ * activity message, that it was stopped, its control card), so this is room for the sessions of
+ * a machine that runs four turns at once.
  */
 export const SHUTDOWN_SEND_MS = 15_000;
 
@@ -148,7 +156,8 @@ export type RuntimeParts = {
   wrapOutbox?: (outbox: Outbox) => Outbox;
   /**
    * The chat profile of the chat service behind `chat`: how the runtime writes for it, how much
-   * fits into one of its messages, and how fast it may be sent to. Absent means Slack's.
+   * fits into one of its messages, and how fast it may be sent to. Absent means the chat profile
+   * of the chat service the configuration names.
    */
   profile?: ChatProfile;
 };
@@ -163,9 +172,9 @@ export type Runtime = {
   recover(): Promise<void>;
   /**
    * Make the bridge. Step 3 of the header.
-   * @throws when the tokens belong to another workspace than the configuration names.
+   * @throws when the bot that connected is not the one the configuration names.
    */
-  open(identity: SlackIdentity): Bridge;
+  open(identity: ConnectedBot): Bridge;
   /** The bridge, once `open` made it. */
   bridge(): Bridge | undefined;
   /** Take no more events. Step 4 of the header. Does nothing before `open`. */
@@ -240,8 +249,10 @@ export function createRuntime(parts: RuntimeParts): Runtime {
     if (!sandbox.ok) throw new LaunchError(NO_SANDBOX);
   };
 
-  // The one place the runtime reads its chat profile: everything below is handed what it needs of it.
-  const profile = profileOr(parts.profile);
+  // The one place the runtime reads its chat service and its chat profile: everything below is
+  // handed what it needs of them.
+  const service = chatOf(config);
+  const profile = parts.profile ?? service.profile;
   const renderer = createRenderer(profile);
 
   const launchDeps: LaunchDeps = {
@@ -289,7 +300,8 @@ export function createRuntime(parts: RuntimeParts): Runtime {
 
   const limits = limitsOf(config, parts.totalMemoryBytes);
 
-  // Nothing is said with tokens the connection has not vouched for: see step 3 of the header.
+  // Nothing is said with the tokens of a bot that is not known to be the configured one: see
+  // step 3 of the header.
   const gate = held(parts.chat);
   const made = createOutbox({ chat: gate.chat, store, clock, ids, logger, options: profile.pace });
   const outbox = parts.wrapOutbox === undefined ? made : parts.wrapOutbox(made);
@@ -304,7 +316,7 @@ export function createRuntime(parts: RuntimeParts): Runtime {
     ...(parts.awake === undefined ? {} : { awake: parts.awake }),
     machine: config.machine.name,
     home,
-    ownerUserId: config.slack.ownerUserId,
+    ownerUserId: service.ownerUserId,
     limits,
     autoAvailable: sandbox.ok,
     launch,
@@ -319,13 +331,16 @@ export function createRuntime(parts: RuntimeParts): Runtime {
   let recovering: Promise<void> | undefined;
 
   /**
-   * Tell the owner that the bridge is up. A machine that never heard from its owner stays silent,
-   * and so does a bridge that said it less than `ANNOUNCE_EVERY_MS` ago: a daemon that the service
-   * manager starts again and again must not notify the owner each time.
+   * Tell the owner that the bridge is up, in the conversation the bridge speaks to the owner in
+   * outside a task: the one the chat service names, and where it names none, the one the store
+   * holds from the owner's first direct message. A machine that knows no such conversation never
+   * heard from its owner and stays silent, and so does a bridge that said it less than
+   * `ANNOUNCE_EVERY_MS` ago: a daemon that the service manager starts again and again must not
+   * notify the owner each time.
    */
   const announce = (): void => {
     try {
-      const channel = store.getValue(OWNER_DM_KEY);
+      const channel = service.ownerChannel ?? store.getValue(OWNER_DM_KEY);
       if (typeof channel !== 'string' || channel === '') return;
       const now = clock.now();
       const last = Number(store.getValue(ANNOUNCED_KEY));
@@ -333,7 +348,7 @@ export function createRuntime(parts: RuntimeParts): Runtime {
       store.setValue(ANNOUNCED_KEY, String(now));
       const card = renderer.withMention(
         renderer.notices.started(config.machine.name, version),
-        config.slack.ownerUserId,
+        service.ownerUserId,
       );
       void outbox.post({ channel }, cardMessage(card));
     } catch {
@@ -359,12 +374,11 @@ export function createRuntime(parts: RuntimeParts): Runtime {
     },
 
     open(identity) {
-      if (identity.teamId !== config.slack.teamId) {
-        throw new Error('the Slack tokens belong to another workspace than the configuration names');
-      }
+      // It throws for a bot that is not the configured one, before anything is let through.
+      const owner = service.ownerOf(identity);
       gate.open();
       bridge = createBridge({
-        owner: { teamId: config.slack.teamId, ownerUserId: config.slack.ownerUserId, appId: identity.appId },
+        owner,
         selfUserId: identity.botUserId,
         machine: config.machine.name,
         home,

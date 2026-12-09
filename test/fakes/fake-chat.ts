@@ -79,6 +79,11 @@
  * Slack's: there a message that does not say when it was sent is read by its timestamp. Under
  * any other chat profile no timestamp is read, and a test says when each message was sent
  * (`InboundMessage.sentAt`).
+ *
+ * One place does not come to the bridge from the fake: the conversation of the owner that the
+ * configuration of a machine names, which has the shape its chat service gives a place. A fake
+ * for such a machine is told what a place of that chat service is (`isPlace`), and takes those
+ * places and no others.
  */
 
 import assert from 'node:assert/strict';
@@ -223,15 +228,9 @@ function refuse(reason: string): never {
   throw new ChatError('rejected', reason);
 }
 
-/**
- * A place is the id of a conversation, never the id of a user or a name. The adapter refuses
- * anything else before it sends a request, the place before the content, so the fake does too:
- * `rejected`, and no rate budget is used.
- */
-function checkPlace(channel: unknown): void {
-  if (typeof channel !== 'string' || !CHANNEL_ID.test(channel)) {
-    refuse('channel is not the id of a conversation');
-  }
+/** Whether a text is the id of a conversation as Slack shapes one. */
+function isSlackPlace(channel: string): boolean {
+  return CHANNEL_ID.test(channel);
 }
 
 /** The conversation, the thread or the message the call names is not there. */
@@ -464,6 +463,7 @@ export class FakeChat implements ChatPort {
   readonly problems: string[] = [];
 
   readonly #safety: SafetyJudge;
+  readonly #isPlace: (channel: string) => boolean;
   readonly #clock: Clock;
   readonly #calls: ChatCall[] = [];
   readonly #messages = new Map<string, Stored>();
@@ -483,8 +483,16 @@ export class FakeChat implements ChatPort {
    * @param safety The judge of that chat profile. Slack's chat profile has `slackSafety` when
    *   none is named; for any other chat profile a judge has to be named, and the constructor
    *   throws when none is.
+   * @param isPlace Whether a text is the id of a conversation of the chat service. Slack's shape
+   *   when none is named: a channel (C), a direct message (D) or a group (G).
    */
-  constructor(clock: Clock, ownerUserId: string, profile: ChatProfile = slackProfile, safety?: SafetyJudge) {
+  constructor(
+    clock: Clock,
+    ownerUserId: string,
+    profile: ChatProfile = slackProfile,
+    safety?: SafetyJudge,
+    isPlace: (channel: string) => boolean = isSlackPlace,
+  ) {
     if (typeof ownerUserId !== 'string' || !profile.mention.isUserId(ownerUserId)) {
       throw new TypeError('FakeChat: ownerUserId must be a chat user id such as U0000000001');
     }
@@ -497,6 +505,18 @@ export class FakeChat implements ChatPort {
     this.ownerUserId = ownerUserId;
     this.profile = profile;
     this.#safety = safety ?? slackSafety;
+    this.#isPlace = isPlace;
+  }
+
+  /**
+   * A place is the id of a conversation, never the id of a user or a name. The adapter refuses
+   * anything else before it sends a request, the place before the content, so the fake does too:
+   * `rejected`, and no rate budget is used.
+   */
+  #checkPlace(channel: unknown): void {
+    if (typeof channel !== 'string' || !this.#isPlace(channel)) {
+      refuse('channel is not the id of a conversation');
+    }
   }
 
   // --------------------------------------------------------------------------- ChatPort
@@ -517,7 +537,7 @@ export class FakeChat implements ChatPort {
     };
     return this.#finish(call, {
       content: () => {
-        checkPlace(to.channel);
+        this.#checkPlace(to.channel);
         checkOutgoing(message, this.profile.limits);
       },
       service: () => {
@@ -557,7 +577,7 @@ export class FakeChat implements ChatPort {
     }
     return this.#finish(call, {
       content: () => {
-        checkPlace(ref.channel);
+        this.#checkPlace(ref.channel);
         checkOutgoing(message, this.profile.limits);
       },
       service: () => {
@@ -580,7 +600,7 @@ export class FakeChat implements ChatPort {
   async react(ref: MessageRef, emoji: string): Promise<void> {
     const call: ReactCall = { method: 'react', ref: snapshot(ref), emoji, ...this.#takeOff(undefined) };
     return this.#finish(call, {
-      content: () => checkPlace(ref.channel),
+      content: () => this.#checkPlace(ref.channel),
       service: () => {
         const stored = this.#find(ref);
         const name = typeof emoji === 'string' ? emoji.replace(/^:|:$/g, '') : '';
@@ -606,7 +626,7 @@ export class FakeChat implements ChatPort {
     };
     return this.#finish(call, {
       content: () => {
-        checkPlace(to.channel);
+        this.#checkPlace(to.channel);
         checkFile(file, this.profile.limits);
       },
       service: () => this.#checkTarget(to),

@@ -11,16 +11,24 @@
  * # The conversation, in order
  *
  * 1. **Already set up? Can it be written?** When `config.json` exists and `force` is not set,
- *    `init` says so, changes nothing and ends as `already_configured`. With `force` the old file
- *    is kept beside the new one as `config.json.bak` when the new one is written. The new
- *    configuration holds the one project of the conversation (step 7), whatever the old one
- *    held. When the old one can be read as the daemon reads it (`readConfigFile`) and holds a
- *    project under an alias the new one does not hold, a line after the one about the backup
- *    says that the other projects of the old configuration are not in the new one, where they
- *    are (in `config.json.bak`, with the settings they had), and that `project add` registers
- *    them again. The backup stays what it is while they are registered: the project command
- *    keeps a backup of its own under another name (`project.ts`). There is no such line where
- *    the old configuration holds no such project, or cannot be read.
+ *    `init` says so, changes nothing and ends as `already_configured`. `init` sets a machine up
+ *    for Slack and cannot set one up for Discord yet: a configuration that names Discord
+ *    (`chatServiceOfFile`) was written by hand, and of such a machine `init` says that in one
+ *    sentence, in the place of the two lines about a machine that is set up, and ends the same
+ *    way. The sentence says what to do as well: the setup of such a machine is changed by hand,
+ *    in the three files of the configuration directory it names (`config.json`, `discord.env`,
+ *    `agent.env`).
+ *    With `force` it starts over, whichever chat service the old configuration names: the
+ *    old file is kept beside the new one as `config.json.bak` when the new one is written. The
+ *    new configuration holds the one project of the conversation (step 7), whatever the old one
+ *    held. When the old one can be read as the daemon reads it (`readConfigFile`, as the
+ *    configuration of either chat service) and holds a project under an alias the new one does
+ *    not hold, a line after the one about the backup says that the other projects of the old
+ *    configuration are not in the new one, where they are (in `config.json.bak`, with the
+ *    settings they had), and that `project add` registers them again. The backup stays what it
+ *    is while they are registered: the project command keeps a backup of its own under another
+ *    name (`project.ts`). There is no such line where the old configuration holds no such
+ *    project, or cannot be read.
  *    A run that goes on makes sure now, before the first question, of what step 8 needs in order
  *    to write: the configuration directory exists or is made, and is closed to everybody but the
  *    owner; a file can be created in it, and is removed again; and where `slack.env`, `agent.env`
@@ -174,7 +182,9 @@ import {
   AMBIGUOUS_ALIASES,
   aliasFromPath,
   bridgePaths,
+  CHAT_SERVICES,
   ConfigError,
+  chatServiceOfFile,
   isCredentialText,
   loadSecrets,
   parseConfig,
@@ -305,6 +315,9 @@ const SAY = {
 
   alreadyConfigured: '이 머신은 이미 설정되어 있습니다.',
   useForce: '다시 설정하려면 init --force를 실행하세요.',
+  discordConfigured:
+    '이 머신은 Discord로 설정되어 있는데, init은 아직 Discord를 설정하지 못해 아무것도 바꾸지 않았으니 ' +
+    `설정을 바꾸려면 설정 디렉터리(${CONFIG_DIR_SHOWN})의 config.json, discord.env, agent.env를 직접 고쳐 주세요.`,
 
   noAccess: (code: string | undefined): string =>
     `설정 디렉터리(${CONFIG_DIR_SHOWN})에 접근할 수 없습니다${inBrackets(code)}.`,
@@ -1381,10 +1394,28 @@ function fileName(path: string): string {
  */
 function holdsAnotherProject(file: string, home: string, alias: string): boolean {
   try {
-    return Object.keys(readConfigFile(file, { home }).projects).some((other) => other !== alias);
+    const projects = readConfigFile(file, { home }, CHAT_SERVICES).projects;
+    return Object.keys(projects).some((other) => other !== alias);
   } catch {
     return false;
   }
+}
+
+/**
+ * What `init` says of a machine that is set up already, and how it ends: nothing was asked for
+ * and nothing is changed. Of a configuration that names Discord it says one sentence of its
+ * own: that `init` cannot set Discord up yet and has changed nothing, and which files a person
+ * edits by hand to change the setup. It does not name `--force`: that would start over, with a
+ * configuration for Slack.
+ */
+function alreadySetUp(talk: Talk): InitResult {
+  if (chatServiceOfFile(talk.files.config) === 'discord') {
+    say(talk, SAY.discordConfigured);
+  } else {
+    say(talk, SAY.alreadyConfigured);
+    say(talk, SAY.useForce);
+  }
+  return { outcome: 'already_configured' };
 }
 
 /**
@@ -1435,11 +1466,7 @@ function write(talk: Talk, answers: Answers): InitResult {
   // The answer of step 1 may be minutes old: a configuration that appeared since is not replaced
   // unasked either.
   const replaces = exists(files.config);
-  if (replaces && !talk.deps.force) {
-    say(talk, SAY.alreadyConfigured);
-    say(talk, SAY.useForce);
-    return { outcome: 'already_configured' };
-  }
+  if (replaces && !talk.deps.force) return alreadySetUp(talk);
 
   const staged: Staged[] = [];
   let placed = 0;
@@ -1543,11 +1570,7 @@ async function converse(deps: InitDeps): Promise<InitResult> {
     say(talk, SAY.nothingWritten);
     return { outcome: 'failed' };
   }
-  if (configured && !deps.force) {
-    say(talk, SAY.alreadyConfigured);
-    say(talk, SAY.useForce);
-    return { outcome: 'already_configured' };
-  }
+  if (configured && !deps.force) return alreadySetUp(talk);
   if (!writable(talk)) {
     say(talk, SAY.nothingWritten);
     return { outcome: 'failed' };

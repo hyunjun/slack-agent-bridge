@@ -9,6 +9,12 @@
  * A runtime of Discord's chat profile over a fake chat with the judge of Discord then makes the
  * same tour once: what the bridge sends under that chat profile is held to its rules as a whole.
  *
+ * The first link is the one in front of the runtime: a runtime that is handed no chat profile
+ * takes the one of the chat service its configuration names (`src/chat.ts`), which is how the
+ * daemon wires it. The last tour shows that for a configuration of each chat service: the same
+ * runtime writes as Discord does over one that names Discord, and as Slack does over one that
+ * names Slack.
+ *
  * Who may take up Slack's without being handed anything is held by
  * `test/unit/profile-guard.test.ts`.
  */
@@ -738,5 +744,215 @@ describe("a runtime that is handed Discord's chat profile", QUICK, () => {
     assert.deepEqual(world.warnings, ['bridge: a message came late and was not carried out']);
     world.warnings.length = 0;
     assert.equal(discordProfile.messageIdIsTime, false);
+  });
+});
+
+// ----------------------------------------------------------------------------- the first link
+
+describe('a runtime that is handed no chat profile', QUICK, () => {
+  /** A machine of Discord: the owner's server, the machine channel, the owner and the application. */
+  const SERVER = '100000000000000101';
+  const MACHINE_CHANNEL = '100000000000000102';
+  const DISCORD_USER = '100000000000000103';
+  const APPLICATION = '100000000000000104';
+  const DISCORD_BOT = '100000000000000105';
+  const SLACK_USER = 'U0000000001';
+
+  const discord = createRenderer(discordProfile);
+  const slack = createRenderer(slackProfile);
+
+  /** What differs between the two machines: the section of the configuration, and who and where. */
+  const MACHINES = {
+    discord: {
+      section: {
+        discord: {
+          guildId: SERVER,
+          channelId: MACHINE_CHANNEL,
+          ownerUserId: DISCORD_USER,
+          applicationId: APPLICATION,
+        },
+      },
+      owner: DISCORD_USER,
+      team: SERVER,
+      place: MACHINE_CHANNEL,
+      identity: { teamId: SERVER, appId: APPLICATION, botUserId: DISCORD_BOT },
+      chat: (clock: ManualClock) =>
+        new FakeChat(
+          clock,
+          DISCORD_USER,
+          discordProfile,
+          discordSafety,
+          (channel) => channel === MACHINE_CHANNEL,
+        ),
+    },
+    slack: {
+      section: { slack: { teamId: TEAM, ownerUserId: SLACK_USER } },
+      owner: SLACK_USER,
+      team: TEAM,
+      place: DM,
+      identity: IDENTITY,
+      chat: (clock: ManualClock) => new FakeChat(clock, SLACK_USER),
+    },
+  } as const;
+
+  /**
+   * A runtime over the configuration of a machine of one chat service, made without a chat
+   * profile, and a fake chat of that chat service. The owner writes where a task starts on that
+   * chat service, and the message does not say when it was sent unless the test says so.
+   */
+  async function buildWithout(service: keyof typeof MACHINES): Promise<World> {
+    const machine = MACHINES[service];
+    const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-profile-wiring-')));
+    homes.push(home);
+    mkdirSync(join(home, 'work', 'scratch'), { recursive: true });
+    mkdirSync(join(home, 'tmp'));
+    const config: Config = parseConfig(
+      {
+        machine: { name: MACHINE },
+        ...machine.section,
+        defaults: { agent: 'claude', project: 'scratch' },
+        projects: { scratch: { path: '~/work/scratch' } },
+        agents: { claude: { model: 'wiring-model', effort: 'medium', region: 'us-east-1' } },
+      },
+      { home },
+      [service],
+    );
+    const clock = new ManualClock();
+    const chat = machine.chat(clock);
+    const store = new MemoryStore(clock);
+    const driver = new FakeDriver();
+    const processes = new FakeProcesses();
+    const warnings: string[] = [];
+    const logger: Logger = {
+      info: () => {},
+      warn: (message) => warnings.push(message),
+      error: (message) => warnings.push(message),
+    };
+    const runtime = createRuntime({
+      config,
+      home,
+      version: VERSION,
+      totalMemoryBytes: 8 * 2 ** 30,
+      base: { path: '/usr/bin:/bin', home, tmpdir: join(home, 'tmp') },
+      // Assembled at run time: no token-shaped literal in this file.
+      agentSecrets: { AWS_BEARER_TOKEN_BEDROCK: ['a', 'credential', 'of', 'a', 'test'].join('-') },
+      sandbox: { ok: true },
+      io: createPathIo({ home }),
+      chat,
+      store,
+      clock,
+      ids: new CounterIds(),
+      logger,
+      drivers: { claude: driver },
+      processes,
+    });
+    const world: World = {
+      home,
+      clock,
+      chat,
+      store,
+      driver,
+      processes,
+      warnings,
+      runtime,
+      dm(text) {
+        const ref = chat.userMessage({ channel: machine.place }, text);
+        return {
+          kind: 'message',
+          ref,
+          surface: 'dm',
+          teamId: machine.team,
+          userId: machine.owner,
+          text,
+          mentions: [],
+          hasFiles: false,
+        };
+      },
+    };
+    worlds.push(world);
+    return world;
+  }
+
+  /** The owner's message with the time it was sent, as an adapter says it whose ids are no time. */
+  function timed(world: World, text: string): InboundMessage {
+    return { ...world.dm(text), sentAt: world.clock.now() };
+  }
+
+  /** The header of the task a message starts, as a renderer writes it. */
+  function header(world: World, task: InboundMessage, renderer: typeof discord): Card {
+    const record = world.runtime.sessions.find(threadOf(task));
+    assert.ok(record !== undefined, 'the thread holds no session');
+    return renderer.controlCard({
+      sessionId: record.id,
+      agent: 'claude',
+      machine: MACHINE,
+      cwd: join(world.home, 'work', 'scratch'),
+      project: 'scratch',
+      home: world.home,
+      mode: 'ask',
+      autoAvailable: true,
+    });
+  }
+
+  it('writes as Discord does over a configuration that names Discord: its own word that the bridge is up, the header of a task, what an agent is told, and no id of a message read as a time', async () => {
+    const world = await buildWithout('discord');
+    world.driver.script(plainAnswer('Done.'));
+    const bridge = world.runtime.open(MACHINES.discord.identity);
+    await delivered(world);
+    assert.deepEqual(
+      world.chat.topLevel(MACHINE_CHANNEL).map((message) => message.content),
+      [card(discord.withMention(discord.notices.started(MACHINE, VERSION), DISCORD_USER))],
+      'the word that the bridge is up, in the machine channel of the configuration',
+    );
+
+    const task = timed(world, 'scratch: please look at the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+    assert.deepEqual(cards(world, task)[0], header(world, task, discord), 'the header of the task');
+    assert.notDeepEqual(
+      header(world, task, discord),
+      header(world, task, slack),
+      'the two chat profiles write the header of a task differently, so this test can tell them apart',
+    );
+    const [spec] = world.driver.opened;
+    assert.ok(spec?.instructions.includes(`\n- ${discordProfile.formattingRule}\n`));
+    assert.ok(!spec?.instructions.includes(slackProfile.formattingRule));
+    assert.deepEqual(texts(world, task), ['Done.']);
+
+    // The id of the fake's message reads as a time a moment ago, and Discord's chat profile says it is none.
+    const untimed = world.dm('!version');
+    assert.ok(
+      Math.abs(world.clock.now() - Number(untimed.ref.ts) * 1000) < 1000,
+      'read as a time, the id is fresh',
+    );
+    await bridge.handle(untimed);
+    await delivered(world);
+    assert.deepEqual(said(world, untimed), [card(discord.notices.arrivedLate())]);
+    assert.deepEqual(world.warnings, ['bridge: a message came late and was not carried out']);
+    world.warnings.length = 0;
+    world.chat.assertClean();
+  });
+
+  it('writes as Slack does over a configuration that names Slack', async () => {
+    const world = await buildWithout('slack');
+    world.driver.script(plainAnswer('Done.'));
+    const bridge = world.runtime.open(MACHINES.slack.identity);
+
+    const task = world.dm('scratch: please look at the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+    assert.deepEqual(cards(world, task)[0], header(world, task, slack), 'the header of the task');
+    const [spec] = world.driver.opened;
+    assert.ok(spec?.instructions.includes(`\n- ${slackProfile.formattingRule}\n`));
+    assert.ok(!spec?.instructions.includes(discordProfile.formattingRule));
+
+    // A message that does not say when it was sent is read by its id, which is a time on Slack.
+    const untimed = world.dm('!version');
+    await bridge.handle(untimed);
+    await delivered(world);
+    assert.deepEqual(said(world, untimed), [
+      { kind: 'markdown', text: slack.versionText({ machine: MACHINE, version: VERSION }) },
+    ]);
+    world.chat.assertClean();
   });
 });
