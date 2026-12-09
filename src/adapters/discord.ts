@@ -27,9 +27,12 @@
  *
  * It refuses to go on, with one sentence each (`REFUSED`), when
  *
- * - Discord refuses the token, or there is none to send;
+ * - Discord refuses the token, or there is none to send. A 401 is a refused token whatever its
+ *   body is, the page of something in front of the API included (`discord-rest-shape.ts`);
  * - the flags of the application do not show the switch for the content of messages: every
- *   message of the owner would arrive empty;
+ *   message of the owner would arrive empty. An application that shows no flags, with `null` in
+ *   their place, without them, or in a form that is not read as flags (`showsMessageContent`),
+ *   shows no switch;
  * - the machine channel is not a text channel of the configured server that the bot can see;
  * - an answer does not say who the bot is, or which application it belongs to.
  *
@@ -79,14 +82,20 @@
  * - A channel that is not known is looked up once (GET /channels/{id}), and the dispatch waits.
  *   Later dispatches that need the same channel wait behind it, in their order, up to
  *   `WAITING_PER_LOOKUP` of them; dispatches of other channels go on meanwhile. When the lookup
- *   says what the channel is, or the gateway or a post says so first, the adapter learns it and
- *   takes the waiting dispatches in again, in their order. What came beyond them is dropped,
- *   and a log line says how many when the channel is a thread below the machine channel: what
- *   waited for a channel elsewhere comes to nothing anyway. A channel is learned to be
- *   `elsewhere` only when Discord says where it hangs. When the lookup fails, or its answer
- *   cannot be read as the channel that was asked for, nothing is learned: the dispatches that
- *   waited are dropped, a log line says how many, and the next event of that channel asks again.
- * - What the conversion asks to be remembered, learned or forgotten is.
+ *   says what the channel is, or the gateway or a call of `chat` says so first, the adapter
+ *   learns it and takes the waiting dispatches in again, in their order. What came beyond them
+ *   is dropped, and a log line says how many when the channel is a thread below the machine
+ *   channel: what waited for a channel elsewhere comes to nothing anyway. A channel is learned
+ *   to be `elsewhere` only when Discord says where it hangs. When the lookup fails, or its
+ *   answer cannot be read as the channel that was asked for, nothing is learned: the dispatches
+ *   that waited are dropped, a log line says how many, and the next event of that channel asks
+ *   again.
+ *   At most `LOOKUPS_AT_A_TIME` of these lookups are under way at one time. The lookup of a
+ *   further channel waits its turn, in the order in which the first dispatch of each channel
+ *   came, and the dispatches of that channel wait for it as they wait for one that is under way.
+ *   A lookup that a call of `chat` makes is a request of that call and waits for no turn.
+ * - What the conversion asks to be remembered, learned or forgotten is, and the role it says is
+ *   the bot's own is kept as that (`discord-text.ts`, "The bot's own role").
  * - Of what comes to nothing, a log line names the event and the reason when the reason says
  *   that something is wrong (`LOGGED`): a field that cannot be read, a click for another
  *   application, a button the bridge did not write.
@@ -97,8 +106,8 @@
  * resume. So a connection that drops and is resumed loses nothing and repeats nothing
  * (documented: events/gateway, Resuming: a session that is resumed is sent the events it
  * missed). A session that cannot be resumed is followed by a new one, which lists the open
- * threads once more. recalled, to be measured: a new session is sent nothing of what happened
- * before it began, so an event of that time is lost.
+ * threads and the roles of the server once more. recalled, to be measured: a new session is
+ * sent nothing of what happened before it began, so an event of that time is lost.
  *
  * A log line about something that is lost (an event the core failed at, a click that was not
  * acknowledged, what waited for a channel) says what a person does about it: Discord sends
@@ -115,7 +124,7 @@
  * file or a reaction is refused as `rejected` before any request, for the reason
  * `discord-body.ts` gives, the place first. A failed request is reported with the class the
  * table of `discord-rest-shape.ts` gives its answer (`chatErrorCodeOf`) and with the line
- * `describeFailure` writes, which holds no id and no token. Two answers are read here by their
+ * `describeFailure` writes, which holds no id and no token. Four answers are read here by their
  * code, as the calls below say.
  *
  * Every body of a message is the one the conversion built: the adapter adds nothing to it and
@@ -126,18 +135,23 @@
  * To the machine channel, and to a channel the adapter has learned to be a thread below the
  * machine channel: from the gateway, from a lookup, or because it started the thread itself.
  * The core and the state file can hold the id of a thread that is wrong or old. So nothing is
- * ever sent to a channel only because a call names it:
+ * ever written into a channel only because a call names it. The most that is asked of such a
+ * channel is what it is:
  *
  * - a call for a channel that was learned to hang elsewhere fails as `gone`, without a request;
- * - an edit or a reaction for a thread that is not learned fails as `unavailable`, without a
- *   request. It is not `gone`: right after a start the adapter has not been told the open
- *   threads yet, and the same call passes once it has;
+ * - an edit or a reaction for a thread that is not learned looks the channel of that id up
+ *   first, once (GET /channels/{id}). A thread below the machine channel is learned, and the
+ *   call goes on. A channel that hangs elsewhere, or is no thread, is learned as that, and the
+ *   call fails as `gone` without another request. A lookup that fails is what its failure says,
+ *   and an answer that cannot be read is `unavailable`. So a thread that was archived when the
+ *   adapter started, which Discord does not list then, is found again when the bridge has
+ *   something to change in it;
  * - a post or a file for a thread that is not learned starts that thread first.
  *
  * ## The calls
  *
  * - `post`, and `upload` in the same way. Into the machine channel, or into a thread that is
- *   learned: one request. Into a thread that is not learned, three at the most, in this order
+ *   learned: one request. Into a thread that is not learned, four at the most, in this order
  *   and each made once:
  *
  *   1. Start the thread from the message of that id in the machine channel (documented:
@@ -146,27 +160,35 @@
  *      or `UNNAMED_THREAD` when it remembers none (`discord-known.ts`), and it is hidden after
  *      the longest time Discord offers, 10080 minutes without a message. A thread that was
  *      started is learned. An unknown message (10008) is `gone`: the owner deleted it.
- *   2. Only when Discord answers that a thread has already been started for the message
+ *   2. Only when Discord refuses the name, and the name was a first line: start the thread
+ *      once more, under `UNNAMED_THREAD`. Discord refuses a name with the refusal of the form
+ *      whose first error stands at `name` (50035), or with the code for a title that automatic
+ *      moderation blocks (200001). What this start is answered with stands in the place of the
+ *      first answer: the thread is started, was started before, or the call ends with it.
+ *   3. Only when Discord answers that a thread has already been started for the message
  *      (160004): look up the channel of that id. A thread below the machine channel is learned;
  *      a channel that hangs elsewhere is `gone`; a lookup that fails is what its failure says,
  *      and an answer that cannot be read is `unavailable`.
- *   3. Post into the thread.
+ *   4. Post into the thread.
  *
  *   A call that failed half-way can be made again without harm, as `core/outbox.ts` makes it:
- *   a thread that was started is learned or is found by step 2, and a message is posted only by
- *   the last request. Only a post whose answer was lost is posted twice when it is made again,
- *   as with any chat service.
- * - `update`: an edit of a message at the top, or in a thread that is learned. When Discord
- *   answers that the thread is archived (50083), the thread is opened again once (its own
- *   PATCH, `archived: false`) and the edit is made once more; whatever that second edit is
- *   answered with is the answer. When the thread cannot be opened, that failure is the answer.
- *   So an edit is three requests at the most.
- * - `react`: the bot's reaction to a message at the top, or in a thread that is learned. One
- *   request. A name the bridge does not use is refused before it.
+ *   a thread that was started is learned or is found by step 3, a name that was refused is
+ *   offered and replaced once more, and a message is posted only by the last request. A message
+ *   has one thread at the most, so no call starts a second one. Only a post whose answer was
+ *   lost is posted twice when it is made again, as with any chat service.
+ * - `update`: an edit of a message at the top, or in a thread. A thread that is not learned is
+ *   looked up first, as said above. When Discord answers that the thread is archived (50083),
+ *   the thread is opened again once (its own PATCH, `archived: false`) and the edit is made once
+ *   more; whatever that second edit is answered with is the answer. When the thread cannot be
+ *   opened, that failure is the answer. So an edit is four requests at the most, in this order
+ *   and each made once: the lookup, the edit, the opening and the edit once more.
+ * - `react`: the bot's reaction to a message at the top, or in a thread. A thread that is not
+ *   learned is looked up first, as said above: two requests at the most. A name the bridge does
+ *   not use is refused before any.
  *
  * `chat` can be used before `start()` and after `stop()`. Until `start()` has learned who the
- * bot is, no channel can be read, so a post or a file for a thread fails as `unavailable`,
- * without a request.
+ * bot is, no channel can be read, so a call for a thread that is not learned fails as
+ * `unavailable`, without a request.
  *
  * A message without a mention is sent with its sound unless the adapter is made with `silent`
  * (`discord-body.ts`, Flags): whether it should be silent is a question of the trial.
@@ -194,11 +216,11 @@
  * that channel afterwards: it is dropped without a line in the log, so nothing is handed on
  * and no click is acknowledged once `stop()` was called. A request the adapter itself has
  * under way (a question of `start()`, a lookup, the acknowledgement of a click) is not cut off:
- * it finishes, or ends when its time is over. `stop()` resolves when the gateway client has
- * stopped and those requests have ended: within the longer of `timing.closeTimeoutMs` (five
- * seconds) and `requestTimeoutMs` (fifteen seconds). No timer, socket or listener of the
- * adapter is left then. `chat` stays usable, for what the outbox still has to send. `stop()`
- * does nothing before `start()`.
+ * it finishes, or ends when its time is over. A lookup that waited its turn is not begun any
+ * more. `stop()` resolves when the gateway client has stopped and those requests have ended:
+ * within the longer of `timing.closeTimeoutMs` (five seconds) and `requestTimeoutMs` (fifteen
+ * seconds). No timer, socket or listener of the adapter is left then. `chat` stays usable, for
+ * what the outbox still has to send. `stop()` does nothing before `start()`.
  *
  * # The token
  *
@@ -230,7 +252,7 @@ import type {
 } from './discord-gateway.ts';
 import { createDiscordGateway, GatewayEndedError, INTENT } from './discord-gateway.ts';
 import { DEFAULT_TIMING, reconnectWait } from './discord-gateway-state.ts';
-import { createMemory } from './discord-known.ts';
+import { createMemory, UNNAMED_THREAD } from './discord-known.ts';
 import { isDiscordId, nameMessage } from './discord-place.ts';
 import type { DiscordApplication, DiscordChannel, RestFailure, RestResult } from './discord-rest.ts';
 import { chatErrorCodeOf, createDiscordRest, describeFailure, ROUTE } from './discord-rest.ts';
@@ -401,6 +423,26 @@ const LONGEST_AUTO_ARCHIVE_MINUTES = 10_080;
 const THREAD_ALREADY_STARTED = 160_004;
 
 /**
+ * The two answers with which Discord refuses the name of a thread.
+ *
+ * documented: topics/opcodes-and-status-codes (JSON Error Codes): 50035, "Invalid form body
+ * (returned for both `application/json` and `multipart/form-data` bodies), or invalid
+ * `Content-Type` provided", and 200001, "Title was blocked by automatic moderation"; reference
+ * (Error Messages): the `errors` of a refused form lead to a field by the keys of the body;
+ * resources/channel (Start Thread from Message): the body holds the `name` of the thread.
+ * recalled, to be measured: that the name of a thread is the title the second code speaks of,
+ * and what Discord takes for a name beyond its 1 to 100 characters.
+ */
+const INVALID_FORM_BODY = 50_035;
+const TITLE_BLOCKED = 200_001;
+
+/**
+ * What the place of the first error of a refused form looks like when that error stands at the
+ * name of the thread, or below it (`RestFailure.detail`).
+ */
+const AT_THE_NAME = /^name[.:]/;
+
+/**
  * documented: topics/opcodes-and-status-codes (JSON Error Codes): "Tried to perform an operation
  * on an archived thread, such as editing a message or adding a user to the thread"; resources/
  * channel (Modify Channel): "When setting `archived` to `false`, when `locked` is also `false`,
@@ -417,6 +459,13 @@ const TOKEN_CODES: ReadonlySet<number> = new Set([40_001, 50_014]);
 
 /** How many dispatches wait for the lookup of one channel at the most; one more is dropped. */
 export const WAITING_PER_LOOKUP = 100;
+
+/**
+ * How many channels are looked up at one time for the dispatches that wait to know them. A
+ * server sends the events of many channels at once when a session begins, and each channel the
+ * adapter does not know costs one request.
+ */
+export const LOOKUPS_AT_A_TIME = 8;
 
 // ----------------------------------------------------------------------------- sentences
 
@@ -464,7 +513,6 @@ const REPAIR: Readonly<Record<GatewayEndReason, string>> = {
 
 /** Why a call for a thread makes no request. */
 const NOT_BELOW = 'the thread is not below the machine channel';
-const NOT_LEARNED = 'the thread is not one the adapter has learned to be below the machine channel';
 const NOT_STARTED = 'the adapter has not learned who the bot is yet, so it can read no channel';
 
 /** The reasons for which a log line says that an event came to nothing: each says that something is wrong. */
@@ -529,18 +577,32 @@ function wasRefusedWith(failure: RestFailure, code: number): boolean {
 }
 
 /**
+ * Whether Discord refused the name a thread was to be started under: its automatic moderation
+ * blocks the name, or the first error of the refused form stands at the name. A form that is
+ * refused for another field, or without a field, is not this: another name would not mend it.
+ */
+function nameWasRefused(failure: RestFailure): boolean {
+  if (failure.kind !== 'refused') return false;
+  if (failure.code === TITLE_BLOCKED) return true;
+  return failure.code === INVALID_FORM_BODY && AT_THE_NAME.test(failure.detail ?? '');
+}
+
+/**
  * Whether the flags of an application show the switch for the content of messages.
  *
  * documented: resources/application (Application Structure): `flags` is the "legacy public
  * flags", a number that "will not grow beyond 31 bits", and `flags_new` "a string-serialized
  * integer containing the full set of flag bits"; both may be missing. Either of them shows the
- * switch, in either of its two forms.
+ * switch, in either of its two forms. Each is read in the form the page gives it, `flags` as a
+ * whole number of at least zero and `flags_new` as a text of digits: what stands in the place
+ * of one in any other form shows no flag, and neither does a place that is empty or holds
+ * `null`. An application that shows no flag at all is one whose switch is off.
  * recalled, to be measured: that the application of a bot whose switch is on shows one of them.
  */
 function showsMessageContent(application: DiscordApplication): boolean {
   const { flags, flags_new: whole } = application;
-  // The REST client takes an answer for an application only when `flags` is a whole number or missing.
-  const legacy = flags === undefined ? 0n : BigInt(flags);
+  // The REST client takes an application by its id: what stands in these two places is read here.
+  const legacy = typeof flags === 'number' && Number.isSafeInteger(flags) && flags >= 0 ? BigInt(flags) : 0n;
   const full = typeof whole === 'string' && WHOLE_SET_OF_FLAGS.test(whole) ? BigInt(whole) : 0n;
   const either = BigInt(GATEWAY_MESSAGE_CONTENT | GATEWAY_MESSAGE_CONTENT_LIMITED);
   return ((legacy | full) & either) !== 0n;
@@ -590,6 +652,9 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
     channelId,
     botUserId: '',
     applicationId: '',
+    get botRoleId() {
+      return memory.botRole();
+    },
     standingOf: (id) => memory.standingOf(id),
     authorOf: (ref) => memory.authorOf(ref),
   };
@@ -610,6 +675,10 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
   const underWay = new Set<Promise<void>>();
   /** The dispatches that wait for the lookup of a channel, by that channel, and how many were dropped. */
   const lookups = new Map<string, { waiting: GatewayDispatch[]; dropped: number }>();
+  /** The channels whose lookup waits its turn, in the order in which the first dispatch of each came. */
+  const inLine: string[] = [];
+  /** How many lookups for waiting dispatches are under way. */
+  let lookingUp = 0;
   /**
    * What the gateway client hands on before `start()` has held the first READY against what the
    * HTTP API said: that READY, and what Discord sent in the same breath. It waits here, in its
@@ -820,13 +889,32 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
     );
   }
 
-  /** Let a dispatch wait until its channel is known, behind those that wait for the same channel. */
+  /**
+   * Begin the lookup of a channel, and when it has ended the lookup of the channel that waited
+   * its turn the longest. Nothing is begun once the adapter was stopped.
+   */
+  function begin(asked: string): void {
+    lookingUp += 1;
+    const ended = (): void => {
+      lookingUp -= 1;
+      const next = stopped() ? undefined : inLine.shift();
+      if (next !== undefined) begin(next);
+    };
+    track(lookUp(asked).then(ended, ended));
+  }
+
+  /**
+   * Let a dispatch wait until its channel is known, behind those that wait for the same channel.
+   * A channel nothing waits for yet is looked up: at once, or in its turn when
+   * `LOOKUPS_AT_A_TIME` lookups are under way.
+   */
   function wait(asked: string, dispatch: GatewayDispatch): void {
     let lookup = lookups.get(asked);
     if (lookup === undefined) {
       lookup = { waiting: [], dropped: 0 };
       lookups.set(asked, lookup);
-      track(lookUp(asked));
+      if (lookingUp < LOOKUPS_AT_A_TIME) begin(asked);
+      else inLine.push(asked);
     }
     if (lookup.waiting.length < WAITING_PER_LOOKUP) lookup.waiting.push(dispatch);
     else lookup.dropped += 1;
@@ -859,6 +947,9 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
         case 'forget':
           memory.forget(outcome.channelId);
           break;
+        case 'bot_role':
+          memory.setBotRole(outcome.roleId);
+          break;
         case 'nothing':
           // Only an event of the table of `discord-text.ts` comes to one of these reasons: its name
           // is one of the names of that table, and no text of Discord's.
@@ -876,18 +967,6 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
 
   // --------------------------------------------------------------------------- what goes out
 
-  /**
-   * Throws unless a request for the channel `target` may be sent without anything else first:
-   * the channel is the machine channel, or a thread the adapter has learned to be below it.
-   */
-  function refuseUnlessLearned(target: string): void {
-    if (target === channelId) return;
-    const standing = memory.standingOf(target);
-    if (standing === 'thread') return;
-    if (standing !== undefined) throw new ChatError('gone', NOT_BELOW);
-    throw new ChatError('unavailable', NOT_LEARNED);
-  }
-
   /** Throws unless the channel object of an answer says that `asked` is a thread below the machine channel. */
   function refuseUnlessBelow(route: string, channel: DiscordChannel, asked: string): void {
     const standing = learnFrom(channel, asked);
@@ -897,28 +976,61 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
   }
 
   /**
-   * Make sure that a post can go where its request says. The machine channel and a thread that
-   * is learned need nothing. A thread that is not learned is started from the message of its id,
-   * or looked up when Discord says that it was started before: two requests at the most.
+   * Whether a call for the channel `target` still has to find out what that channel is: false
+   * for the machine channel and for a thread that is learned. Throws for a channel that was
+   * learned to hang elsewhere, and while no channel can be read yet.
    */
-  async function reach(thread: string | undefined): Promise<void> {
-    if (thread === undefined) return;
-    const standing = memory.standingOf(thread);
-    if (standing === 'thread') return;
+  function isUnlearned(target: string): boolean {
+    if (target === channelId) return false;
+    const standing = memory.standingOf(target);
+    if (standing === 'thread') return false;
     if (standing !== undefined) throw new ChatError('gone', NOT_BELOW);
     if (!identified) throw new ChatError('unavailable', NOT_STARTED);
-    const begun = await rest.startThread(channelId, thread, {
-      name: memory.threadNameFor(thread),
-      autoArchiveMinutes: LONGEST_AUTO_ARCHIVE_MINUTES,
-    });
+    return true;
+  }
+
+  /**
+   * Look the channel `thread` up for a call, once, and learn what it is. Throws unless it is a
+   * thread below the machine channel: with what the lookup failed with, or as `gone` for a
+   * channel that hangs elsewhere or is no thread.
+   */
+  async function lookUpForCall(thread: string): Promise<void> {
+    const found = await rest.channel(thread);
+    if (!found.ok) throw chatErrorOf(found.failure);
+    refuseUnlessBelow(ROUTE.channel, found.value, thread);
+  }
+
+  /**
+   * Make sure that an edit or a reaction can go where its request says. The machine channel and
+   * a thread that is learned need nothing. A thread that is not learned is looked up: one
+   * request.
+   */
+  async function find(target: string): Promise<void> {
+    if (isUnlearned(target)) await lookUpForCall(target);
+  }
+
+  /**
+   * Make sure that a post can go where its request says. The machine channel and a thread that
+   * is learned need nothing. A thread that is not learned is started from the message of its id,
+   * once more under the word for a task when Discord refuses its name, and looked up when
+   * Discord says that it was started before: three requests at the most.
+   */
+  async function reach(thread: string | undefined): Promise<void> {
+    if (thread === undefined || !isUnlearned(thread)) return;
+    const start = (name: string): Promise<RestResult<DiscordChannel>> =>
+      rest.startThread(channelId, thread, { name, autoArchiveMinutes: LONGEST_AUTO_ARCHIVE_MINUTES });
+    const name = memory.threadNameFor(thread);
+    let begun = await start(name);
+    // A name Discord does not take gives way to the word for a task, once.
+    if (!begun.ok && name !== UNNAMED_THREAD && nameWasRefused(begun.failure)) {
+      begun = await start(UNNAMED_THREAD);
+    }
     if (begun.ok) {
       refuseUnlessBelow(ROUTE.startThread, begun.value, thread);
       return;
     }
     if (!wasRefusedWith(begun.failure, THREAD_ALREADY_STARTED)) throw chatErrorOf(begun.failure);
-    const found = await rest.channel(thread);
-    if (!found.ok) throw chatErrorOf(found.failure);
-    refuseUnlessBelow(ROUTE.channel, found.value, thread);
+    await lookUpForCall(thread);
   }
 
   /** The name of the message Discord answered a post with, which has to stand where the post went. */
@@ -957,7 +1069,7 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
       const request = updateRequest(sender, ref, message);
       if (!request.ok) throw new ChatError('rejected', request.reason);
       const { channelId: target, messageId, body } = request;
-      refuseUnlessLearned(target);
+      await find(target);
       const edited = await rest.editMessage(target, messageId, body);
       if (edited.ok) return;
       // Only a thread is opened again: the machine channel is never changed.
@@ -971,7 +1083,7 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
     async react(ref, emoji) {
       const request = reactRequest(sender, ref, emoji);
       if (!request.ok) throw new ChatError('rejected', request.reason);
-      refuseUnlessLearned(request.channelId);
+      await find(request.channelId);
       answerOf(await rest.addReaction(request.channelId, request.messageId, request.emoji));
     },
 

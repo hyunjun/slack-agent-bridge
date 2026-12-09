@@ -35,6 +35,7 @@
  * | 429                                                  | `rate_limited`                    |
  * | a status below 200, from 300 to 399, or above 599    | `unreadable`, `unexpected_status` |
  * | 421                                                  | `unreadable`, `unexpected_status` |
+ * | 401 with a body that is no JSON object               | `refused`, with the status alone  |
  * | a body of more than `MAX_ANSWER_BYTES`               | `unreadable`, `too_large`         |
  * | 2xx to a call that is due no body: an empty body     | success                           |
  * | 2xx to a call that is due no body: any other body    | `unreadable`, `wrong_shape`       |
@@ -50,9 +51,16 @@
  * `rate_limited` also without a body that can be read, with the delay of its `Retry-After`. A 421
  * is the other one: it is the answer of a server that does not answer for the address it was
  * asked for (RFC 9110, 15.5.20), so nothing of the API took the request, whatever its body says.
+ * A 401 is the third: it is `refused` whatever its body is. A body that is a JSON object says
+ * the rest, as it does for any refusal; any other body (more than `MAX_ANSWER_BYTES`, no JSON
+ * written in UTF-8, or JSON that is no object) leaves the status alone, and nothing of it is
+ * passed on. Whoever sends a 401 says that the token of the request was not taken, and the same
+ * request would be answered the same: read as no answer of the API it would be asked again for
+ * ever.
  *
  * documented: topics/opcodes-and-status-codes (JSON): an answer that refuses carries `code` and
- * `message` in a JSON body; resources/message (Delete Message, Create Reaction) and
+ * `message` in a JSON body; (HTTP Response Codes): 401, "The `Authorization` header was missing
+ * or invalid"; resources/message (Delete Message, Create Reaction) and
  * interactions/receiving-and-responding (Create Interaction Response): the three calls that are
  * due no body are answered with 204.
  * recalled, to be measured: that every refusal of the API is such a JSON object, the 401 for a
@@ -146,6 +154,12 @@ export const MISDIRECTED_STATUS = 421;
 export const INVALID_REQUEST_CEILING = 1000;
 export const INVALID_REQUEST_WINDOW_MS = 600_000;
 
+/**
+ * documented: topics/opcodes-and-status-codes (HTTP Response Codes): 401, "The `Authorization`
+ * header was missing or invalid".
+ */
+const UNAUTHORIZED_STATUS = 401;
+
 /** documented: interactions/receiving-and-responding (Interaction Callback Type). */
 const CALLBACK_TYPE = {
   CHANNEL_MESSAGE_WITH_SOURCE: 4,
@@ -168,10 +182,13 @@ export type DiscordObject = Record<string, unknown>;
 export type DiscordUser = DiscordObject & { id: string };
 
 /**
- * documented: resources/application (Application Object): `flags` is optional, and holds the
- * switches of the privileged intents (Application Flags).
+ * documented: resources/application (Application Object): `flags` and `flags_new` are optional,
+ * and hold the switches of the privileged intents (Application Flags). An application is known
+ * by its id: what stands in the place of its flags is not judged here, and whoever asks for the
+ * flags reads them. An application that shows them in a form nobody reads is an application all
+ * the same, where an answer that is none would be asked for again.
  */
-export type DiscordApplication = DiscordObject & { id: string; flags?: number };
+export type DiscordApplication = DiscordObject & { id: string };
 
 /** documented: resources/user (Get Current User Guilds): a partial guild. */
 export type DiscordGuild = DiscordObject & { id: string };
@@ -787,7 +804,7 @@ function isCount(value: unknown): value is number {
 /** Whether a JSON value is what a call is due, by the fields `Answers` names. */
 const IS_DUE: { readonly [D in Exclude<Due, 'nothing'>]: (json: unknown) => boolean } = {
   user: (json) => isRecord(json) && isId(json.id),
-  application: (json) => isRecord(json) && isId(json.id) && (json.flags === undefined || isCount(json.flags)),
+  application: (json) => isRecord(json) && isId(json.id),
   gateway: (json) => {
     if (!isRecord(json) || typeof json.url !== 'string' || json.url === '') return false;
     const limit = json.session_start_limit;
@@ -897,19 +914,27 @@ export function readAnswer<D extends Due>(
   const success = status >= 200 && status <= 299;
   const refusal = status >= 400 && status <= 599 && status !== MISDIRECTED_STATUS;
   if (!success && !refusal) return unreadable(route, status, 'unexpected_status');
-  if (answer.body === 'too_large') return unreadable(route, status, 'too_large');
+  /**
+   * What an answer comes to whose body is no JSON object: nothing of the API, but for a 401. Its
+   * status says that the token was not taken, whoever answered and in whatever words.
+   */
+  const wordless = (why: 'too_large' | 'not_json' | 'wrong_shape'): { ok: false; failure: RestFailure } =>
+    status === UNAUTHORIZED_STATUS
+      ? { ok: false, failure: { route, kind: 'refused', status } }
+      : unreadable(route, status, why);
+  if (answer.body === 'too_large') return wordless('too_large');
   if (success && due === 'nothing') {
     if (answer.body.byteLength > 0) return unreadable(route, status, 'wrong_shape');
     return { ok: true, value: undefined as Answers[D] };
   }
   const parsed = jsonOf(answer.body);
-  if (parsed === undefined) return unreadable(route, status, 'not_json');
+  if (parsed === undefined) return wordless('not_json');
   const json = parsed.value;
   if (success) {
     if (!IS_DUE[due as Exclude<Due, 'nothing'>](json)) return unreadable(route, status, 'wrong_shape');
     return { ok: true, value: json as Answers[D] };
   }
-  if (!isRecord(json)) return unreadable(route, status, 'wrong_shape');
+  if (!isRecord(json)) return wordless('wrong_shape');
   const failure: RestFailure & { kind: 'refused' } = { route, kind: 'refused', status };
   if (Number.isSafeInteger(json.code)) failure.code = json.code as number;
   if (typeof json.message === 'string') failure.message = oneLine(clean(json.message));

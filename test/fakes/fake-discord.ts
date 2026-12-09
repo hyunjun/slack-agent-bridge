@@ -43,7 +43,9 @@
  * - The gateway: Hello, heartbeats acknowledged, Identify answered by READY and GUILD_CREATE or
  *   refused with Discord's close codes, a sequence log per session, Resume answered by a replay and
  *   RESUMED or by Invalid Session, dispatches for what happens in the model, sent only to a session
- *   whose intents ask for them, and without content where the session may not read it. A click is
+ *   whose intents ask for them, and without content where the session may not read it. GUILD_CREATE
+ *   lists the roles of the server, the one Discord manages for the bot among them, and a role that
+ *   is made, changed or deleted afterwards is sent as the event of its kind. A click is
  *   sent when it is for this bot's application, and not when it is for another. Each Identify
  *   takes one from the session starts. The socket must be opened with `v=10&encoding=json`. A ping
  *   of the WebSocket protocol gets no pong unless a test says so.

@@ -526,11 +526,13 @@ describe('FakeDiscord: the numbers of the protocol', SUITE, () => {
       50109: 400,
       160004: 400,
       160005: 403,
+      200001: 400,
     });
     assert.equal(JSON_ERRORS[10008].message, 'Unknown message');
     assert.equal(JSON_ERRORS[50035].message, 'Invalid Form Body');
     assert.equal(JSON_ERRORS[40060].message, 'Interaction has already been acknowledged');
     assert.equal(JSON_ERRORS[10062].message, 'Unknown interaction');
+    assert.equal(JSON_ERRORS[200001].message, 'Title was blocked by automatic moderation');
   });
 
   it('are synthetic where they are ids, and no token stands in a file', () => {
@@ -548,6 +550,7 @@ describe('FakeDiscord: the numbers of the protocol', SUITE, () => {
       forum: '100000000000000011',
       dm: '100000000000000012',
       role: '100000000000000013',
+      botRole: '100000000000000014',
     });
     assert.equal(BOT_TOKEN_PARTS[0], Buffer.from(IDS.bot).toString('base64url'));
     assert.match(BOT_TOKEN, /^[A-Za-z0-9_-]{24}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{38}$/);
@@ -782,6 +785,68 @@ describe('FakeDiscord: who the bot is and where', SUITE, () => {
       APPLICATION_FLAG.GATEWAY_GUILD_MEMBERS_LIMITED |
       APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED;
     assert.deepEqual([withAll.json.flags, withAll.json.flags_new], [limited, String(limited)]);
+  });
+
+  it('shows the flags of the application as null, or not at all, when the test says so', async (t) => {
+    const fake = await setup(t);
+    const shown = async (): Promise<[boolean, unknown, boolean, unknown]> => {
+      const { json } = await call(fake, 'GET', '/applications/@me');
+      return ['flags' in json, json.flags, 'flags_new' in json, json.flags_new];
+    };
+    const LIMITED = APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED;
+
+    const set = await shown();
+    fake.world.applicationFlagsShown = 'null';
+    const asNull = await shown();
+    fake.world.applicationFlagsShown = 'missing';
+    const missing = await shown();
+
+    assert.deepEqual(set, [true, LIMITED, true, String(LIMITED)]);
+    assert.deepEqual(asNull, [true, null, true, null]);
+    assert.deepEqual(missing, [false, undefined, false, undefined]);
+    // What the switch of the Developer Portal says is the same all along: only the answer leaves it out.
+    assert.equal(fake.world.applicationFlags(), LIMITED);
+  });
+
+  it('lists the role Discord manages for the bot among the roles of the server: named as the bot, with the bot in its tags', async (t) => {
+    // documented: topics/permissions (Role Structure): `managed`, "whether this role is managed by
+    // an integration", and `tags`; (Role Tags Structure): `bot_id`, "the id of the bot this role
+    // belongs to".
+    const fake = await setup(t);
+
+    const guild = await call(fake, 'GET', `/guilds/${IDS.guild}`);
+
+    const roles = guild.json.roles as Json[];
+    assert.deepEqual(
+      roles.map((role) => [role.id, role.name, role.managed, role.mentionable, role.position, role.tags]),
+      [
+        [IDS.guild, '@everyone', false, false, 0, undefined],
+        [IDS.role, 'operators', false, true, 1, undefined],
+        [IDS.botRole, 'bridge-bot', true, false, 2, { bot_id: IDS.bot }],
+      ],
+    );
+    assert.equal(fake.world.bot.username, 'bridge-bot');
+    // A role that belongs to nobody carries no tags at all, as an optional field is left out.
+    assert.deepEqual(
+      roles.map((role) => 'tags' in role),
+      [false, false, true],
+    );
+    // The other fields are those of every role.
+    for (const role of roles) {
+      const { tags: _tags, ...rest } = role;
+      assert.deepEqual(Object.keys(rest).sort(), [
+        'color',
+        'colors',
+        'flags',
+        'hoist',
+        'id',
+        'managed',
+        'mentionable',
+        'name',
+        'permissions',
+        'position',
+      ]);
+    }
   });
 
   it('answers a channel, a thread with the bot as its member, and the direct-message channel', async (t) => {
@@ -1293,9 +1358,29 @@ describe('FakeDiscord: messages', SUITE, () => {
       [
         [IDS.guild, '@everyone', false],
         [IDS.role, 'operators', true],
+        [IDS.botRole, 'bridge-bot', false],
         [quiet, 'auditors', false],
       ],
     );
+  });
+
+  it("lists the bot's own role for whoever may mention it: a person, and the bot where it may mention every role", async (t) => {
+    // documented: resources/message (Allowed Mentions Object): a role that is not mentionable is
+    // mentioned only by an author with the `MENTION_EVERYONE` permission. The role Discord manages
+    // for a bot is made as one that is not mentionable (recalled, to be measured).
+    const fake = await setup(t);
+    const text = `<@&${IDS.botRole}> fix the build`;
+    const ofTheBot = async (): Promise<unknown> =>
+      (await post(fake, IDS.channel, { content: text })).json.mention_roles;
+
+    const ofTheOwner = fake.owner.post(IDS.channel, text);
+    const withPermission = await ofTheBot();
+    fake.world.botCanMentionEveryone = false;
+    const without = await ofTheBot();
+
+    assert.deepEqual([ofTheOwner.mention_roles, ofTheOwner.mentions], [[IDS.botRole], []]);
+    assert.deepEqual(withPermission, [IDS.botRole]);
+    assert.deepEqual(without, []);
   });
 
   it('lists a user the server knows, each once, and neither a webhook nor a token of another form', async (t) => {
@@ -1942,6 +2027,69 @@ describe('FakeDiscord: threads', SUITE, () => {
       code: 50035,
     });
     assert.deepEqual(fake.world.threads(), []);
+  });
+
+  it('says which field it refuses of a thread: the name that is missing or too long by the measure of the test, or the minutes', async (t) => {
+    // documented: reference (Error Messages): `errors` leads by the keys of the body to the
+    // `_errors` of a field; resources/channel (Start Thread from Message): a name of 1 to 100
+    // characters.
+    const fake = await setup(t);
+    const source = fake.owner.post(IDS.channel, 'a task');
+    const start = (body: unknown): Promise<Answer> =>
+      call(fake, 'POST', `/channels/${IDS.channel}/messages/${source.id}/threads`, { body });
+
+    const missing = await start({ auto_archive_duration: 10080 });
+    const tooLong = await start({ name: 'n'.repeat(101), auto_archive_duration: 10080 });
+    fake.world.limits.threadName = 5;
+    const overTheLimitOfTheTest = await start({ name: 'abcdef' });
+    const withinIt = await start({ name: 'abcde', auto_archive_duration: 61 });
+
+    assert.deepEqual(
+      [missing, tooLong, overTheLimitOfTheTest, withinIt].map((answer) => [
+        answer.status,
+        answer.json.code,
+        errorPath(answer),
+        at(answer.json, 'errors', errorPath(answer), '_errors', 0, 'code'),
+      ]),
+      [
+        [400, 50035, 'name', 'BASE_TYPE_REQUIRED'],
+        [400, 50035, 'name', 'BASE_TYPE_BAD_LENGTH'],
+        [400, 50035, 'name', 'BASE_TYPE_BAD_LENGTH'],
+        [400, 50035, 'auto_archive_duration', 'BASE_TYPE_CHOICES'],
+      ],
+    );
+    assert.deepEqual(fake.world.threads(), []);
+  });
+
+  it('refuses a thread of the bot whose name the automatic moderation of the server blocks with 200001, and takes it under another name', async (t) => {
+    // documented: topics/opcodes-and-status-codes (JSON Error Codes): 200001, "Title was blocked by
+    // automatic moderation".
+    const fake = await setup(t);
+    const source = fake.owner.post(IDS.channel, 'fix the build');
+    const other = fake.owner.post(IDS.channel, 'fix the build, too');
+    const start = (name: string): Promise<Answer> =>
+      call(fake, 'POST', `/channels/${IDS.channel}/messages/${source.id}/threads`, { body: { name } });
+
+    const unblocked = fake.world.blockedTitleWords;
+    fake.world.blockedTitleWords = ['build'];
+    const blocked = await start('fix the build');
+    const startedMeanwhile = fake.world.threads().length;
+    const taken = await start('작업');
+    const renamed = await call(fake, 'PATCH', `/channels/${source.id}`, { body: { name: 'the build' } });
+    // The owner of a server is not held to its automatic moderation.
+    const ofTheOwner = fake.owner.startThread(other, 'fix the build, too');
+
+    assert.deepEqual(unblocked, []);
+    assert.deepEqual(refused(blocked), { status: 400, code: 200001 });
+    assert.equal(blocked.json.message, 'Title was blocked by automatic moderation');
+    assert.equal(startedMeanwhile, 0);
+    assert.deepEqual([taken.status, taken.json.id, taken.json.name], [201, source.id, '작업']);
+    assert.deepEqual(refused(renamed), { status: 400, code: 200001 });
+    assert.equal(ofTheOwner.name, 'fix the build, too');
+    assert.deepEqual(
+      fake.world.threads().map((thread) => thread.name),
+      ['작업', 'fix the build, too'],
+    );
   });
 
   it('starts a thread without a message: private unless the body names another type', async (t) => {
@@ -3032,6 +3180,18 @@ describe('FakeDiscord: the gateway handshake', SUITE, () => {
     assert.equal(all.flags_new, String(all.flags));
   });
 
+  it('shows the flags of the application in READY as null, or not at all, when the test says so', async (t) => {
+    const fake = await setup(t);
+    const readyWith = async (shown: 'null' | 'missing'): Promise<unknown> => {
+      fake.world.applicationFlagsShown = shown;
+      const wire = await connect(t, fake);
+      return (await wire.identify(INTENT.GUILD_MESSAGES)).application;
+    };
+
+    assert.deepEqual(await readyWith('null'), { id: IDS.application, flags: null, flags_new: null });
+    assert.deepEqual(await readyWith('missing'), { id: IDS.application });
+  });
+
   it("closes with Discord's code for a wrong token, intents that are none, and intents that are not allowed", async (t) => {
     const fake = await setup(t);
     fake.world.privilegedIntents = INTENT.MESSAGE_CONTENT;
@@ -3454,6 +3614,70 @@ describe('FakeDiscord: what a session receives', SUITE, () => {
       arrived.map((payload) => [payload.t, (payload.d as Json).id]),
       [['MESSAGE_CREATE', direct.id]],
     );
+  });
+
+  it('lists the roles of the server in GUILD_CREATE, and sends a role that is made, changed or deleted to a session with the guilds intent alone', async (t) => {
+    // documented: events/gateway (List of Intents): GUILDS carries GUILD_ROLE_CREATE,
+    // GUILD_ROLE_UPDATE and GUILD_ROLE_DELETE; events/gateway-events (Guild Role Create, Guild
+    // Role Update): `guild_id` and `role`; (Guild Role Delete): `guild_id` and `role_id`.
+    const fake = await setup(t);
+    const wire = await connect(t, fake);
+    await wire.identify();
+    const listed = (await wire.dispatch('GUILD_CREATE')).d as Json;
+    const { wire: withoutGuilds } = await session(t, fake, INTENT.GUILD_MESSAGES);
+
+    const auditors = fake.world.addRole({ name: 'auditors' });
+    fake.world.changeRole(auditors.id, { name: 'reviewers', mentionable: false });
+    fake.world.removeRole(auditors.id);
+    fake.world.removeRole(IDS.botRole);
+    const again = fake.world.addRole({ name: 'bridge-bot', mentionable: false, botId: IDS.bot });
+    const arrived = await wire.settled();
+    const withoutTheIntent = await withoutGuilds.settled();
+    const guild = await call(fake, 'GET', `/guilds/${IDS.guild}`);
+
+    assert.deepEqual(
+      (listed.roles as Json[]).map((role) => [role.id, role.tags]),
+      [
+        [IDS.guild, undefined],
+        [IDS.role, undefined],
+        [IDS.botRole, { bot_id: IDS.bot }],
+      ],
+    );
+    const role = (payload: Payload | undefined): Json => at(payload?.d, 'role') as Json;
+    assert.deepEqual(
+      arrived.map((payload) => [payload.t, (payload.d as Json).guild_id]),
+      [
+        ['GUILD_ROLE_CREATE', IDS.guild],
+        ['GUILD_ROLE_UPDATE', IDS.guild],
+        ['GUILD_ROLE_DELETE', IDS.guild],
+        ['GUILD_ROLE_DELETE', IDS.guild],
+        ['GUILD_ROLE_CREATE', IDS.guild],
+      ],
+    );
+    assert.deepEqual(
+      [arrived[0], arrived[1], arrived[4]].map((payload) => {
+        const { id, name, mentionable, managed, tags } = role(payload);
+        return [id, name, mentionable, managed, tags];
+      }),
+      [
+        [auditors.id, 'auditors', true, false, undefined],
+        [auditors.id, 'reviewers', false, false, undefined],
+        [again.id, 'bridge-bot', false, true, { bot_id: IDS.bot }],
+      ],
+    );
+    assert.deepEqual(arrived[2]?.d, { guild_id: IDS.guild, role_id: auditors.id });
+    assert.deepEqual(arrived[3]?.d, { guild_id: IDS.guild, role_id: IDS.botRole });
+    // What is left is what the server lists from now on, and a role that is gone can be named by nobody.
+    assert.deepEqual(
+      (guild.json.roles as Json[]).map((entry) => entry.id),
+      [IDS.guild, IDS.role, again.id],
+    );
+    assert.deepEqual(fake.owner.post(IDS.channel, `<@&${IDS.botRole}> <@&${again.id}>`).mention_roles, [
+      again.id,
+    ]);
+    assert.deepEqual(withoutTheIntent, []);
+    assert.throws(() => fake.world.changeRole(auditors.id, { name: 'x' }), /no role/);
+    assert.throws(() => fake.world.removeRole(auditors.id), /no role/);
   });
 
   it('sends reactions and typing under the intents of their own, apart for the server and for direct messages', async (t) => {
@@ -5100,6 +5324,43 @@ describe('DiscordWorld: what a person does, as the dispatch Discord sends', SUIT
     assert.equal(world.guildJson(true).approximate_member_count, 5);
     assert.equal(world.person(newcomer.id).post(IDS.channel, 'hello').author.id, newcomer.id);
     assert.throws(() => world.person(String(FIRST_MADE_ID + 900n)), /knows no user/);
+  });
+
+  it('begins with three roles and no dispatch for them, and sends one for each role that is made, changed or deleted later', () => {
+    const world = new DiscordWorld();
+    const began = [...world.roles.values()].map((role) => [role.id, role.name, role.mentionable, role.botId]);
+    const quiet = world.emitted.length;
+
+    const made = world.addRole({ name: 'auditors' });
+    world.changeRole(made.id, { mentionable: false });
+    world.removeRole(made.id);
+
+    assert.deepEqual(began, [
+      [IDS.guild, '@everyone', false, undefined],
+      [IDS.role, 'operators', true, undefined],
+      [IDS.botRole, 'bridge-bot', false, IDS.bot],
+    ]);
+    assert.equal(quiet, 0);
+    assert.deepEqual(
+      world.emitted.map((event) => [event.t, event.intent, event.d.guild_id]),
+      [
+        ['GUILD_ROLE_CREATE', INTENT.GUILDS, IDS.guild],
+        ['GUILD_ROLE_UPDATE', INTENT.GUILDS, IDS.guild],
+        ['GUILD_ROLE_DELETE', INTENT.GUILDS, IDS.guild],
+      ],
+    );
+    assert.deepEqual(
+      world.emitted.slice(0, 2).map((event) => {
+        const { id, name, mentionable } = event.d.role as Json;
+        return [id, name, mentionable];
+      }),
+      [
+        [made.id, 'auditors', true],
+        [made.id, 'auditors', false],
+      ],
+    );
+    assert.deepEqual(world.emitted[2]?.d, { guild_id: IDS.guild, role_id: made.id });
+    assert.deepEqual([...world.roles.keys()], [IDS.guild, IDS.role, IDS.botRole]);
   });
 
   it('makes only synthetic ids: counted upwards, each with a long run of zeros', () => {

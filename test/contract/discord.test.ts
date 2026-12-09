@@ -14,7 +14,12 @@ import type {
   DiscordAdapterOptions,
   DiscordEnd,
 } from '../../src/adapters/discord.ts';
-import { createDiscordAdapter, DISCORD_INTENTS, WAITING_PER_LOOKUP } from '../../src/adapters/discord.ts';
+import {
+  createDiscordAdapter,
+  DISCORD_INTENTS,
+  LOOKUPS_AT_A_TIME,
+  WAITING_PER_LOOKUP,
+} from '../../src/adapters/discord.ts';
 import type { GatewayTiming } from '../../src/adapters/discord-gateway.ts';
 import { GatewayEndedError } from '../../src/adapters/discord-gateway.ts';
 import { MEMORY_LIMITS, UNNAMED_THREAD } from '../../src/adapters/discord-known.ts';
@@ -22,6 +27,7 @@ import {
   DISCORD_ERROR_CODES,
   INVALID_REQUEST_CEILING,
   INVALID_REQUEST_WINDOW_MS,
+  MAX_ANSWER_BYTES,
   ROUTE,
 } from '../../src/adapters/discord-rest.ts';
 import { NOT_A_USER } from '../../src/adapters/discord-text.ts';
@@ -654,6 +660,23 @@ const LOST = {
     'discord: a channel could not be looked up; the events that waited for it are dropped, and what was written in a thread of this machine has to be written again',
 } as const;
 
+/**
+ * A 401 with every body it can come with: the JSON of the API with a code and without one, JSON
+ * that is no object, a page, a page of more than the client reads of an answer, and nothing.
+ */
+const EVERY_401: [what: string, answer: () => FakeResponse][] = [
+  ['JSON with the code that names nothing', () => answers.error(401, 0, '401: Unauthorized')],
+  ['JSON with a code the table does not know', () => answers.error(401, 77_777, 'not this token')],
+  ['JSON without a code', () => answers.json(401, { message: '401: Unauthorized' })],
+  ['an empty JSON object', () => answers.json(401, {})],
+  ['JSON that is a text', () => answers.json(401, 'Unauthorized')],
+  ['JSON that is a list', () => answers.json(401, [{ message: '401: Unauthorized', code: 0 }])],
+  ['JSON that is null', () => answers.json(401, null)],
+  ['a page', () => answers.notJson(401, '<html><body><h1>401 Authorization Required</h1></body></html>')],
+  ['a page of more than is read', () => answers.notJson(401, `<html>${'x'.repeat(MAX_ANSWER_BYTES)}</html>`)],
+  ['a body that is empty', () => answers.status(401)],
+];
+
 /** A READY of the test's own, for a test that answers the Identify in the stand-in's place. */
 function readyOf(fake: FakeDiscord): Json {
   return {
@@ -862,6 +885,158 @@ describe('Discord adapter: connecting', () => {
       assert.equal(String(await rejection(adapter.start())), `Error: ${SAID.content}`);
 
       assert.equal(fake.identifies.length, 0);
+    },
+  );
+
+  it(
+    'refuses to go on, and does not ask again, when the application shows no switch in the place of its flags, whatever stands there: nothing, null, or what is no whole number',
+    LIMIT,
+    async (t) => {
+      const LIMITED = APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED;
+      /** What stands in the place of the number. Only a whole number of at least zero is read there. */
+      const numbers: [what: string, shown: Json][] = [
+        ['nothing', {}],
+        ['null', { flags: null }],
+        ['zero', { flags: 0 }],
+        ['a text that writes the switch', { flags: String(LIMITED) }],
+        ['a text that writes no number', { flags: 'all of them' }],
+        ['a number with a fraction', { flags: LIMITED + 0.5 }],
+        ['a number below zero', { flags: -LIMITED }],
+        ['true', { flags: true }],
+        ['a list', { flags: [LIMITED] }],
+        ['an object', { flags: { bits: LIMITED } }],
+      ];
+      /** What stands beside it in the place of the whole set, and whether that shows the switch. */
+      const sets: [what: string, shown: Json, switched: boolean][] = [
+        ['nothing', {}, false],
+        ['null', { flags_new: null }, false],
+        ['a whole set without the switch', { flags_new: '0' }, false],
+        ['a number that holds the switch', { flags_new: LIMITED }, false],
+        ['a whole set with the switch', { flags_new: String(LIMITED) }, true],
+      ];
+      const seen: [string, string, boolean][] = [];
+      const expected: typeof seen = [];
+
+      /** Start an adapter at a stand-in of its own, and say what the start came to when it did not go on. */
+      const started = async (what: string, arrange: (fake: FakeDiscord) => void): Promise<boolean> => {
+        const { fake, adapter, log } = await setup(t);
+        const before = fake.sessionStartLimit.remaining;
+        arrange(fake);
+        const outcome = await settled(adapter.start());
+        await fake.barrier();
+        if ('value' in outcome) return true;
+        assert.equal(String(outcome.error), `Error: ${SAID.content}`, what);
+        // The answer was read at once: the application was asked for once, nothing was opened,
+        // and no session start was spent.
+        assert.deepEqual(paths(fake), ['GET /users/@me', 'GET /applications/@me'], what);
+        assert.equal(log.count(/could not be asked/), 0, what);
+        assert.deepEqual(
+          [fake.connections.length, fake.identifies.length, fake.sessionStartLimit.remaining],
+          [0, 0, before],
+          what,
+        );
+        return false;
+      };
+
+      for (const [number, shownAsNumber] of numbers) {
+        for (const [set, shownAsSet, switched] of sets) {
+          const went = await started(`${number}, and ${set}`, (fake) => {
+            fake.handle(ROUTES.currentApplication, async (_request, next) => {
+              const answer = await next();
+              const { flags: _flags, flags_new: _whole, ...rest } = answer.json as Json;
+              return { ...answer, json: { ...rest, ...shownAsNumber, ...shownAsSet } };
+            });
+          });
+          seen.push([number, set, went]);
+          // What the other of the two shows still counts.
+          expected.push([number, set, switched]);
+        }
+      }
+      assert.deepEqual(seen, expected);
+
+      // The switch in the number counts beside null in the place of the whole set.
+      assert.equal(
+        await started('the switch in the number, and null', (fake) => {
+          fake.handle(ROUTES.currentApplication, async (_request, next) => {
+            const answer = await next();
+            return { ...answer, json: { ...(answer.json as Json), flags: LIMITED, flags_new: null } };
+          });
+        }),
+        true,
+      );
+      // And as the stand-in shows an application without flags: null in both places, or neither of them.
+      for (const shown of ['null', 'missing'] as const) {
+        const went = await started(`${shown}, as the stand-in shows it`, (fake) => {
+          fake.world.applicationFlagsShown = shown;
+        });
+        assert.equal(went, false, shown);
+      }
+    },
+  );
+
+  it(
+    'refuses to go on when a 401 answers one of its questions, whatever its body is: the question is asked once, and no session start is spent',
+    LIMIT,
+    async (t) => {
+      const questions = [ROUTES.currentUser, ROUTES.currentApplication, ROUTES.channel];
+      const seen: unknown[][] = [];
+      const expected: unknown[][] = [];
+
+      for (const [what, answer] of EVERY_401) {
+        for (const [index, question] of questions.entries()) {
+          const { fake, adapter, log } = await setup(t);
+          const before = fake.sessionStartLimit.remaining;
+          fake.script(question, answer);
+          const error = await rejection(adapter.start());
+          await fake.barrier();
+          seen.push([
+            what,
+            question,
+            (error as Error).message,
+            fake.requests.length,
+            fake.connections.length,
+            fake.sessionStartLimit.remaining - before,
+            log.count(/could not be asked/),
+          ]);
+          // The question was asked once, and the start is over: it does not go on trying.
+          expected.push([what, question, SAID.token, index + 1, 0, 0, 0]);
+        }
+      }
+
+      assert.deepEqual(seen, expected);
+    },
+  );
+
+  it(
+    'rejects the start, without an Identify, when a 401 answers the question for the gateway address, whatever its body is',
+    LIMIT,
+    async (t) => {
+      const said = 'Discord refused the bot token';
+
+      for (const [what, answer] of EVERY_401) {
+        const { fake, adapter, states, ends } = await setup(t);
+        const before = fake.sessionStartLimit.remaining;
+        fake.script(ROUTES.gatewayBot, answer);
+
+        const error = await rejection(adapter.start());
+        await fake.barrier();
+
+        assert.ok(error instanceof Error && error.cause instanceof GatewayEndedError, what);
+        assert.equal(error.message, `${said}: ${REPAIRS.token_refused}`, what);
+        assert.deepEqual(ends.items, [{ reason: 'token_refused' }], what);
+        assert.deepEqual(states.items, [], what);
+        // The address was asked for once, no socket was opened, and no session start was spent.
+        assert.deepEqual(
+          [
+            fake.calls(ROUTES.gatewayBot).length,
+            fake.connections.length,
+            fake.identifies.length,
+            fake.sessionStartLimit.remaining,
+          ],
+          [1, 0, 0, before],
+          what,
+        );
+      }
     },
   );
 
@@ -1825,6 +2000,422 @@ describe('Discord adapter: inbound', () => {
     },
   );
 
+  /**
+   * Threads below the machine channel of which nothing told the adapter, and a stand-in that
+   * keeps every lookup of a channel waiting until the test lets it go: `waiting` holds what lets
+   * each go, in the order the lookups arrived, and `most` says how many waited at one time.
+   */
+  async function unknownThreads(
+    harness: Harness,
+    count: number,
+  ): Promise<{ threads: string[]; waiting: Watched<() => void>; most(): number }> {
+    const { fake } = harness;
+    const threads: string[] = [];
+    for (let n = 1; n <= count; n += 1) {
+      threads.push(fake.owner.startThread(await task(harness, `task ${n}`), `task ${n}`).id);
+    }
+    await quiet(harness);
+    const waiting = watched<() => void>();
+    let underWay = 0;
+    let most = 0;
+    fake.handle(LOOK_UP, async (_request, next) => {
+      underWay += 1;
+      most = Math.max(most, underWay);
+      await new Promise<void>((letGo) => waiting.add(letGo));
+      underWay -= 1;
+      return next();
+    });
+    return { threads, waiting, most: () => most };
+  }
+
+  it(
+    'looks up eight channels at a time at the most: a further one waits its turn, in the order in which its first event came, the events of each channel keep their order, and a channel that comes when no lookup is under way is asked for at once',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t, { threadsUnsaid: true });
+      const { fake, adapter, inbound } = harness;
+      await adapter.start();
+      const count = LOOKUPS_AT_A_TIME + 3;
+      const { threads: unknown, waiting, most } = await unknownThreads(harness, count + 2);
+      // Two more threads: one is written in while lookups wait their turn, and one when all have ended.
+      const threads = unknown.slice(0, count);
+      const [meanwhile = '', afterwards = ''] = unknown.slice(count);
+      const handed = textsOf(harness).length;
+      const from = fake.requests.length;
+      const lookUp = (thread: string): string => `GET /channels/${thread}`;
+
+      // One event in each thread, the first thread first, and a second one in the first and in the last.
+      for (const [index, thread] of threads.entries()) fake.owner.post(thread, `one in ${index + 1}`);
+      fake.owner.post(threads[0] ?? '', 'two in 1');
+      fake.owner.post(threads.at(-1) ?? '', `two in ${count}`);
+      await delivered(fake);
+      await fake.barrier();
+      const atFirst = paths(fake, from);
+      // The first lookup is answered: its turn goes to the channel that waited the longest.
+      waiting.items[0]?.();
+      assert.equal(await waiting.reach(LOOKUPS_AT_A_TIME + 1), true, 'no further lookup was begun');
+      await fake.barrier();
+      const afterOne = paths(fake, from);
+      const handedAfterOne = textsOf(harness).slice(handed);
+      // Eight are under way again: a channel that comes now waits behind those that wait already.
+      fake.owner.post(meanwhile, `one in ${count + 1}`);
+      await delivered(fake);
+      await fake.barrier();
+      const withOneMore = paths(fake, from);
+      // The others are answered one after the other, each when what waited for the one before it was handed on.
+      for (let answered = 1; answered <= count; answered += 1) {
+        assert.equal(await waiting.reach(answered + 1), true, `lookup ${answered + 1} was not begun`);
+        waiting.items[answered]?.();
+        assert.equal(
+          await inbound.when(() => textsOf(harness).includes(`one in ${answered + 1}`)),
+          true,
+          `what waited for thread ${answered + 1} was not handed on`,
+        );
+      }
+      await quiet(harness);
+      const duringTheBurst = paths(fake, from);
+      const handedInTheBurst = textsOf(harness).slice(handed);
+      // No lookup is under way any more: a channel that is not known is asked for at once again.
+      fake.owner.post(afterwards, 'afterwards');
+      assert.equal(await waiting.reach(count + 2), true, 'a channel waited for a turn that nobody had');
+      waiting.items[count + 1]?.();
+      assert.equal(await inbound.when(() => textsOf(harness).includes('afterwards')), true);
+      await quiet(harness);
+
+      assert.equal(LOOKUPS_AT_A_TIME, 8);
+      assert.deepEqual(atFirst, threads.slice(0, LOOKUPS_AT_A_TIME).map(lookUp));
+      assert.deepEqual(afterOne, threads.slice(0, LOOKUPS_AT_A_TIME + 1).map(lookUp));
+      assert.deepEqual(withOneMore, afterOne);
+      // Each channel was asked for once, in the order in which its first event came.
+      assert.deepEqual(duringTheBurst, [...threads, meanwhile].map(lookUp));
+      assert.deepEqual(paths(fake, from), [...threads, meanwhile, afterwards].map(lookUp));
+      assert.equal(most(), LOOKUPS_AT_A_TIME);
+      // What waited for a channel is handed on when that channel is known, in its order.
+      assert.deepEqual(handedAfterOne, ['one in 1', 'two in 1']);
+      assert.deepEqual(handedInTheBurst, [
+        'one in 1',
+        'two in 1',
+        ...threads.slice(1, -1).map((_thread, index) => `one in ${index + 2}`),
+        `one in ${count}`,
+        `two in ${count}`,
+        `one in ${count + 1}`,
+      ]);
+    },
+  );
+
+  it(
+    'begins no lookup that waited its turn once it is stopped: stop() waits for those that are under way, and for no other',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t, { threadsUnsaid: true });
+      const { fake, adapter } = harness;
+      await adapter.start();
+      const { threads, waiting } = await unknownThreads(harness, LOOKUPS_AT_A_TIME + 3);
+      const handed = textsOf(harness).length;
+      const from = fake.requests.length;
+      for (const [index, thread] of threads.entries()) fake.owner.post(thread, `one in ${index + 1}`);
+      await delivered(fake);
+      await fake.barrier();
+      let stopped = false;
+
+      const stopping = adapter.stop().then(() => {
+        stopped = true;
+      });
+      assert.equal(await fake.waitForNoConnections(), true);
+      await fake.barrier();
+      const whileUnderWay = stopped;
+      for (const letGo of waiting.items) letGo();
+      await stopping;
+      await fake.barrier();
+
+      assert.equal(whileUnderWay, false, 'stop() did not wait for the lookups that were under way');
+      assert.deepEqual(
+        paths(fake, from),
+        threads.slice(0, LOOKUPS_AT_A_TIME).map((thread) => `GET /channels/${thread}`),
+      );
+      assert.deepEqual(textsOf(harness).slice(handed), []);
+    },
+  );
+
+  /** How many channels a server sends events of at once in the two tests of a flood. */
+  const FLOOD = 1000;
+
+  /**
+   * As many threads below the machine channel as `count` says, of which nothing told the
+   * adapter, neither as they were started nor afterwards, and a card of the bot with a button in
+   * each thread whose place in the list `withCard` names.
+   */
+  function untold(
+    harness: Harness,
+    count: number,
+    withCard: number[],
+  ): { threads: string[]; cards: Map<string, string> } {
+    const { fake } = harness;
+    const unsaid = fake.onDispatch(() => null);
+    const threads = Array.from(
+      { length: count },
+      (_, index) => fake.owner.startThread(fake.owner.post(IDS.channel, `task ${index}`), `task ${index}`).id,
+    );
+    const cards = new Map(
+      withCard.map((index): [string, string] => {
+        const thread = threads[index] ?? '';
+        const shown = fake.world.person(IDS.bot).post(thread, 'Approval needed', {
+          body: { components: [buttonRow(APPROVE)] },
+        });
+        return [thread, shown.id];
+      }),
+    );
+    unsaid();
+    return { threads, cards };
+  }
+
+  /** The lines of the adapter itself in the log: those of its two clients begin otherwise. */
+  const saidByTheAdapter = (harness: Harness): LogLine[] =>
+    harness.log.lines.filter((line) => line.message.startsWith('discord: '));
+
+  it(
+    'takes the events of a thousand channels it does not know at once: eight lookups are under way at the most, each channel is asked for once and in its turn, and every event is handed on in the order of its channel',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t, { threadsUnsaid: true, fake: { interactionDeadlineMs: 600_000 } });
+      const { fake, adapter, inbound } = harness;
+      await adapter.start();
+      const { threads, cards } = untold(harness, FLOOD, [0, 7, 8, 9, 500, FLOOD - 1]);
+      const from = fake.requests.length;
+      const handed = inbound.items.length;
+      // The stand-in counts the lookups it has not answered yet. It keeps the first ones until the
+      // test lets them go, and every later one for a turn of its event loop, so that whatever the
+      // adapter asks at one time is there at one time.
+      const kept = watched<() => void>();
+      let keeping = true;
+      let underWay = 0;
+      let most = 0;
+      fake.handle(LOOK_UP, async (_request, next) => {
+        underWay += 1;
+        most = Math.max(most, underWay);
+        await new Promise<void>((letGo) => {
+          if (keeping) kept.add(letGo);
+          else setImmediate(letGo);
+        });
+        underWay -= 1;
+        return next();
+      });
+
+      // A line in every channel, a click where a card stands, and two more lines in every
+      // channel: the channels the other way round, and once more in their order.
+      for (const [index, thread] of threads.entries()) fake.owner.post(thread, `a ${index}`);
+      for (const shown of cards.values()) fake.owner.click(shown, APPROVE);
+      for (const [index, thread] of [...threads.entries()].reverse()) fake.owner.post(thread, `b ${index}`);
+      for (const [index, thread] of threads.entries()) fake.owner.post(thread, `c ${index}`);
+      assert.equal(await kept.reach(LOOKUPS_AT_A_TIME), true, 'eight lookups were not begun');
+      await delivered(fake);
+      await fake.barrier();
+      const whileKept = paths(fake, from);
+      const handedWhileKept = inbound.items.length - handed;
+      keeping = false;
+      for (const letGo of kept.items) letGo();
+      const all = 3 * FLOOD + cards.size;
+      assert.equal(
+        await inbound.when(() => inbound.items.length - handed >= all, 15_000),
+        true,
+        `${inbound.items.length - handed} of ${all} events were handed on`,
+      );
+      await quiet(harness);
+
+      const lookUp = (thread: string): string => `GET /channels/${thread}`;
+      // Eight lookups and no ninth while none of them is answered, and nothing is handed on meanwhile.
+      assert.deepEqual([...whileKept].sort(), threads.slice(0, LOOKUPS_AT_A_TIME).map(lookUp).sort());
+      assert.equal(handedWhileKept, 0);
+      assert.equal(most, LOOKUPS_AT_A_TIME);
+      // Each channel was asked for once. A lookup is begun in the order in which the first event
+      // of its channel came: when it reaches Discord, every lookup of a channel before its own
+      // was begun, so at most seven of those are still on their way.
+      const asked = paths(fake, from).filter((path) => path.startsWith('GET '));
+      assert.deepEqual([...asked].sort(), threads.map(lookUp).sort());
+      const place = new Map(threads.map((thread, index) => [lookUp(thread), index]));
+      const turns = asked.map((path) => place.get(path) ?? FLOOD);
+      const outOfTurn = turns.filter((turn, index) => {
+        const arrived = new Set(turns.slice(0, index));
+        let onTheirWay = 0;
+        for (let before = 0; before < turn; before += 1) if (!arrived.has(before)) onTheirWay += 1;
+        return onTheirWay >= LOOKUPS_AT_A_TIME;
+      });
+      assert.deepEqual(outOfTurn, []);
+      // Nothing is lost, and the events of a channel are handed on in their order.
+      const since = inbound.items.slice(handed);
+      assert.equal(since.length, all);
+      const texts = new Map<string | undefined, string[]>();
+      for (const event of since.filter(isMessage)) {
+        texts.set(event.threadTs, [...(texts.get(event.threadTs) ?? []), event.text]);
+      }
+      assert.deepEqual(
+        threads.filter(
+          (thread, index) =>
+            !isDeepStrictEqual(texts.get(thread), [`a ${index}`, `b ${index}`, `c ${index}`]),
+        ),
+        [],
+      );
+      // Every click was acknowledged once, and handed on.
+      assert.deepEqual(
+        since
+          .filter(isAction)
+          .map((action) => action.threadTs)
+          .sort(),
+        [...cards.keys()].sort(),
+      );
+      assert.equal(fake.calls(ROUTES.interactionCallback).length, cards.size);
+      assert.deepEqual(saidByTheAdapter(harness), []);
+    },
+  );
+
+  it(
+    'leaves nothing behind when it is stopped in the middle of a thousand lookups: it waits for the eight that are under way and begins no other, hands nothing on, acknowledges no click and says nothing, also when a call teaches it a channel afterwards',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t, { threadsUnsaid: true, fake: { interactionDeadlineMs: 600_000 } });
+      const { fake, adapter, inbound } = harness;
+      await adapter.start();
+      // A card stands in a thread whose lookup is under way when the adapter is stopped, and in one that waits its turn.
+      const { threads, cards } = untold(harness, FLOOD, [0, 500]);
+      const inLine = threads[500] ?? '';
+      const from = fake.requests.length;
+      const handed = inbound.items.length;
+      // The stand-in keeps the lookups back until the adapter is stopped. Then it answers each
+      // in another way: with the thread, with a failure of its own, with no such channel, with nothing.
+      const late = [
+        undefined,
+        () => answers.serverError(500),
+        () => answers.error(404, 10_003),
+        () => answers.reset(),
+      ];
+      const kept = watched<() => void>();
+      let keeping = true;
+      fake.handle(LOOK_UP, async (_request, next) => {
+        if (!keeping) return next();
+        const answer = late[kept.items.length % late.length];
+        await new Promise<void>((letGo) => kept.add(letGo));
+        return answer === undefined ? next() : answer();
+      });
+      const written = threads.map((thread, index) => fake.owner.post(thread, `one in ${index}`));
+      for (const shown of cards.values()) fake.owner.click(shown, APPROVE);
+      assert.equal(await kept.reach(LOOKUPS_AT_A_TIME), true, 'eight lookups were not begun');
+      await delivered(fake);
+      await fake.barrier();
+      let stopped = false;
+
+      const stopping = adapter.stop().then(() => {
+        stopped = true;
+      });
+      assert.equal(await fake.waitForNoConnections(), true);
+      await fake.barrier();
+      const whileUnderWay = stopped;
+      keeping = false;
+      for (const letGo of kept.items) letGo();
+      await stopping;
+      await fake.barrier();
+      const whenStopped = paths(fake, from);
+      // The outbox still sends after a stop: its receipt finds the thread whose lookup was never begun.
+      await adapter.chat.react(nameOf(written[500]?.id ?? '', inLine), 'eyes');
+      await fake.barrier();
+
+      assert.equal(whileUnderWay, false, 'stop() did not wait for the lookups that were under way');
+      const lookUp = (thread: string): string => `GET /channels/${thread}`;
+      assert.deepEqual([...whenStopped].sort(), threads.slice(0, LOOKUPS_AT_A_TIME).map(lookUp).sort());
+      assert.deepEqual(paths(fake, from).slice(whenStopped.length), [
+        lookUp(inLine),
+        `PUT /channels/${inLine}/messages/${written[500]?.id}/reactions/${encodeURIComponent(EYES)}/@me`,
+      ]);
+      assert.deepEqual(inbound.items.slice(handed), []);
+      assert.equal(fake.calls(ROUTES.interactionCallback).length, 0);
+      assert.deepEqual(saidByTheAdapter(harness), []);
+    },
+  );
+
+  it(
+    'takes in what waited for a channel as soon as a call learns that channel: an edit, a reaction, a post and a file, for a lookup that is under way and for one that waits its turn',
+    LIMIT,
+    async (t) => {
+      const calls: [
+        what: string,
+        call: (adapter: DiscordAdapter, ref: MessageRef, thread: string) => Promise<unknown>,
+      ][] = [
+        ['an edit', (adapter, ref) => adapter.chat.update(ref, markdown('Approved.'))],
+        ['a reaction', (adapter, ref) => adapter.chat.react(ref, 'eyes')],
+        ['a post', (adapter, _ref, thread) => adapter.chat.post(threadOf(thread), markdown('on it'))],
+        [
+          'a file',
+          (adapter, _ref, thread) =>
+            adapter.chat.upload(threadOf(thread), { name: 'answer.md', content: 'the answer' }),
+        ],
+      ];
+      const seen: unknown[][] = [];
+      const expected: unknown[][] = [];
+
+      for (const [what, call] of calls) {
+        // The first of the threads is looked up at once, the last one waits its turn behind eight.
+        for (const [where, index] of [
+          ['under way', 0],
+          ['in line', LOOKUPS_AT_A_TIME],
+        ] as const) {
+          const harness = await setup(t, { threadsUnsaid: true, fake: { interactionDeadlineMs: 600_000 } });
+          const { fake, adapter, inbound } = harness;
+          await adapter.start();
+          const { threads, cards } = untold(harness, LOOKUPS_AT_A_TIME + 1, [index]);
+          const thread = threads[index] ?? '';
+          const shown = cards.get(thread) ?? '';
+          // The stand-in keeps the lookups for the events back, and answers the one a call makes.
+          const kept = watched<() => void>();
+          fake.handle(LOOK_UP, async (_request, next) => {
+            if (kept.items.length < LOOKUPS_AT_A_TIME) await new Promise<void>((letGo) => kept.add(letGo));
+            return next();
+          });
+          for (const [place, each] of threads.entries()) fake.owner.post(each, `one in ${place}`);
+          fake.owner.click(shown, APPROVE);
+          fake.owner.post(thread, `two in ${index}`);
+          assert.equal(await kept.reach(LOOKUPS_AT_A_TIME), true, 'eight lookups were not begun');
+          await delivered(fake);
+          const handed = inbound.items.length;
+          /** What the owner did and the adapter handed on since: what the bot itself writes comes back as well. */
+          const ofTheOwner = (): Inbound[] =>
+            inbound.items.slice(handed).filter((event) => event.userId === IDS.owner);
+
+          await call(adapter, nameOf(shown, thread), thread);
+          const came = await inbound.when(() => ofTheOwner().length >= 3);
+          await fake.barrier();
+          const whileKept = ofTheOwner();
+
+          seen.push([
+            what,
+            where,
+            came,
+            whileKept.filter(isMessage).map((event) => [event.threadTs, event.text]),
+            whileKept.filter(isAction).map((action) => [action.threadTs, action.on.ts]),
+            fake.calls(ROUTES.interactionCallback).length,
+          ]);
+          // What waited is handed on in its order while every lookup for an event is still kept back.
+          expected.push([
+            what,
+            where,
+            true,
+            [
+              [thread, `one in ${index}`],
+              [thread, `two in ${index}`],
+            ],
+            [[thread, `${thread}:${shown}`]],
+            1,
+          ]);
+          for (const letGo of kept.items) letGo();
+          await quiet(harness);
+          // Nothing is handed on a second time when the lookups are answered, and nothing is said.
+          assert.equal(ofTheOwner().length, 3 + LOOKUPS_AT_A_TIME, `${what}, ${where}`);
+          assert.deepEqual(saidByTheAdapter(harness), [], `${what}, ${where}`);
+        }
+      }
+
+      assert.deepEqual(seen, expected);
+    },
+  );
+
   it(
     'passes on what a bot wrote, an edit, a deletion, a file and a notice, instead of dropping them',
     LIMIT,
@@ -1883,6 +2474,117 @@ describe('Discord adapter: inbound', () => {
       [[`<@${IDS.bot}> and this is for this one`, [IDS.bot]]],
     );
   });
+
+  it(
+    "takes a mention of the bot's own role, as the server lists it when the session begins, for a mention of this bot: the line is handed on without the mention, and its thread is named by what is left",
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter, inbound } = harness;
+      await adapter.start();
+
+      const asked = fake.owner.post(IDS.channel, `<@&${IDS.botRole}> fix the build`);
+      fake.owner.post(IDS.channel, `<@&${IDS.role}> this is for the operators`);
+      fake.owner.post(IDS.channel, `<@${IDS.stranger}> <@&${IDS.botRole}> and this for somebody else`);
+      const inThread = fake.owner.startThread(asked, 'a task');
+      const reply = fake.owner.post(inThread.id, `<@&${IDS.botRole}>, and the tests`);
+      await delivered(fake);
+
+      const ofTheOwner = inbound.items
+        .filter(isMessage)
+        .filter((event) => event.userId === IDS.owner && event.subtype === undefined);
+      assert.deepEqual(
+        ofTheOwner.map((event) => [event.ref.ts, event.text, event.mentions]),
+        [
+          [asked.id, 'fix the build', [IDS.bot]],
+          [`${inThread.id}:${reply.id}`, 'and the tests', [IDS.bot]],
+        ],
+      );
+      // The core takes the first line for a task of this bot, whose prompt is the line without the mention.
+      const [handed] = ofTheOwner;
+      assert.ok(handed !== undefined);
+      const intent = route(handed, {
+        selfUserId: IDS.bot,
+        ownsThread: () => false,
+        boundProject: () => undefined,
+        aliases: [],
+      });
+      assert.equal(intent.kind === 'new_task' && intent.task.prompt, 'fix the build');
+    },
+  );
+
+  it(
+    "names the thread of a task that was asked for through the bot's own role by the line without the mention",
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter } = harness;
+      await adapter.start();
+      const asked = fake.owner.post(IDS.channel, `<@&${IDS.botRole}> fix the build\nand then the tests`);
+      assert.ok(await handedOn(harness, nameOf(asked.id)), 'the line was not handed on');
+
+      await adapter.chat.post(threadOf(asked.id), markdown('on it'));
+
+      assert.equal(fake.world.channels.get(asked.id)?.name, 'fix the build');
+    },
+  );
+
+  it(
+    'takes every mention of a role for a mention of somebody else while the server has shown no role of the bot',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter } = harness;
+      // The server lists its roles without one of the bot when the session begins, and nothing
+      // tells the adapter of the role that is made for the bot afterwards.
+      fake.world.removeRole(IDS.botRole);
+      fake.onDispatch((dispatch) => (dispatch.t.startsWith('GUILD_ROLE_') ? null : undefined));
+      await adapter.start();
+      fake.world.addRole({ id: IDS.botRole, name: 'bridge-bot', mentionable: false, botId: IDS.bot });
+
+      const sent = fake.owner.post(IDS.channel, `<@&${IDS.botRole}> fix the build`);
+      await task(harness, 'and this is for this machine');
+
+      assert.deepEqual(sent.mention_roles, [IDS.botRole]);
+      assert.deepEqual(textsOf(harness), ['and this is for this machine']);
+    },
+  );
+
+  it(
+    "learns the bot's own role from a role that is made while it is connected, and takes its mention for somebody else again once the role is deleted or is the bot's no more",
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter } = harness;
+      // The bot was invited without a role of its own.
+      fake.world.removeRole(IDS.botRole);
+      await adapter.start();
+
+      const again = fake.world.addRole({ name: 'bridge-bot', mentionable: false, botId: IDS.bot });
+      const one = fake.owner.post(IDS.channel, `<@&${again.id}> one`);
+      assert.ok(
+        await handedOn(harness, nameOf(one.id)),
+        'a mention of the new role was not taken for this bot',
+      );
+      // Discord says that the role is not the bot's any more: what a message lists of it is somebody else.
+      fake.dispatch('GUILD_ROLE_UPDATE', {
+        guild_id: IDS.guild,
+        role: { id: again.id, name: 'bridge-bot', tags: {} },
+      });
+      fake.owner.post(IDS.channel, `<@&${again.id}> two`);
+      await task(harness, 'three');
+      // The role is the bot's again, and then it is deleted.
+      fake.world.changeRole(again.id, { name: 'bridge' });
+      const four = fake.owner.post(IDS.channel, `<@&${again.id}> four`);
+      assert.ok(await handedOn(harness, nameOf(four.id)), 'the role was not learned from its update');
+      fake.world.removeRole(again.id);
+      // Discord lists no role that is gone. A message that listed it all the same is for somebody else.
+      fake.dispatch('MESSAGE_CREATE', { ...four, id: made(900_001), content: `<@&${again.id}> five` });
+      await task(harness, 'six');
+
+      assert.deepEqual(textsOf(harness), ['one', 'three', 'four', 'six']);
+    },
+  );
 
   it(
     'hands nothing on from another server, and nothing of an event that names no server',
@@ -2580,6 +3282,284 @@ describe('Discord adapter: outbound', () => {
     },
   );
 
+  /** The refusal of a form whose first error stands at `place`, as Discord writes one. */
+  const formRefused = (...place: string[]): FakeResponse => {
+    let errors: Json = {
+      _errors: [{ code: 'BASE_TYPE_BAD_LENGTH', message: 'Must be between 1 and 100 in length.' }],
+    };
+    for (const key of [...place].reverse()) errors = { [key]: errors };
+    return answers.json(400, { code: 50_035, message: 'Invalid Form Body', errors });
+  };
+
+  /** The names the adapter asked a thread to be started under, from the `from`th request on. */
+  const namesAsked = (fake: FakeDiscord, from: number): unknown[] =>
+    fake.requests
+      .slice(from)
+      .filter((request) => request.route === START_THREAD)
+      .map((request) => (request.body as Json).name);
+
+  it(
+    'starts the thread once more under the word for a task when Discord refuses its name: four requests at the most, in a fixed order',
+    LIMIT,
+    async (t) => {
+      const twice = [START_THREAD, START_THREAD, POST];
+      const rows: [
+        what: string,
+        arrange: (fake: FakeDiscord, thread: string) => void,
+        asked: string[],
+        called: string,
+      ][] = [
+        [
+          'the name is longer than Discord counts as a name',
+          (fake) => {
+            fake.world.limits.threadName = 5;
+          },
+          twice,
+          UNNAMED_THREAD,
+        ],
+        [
+          'automatic moderation blocks the name',
+          (fake) => {
+            fake.world.blockedTitleWords = ['build'];
+          },
+          twice,
+          UNNAMED_THREAD,
+        ],
+        [
+          'the form is refused below the name',
+          (fake) => fake.script(START_THREAD, () => formRefused('name', '0')),
+          twice,
+          UNNAMED_THREAD,
+        ],
+        [
+          'the name is refused, and the thread is there when it is started once more',
+          (fake, thread) =>
+            fake.script(START_THREAD, () => {
+              fake.owner.startThread(thread, 'the owner started it');
+              return formRefused('name');
+            }),
+          [START_THREAD, START_THREAD, LOOK_UP, POST],
+          'the owner started it',
+        ],
+      ];
+      const seen: unknown[][] = [];
+      const expected: unknown[][] = [];
+
+      for (const [what, arrange, asked, called] of rows) {
+        for (const operation of ['post', 'upload'] as const) {
+          const harness = await setup(t, { threadsUnsaid: true });
+          const { fake, adapter } = harness;
+          await adapter.start();
+          const thread = (await task(harness, 'fix the build\nand then the tests')).id;
+          arrange(fake, thread);
+          const from = fake.requests.length;
+
+          await sendInto(adapter, operation, thread);
+          const after = fake.requests.length;
+          await sendInto(adapter, operation, thread);
+
+          seen.push([
+            what,
+            operation,
+            routes(fake, from).slice(0, after - from),
+            namesAsked(fake, from),
+            routes(fake, after),
+            fake.world.threads().map((started) => [started.id, started.name]),
+            postsIn(fake, thread),
+          ]);
+          // The first line is offered once, the word for a task once, and the thread is learned by then.
+          expected.push([
+            what,
+            operation,
+            asked,
+            ['fix the build', UNNAMED_THREAD],
+            [POST],
+            [[thread, called]],
+            2,
+          ]);
+          assert.deepEqual(fake.pendingScripts(), [], what);
+        }
+      }
+
+      assert.equal(UNNAMED_THREAD, '작업');
+      assert.deepEqual(seen, expected);
+    },
+  );
+
+  it(
+    'starts no thread a second time when the refusal is not about its name, when the name was the word for a task already, or when that word is refused as well',
+    LIMIT,
+    async (t) => {
+      const rows: [
+        what: string,
+        arrange: (fake: FakeDiscord) => void,
+        code: ChatErrorCode,
+        names: string[],
+      ][] = [
+        [
+          'the form is refused for another field',
+          (fake) => fake.script(START_THREAD, () => formRefused('auto_archive_duration')),
+          'rejected',
+          ['fix the build'],
+        ],
+        [
+          'the form is refused for a field whose name begins as the name does',
+          (fake) => fake.script(START_THREAD, () => formRefused('name_localizations')),
+          'rejected',
+          ['fix the build'],
+        ],
+        [
+          'the form is refused as a whole',
+          (fake) => fake.script(START_THREAD, () => formRefused()),
+          'rejected',
+          ['fix the build'],
+        ],
+        [
+          'the form is refused without a word about its fields',
+          (fake) => fake.script(START_THREAD, () => answers.error(400, 50_035)),
+          'rejected',
+          ['fix the build'],
+        ],
+        [
+          'automatic moderation blocks a message, and no title',
+          (fake) => fake.script(START_THREAD, () => answers.error(400, 200_000)),
+          'rejected',
+          ['fix the build'],
+        ],
+        [
+          'the name is refused, and the word for a task is refused as well',
+          (fake) => {
+            fake.script(START_THREAD, () => formRefused('name'));
+            fake.script(START_THREAD, () => answers.error(400, 200_001));
+          },
+          'rejected',
+          ['fix the build', UNNAMED_THREAD],
+        ],
+        [
+          'the name is refused, and the second start fails on the side of Discord',
+          (fake) => {
+            fake.script(START_THREAD, () => answers.error(400, 200_001));
+            fake.script(START_THREAD, () => answers.serverError(503));
+          },
+          'unavailable',
+          ['fix the build', UNNAMED_THREAD],
+        ],
+      ];
+      const seen: unknown[][] = [];
+      const expected: unknown[][] = [];
+
+      for (const [what, arrange, code, names] of rows) {
+        for (const operation of ['post', 'upload'] as const) {
+          const harness = await setup(t, { threadsUnsaid: true });
+          const { fake, adapter } = harness;
+          await adapter.start();
+          const thread = (await task(harness, 'fix the build')).id;
+          arrange(fake);
+          const from = fake.requests.length;
+
+          const error = await chatFailure(sendInto(adapter, operation, thread));
+          await fake.barrier();
+
+          seen.push([what, operation, error.code, routes(fake, from), namesAsked(fake, from)]);
+          expected.push([what, operation, code, names.map(() => START_THREAD), names]);
+          assert.deepEqual(fake.pendingScripts(), [], what);
+          assert.deepEqual([fake.world.threads().length, botPosts(fake).length], [0, 0], what);
+        }
+      }
+      assert.deepEqual(seen, expected);
+
+      // A message the adapter remembers no line of is offered under the word for a task at once:
+      // there is no other name to start its thread under.
+      const harness = await setup(t, { threadsUnsaid: true });
+      const { fake, adapter } = harness;
+      const earlier = fake.owner.post(IDS.channel, 'written before the adapter was there');
+      await adapter.start();
+      for (const refusal of [() => answers.error(400, 200_001), () => formRefused('name')]) {
+        fake.script(START_THREAD, refusal);
+        const from = fake.requests.length;
+        const error = await chatFailure(adapter.chat.post(threadOf(earlier.id), markdown('on it')));
+        await fake.barrier();
+        assert.deepEqual(
+          [error.code, routes(fake, from), namesAsked(fake, from)],
+          ['rejected', [START_THREAD], [UNNAMED_THREAD]],
+        );
+      }
+    },
+  );
+
+  it(
+    'can be made again after the name of its thread was refused and it failed half-way: the thread is started once and the message is posted once',
+    LIMIT,
+    async (t) => {
+      const halfWay: [
+        what: string,
+        arrange: (fake: FakeDiscord) => void,
+        first: string[],
+        again: string[],
+      ][] = [
+        [
+          'the thread was started under the word for a task and the answer was lost',
+          (fake) => {
+            fake.script(START_THREAD, (_request, next) => next());
+            fake.script(
+              START_THREAD,
+              answerLost(() => answers.reset()),
+            );
+          },
+          [START_THREAD, START_THREAD],
+          // The stand-in says that the thread is there before it looks at the name.
+          [START_THREAD, LOOK_UP, POST],
+        ],
+        [
+          'the same, and Discord refuses the name again before it says that the thread is there',
+          (fake) => {
+            fake.script(START_THREAD, (_request, next) => next());
+            fake.script(
+              START_THREAD,
+              answerLost(() => answers.reset()),
+            );
+            fake.script(START_THREAD, () => answers.error(400, 200_001));
+          },
+          [START_THREAD, START_THREAD],
+          [START_THREAD, START_THREAD, LOOK_UP, POST],
+        ],
+        [
+          'the thread was started under the word for a task and the post failed',
+          (fake) => fake.script(POST, () => answers.serverError(503)),
+          [START_THREAD, START_THREAD, POST],
+          [POST],
+        ],
+      ];
+
+      for (const [what, arrange, first, again] of halfWay) {
+        for (const operation of ['post', 'upload'] as const) {
+          const harness = await setup(t, { threadsUnsaid: true });
+          const { fake, adapter } = harness;
+          await adapter.start();
+          const thread = (await task(harness, 'fix the build')).id;
+          fake.world.blockedTitleWords = ['build'];
+          arrange(fake);
+          const from = fake.requests.length;
+
+          const failed = await chatFailure(sendInto(adapter, operation, thread));
+          const between = fake.requests.length;
+          await sendInto(adapter, operation, thread);
+
+          assert.equal(failed.code, 'unavailable', what);
+          assert.deepEqual(routes(fake, from).slice(0, between - from), first, `${what}, ${operation}`);
+          assert.deepEqual(routes(fake, between), again, `${what}, ${operation}`);
+          assert.deepEqual(
+            fake.world.threads().map((started) => [started.id, started.name]),
+            [[thread, UNNAMED_THREAD]],
+            what,
+          );
+          assert.equal(postsIn(fake, thread), 1, what);
+          assert.deepEqual(fake.pendingScripts(), [], what);
+        }
+      }
+    },
+  );
+
   it(
     'gives a post and a file up without sending them when their thread cannot be reached',
     LIMIT,
@@ -2827,64 +3807,170 @@ describe('Discord adapter: outbound', () => {
   );
 
   it(
-    'never sends an edit or a reaction for a thread it has not learned, and sends them once it has',
+    'looks a thread up that it has not learned before it sends an edit or a reaction there, once: the thread is learned, and the call goes on',
     LIMIT,
     async (t) => {
-      const harness = await setup(t, { threadsUnsaid: true });
-      const { fake, adapter } = harness;
-      await adapter.start();
-      const asked = await task(harness);
-      // The owner starts the thread and the bot's card stands in it, and nothing told the adapter of either.
-      const thread = fake.owner.startThread(asked, 'a task');
-      fake.onDispatch((dispatch) => (dispatch.t === 'MESSAGE_CREATE' ? null : undefined));
-      const shown = fake.world.person(IDS.bot).post(thread.id, 'Approval needed');
-      const from = fake.requests.length;
+      for (const first of ['update', 'react'] as const) {
+        const harness = await setup(t, { threadsUnsaid: true });
+        const { fake, adapter } = harness;
+        await adapter.start();
+        const asked = await task(harness);
+        // The owner starts the thread and the bot's card stands in it, and nothing told the adapter of either.
+        const thread = fake.owner.startThread(asked, 'a task');
+        fake.onDispatch((dispatch) => (dispatch.t === 'MESSAGE_CREATE' ? null : undefined));
+        const shown = fake.world.person(IDS.bot).post(thread.id, 'Approval needed');
+        const edit = (): Promise<void> =>
+          adapter.chat.update(nameOf(shown.id, thread.id), markdown('Approved.'));
+        const react = (): Promise<void> => adapter.chat.react(nameOf(shown.id, thread.id), 'eyes');
+        const from = fake.requests.length;
 
-      const edit = await chatFailure(adapter.chat.update(nameOf(shown.id, thread.id), markdown('Approved.')));
-      const reaction = await chatFailure(adapter.chat.react(nameOf(shown.id, thread.id), 'eyes'));
-      await fake.barrier();
-      const whileUnknown = paths(fake, from);
-      // A post finds the thread, and what was held back goes out.
-      await adapter.chat.post(threadOf(thread.id), markdown('on it'));
-      const learned = fake.requests.length;
-      await adapter.chat.update(nameOf(shown.id, thread.id), markdown('Approved.'));
-      await adapter.chat.react(nameOf(shown.id, thread.id), 'eyes');
+        await (first === 'update' ? edit() : react());
+        const afterTheFirst = fake.requests.length;
+        // The thread is learned: neither the other call nor a post asks for it again.
+        await (first === 'update' ? react() : edit());
+        await adapter.chat.post(threadOf(thread.id), markdown('on it'));
 
-      assert.deepEqual(
-        [edit, reaction].map((error) => [error.code, error.message]),
-        [
-          ['unavailable', 'the thread is not one the adapter has learned to be below the machine channel'],
-          ['unavailable', 'the thread is not one the adapter has learned to be below the machine channel'],
-        ],
-      );
-      assert.deepEqual(whileUnknown, []);
-      assert.deepEqual(routes(fake, learned), [EDIT, REACT]);
-      assert.equal(messageOf(fake, shown.id).content, 'Approved.');
+        assert.deepEqual(
+          paths(fake, from).slice(0, afterTheFirst - from),
+          [
+            `GET /channels/${thread.id}`,
+            first === 'update'
+              ? `PATCH /channels/${thread.id}/messages/${shown.id}`
+              : `PUT /channels/${thread.id}/messages/${shown.id}/reactions/${encodeURIComponent(EYES)}/@me`,
+          ],
+          first,
+        );
+        assert.deepEqual(routes(fake, afterTheFirst), [first === 'update' ? REACT : EDIT, POST], first);
+        assert.equal(messageOf(fake, shown.id).content, 'Approved.', first);
+        assert.deepEqual([...messageOf(fake, shown.id).reactions.keys()], [EYES], first);
+      }
     },
   );
 
-  it('forgets a thread that was deleted: nothing is sent for it any more', LIMIT, async (t) => {
-    const harness = await setup(t);
-    const { fake, adapter } = harness;
-    await adapter.start();
-    const thread = fake.owner.startThread(await task(harness), 'a task');
-    const reply = fake.owner.post(thread.id, 'and one more thing');
-    await delivered(fake);
-    await adapter.chat.react(nameOf(reply.id, thread.id), 'eyes');
-    const from = fake.requests.length;
+  it(
+    'gives an edit and a reaction up without sending them when the lookup of their thread says that it is none of this machine, or fails',
+    LIMIT,
+    async (t) => {
+      const rows: [
+        what: string,
+        answer: (thread: string) => FakeResponse,
+        code: ChatErrorCode,
+        again: string[],
+      ][] = [
+        // What Discord says the channel is: it is learned, and nothing is asked for it again.
+        [
+          'the channel hangs below another channel',
+          (thread) => answers.json(200, threadJson(thread, { parent_id: IDS.otherChannel })),
+          'gone',
+          [],
+        ],
+        [
+          'the channel of that id is no thread',
+          (thread) => answers.json(200, { id: thread, type: CHANNEL_TYPE.GUILD_TEXT, guild_id: IDS.guild }),
+          'gone',
+          [],
+        ],
+        // The lookup fails: nothing is learned, and the same call asks again.
+        ['Discord knows no such channel', () => answers.error(404, 10_003), 'gone', [LOOK_UP]],
+        ['the bot may not see the thread', () => answers.error(403, 50_001), 'unauthorized', [LOOK_UP]],
+        ['the lookup fails on the side of Discord', () => answers.serverError(503), 'unavailable', [LOOK_UP]],
+        [
+          'the lookup is rate limited',
+          () => answers.rateLimited({ retryAfter: 2, header: 2 }),
+          'rate_limited',
+          [LOOK_UP],
+        ],
+        ['the connection of the lookup is reset', () => answers.reset(), 'unavailable', [LOOK_UP]],
+        [
+          'the lookup answers with a thread that hangs nowhere',
+          (thread) => answers.json(200, threadJson(thread)),
+          'unavailable',
+          [LOOK_UP],
+        ],
+        [
+          'the lookup answers about another channel',
+          () => answers.json(200, threadJson(NOWHERE, { parent_id: IDS.channel })),
+          'unavailable',
+          [LOOK_UP],
+        ],
+      ];
+      const seen: unknown[][] = [];
+      const expected: unknown[][] = [];
 
-    fake.owner.deleteThread(thread);
-    await delivered(fake);
-    const edit = await chatFailure(adapter.chat.update(nameOf(reply.id, thread.id), markdown('x')));
-    const reaction = await chatFailure(adapter.chat.react(nameOf(reply.id, thread.id), 'eyes'));
-    await fake.barrier();
+      for (const [what, answer, code, again] of rows) {
+        for (const operation of ['update', 'react'] as const) {
+          const harness = await setup(t, { threadsUnsaid: true });
+          const { fake, adapter } = harness;
+          await adapter.start();
+          const thread = fake.owner.startThread(await task(harness), 'a task').id;
+          const call = (): Promise<void> =>
+            operation === 'update'
+              ? adapter.chat.update(nameOf(made(900_001), thread), markdown('Approved.'))
+              : adapter.chat.react(nameOf(made(900_001), thread), 'eyes');
+          fake.script(LOOK_UP, () => answer(thread));
+          const from = fake.requests.length;
 
-    assert.deepEqual([edit.code, reaction.code], ['unavailable', 'unavailable']);
-    assert.deepEqual(paths(fake, from), []);
-  });
+          const error = await chatFailure(call());
+          await fake.barrier();
+          const between = fake.requests.length;
+          // The stand-in answers the second lookup itself: the thread is there, and the call reaches Discord.
+          await settled(call());
+          await fake.barrier();
+
+          seen.push([
+            what,
+            operation,
+            error.code,
+            error.retryAfterMs,
+            routes(fake, from).slice(0, between - from),
+            routes(fake, between).slice(0, again.length),
+            routes(fake, between).length,
+          ]);
+          expected.push([
+            what,
+            operation,
+            code,
+            code === 'rate_limited' ? 2000 : undefined,
+            [LOOK_UP],
+            again,
+            // Asked again, the thread is found and the edit or the reaction is sent; learned as elsewhere, nothing is.
+            again.length === 0 ? 0 : 2,
+          ]);
+          assert.deepEqual(fake.pendingScripts(), [], what);
+        }
+      }
+
+      assert.deepEqual(seen, expected);
+    },
+  );
 
   it(
-    'holds two thousand threads, and sends no edit into the one it learned the longest ago',
+    'forgets a thread that was deleted: an edit or a reaction for it asks what the channel is, and is given up as gone',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter } = harness;
+      await adapter.start();
+      const thread = fake.owner.startThread(await task(harness), 'a task');
+      const reply = fake.owner.post(thread.id, 'and one more thing');
+      await delivered(fake);
+      await adapter.chat.react(nameOf(reply.id, thread.id), 'eyes');
+      const from = fake.requests.length;
+
+      fake.owner.deleteThread(thread);
+      await delivered(fake);
+      const edit = await chatFailure(adapter.chat.update(nameOf(reply.id, thread.id), markdown('x')));
+      const reaction = await chatFailure(adapter.chat.react(nameOf(reply.id, thread.id), 'eyes'));
+      await fake.barrier();
+
+      // Discord knows no such channel any more: nothing is learned from that, and nothing is sent into it.
+      assert.deepEqual([edit.code, reaction.code], ['gone', 'gone']);
+      assert.deepEqual(paths(fake, from), [`GET /channels/${thread.id}`, `GET /channels/${thread.id}`]);
+    },
+  );
+
+  it(
+    'holds two thousand threads, and looks the one up again that it learned the longest ago before it sends an edit there',
     LIMIT,
     async (t) => {
       const harness = await setup(t);
@@ -2904,9 +3990,15 @@ describe('Discord adapter: outbound', () => {
         adapter.chat.update(nameOf(made(1), threads.at(-1) ?? ''), markdown('x')),
       );
 
-      // The first is forgotten and nothing is sent for it; the others are known, and Discord is asked.
-      assert.deepEqual([oldest.code, second.code, newest.code], ['unavailable', 'gone', 'gone']);
-      assert.deepEqual(routes(fake, from), [EDIT, EDIT]);
+      // Discord knows no such message in any of them. The first thread is forgotten, and is looked
+      // up and learned again; that pushes the second one out, which is looked up in its turn. The
+      // one that was learned last is known all along.
+      assert.deepEqual([oldest.code, second.code, newest.code], ['gone', 'gone', 'gone']);
+      assert.deepEqual(routes(fake, from), [LOOK_UP, EDIT, LOOK_UP, EDIT, EDIT]);
+      assert.deepEqual(
+        paths(fake, from).filter((path) => path.startsWith('GET ')),
+        [`GET /channels/${threads[0]}`, `GET /channels/${threads[1]}`],
+      );
     },
   );
 
@@ -3742,6 +4834,44 @@ describe('Discord adapter: error codes', () => {
   });
 
   it(
+    'reports a 401 as unauthorized whatever its body is, in each call: the bot is not accepted, whoever says so',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter } = await setup(t);
+      const own = await adapter.chat.post(TOP, markdown('working on it'));
+      const from = fake.requests.length;
+      /** What the error says behind the status: what a JSON object said, and nothing of any other body. */
+      const SAYS: ReadonlyMap<string, string> = new Map([
+        ['JSON with the code that names nothing', ' and code 0: 401: Unauthorized'],
+        ['JSON with a code the table does not know', ' and code 77777: not this token'],
+        ['JSON without a code', ': 401: Unauthorized'],
+      ]);
+      const seen: [string, Operation, ChatErrorCode, string][] = [];
+
+      for (const [what, answer] of EVERY_401) {
+        for (const operation of EVERY) {
+          fake.script(CALLS[operation].asked, answer);
+          const error = await chatFailure(attempt(adapter, operation, own));
+          seen.push([what, operation, error.code, error.message]);
+        }
+      }
+
+      assert.deepEqual(
+        seen,
+        EVERY_401.flatMap(([what]) =>
+          EVERY.map((operation) => [
+            what,
+            operation,
+            'unauthorized',
+            `${CALLS[operation].name}: refused with status 401${SAYS.get(what) ?? ''}`,
+          ]),
+        ),
+      );
+      assert.equal(fake.requests.length - from, seen.length, 'a failed call was repeated inside the adapter');
+    },
+  );
+
+  it(
     'passes on the delay of a rate limit: the longer of the two Discord names, and none when it names none',
     LIMIT,
     async (t) => {
@@ -3858,6 +4988,8 @@ describe('Discord adapter: error codes', () => {
           for (const ending of ENDINGS) {
             // This code does not end the start of a thread: it says that there is one, and the lookup follows.
             if (failing === START_THREAD && ending.what === 'the code 160004') continue;
+            // Nor does this one: it says that the name was blocked, and the thread is started under another.
+            if (failing === START_THREAD && ending.what === 'the code 200001') continue;
             const harness = harnessFor(ending.answer);
             const { fake, adapter } = harness;
             const thread = (await task(harness)).id;
@@ -4098,6 +5230,292 @@ describe('Discord adapter: error codes', () => {
       assert.deepEqual(seen, expected);
     },
   );
+
+  /**
+   * A message of the bot in a thread below the machine channel, another message of the bot beside
+   * it, and nothing of the three told to the adapter: what a state file names after a restart.
+   * The thread is archived when the test says so.
+   */
+  function untoldCard(
+    harness: Harness,
+    archived: boolean,
+  ): { thread: string; shown: MessageRef; beside: MessageRef } {
+    const { fake } = harness;
+    const { world } = fake;
+    const unsaid = fake.onDispatch(() => null);
+    const asked = fake.owner.post(IDS.channel, 'a task of the run before');
+    world.startThreadFromMessage(IDS.channel, asked.id, world.bot, { name: 'a task of the run before' });
+    const shown = world.person(IDS.bot).post(asked.id, 'Approval needed');
+    const beside = world.person(IDS.bot).post(asked.id, 'untouched');
+    if (archived) fake.owner.archive(asked.id);
+    unsaid();
+    return { thread: asked.id, shown: nameOf(shown.id, asked.id), beside: nameOf(beside.id, asked.id) };
+  }
+
+  /** The channels the requests from the `from`th on were addressed to, each once. */
+  const addressed = (fake: FakeDiscord, from: number): unknown[] => [
+    ...new Set(fake.requests.slice(from).map((request) => request.params.channel)),
+  ];
+
+  /**
+   * What an edit in an archived thread the adapter has not learned asks until its request fails,
+   * and what it asks when it is made again: a lookup that failed taught nothing, and a thread that
+   * was found is not looked up a second time.
+   */
+  const FOUND_AND_EDITED = [
+    { first: [LOOK_UP], again: [LOOK_UP, EDIT, OPEN_AGAIN, EDIT] },
+    { first: [LOOK_UP, EDIT], again: [EDIT, OPEN_AGAIN, EDIT] },
+    { first: [LOOK_UP, EDIT, OPEN_AGAIN], again: [EDIT, OPEN_AGAIN, EDIT] },
+    { first: [LOOK_UP, EDIT, OPEN_AGAIN, EDIT], again: [EDIT] },
+  ];
+
+  for (const nth of [0, 1, 2, 3]) {
+    it(
+      `ends an edit in an archived thread it has not learned with what its request ${nth + 1} of 4 is answered with, and can be made again`,
+      LIMIT,
+      async (t) => {
+        const { both, harnessFor } = await patientAndQuick(t, { threadsUnsaid: true });
+        const { first, again } = FOUND_AND_EDITED[nth] ?? { first: [], again: [] };
+        const seen: unknown[][] = [];
+        const expected: unknown[][] = [];
+
+        for (const ending of ENDINGS) {
+          // This code does not end the first edit: it says that the thread is archived, and the thread is opened.
+          if (nth === 1 && ending.what === 'the code 50083') continue;
+          const harness = harnessFor(ending.answer);
+          const { fake, adapter } = harness;
+          const { thread, shown, beside } = untoldCard(harness, true);
+          const from = fake.requests.length;
+          const posted = botPosts(fake).length;
+          if (nth === 0) fake.script(LOOK_UP, ending.answer);
+          const takeBack = nth === 0 ? () => {} : answerEdit(fake, nth - 1, ending.answer);
+
+          const error = await chatFailure(adapter.chat.update(shown, markdown('Approved.')));
+          takeBack();
+          await fake.barrier();
+          const between = fake.requests.length;
+          const meanwhile = messageOf(fake, idOf(shown)).content;
+          await adapter.chat.update(shown, markdown('Approved.'));
+
+          seen.push([
+            ending.what,
+            error.code,
+            error.retryAfterMs,
+            routes(fake, from).slice(0, between - from),
+            routes(fake, between),
+            meanwhile,
+            messageOf(fake, idOf(shown)).content,
+            messageOf(fake, idOf(beside)).content,
+            // Every request went to the thread, and nothing was posted.
+            addressed(fake, from),
+            botPosts(fake).length - posted,
+          ]);
+          expected.push([
+            ending.what,
+            ending.means,
+            ending.retryAfterMs,
+            first,
+            again,
+            'Approval needed',
+            'Approved.',
+            'untouched',
+            [thread],
+            0,
+          ]);
+        }
+        for (const { fake } of both) await fake.barrier();
+
+        assert.deepEqual(seen, expected);
+        assert.deepEqual(
+          both.flatMap(({ fake }) => fake.pendingScripts()),
+          [],
+        );
+      },
+    );
+  }
+
+  /** The same for a reaction in a thread the adapter has not learned. */
+  const FOUND_AND_REACTED = [
+    { first: [LOOK_UP], again: [LOOK_UP, REACT] },
+    { first: [LOOK_UP, REACT], again: [REACT] },
+  ];
+
+  for (const [nth, failing] of [LOOK_UP, REACT].entries()) {
+    it(
+      `ends a reaction in a thread it has not learned with what its request ${nth + 1} of 2 is answered with, and can be made again`,
+      LIMIT,
+      async (t) => {
+        const { both, harnessFor } = await patientAndQuick(t, { threadsUnsaid: true });
+        const { first, again } = FOUND_AND_REACTED[nth] ?? { first: [], again: [] };
+        const seen: unknown[][] = [];
+        const expected: unknown[][] = [];
+
+        for (const ending of ENDINGS) {
+          const harness = harnessFor(ending.answer);
+          const { fake, adapter } = harness;
+          const { thread, shown, beside } = untoldCard(harness, false);
+          const from = fake.requests.length;
+          const posted = botPosts(fake).length;
+          fake.script(failing, ending.answer);
+
+          const error = await chatFailure(adapter.chat.react(shown, 'eyes'));
+          await fake.barrier();
+          const between = fake.requests.length;
+          const meanwhile = [...messageOf(fake, idOf(shown)).reactions.keys()];
+          await adapter.chat.react(shown, 'eyes');
+
+          seen.push([
+            ending.what,
+            error.code,
+            error.retryAfterMs,
+            routes(fake, from).slice(0, between - from),
+            routes(fake, between),
+            meanwhile,
+            [...messageOf(fake, idOf(shown)).reactions.keys()],
+            [...messageOf(fake, idOf(beside)).reactions.keys()],
+            addressed(fake, from),
+            botPosts(fake).length - posted,
+            [messageOf(fake, idOf(shown)).content, messageOf(fake, idOf(beside)).content],
+          ]);
+          expected.push([
+            ending.what,
+            ending.means,
+            ending.retryAfterMs,
+            first,
+            again,
+            [],
+            [EYES],
+            [],
+            [thread],
+            0,
+            ['Approval needed', 'untouched'],
+          ]);
+        }
+        for (const { fake } of both) await fake.barrier();
+
+        assert.deepEqual(seen, expected);
+        assert.deepEqual(
+          both.flatMap(({ fake }) => fake.pendingScripts()),
+          [],
+        );
+      },
+    );
+  }
+
+  /**
+   * A post, or a file, into a thread whose name Discord refuses, by the request that fails: what
+   * the call asks until then, and what it asks when it is made again. Where the thread is `there`,
+   * somebody started it meanwhile and Discord judged the name first: the second start is answered
+   * with 160004, and the lookup follows.
+   */
+  const RENAMED: { failing: string; there: boolean; first: string[]; again: string[] }[] = [
+    {
+      failing: 'the start under the word for a task',
+      there: false,
+      first: [START_THREAD, START_THREAD],
+      again: [START_THREAD, START_THREAD, POST],
+    },
+    {
+      failing: 'the lookup',
+      there: true,
+      first: [START_THREAD, START_THREAD, LOOK_UP],
+      // The stand-in says that the thread is there before it looks at the name.
+      again: [START_THREAD, LOOK_UP, POST],
+    },
+    {
+      failing: 'the post behind the two starts',
+      there: false,
+      first: [START_THREAD, START_THREAD, POST],
+      again: [POST],
+    },
+    {
+      failing: 'the post behind the lookup',
+      there: true,
+      first: [START_THREAD, START_THREAD, LOOK_UP, POST],
+      again: [POST],
+    },
+  ];
+
+  for (const operation of ['post', 'upload'] as const) {
+    for (const { failing, there, first, again } of RENAMED) {
+      it(
+        `ends a ${operation === 'post' ? 'post' : 'file'} into a thread whose name Discord refuses with what ${failing} is answered with, and can be made again`,
+        LIMIT,
+        async (t) => {
+          const { both, harnessFor } = await patientAndQuick(t, { threadsUnsaid: true });
+          const failed = first.at(-1) ?? '';
+          const seen: unknown[][] = [];
+          const expected: unknown[][] = [];
+          // Where the thread is not there, the stand-in refuses the first line as a name every time.
+          if (!there) for (const { fake } of both) fake.world.blockedTitleWords = ['build'];
+
+          for (const ending of ENDINGS) {
+            // This code does not end the second start: it says that there is a thread, and the lookup follows.
+            if (failed === START_THREAD && ending.what === 'the code 160004') continue;
+            const harness = harnessFor(ending.answer);
+            const { fake, adapter } = harness;
+            const thread = (await task(harness, 'fix the build')).id;
+            if (there) {
+              // The stand-in would say that the thread is there before it looks at the name.
+              fake.owner.startThread(thread, 'the owner started it');
+              fake.script(START_THREAD, () => answers.error(400, 200_001));
+            } else if (failed === START_THREAD) {
+              fake.script(START_THREAD, (_request, next) => next());
+            }
+            fake.script(failed, ending.answer);
+            const from = fake.requests.length;
+
+            const error = await chatFailure(sendInto(adapter, operation, thread));
+            await fake.barrier();
+            const between = fake.requests.length;
+            await sendInto(adapter, operation, thread);
+
+            const started = fake.requests
+              .slice(from)
+              .filter((request) => request.route === START_THREAD)
+              .map((request) => (request.body as Json).name);
+            seen.push([
+              ending.what,
+              error.code,
+              error.retryAfterMs,
+              routes(fake, from).slice(0, between - from),
+              routes(fake, between),
+              started,
+              fake.world.channels.get(thread)?.name,
+              postsIn(fake, thread),
+            ]);
+            expected.push([
+              ending.what,
+              ending.means,
+              ending.retryAfterMs,
+              first,
+              again,
+              // The first line is offered first, and the word for a task behind it, each time a thread is started.
+              again.filter((route) => route === START_THREAD).length === 2
+                ? ['fix the build', UNNAMED_THREAD, 'fix the build', UNNAMED_THREAD]
+                : again.includes(START_THREAD)
+                  ? ['fix the build', UNNAMED_THREAD, 'fix the build']
+                  : ['fix the build', UNNAMED_THREAD],
+              there ? 'the owner started it' : UNNAMED_THREAD,
+              1,
+            ]);
+          }
+          for (const { fake } of both) await fake.barrier();
+
+          assert.deepEqual(seen, expected);
+          assert.deepEqual(
+            both.flatMap(({ fake }) => fake.pendingScripts()),
+            [],
+          );
+          // Each message got its one thread, and nothing was started besides.
+          assert.equal(
+            both.reduce((count, { fake }) => count + fake.world.threads().length, 0),
+            seen.length,
+          );
+        },
+      );
+    }
+  }
 });
 
 // ----------------------------------------------------------------------------- refused before any request
@@ -4403,6 +5821,42 @@ describe('Discord adapter: refused before any request', () => {
       );
       assert.equal(sentForTheThread, 0);
       assert.deepEqual(routes(fake), [POST, REACT]);
+    },
+  );
+
+  it(
+    'looks no thread up for an edit or a reaction until it has learned who the bot is, and finds a thread that was archived when it started for what the outbox still sends after stop()',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter } = harness;
+      // A thread of the run before with a card of the bot in it. It is archived, so the server does not list it.
+      const { thread, shown } = earlierTask(fake);
+      fake.owner.archive(thread);
+      const card = nameOf(shown.id, thread);
+
+      const edit = await chatFailure(adapter.chat.update(card, markdown('Approved.')));
+      const reaction = await chatFailure(adapter.chat.react(card, 'eyes'));
+      await fake.barrier();
+      const askedBeforeTheStart = fake.requests.length;
+      await adapter.start();
+      await adapter.stop();
+      const from = fake.requests.length;
+      await adapter.chat.update(card, markdown('Approved.'));
+      await adapter.chat.react(card, 'eyes');
+
+      assert.deepEqual(
+        [edit, reaction].map((error) => [error.code, error.message]),
+        [
+          ['unavailable', 'the adapter has not learned who the bot is yet, so it can read no channel'],
+          ['unavailable', 'the adapter has not learned who the bot is yet, so it can read no channel'],
+        ],
+      );
+      assert.equal(askedBeforeTheStart, 0);
+      // The lookup, the edit that finds the thread archived, the opening, the edit once more; then the reaction alone.
+      assert.deepEqual(routes(fake, from), [LOOK_UP, EDIT, OPEN_AGAIN, EDIT, REACT]);
+      assert.equal(messageOf(fake, shown.id).content, 'Approved.');
+      assert.deepEqual([...messageOf(fake, shown.id).reactions.keys()], [EYES]);
     },
   );
 });
@@ -4849,6 +6303,32 @@ describe('Discord adapter: lifecycle', () => {
         assert.deepEqual(ends.items, [], what);
         assert.equal(fake.calls(ROUTES.gatewayBot).length, 3, what);
         assert.equal(fake.identifies.length, 2, what);
+      }
+    },
+  );
+
+  it(
+    'ends for good when a 401 refuses the token where the gateway address is asked for, whatever its body is',
+    LIMIT,
+    async (t) => {
+      for (const [what, answer] of EVERY_401) {
+        const { fake, adapter, states, ends, log } = await setup(t);
+        await adapter.start();
+        fake.script(ROUTES.gatewayBot, answer);
+
+        fake.sendInvalidSession(false);
+        assert.equal(await ends.reach(1), true, `${what}: the adapter went on trying`);
+        await fake.barrier();
+
+        assert.deepEqual(ends.items, [{ reason: 'token_refused' }], what);
+        assert.deepEqual(states.items, ['connected', 'disconnected'], what);
+        // The address was asked for once more, and nothing was identified with a token Discord does not take.
+        assert.deepEqual([fake.calls(ROUTES.gatewayBot).length, fake.identifies.length], [2, 1], what);
+        assert.deepEqual(
+          log.lines.filter((line) => line.message === ENDED).map((line) => line.fields),
+          [{ reason: 'token_refused', repair: REPAIRS.token_refused }],
+          what,
+        );
       }
     },
   );
@@ -5836,6 +7316,33 @@ const MET: [where: string, route: string, nth: number][] = [
   ['a file', POST, 2],
 ];
 
+/**
+ * A second walk, through what the first one does not come to: an edit and a reaction for a card
+ * of the run before, in a thread that is archived and of which nothing told the adapter, and
+ * the first answer to a task that was asked for through the bot's own role, whose first line
+ * Discord refuses as the name of its thread. Each step is made whatever became of the one before.
+ */
+async function walkOn(harness: Harness): Promise<void> {
+  const { fake, adapter } = harness;
+  const earlier = earlierTask(fake);
+  fake.owner.archive(earlier.thread);
+  fake.world.blockedTitleWords = ['tests'];
+  const connected = 'value' in (await settled(adapter.start()));
+  const shown = nameOf(earlier.shown.id, earlier.thread);
+  await settled(adapter.chat.update(shown, markdown('Approved.')));
+  await settled(adapter.chat.react(shown, 'eyes'));
+  const asked = fake.owner.post(IDS.channel, `<@&${IDS.botRole}> run the tests`);
+  if (connected) await handedOn(harness, nameOf(asked.id));
+  await settled(adapter.chat.post(threadOf(asked.id), markdown('on it')));
+  await settled(adapter.stop());
+}
+
+/** Where the second walk meets the two requests no step of the first one makes. */
+const MET_ON: [where: string, route: string, nth: number][] = [
+  ['the lookup of a thread for an edit', ROUTES.channel, 2],
+  ['the start of a thread under the word for a task', START_THREAD, 2],
+];
+
 /** The request stays open and is never answered: the adapter is given a short time for a request then. */
 const NEVER_ANSWERED = (): FakeResponse => answers.hang();
 
@@ -5899,6 +7406,17 @@ const TOKEN_SENT_BACK: [name: string, answer: () => FakeResponse][] = [
     () => answers.json(500, { message: BOT_TOKEN, code: 0 }),
   ],
   ['a page that holds the token', () => answers.notJson(502, `<html>${BOT_TOKEN}</html>`)],
+  ['a 401 whose page holds the token', () => answers.notJson(401, `<html>${BOT_TOKEN}</html>`)],
+  ['a 401 whose JSON is the token and no object', () => answers.json(401, BOT_TOKEN)],
+  [
+    'a refusal of the name of a thread that repeats the token',
+    () =>
+      answers.json(400, {
+        code: 50_035,
+        message: `Invalid Form Body ${BOT_TOKEN}`,
+        errors: { name: { _errors: [{ code: BOT_TOKEN_PARTS[0], message: BOT_TOKEN }] } },
+      }),
+  ],
 ];
 
 /** One failure of the gateway or of a listener, and how a test knows that the adapter has met it. */
@@ -6018,6 +7536,42 @@ const GATEWAY_AND_LISTENERS: Played[] = [
     met: logged(/an event is not acted on/),
   },
   {
+    name: 'a role cannot be read and holds the token where its id, its name and its bot belong',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) =>
+      fake.dispatch('GUILD_ROLE_UPDATE', {
+        guild_id: IDS.guild,
+        role: { id: BOT_TOKEN, name: BOT_TOKEN, tags: { bot_id: BOT_TOKEN } },
+      }),
+    met: logged(/an event is not acted on/),
+  },
+  {
+    name: 'a role names the token as the bot it belongs to',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) =>
+      fake.dispatch('GUILD_ROLE_CREATE', {
+        guild_id: IDS.guild,
+        role: { id: made(900_003), name: 'bridge-bot', tags: { bot_id: BOT_TOKEN } },
+      }),
+    met: logged(/an event is not acted on/),
+  },
+  {
+    name: 'a role that is deleted is named by the token',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) => fake.dispatch('GUILD_ROLE_DELETE', { guild_id: IDS.guild, role_id: BOT_TOKEN }),
+    met: logged(/an event is not acted on/),
+  },
+  {
+    name: 'the server lists a role that holds the token',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) => {
+      const guild = fake.world.guildCreateJson();
+      const role = { id: BOT_TOKEN, name: BOT_TOKEN, tags: { bot_id: BOT_TOKEN } };
+      fake.dispatch('GUILD_CREATE', { ...guild, roles: [...(guild.roles as Json[]), role] });
+    },
+    met: logged(/an event is not acted on/),
+  },
+  {
     name: 'the function for the token throws an error that holds the token',
     setup: {
       adapter: {
@@ -6076,9 +7630,10 @@ describe('Discord adapter: the token, in every failure the stand-in can play', (
       harness.outcomes,
     ]);
 
-  /** The walk with one request answered in the stand-in's place; everything it handed out is searched. */
+  /** One of the two walks with one request answered in the stand-in's place; everything it handed out is searched. */
   async function walkWith(
     t: TestContext,
+    through: (harness: Harness) => Promise<void>,
     route: string,
     nth: number,
     answer: () => FakeResponse,
@@ -6096,7 +7651,7 @@ describe('Discord adapter: the token, in every failure the stand-in can play', (
       return asked === nth ? answer() : next();
     });
 
-    await walk(harness);
+    await through(harness);
 
     assert.ok(asked >= nth, 'the walk did not meet the failure');
     const said = handedOut(harness);
@@ -6173,16 +7728,59 @@ describe('Discord adapter: the token, in every failure the stand-in can play', (
     },
   );
 
-  for (const [where, route, nth] of MET) {
-    for (const [name, answer] of PLAYED) {
-      it(`is handed out nowhere when ${where} is answered by ${name}`, LIMIT, (t) =>
-        walkWith(t, route, nth, answer, false),
+  it(
+    'the second walk makes the two requests the first one does not come to, each where the table says',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t, { threadsUnsaid: true });
+      const { fake } = harness;
+
+      await walkOn(harness);
+
+      assert.deepEqual(routes(fake), [
+        ROUTES.currentUser,
+        ROUTES.currentApplication,
+        ROUTES.channel,
+        ROUTES.gatewayBot,
+        // The edit: the lookup of its thread, the edit that finds the thread archived, the opening, the edit once more.
+        ROUTES.channel,
+        EDIT,
+        OPEN_AGAIN,
+        EDIT,
+        REACT,
+        // The first answer: its thread is started under the first line of the task, and once more under the word for one.
+        START_THREAD,
+        START_THREAD,
+        POST,
+      ]);
+      assert.deepEqual(
+        fake.calls(START_THREAD).map((request) => (request.body as Json).name),
+        ['run the tests', UNNAMED_THREAD],
       );
-    }
-    for (const [name, answer] of TOKEN_SENT_BACK) {
-      it(`is not passed on when ${where} is answered by ${name}`, LIMIT, (t) =>
-        walkWith(t, route, nth, answer, true),
+      assert.deepEqual(
+        harness.outcomes.filter((outcome) => 'error' in outcome),
+        [],
       );
+      for (const [, route, nth] of MET_ON) assert.ok(fake.calls(route).length >= nth, route);
+      assert.equal(holdsToken(handedOut(harness)), false);
+    },
+  );
+
+  for (const [through, met] of [
+    [walk, MET],
+    [walkOn, MET_ON],
+  ] as const) {
+    for (const [where, route, nth] of met) {
+      for (const [name, answer] of PLAYED) {
+        it(`is handed out nowhere when ${where} is answered by ${name}`, LIMIT, (t) =>
+          walkWith(t, through, route, nth, answer, false),
+        );
+      }
+      for (const [name, answer] of TOKEN_SENT_BACK) {
+        it(`is not passed on when ${where} is answered by ${name}`, LIMIT, (t) =>
+          walkWith(t, through, route, nth, answer, true),
+        );
+      }
     }
   }
 
@@ -6954,6 +8552,417 @@ describe('Discord adapter: who is obeyed', () => {
       );
     },
   );
+
+  it(
+    "takes a mention of the bot's own role that Discord lists for a mention of this bot, and a mention of any other role for somebody else: the core acts on the line as it acts on one that names the bot",
+    LIMIT,
+    async (t) => {
+      const scene = await sceneOf(t);
+      const { fake } = scene.harness;
+      const OWN = IDS.botRole;
+      /** A line of the owner, what the adapter hands on as its text, and what the core makes of it. */
+      const lines: (Line & { handed?: string })[] = [
+        {
+          what: 'the role of this bot first',
+          text: `<@&${OWN}> run the linter`,
+          handed: 'run the linter',
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot first, and a stranger behind it',
+          text: `<@&${OWN}>, ask <@${STRANGER}> later`,
+          handed: `ask <@${STRANGER}> later`,
+          mentions: [BOT, STRANGER],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot in front of a command',
+          text: `<@&${OWN}> !status`,
+          handed: '!status',
+          mentions: [BOT],
+          routed: 'command',
+        },
+        {
+          what: 'a stranger first, and the role of this bot behind it',
+          text: `<@${STRANGER}> and <@&${OWN}>, run the tests`,
+          mentions: null,
+          routed: '-',
+        },
+        {
+          what: 'another role first, and the role of this bot behind it',
+          text: `<@&${IDS.role}> <@&${OWN}> look at this`,
+          mentions: null,
+          routed: '-',
+        },
+        {
+          what: 'the role of this bot in a code span',
+          text: `what is \`<@&${OWN}>\` for?`,
+          handed: `what is \`<@&${OWN}>\` for?`,
+          mentions: [],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot in a fence',
+          text: `what does this do?\n${CODE_FENCE}\n<@&${OWN}> run the tests\n${CODE_FENCE}`,
+          handed: `what does this do?\n${CODE_FENCE}\n<@&${OWN}> run the tests\n${CODE_FENCE}`,
+          mentions: [],
+          routed: 'new_task',
+        },
+        // The mention is taken off the text only where the text begins with it.
+        {
+          what: 'the role of this bot in a code span the line begins with, and once more in prose behind it',
+          text: `\`<@&${OWN}>\` <@&${OWN}> who is that?`,
+          handed: `\`<@&${OWN}>\` <@&${OWN}> who is that?`,
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot behind a word',
+          text: `please <@&${OWN}> run the tests`,
+          handed: `please <@&${OWN}> run the tests`,
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'a role the server does not have first, and the role of this bot behind it',
+          text: `<@&${made(900_102)}> <@&${OWN}> run the tests`,
+          handed: `<@&${made(900_102)}> <@&${OWN}> run the tests`,
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'the user of this bot first, and its role behind it',
+          text: `<@${BOT}> <@&${OWN}> run the tests`,
+          handed: `<@${BOT}> <@&${OWN}> run the tests`,
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot first, and its user behind it',
+          text: `<@&${OWN}> <@${BOT}> run the tests`,
+          handed: `<@${BOT}> run the tests`,
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot twice',
+          text: `<@&${OWN}> <@&${OWN}> run the tests`,
+          handed: `<@&${OWN}> run the tests`,
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        // The lists and the text disagree: the lists decide.
+        {
+          what: 'the role of this bot in prose, which Discord does not list',
+          text: `<@&${OWN}> run the tests`,
+          lists: { mention_roles: [] },
+          handed: `<@&${OWN}> run the tests`,
+          mentions: [],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot in prose, and Discord lists another role in its place',
+          text: `<@&${OWN}> run the tests`,
+          lists: { mention_roles: [IDS.role] },
+          mentions: null,
+          routed: '-',
+        },
+        {
+          what: 'no token of a role, and Discord lists the role of this bot',
+          text: 'run the tests',
+          lists: { mention_roles: [OWN] },
+          handed: 'run the tests',
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot in prose, and Discord says beside it that the line mentions everyone',
+          text: `<@&${OWN}> run the tests`,
+          lists: { mention_roles: [OWN], mention_everyone: true },
+          mentions: null,
+          routed: '-',
+        },
+        {
+          what: 'the role of this bot in prose, and Discord lists a stranger beside it that the text does not name',
+          text: `<@&${OWN}> run the tests`,
+          lists: { mention_roles: [OWN], mentions: [STRANGER] },
+          mentions: null,
+          routed: '-',
+        },
+        // In the thread of the task.
+        {
+          what: 'in the thread, another role first',
+          inThread: true,
+          text: `<@&${IDS.role}> look at this`,
+          handed: `<@&${IDS.role}> look at this`,
+          mentions: [NOT_A_USER],
+          routed: 'left alone: addressed_to_other',
+        },
+        {
+          what: 'in the thread, the role of this bot first, which Discord does not list',
+          inThread: true,
+          text: `<@&${OWN}> and the docs`,
+          lists: { mention_roles: [] },
+          handed: `<@&${OWN}> and the docs`,
+          mentions: [],
+          routed: 'follow_up',
+        },
+        {
+          what: 'in the thread, the role of this bot first',
+          inThread: true,
+          text: `<@&${OWN}> and the types`,
+          handed: 'and the types',
+          mentions: [BOT],
+          routed: 'follow_up',
+        },
+        {
+          what: 'in the thread, a stranger first and the role of this bot behind it',
+          inThread: true,
+          text: `<@${STRANGER}> ask <@&${OWN}> about it`,
+          handed: `<@${STRANGER}> ask <@&${OWN}> about it`,
+          mentions: [STRANGER, BOT],
+          routed: 'left alone: addressed_to_other',
+        },
+      ];
+      const seen: unknown[][] = [];
+
+      for (const line of lines) {
+        const write = (): void =>
+          void fake.owner.post(line.inThread === true ? scene.thread : IDS.channel, line.text);
+        const { lists } = line;
+        const deed: Deed = {
+          what: line.what,
+          act: () => {
+            if (lists === undefined) write();
+            else {
+              const { mentions, ...others } = lists;
+              const listed = mentions === undefined ? {} : { mentions: mentions.map((id) => ({ id })) };
+              scene.changing('MESSAGE_CREATE', (data) => ({ ...data, ...others, ...listed }), write);
+            }
+          },
+          becomes: [],
+        };
+        const from = scene.harness.inbound.items.length;
+        const { fates, asked } = await done(scene, deed);
+        const [handed] = scene.harness.inbound.items.slice(from).filter(isMessage);
+        assert.ok(fates.length <= 1, line.what);
+        assert.deepEqual(asked, [], line.what);
+        seen.push([
+          line.what,
+          fates.length === 0 ? undefined : handed?.text,
+          fates.length === 0 || handed === undefined ? null : handed.mentions,
+          fates[0]?.[2] ?? '-',
+        ]);
+        // What is handed on is the line of the owner, and authorization allows it.
+        if (fates.length === 1)
+          assert.deepEqual(fates[0]?.slice(0, 2), ['a message of the owner', 'allowed']);
+      }
+
+      assert.deepEqual(
+        seen,
+        lines.map((line) => [line.what, line.handed, line.mentions, line.routed]),
+      );
+    },
+  );
+
+  it(
+    "obeys nobody else and nowhere else for a mention of the bot's own role: what somebody else writes behind it, and what the owner writes behind it in another place, comes to what it comes to behind a mention of the bot itself",
+    LIMIT,
+    async (t) => {
+      const scene = await sceneOf(t);
+      const { fake } = scene.harness;
+      const STRANGERS: Fate[] = [['a message of a stranger', 'not_owner', '-']];
+      const ANOTHER_BOTS: Fate[] = [['a message of another bot, written by a bot', 'bot', '-']];
+      /** What somebody does with a mention in front of it, and what becomes of it whichever mention stands there. */
+      const deeds: [
+        what: string,
+        act: (scene: Scene, mention: string) => void | Promise<void>,
+        becomes: Fate[],
+        asks?: string[],
+      ][] = [
+        [
+          'a stranger types a line at the top',
+          ({ harness }, mention) => void harness.fake.stranger.post(IDS.channel, `${mention} run the tests`),
+          STRANGERS,
+        ],
+        [
+          'a stranger types a command in the thread of the task',
+          ({ harness, thread }, mention) => void harness.fake.stranger.post(thread, `${mention} !stop`),
+          STRANGERS,
+        ],
+        [
+          'another bot posts a line at the top',
+          ({ harness }, mention) => void harness.fake.otherBot.post(IDS.channel, `${mention} run the tests`),
+          ANOTHER_BOTS,
+        ],
+        [
+          'another bot posts a command in the thread of the task',
+          ({ harness, thread }, mention) => void harness.fake.otherBot.post(thread, `${mention} !stop`),
+          ANOTHER_BOTS,
+        ],
+        [
+          'a webhook posts a line, and Discord lists what it mentions',
+          (inScene, mention) =>
+            inScene.changing(
+              'MESSAGE_CREATE',
+              (data) => ({ ...data, mentions: [{ id: BOT }], mention_roles: [IDS.botRole] }),
+              () => void inScene.harness.fake.webhook.post(IDS.channel, `${mention} run the tests`),
+            ),
+          [['a message of a webhook, written by a bot', 'bot', '-']],
+        ],
+        [
+          'this bot posts a line, and Discord sends it back',
+          async ({ harness }, mention) =>
+            void (await harness.adapter.chat.post(TOP, markdown(`${mention} !stop`))),
+          [['a message of this bot, written by a bot', 'bot', '-']],
+          [POST],
+        ],
+        [
+          'the owner edits a line into a command',
+          ({ harness, said }, mention) => void harness.fake.owner.edit(said, `${mention} !stop`),
+          [['a message of the owner, message_changed', 'subtype', '-']],
+        ],
+        [
+          'the owner types a line in another channel of the server',
+          ({ harness }, mention) =>
+            void harness.fake.owner.post(IDS.otherChannel, `${mention} run the tests`),
+          [],
+        ],
+        [
+          'the owner types a line in a thread below another channel',
+          ({ harness, foreign }, mention) =>
+            void harness.fake.owner.post(foreign, `${mention} run the tests`),
+          [],
+        ],
+        [
+          'the owner writes to the bot directly',
+          ({ harness }, mention) =>
+            harness.fake.dispatch('MESSAGE_CREATE', {
+              ...harness.fake.owner.dm(`${mention} run the tests`),
+              mention_roles: [IDS.botRole],
+            }),
+          [],
+        ],
+        [
+          'the owner types a line, and the event names another server',
+          (inScene, mention) =>
+            inScene.changing(
+              'MESSAGE_CREATE',
+              (data) => ({ ...data, guild_id: ANOTHER_GUILD }),
+              () => void inScene.harness.fake.owner.post(IDS.channel, `${mention} run the tests`),
+            ),
+          [],
+        ],
+      ];
+      const seen: unknown[][] = [];
+      const expected: unknown[][] = [];
+
+      for (const [named, mention] of [
+        ['the bot', `<@${BOT}>`],
+        ['the role of the bot', `<@&${IDS.botRole}>`],
+      ] as const) {
+        for (const [what, act, becomes, asks] of deeds) {
+          const { fates, asked } = await done(scene, {
+            what,
+            act: (inScene) => act(inScene, mention),
+            becomes,
+          });
+          seen.push([what, named, fates, asked]);
+          expected.push([what, named, becomes, asks ?? []]);
+        }
+      }
+
+      assert.deepEqual(seen, expected);
+      // The stand-in lists the role for a stranger and for another bot: the adapter handed those
+      // lines on as lines for this bot, and it was the core that refused them.
+      const listedFor = new Set(
+        fake.world
+          .messagesIn(IDS.channel)
+          .filter((message) => message.mentionRoles.includes(IDS.botRole))
+          .map((message) => message.author.id),
+      );
+      assert.deepEqual(
+        [IDS.stranger, IDS.otherBot].map((author) => listedFor.has(author)),
+        [true, true],
+      );
+    },
+  );
+
+  it(
+    "takes a role that only looks like the bot's own for somebody else: a role of its name, the role of another bot, and a role whose tags name this bot in another place than as its bot",
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter, inbound } = harness;
+      const { world } = fake;
+      // The server lists two of them in front of the bot's own role when the session begins, and one behind it.
+      world.removeRole(IDS.botRole);
+      const named = world.addRole({ name: world.bot.username });
+      const ofAnotherBot = world.addRole({ name: 'other-bot', mentionable: false, botId: IDS.otherBot });
+      const own = world.addRole({
+        id: IDS.botRole,
+        name: world.bot.username,
+        mentionable: false,
+        botId: IDS.bot,
+      });
+      const linked = world.addRole({ name: 'linked' });
+      /** The tags of a role that names this bot in every place but the one that makes it the bot's own. */
+      const elsewhere = {
+        integration_id: IDS.bot,
+        subscription_listing_id: IDS.bot,
+        premium_subscriber: null,
+        guild_connections: null,
+      };
+      const tagged = (role: Json): Json => (role.id === linked.id ? { ...role, tags: elsewhere } : role);
+      await adapter.start();
+      // The server lists its roles once more, as it does when it is available again: with those tags.
+      const guild = world.guildCreateJson();
+      fake.dispatch('GUILD_CREATE', { ...guild, roles: (guild.roles as Json[]).map(tagged) });
+      const lookalikes = [named, ofAnotherBot, linked];
+      const thread = fake.owner.startThread(await task(harness, 'a task'), 'a task').id;
+      await quiet(harness);
+      const from = inbound.items.length;
+      /** What the owner writes behind a mention of each role: at the top, and in the thread of the task. */
+      const round = (word: string): void => {
+        for (const role of [...lookalikes, own]) {
+          fake.owner.post(IDS.channel, `<@&${role.id}> ${word} at the top`);
+          fake.owner.post(thread, `<@&${role.id}> ${word} in the thread`);
+        }
+      };
+
+      round('one');
+      // While it is connected the server says the same of each of them once more, and changes them.
+      fake.dispatch('GUILD_ROLE_CREATE', { guild_id: IDS.guild, role: tagged(world.roleJson(linked)) });
+      fake.dispatch('GUILD_ROLE_UPDATE', { guild_id: IDS.guild, role: tagged(world.roleJson(linked)) });
+      world.changeRole(named.id, { mentionable: false });
+      world.changeRole(ofAnotherBot.id, { name: 'another-name' });
+      round('two');
+      // One that is deleted takes nothing of the bot's own role with it.
+      world.removeRole(ofAnotherBot.id);
+      world.removeRole(linked.id);
+      fake.owner.post(IDS.channel, `<@&${own.id}> three at the top`);
+      await quiet(harness);
+
+      const handed = inbound.items
+        .slice(from)
+        .filter(isMessage)
+        .map((event) => [event.text, event.mentions]);
+      const inTheThread = (word: string): unknown[][] =>
+        lookalikes.map((role) => [`<@&${role.id}> ${word} in the thread`, [NOT_A_USER]]);
+      assert.deepEqual(handed, [
+        // At the top a line for somebody else is not handed on; in the thread it is, as it was typed.
+        ...inTheThread('one'),
+        ['one at the top', [IDS.bot]],
+        ['one in the thread', [IDS.bot]],
+        ...inTheThread('two'),
+        ['two at the top', [IDS.bot]],
+        ['two in the thread', [IDS.bot]],
+        ['three at the top', [IDS.bot]],
+      ]);
+      assert.equal(harness.log.count(/not acted on/), 0);
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- where a message can go
@@ -6973,7 +8982,8 @@ type Place = {
   what: string;
   /**
    * Arrange the server and start the adapter, and name the place: where a post and a file go, the
-   * message an edit and a reaction are for, and the thread the place is in when it is in one.
+   * message an edit and a reaction are for, and the channel the place names as its thread when
+   * it names one, whatever that channel is.
    */
   arrange(harness: Harness): Promise<{ to: PostTarget; ref: MessageRef; thread?: string }>;
   /** The calls that are made for the place. A post and a file go one way. */
@@ -6983,6 +8993,8 @@ type Place = {
 };
 
 const NOT_SENT: Asked[] = [];
+/** The one question an edit or a reaction asks of a channel the adapter has not learned: what it is. */
+const LOOKED_UP: Asked[] = [[LOOK_UP, IN_THREAD]];
 const STARTED_THEN_POSTED: Asked[] = [
   [START_THREAD, IN_MACHINE],
   [POST, IN_THREAD],
@@ -7061,8 +9073,23 @@ const PLACES: Place[] = [
         [POST, IN_THREAD],
       ],
     ],
-    update: ['unavailable', NOT_SENT],
-    react: ['unavailable', NOT_SENT],
+    // The thread is looked up and found. The edit opens it again; a reaction is given up in it.
+    update: [
+      'sent',
+      [
+        [LOOK_UP, IN_THREAD],
+        [EDIT, IN_THREAD],
+        [OPEN_AGAIN, IN_THREAD],
+        [EDIT, IN_THREAD],
+      ],
+    ],
+    react: [
+      'rejected',
+      [
+        [LOOK_UP, IN_THREAD],
+        [REACT, IN_THREAD],
+      ],
+    ],
   },
   {
     what: 'a thread of the run before that was deleted since',
@@ -7079,8 +9106,8 @@ const PLACES: Place[] = [
         [LOOK_UP, IN_THREAD],
       ],
     ],
-    update: ['unavailable', NOT_SENT],
-    react: ['unavailable', NOT_SENT],
+    update: ['gone', LOOKED_UP],
+    react: ['gone', LOOKED_UP],
   },
   {
     what: 'a message of the run before that was deleted since, and the thread it never started',
@@ -7100,11 +9127,15 @@ const PLACES: Place[] = [
     arrange: async ({ fake, adapter }) => {
       const there = fake.world.person(IDS.bot).post(IDS.otherChannel, 'a message in the other channel');
       await adapter.start();
-      return { to: threadOf(IDS.otherChannel), ref: nameOf(there.id, IDS.otherChannel) };
+      return {
+        to: threadOf(IDS.otherChannel),
+        ref: nameOf(there.id, IDS.otherChannel),
+        thread: IDS.otherChannel,
+      };
     },
     post: ['gone', [[START_THREAD, IN_MACHINE]]],
-    update: ['unavailable', NOT_SENT],
-    react: ['unavailable', NOT_SENT],
+    update: ['gone', LOOKED_UP],
+    react: ['gone', LOOKED_UP],
   },
   {
     what: 'another channel of the server as the thread, which the adapter has learned to hang elsewhere',
@@ -7142,32 +9173,32 @@ const PLACES: Place[] = [
       const there = fake.world.person(IDS.bot).post(foreign, 'a message in that thread');
       fake.owner.archive(foreign);
       await adapter.start();
-      return { to: threadOf(foreign), ref: nameOf(there.id, foreign) };
+      return { to: threadOf(foreign), ref: nameOf(there.id, foreign), thread: foreign };
     },
     post: ['gone', [[START_THREAD, IN_MACHINE]]],
-    update: ['unavailable', NOT_SENT],
-    react: ['unavailable', NOT_SENT],
+    update: ['gone', LOOKED_UP],
+    react: ['gone', LOOKED_UP],
   },
   {
     what: 'the direct messages with the owner as the thread',
     arrange: async ({ fake, adapter }) => {
       const there = fake.world.person(IDS.bot).post(IDS.dm, 'a direct message');
       await adapter.start();
-      return { to: threadOf(IDS.dm), ref: nameOf(there.id, IDS.dm) };
+      return { to: threadOf(IDS.dm), ref: nameOf(there.id, IDS.dm), thread: IDS.dm };
     },
     post: ['gone', [[START_THREAD, IN_MACHINE]]],
-    update: ['unavailable', NOT_SENT],
-    react: ['unavailable', NOT_SENT],
+    update: ['gone', LOOKED_UP],
+    react: ['gone', LOOKED_UP],
   },
   {
     what: 'a channel of another server as the thread',
     arrange: async ({ adapter }) => {
       await adapter.start();
-      return { to: threadOf(NOWHERE), ref: nameOf(made(900_001), NOWHERE) };
+      return { to: threadOf(NOWHERE), ref: nameOf(made(900_001), NOWHERE), thread: NOWHERE };
     },
     post: ['gone', [[START_THREAD, IN_MACHINE]]],
-    update: ['unavailable', NOT_SENT],
-    react: ['unavailable', NOT_SENT],
+    update: ['gone', LOOKED_UP],
+    react: ['gone', LOOKED_UP],
   },
   {
     what: 'the machine channel itself as the thread',
@@ -7270,7 +9301,7 @@ describe('Discord adapter: where a message can go', () => {
   );
 
   it(
-    'does not post, edit or react to find out whether a thread exists: what it has not learned is asked of the machine channel, or not at all',
+    'does not post, edit or react to find out whether a thread exists: what it has not learned is looked up, or asked of the machine channel',
     LIMIT,
     async (t) => {
       const harness = await setup(t, { threadsUnsaid: true });
@@ -7293,16 +9324,35 @@ describe('Discord adapter: where a message can go', () => {
       }
       await fake.barrier();
 
-      // An edit and a reaction ask nothing. A post and a file ask the machine channel to start the
-      // thread, and the thread the owner started is looked up and then posted into.
+      // An edit and a reaction ask what the channel is, and go on only into the thread the owner
+      // started. What Discord says hangs elsewhere is learned, and nothing more is asked for it.
+      // What Discord knows no channel of is asked again by the reaction, and a post and a file
+      // ask the machine channel to start the thread.
       const startOf = (thread: string): string => `POST /channels/${IDS.channel}/messages/${thread}/threads`;
+      const lookUp = (thread: string): string => `GET /channels/${thread}`;
+      const unknown = made(900_001);
       assert.deepEqual(paths(fake, from), [
-        startOf(mine),
-        `GET /channels/${mine}`,
+        lookUp(mine),
+        `PATCH /channels/${mine}/messages/${unknown}`,
+        `PUT /channels/${mine}/messages/${unknown}/reactions/${encodeURIComponent(EYES)}/@me`,
         `POST /channels/${mine}/messages`,
         `POST /channels/${mine}/messages`,
-        ...threads.slice(1).flatMap((thread) => [startOf(thread), startOf(thread)]),
+        ...[foreign, IDS.otherChannel, IDS.dm, IDS.forum].map(lookUp),
+        ...[IDS.guild, IDS.owner, NOWHERE].flatMap((thread) => [
+          lookUp(thread),
+          lookUp(thread),
+          startOf(thread),
+          startOf(thread),
+        ]),
       ]);
+      // Nothing but a question went to a channel that is no thread of this machine.
+      assert.deepEqual(
+        fake.requests
+          .slice(from)
+          .filter((request) => request.method !== 'GET' && request.params.channel !== IDS.channel)
+          .map((request) => request.params.channel),
+        [mine, mine, mine, mine],
+      );
       assert.deepEqual(
         botPosts(fake).map((message) => message.channelId),
         [mine, mine],
@@ -7737,6 +9787,8 @@ const TOKEN_OF_THE_CLICK_SENT_BACK: [name: string, answer: (token: string) => Fa
   ['a failure of the server that repeats it', (token) => answers.json(500, { message: token, code: 0 })],
   ['a page that holds it', (token) => answers.notJson(502, `<html>${token}</html>`)],
   ['a redirect to an address that holds it', (token) => answers.redirect(`http://127.0.0.1:1/${token}`)],
+  ['a 401 whose page holds it', (token) => answers.notJson(401, `<html>${token}</html>`)],
+  ['a 401 whose JSON is the token and no object', (token) => answers.json(401, token)],
 ];
 
 describe('Discord adapter: the token of a click', () => {

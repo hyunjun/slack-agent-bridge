@@ -1,7 +1,7 @@
 /**
  * What the Discord adapter remembers from one event to the next, and how much of it.
  *
- * It remembers three things, and each of them only as Discord said it:
+ * It remembers four things, and each of them only as Discord said it:
  *
  * - What a channel is: a thread below the machine channel, or anything else
  *   (`ChannelStanding` of `discord-text.ts`). An event names its channel and not what that
@@ -10,13 +10,16 @@
  *   author on Discord, and the core takes a deletion only from whoever wrote the message.
  * - The first line of a message at the top of the machine channel: what the thread is called
  *   that the adapter starts from that message.
+ * - Which role of the server is the bot's own: a mention of that role is a mention of the bot
+ *   (`discord-text.ts`, "The bot's own role").
  *
  * Bounded: of each kind at most as many entries are held as `MemoryLimits` says. One more
  * pushes out the entry of its kind that was learned the longest ago, and what is learned again
- * counts as learned now. So a kind that is full forgets its oldest first.
+ * counts as learned now. So a kind that is full forgets its oldest first. The bot's own role is
+ * one id at the most: it is of none of those kinds and takes no place of theirs.
  *
  * Nothing is written anywhere. A memory starts empty, so a process that starts again knows no
- * thread, no author and no first line of the one before it.
+ * thread, no author, no first line and no role of the one before it.
  *
  * Total: no function of a memory throws, whatever it is handed. What cannot be remembered is
  * not, and what is not remembered answers as undefined.
@@ -121,6 +124,13 @@ export type Memory = {
   rememberFirstLine(messageId: string, text: string): void;
   /** What the thread on the message with this id is called: its first line, or `UNNAMED_THREAD`. */
   threadNameFor(messageId: string): string;
+  /** The role of the server that is the bot's own; undefined while none is known. */
+  botRole(): string | undefined;
+  /**
+   * This is the bot's own role from now on, in the place of the one that was known. Undefined,
+   * and what is no id of Discord, says that the bot has none.
+   */
+  setBotRole(roleId: string | undefined): void;
   /** How many entries of each kind are held now. */
   held(): MemoryLimits;
 };
@@ -165,6 +175,7 @@ export function createMemory(limits: Partial<MemoryLimits> = {}): Memory {
   const elsewhere = new Map<string, true>();
   const authors = new Map<string, string>();
   const firstLines = new Map<string, string>();
+  let botRole: string | undefined;
 
   return {
     standingOf(channelId) {
@@ -207,6 +218,14 @@ export function createMemory(limits: Partial<MemoryLimits> = {}): Memory {
 
     threadNameFor(messageId) {
       return firstLines.get(messageId) ?? UNNAMED_THREAD;
+    },
+
+    botRole() {
+      return botRole;
+    },
+
+    setBotRole(roleId) {
+      botRole = isDiscordId(roleId) ? roleId : undefined;
     },
 
     held() {

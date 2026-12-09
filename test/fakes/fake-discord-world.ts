@@ -8,7 +8,8 @@
  *
  * What is in it:
  * - The owner, the bot, another bot, a stranger and a webhook (`IDS`), the bot's application, one
- *   server with two text channels, a forum and two roles, and the direct-message channel between
+ *   server with two text channels, a forum and three roles (the one everybody has, one that can be
+ *   mentioned, and the one Discord manages for the bot), and the direct-message channel between
  *   the bot and the owner.
  * - What the bot does through the HTTP API (`createMessage`, `editMessage`, `deleteMessage`,
  *   `react`, `typing`, the thread calls, `interactionCallback`) under Discord's rules, refused with
@@ -20,6 +21,8 @@
  *   to the bot's limits. What Discord changes by itself, such as the preview of a link, is `amend`.
  *   A click is for the application whose bot wrote the message: this bot is sent a click on a
  *   message of its own, and none on a message of the other bot.
+ * - What happens to the roles of the server (`addRole`, `changeRole`, `removeRole`), each as the
+ *   dispatch Discord sends for it.
  * - Each message as the bot last sent it: flags, components and `allowed_mentions`, the body of every
  *   request that made it (`sent`), and who it mentions by Discord's rule.
  *
@@ -27,7 +30,8 @@
  * measured". Where the documentation is silent the model takes the reading that is hardest on a
  * client, says "guess", and where it can offers a setting: outside code a mention counts wherever
  * its token stands, a backslash keeps nothing from being read, text is measured in UTF-16 units,
- * the bot may mention everyone, a notice about a new thread always arrives. Not modelled:
+ * the bot may mention everyone, a notice about a new thread always arrives, the application shows
+ * its flags, and no name of a thread is blocked. Not modelled:
  * permissions per channel, who may see a private thread (the bot is told of every thread, also of
  * a private one it is no member of), embeds beyond their number, polls, stickers, voice, the
  * quota on edits of old messages, and when a thread archives itself.
@@ -100,8 +104,19 @@ export type FakeChannel = {
   deleted: boolean;
 };
 
-/** A role of the server. documented: topics/permissions (Role Structure): `mentionable`, "whether this role is mentionable". */
-export type FakeRole = { id: string; name: string; mentionable: boolean };
+/**
+ * A role of the server. documented: topics/permissions (Role Structure): `mentionable`, "whether
+ * this role is mentionable", `managed`, "whether this role is managed by an integration", and
+ * `tags`, "the tags this role has"; (Role Tags Structure): `bot_id`, "the id of the bot this role
+ * belongs to".
+ */
+export type FakeRole = {
+  id: string;
+  name: string;
+  mentionable: boolean;
+  /** The bot the role belongs to, when Discord manages the role for a bot. */
+  botId?: string;
+};
 
 /** A file as a multipart request carried it. */
 export type FakeUpload = { field: string; filename: string; contentType: string; bytes: Uint8Array };
@@ -465,6 +480,14 @@ export class DiscordWorld {
 
   /** The privileged intents switched on in the Developer Portal. documented: events/gateway (Privileged Intents). */
   privilegedIntents: number = INTENT.MESSAGE_CONTENT;
+  /**
+   * How the application shows its flags: as the number and the text, as `null` in both places, or
+   * in neither place. documented: resources/application (Application Structure): `flags?` and
+   * `flags_new?` are optional. guess: `null`, which no page names for either; reference (Nullable
+   * and Optional Resource Fields) tells the two apart, and the change log (Channel application_id
+   * is Now Nullable) tells of an optional field that began to arrive as `null`.
+   */
+  applicationFlagsShown: 'set' | 'null' | 'missing' = 'set';
   /** The Interactions Endpoint URL of the application; with one set, clicks would not come over the gateway. */
   interactionsEndpointUrl: string | null = null;
   /**
@@ -495,6 +518,15 @@ export class DiscordWorld {
    * that older is not yet defined; resources/message adds a thread created without a message.
    */
   threadCreatedNotice = true;
+  /**
+   * The words the automatic moderation of the server blocks in the name of a thread; none unless
+   * a test names some. documented: topics/opcodes-and-status-codes (JSON Error Codes): 200001,
+   * "Title was blocked by automatic moderation".
+   * guess: the name of a thread is such a title; the code comes with the status 400; a name is
+   * blocked when it holds one of the words as it is written; and the bot is held to it where a
+   * person, who here is the owner of the server or stands for one, is not.
+   */
+  blockedTitleWords: string[] = [];
   /** Where the address of an attachment points. The server puts its own address here. */
   fileOrigin = 'https://files.fake-discord.invalid';
 
@@ -518,8 +550,11 @@ export class DiscordWorld {
     this.otherBot = new Person(this, this.otherBotUser);
     this.webhook = new Person(this, this.webhookUser);
     // documented: topics/permissions (Role Object): the role everybody has carries the id of the server.
-    this.addRole({ id: IDS.guild, name: '@everyone', mentionable: false });
-    this.addRole({ id: IDS.role, name: 'operators' });
+    this.#newRole({ id: IDS.guild, name: '@everyone', mentionable: false });
+    this.#newRole({ id: IDS.role, name: 'operators' });
+    // recalled, to be measured: a bot that was invited with a permission gets a role of its own
+    // name that Discord manages for it, and that nobody may mention who may not mention every role.
+    this.#newRole({ id: IDS.botRole, name: this.bot.username, mentionable: false, botId: this.bot.id });
     this.addChannel({ id: IDS.channel, type: CHANNEL_TYPE.GUILD_TEXT, name: 'machine-one' });
     this.addChannel({ id: IDS.otherChannel, type: CHANNEL_TYPE.GUILD_TEXT, name: 'machine-two' });
     this.addChannel({ id: IDS.forum, type: CHANNEL_TYPE.GUILD_FORUM, name: 'tasks' });
@@ -598,14 +633,54 @@ export class DiscordWorld {
     return this.#newChannel({ ...spec, guildId: IDS.guild });
   }
 
-  /** Add a role to the server: one that may be mentioned, unless the test says otherwise. */
-  addRole(spec: { id?: string; name: string; mentionable?: boolean }): FakeRole {
+  /**
+   * Add a role to the server: one that may be mentioned, unless the test says otherwise, and one
+   * that Discord manages for a bot when the test names the bot. Discord sends GUILD_ROLE_CREATE.
+   * documented: events/gateway-events (Guild Role Create): `guild_id` and `role`.
+   */
+  addRole(spec: { id?: string; name: string; mentionable?: boolean; botId?: string }): FakeRole {
+    const role = this.#newRole(spec);
+    this.#emit('GUILD_ROLE_CREATE', { guild_id: IDS.guild, role: this.roleJson(role) }, INTENT.GUILDS);
+    return role;
+  }
+
+  /**
+   * Change the name of a role, or whether it may be mentioned. Discord sends GUILD_ROLE_UPDATE.
+   * documented: events/gateway-events (Guild Role Update): `guild_id` and `role`.
+   */
+  changeRole(roleId: string, change: { name?: string; mentionable?: boolean }): FakeRole {
+    const role = this.#role(roleId);
+    if (change.name !== undefined) role.name = change.name;
+    if (change.mentionable !== undefined) role.mentionable = change.mentionable;
+    this.#emit('GUILD_ROLE_UPDATE', { guild_id: IDS.guild, role: this.roleJson(role) }, INTENT.GUILDS);
+    return role;
+  }
+
+  /**
+   * Delete a role of the server: from then on no message mentions it. Discord sends
+   * GUILD_ROLE_DELETE. documented: events/gateway-events (Guild Role Delete): `guild_id` and
+   * `role_id`.
+   */
+  removeRole(roleId: string): void {
+    const role = this.#role(roleId);
+    this.roles.delete(role.id);
+    this.#emit('GUILD_ROLE_DELETE', { guild_id: IDS.guild, role_id: role.id }, INTENT.GUILDS);
+  }
+
+  #newRole(spec: { id?: string; name: string; mentionable?: boolean; botId?: string }): FakeRole {
     const role: FakeRole = {
       id: spec.id ?? this.nextId(),
       name: spec.name,
       mentionable: spec.mentionable ?? true,
     };
+    if (spec.botId !== undefined) role.botId = spec.botId;
     this.roles.set(role.id, role);
+    return role;
+  }
+
+  #role(roleId: string): FakeRole {
+    const role = this.roles.get(roleId);
+    if (role === undefined) throw new Error(`the stand-in has no role ${roleId}`);
     return role;
   }
 
@@ -879,6 +954,24 @@ export class DiscordWorld {
     return this.messageContentEnabled || this.#contentVisible(message) ? json : blanked(json);
   }
 
+  /**
+   * A role as Discord writes it: its position is its place among the roles of the server, and a
+   * role that Discord manages for a bot says so, and names the bot in its tags. A role that
+   * belongs to nobody carries no tags.
+   * documented: topics/permissions (Role Structure, Role Tags Structure).
+   */
+  roleJson(role: FakeRole): Json {
+    const json: Json = {
+      ...ROLE_DEFAULTS,
+      id: role.id,
+      name: role.name,
+      mentionable: role.mentionable,
+      position: [...this.roles.keys()].indexOf(role.id),
+    };
+    if (role.botId === undefined) return json;
+    return { ...json, managed: true, tags: { bot_id: role.botId } };
+  }
+
   /** documented: resources/guild (Guild Structure). */
   guildJson(withCounts = false): Json {
     const json: Json = {
@@ -893,7 +986,7 @@ export class DiscordWorld {
       verification_level: 0,
       default_message_notifications: 0,
       explicit_content_filter: 0,
-      roles: [...this.roles.values()].map((role, position) => ({ ...ROLE_DEFAULTS, ...role, position })),
+      roles: [...this.roles.values()].map((role) => this.roleJson(role)),
       emojis: [],
       features: [],
       mfa_level: 0,
@@ -950,8 +1043,11 @@ export class DiscordWorld {
    * The flags as an application object carries them. documented: resources/application
    * (Application Structure, Application Flags): `flags` is a number that holds the bits up to
    * bit 30, and `flags_new` "a string-serialized integer containing the full set of flag bits".
+   * A test may have them shown as `null`, or left out (`applicationFlagsShown`).
    */
-  applicationFlagsJson(): { flags: number; flags_new: string } {
+  applicationFlagsJson(): { flags?: number | null; flags_new?: string | null } {
+    if (this.applicationFlagsShown === 'missing') return {};
+    if (this.applicationFlagsShown === 'null') return { flags: null, flags_new: null };
     const flags = this.applicationFlags();
     return { flags, flags_new: String(flags) };
   }
@@ -977,8 +1073,9 @@ export class DiscordWorld {
   }
 
   /**
-   * The payload of GUILD_CREATE. documented: events/gateway-events (Guild Create): the guild with
-   * its channels, its active threads and, without the presences intent, the bot as its only member;
+   * The payload of GUILD_CREATE. documented: events/gateway-events (Guild Create): the guild, which
+   * lists its roles (resources/guild, Guild Structure), with its channels, its active threads and,
+   * without the presences intent, the bot as its only member;
    * resources/channel: `guild_id` may be missing on the channels of a guild dispatch (left out
    * here), and the member inside a thread comes without `id` and `user_id`.
    */
@@ -1886,7 +1983,13 @@ export class DiscordWorld {
 
   // --------------------------------------------------------------------------- threads
 
-  #threadName(name: unknown): string {
+  /**
+   * The name a thread gets, or the refusal of a name Discord does not take. documented:
+   * resources/channel (Start Thread from Message): a name of 1 to 100 characters; reference
+   * (Error Messages): the refusal of a field leads to it by its key; for a name the automatic
+   * moderation blocks see `blockedTitleWords`.
+   */
+  #threadName(name: unknown, actor: FakeUser): string {
     if (typeof name !== 'string' || name.length < 1) {
       throw formRefusal(['name'], 'BASE_TYPE_REQUIRED', 'This field is required');
     }
@@ -1897,6 +2000,8 @@ export class DiscordWorld {
         `Must be between 1 and ${this.limits.threadName} in length.`,
       );
     }
+    const blocked = this.blockedTitleWords.some((word) => word !== '' && name.includes(word));
+    if (blocked && actor.id === this.bot.id) throw refusal(200001);
     return name;
   }
 
@@ -1938,7 +2043,7 @@ export class DiscordWorld {
     const source = this.messageOrRefuse(channelId, messageId);
     if (source.threadId !== undefined) throw refusal(160004);
     if (source.type !== MESSAGE_TYPE.DEFAULT && source.type !== MESSAGE_TYPE.REPLY) throw refusal(50021);
-    const name = this.#threadName(body.name);
+    const name = this.#threadName(body.name, starter);
     const thread = this.#newChannel({
       id: source.id,
       type:
@@ -1972,7 +2077,7 @@ export class DiscordWorld {
     uploads: FakeUpload[] = [],
   ): { thread: FakeChannel; first?: FakeMessage } {
     const place = this.channelOrRefuse(channelId);
-    const name = this.#threadName(body.name);
+    const name = this.#threadName(body.name, starter);
     const autoArchiveMinutes = this.#archiveMinutes(body.auto_archive_duration);
     const common = { name, guildId: IDS.guild, parentId: place.id, ownerId: starter.id, autoArchiveMinutes };
     if (place.type === CHANNEL_TYPE.GUILD_FORUM || place.type === CHANNEL_TYPE.GUILD_MEDIA) {
@@ -2030,7 +2135,7 @@ export class DiscordWorld {
     let changed = false;
     const renamed = typeof body.name === 'string' && body.name !== thread.name;
     if (typeof body.name === 'string') {
-      thread.name = this.#threadName(body.name);
+      thread.name = this.#threadName(body.name, actor);
       changed = true;
     }
     if (body.auto_archive_duration !== undefined) {

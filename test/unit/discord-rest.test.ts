@@ -1022,14 +1022,23 @@ describe('Discord REST shape: an answer that succeeds', () => {
         { id: IDS.application, flags: 1 << 19, name: 'bridge' },
         { id: IDS.application },
         { id: IDS.application, flags: 0 },
-      ],
-      bad: [
-        { flags: 0 },
-        { id: 'app', flags: 0 },
+        // An application that shows no flags: the field is missing, or holds null.
+        { id: IDS.application, flags: null },
+        { id: IDS.application, flags: null, flags_new: null },
+        // What stands in the place of its flags is not judged here: whoever asks for them reads them.
         { id: IDS.application, flags: '524288' },
         { id: IDS.application, flags: -1 },
         { id: IDS.application, flags: 1.5 },
-        { id: IDS.application, flags: null },
+        { id: IDS.application, flags: false },
+        { id: IDS.application, flags: [] },
+        { id: IDS.application, flags: { bits: 524_288 }, flags_new: 524_288 },
+      ],
+      bad: [
+        { flags: 0 },
+        { flags: null },
+        { id: 'app', flags: 0 },
+        { id: 7, flags: 0 },
+        { id: null, flags: 0 },
         [],
         null,
       ],
@@ -1229,7 +1238,8 @@ describe('Discord REST shape: an answer that is not one of the API', () => {
   });
 
   it('does not judge an answer it could not read to its end', () => {
-    for (const status of [200, 204, 400, 401, 403, 404, 500, 502]) {
+    // A 401 needs no body to say what it says: it is a refusal all the same, see below.
+    for (const status of [200, 204, 400, 403, 404, 500, 502]) {
       for (const due of ['user', 'nothing'] as const) {
         assert.deepEqual(readAnswer({ route: 'R', due }, answer(status, 'too_large')), {
           ok: false,
@@ -1240,7 +1250,8 @@ describe('Discord REST shape: an answer that is not one of the API', () => {
   });
 
   it('takes a refusal without a JSON object for the page of something in front of the API', () => {
-    for (const status of [400, 401, 403, 404, 413, 500, 502, 503]) {
+    // A 401 needs no body to say what it says: it is a refusal all the same, see below.
+    for (const status of [400, 403, 404, 413, 500, 502, 503]) {
       for (const body of [
         new Uint8Array(0),
         bytes('<html><h1>error</h1></html>'),
@@ -1255,6 +1266,66 @@ describe('Discord REST shape: an answer that is not one of the API', () => {
         assert.deepEqual(readAnswer(USER, answer(status, jsonBytes(json))), {
           ok: false,
           failure: { route: USER.route, kind: 'unreadable', status, why: 'wrong_shape' },
+        });
+      }
+    }
+  });
+
+  it('takes a 401 for a refusal whatever its body is: the token was not taken, whoever says so and in whatever words', () => {
+    // documented: topics/opcodes-and-status-codes (HTTP Response Codes): 401, "The `Authorization`
+    // header was missing or invalid."
+    const notJson = [
+      new Uint8Array(0),
+      bytes('<html><h1>401 Authorization Required</h1></html>'),
+      bytes('Unauthorized'),
+      bytes('{"message": "401: Unauthorized", "code": 0'),
+      new Uint8Array([0xff, 0xfe, 0x7b, 0x00, 0x7d, 0x00]),
+    ];
+    const noObject = [[], [{ message: '401: Unauthorized', code: 0 }], 'Unauthorized', 401, null, false].map(
+      (json) => jsonBytes(json),
+    );
+    const wordless: [body: Uint8Array | 'too_large', why: string][] = [
+      ...notJson.map((body): [Uint8Array, string] => [body, 'not_json']),
+      ...noObject.map((body): [Uint8Array, string] => [body, 'wrong_shape']),
+      ['too_large', 'too_large'],
+    ];
+    for (const due of [
+      'user',
+      'application',
+      'gateway',
+      'guilds',
+      'channel',
+      'message',
+      'nothing',
+    ] as const) {
+      for (const [body] of wordless) {
+        const read = readAnswer({ route: 'R', due }, answer(401, body));
+        // The status alone is passed on: no code, no message, and nothing of the body.
+        assert.deepEqual(read, { ok: false, failure: { route: 'R', kind: 'refused', status: 401 } });
+        assert.equal(chatErrorCodeOf(failureOf(read)), 'unauthorized');
+      }
+    }
+    for (const body of [bytes(`<html>${MARKER}</html>`), jsonBytes(MARKER), jsonBytes([MARKER])]) {
+      assert.equal(
+        describeFailure(failureOf(readAnswer(USER, answer(401, body)))),
+        'GET /users/@me: refused with status 401',
+      );
+    }
+    // A 401 that is a JSON object says what the object says, as any refusal does.
+    assert.deepEqual(readAnswer(USER, answer(401, jsonBytes({ message: '401: Unauthorized', code: 0 }))), {
+      ok: false,
+      failure: { route: USER.route, kind: 'refused', status: 401, code: 0, message: '401: Unauthorized' },
+    });
+    assert.deepEqual(readAnswer(USER, answer(401, jsonBytes({}))), {
+      ok: false,
+      failure: { route: USER.route, kind: 'refused', status: 401 },
+    });
+    // No other status says as much without the words of the API.
+    for (const status of [400, 402, 403, 404, 407, 500, 502]) {
+      for (const [body, why] of wordless) {
+        assert.deepEqual(readAnswer(USER, answer(status, body)), {
+          ok: false,
+          failure: { route: USER.route, kind: 'unreadable', status, why },
         });
       }
     }

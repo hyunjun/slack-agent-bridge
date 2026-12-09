@@ -46,6 +46,8 @@ export const IDS = {
   dm: '100000000000000012',
   /** A role that can be mentioned. */
   role: '100000000000000013',
+  /** The role Discord manages for the bot: it has the name of the bot, and its tags name the bot. */
+  botRole: '100000000000000014',
 } as const;
 
 /** The first id the stand-in makes itself; every later one is one more. */
@@ -379,6 +381,7 @@ export const JSON_ERRORS = {
   50109: { status: 400, message: 'The request body contains invalid JSON.' },
   160004: { status: 400, message: 'A thread has already been created for this message' },
   160005: { status: 403, message: 'Thread is locked' },
+  200001: { status: 400, message: 'Title was blocked by automatic moderation' },
 } as const;
 
 export type JsonErrorCode = keyof typeof JSON_ERRORS;

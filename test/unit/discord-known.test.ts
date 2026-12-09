@@ -348,6 +348,70 @@ describe('the memory of the Discord adapter: the first line of a message', () =>
   });
 });
 
+describe("the memory of the Discord adapter: the bot's own role", () => {
+  it('knows no role of the bot until it is told one', () => {
+    const memory = createMemory();
+
+    assert.equal(memory.botRole(), undefined);
+  });
+
+  it('holds the role it was told last, and none once it is told that the bot has none', () => {
+    const memory = createMemory();
+
+    memory.setBotRole(made(1));
+    const first = memory.botRole();
+    memory.setBotRole(made(2));
+    const second = memory.botRole();
+    memory.setBotRole(undefined);
+
+    assert.deepEqual([first, second, memory.botRole()], [made(1), made(2), undefined]);
+  });
+
+  it('takes what is no id of Discord for no role: the bot has none then', () => {
+    for (const [what, value] of NO_ID) {
+      const memory = createMemory();
+      memory.setBotRole(made(1));
+
+      memory.setBotRole(value as string);
+
+      assert.equal(memory.botRole(), undefined, what);
+    }
+  });
+
+  it('holds the role beside the four kinds: it takes no place of theirs, and nothing that is learned or forgotten of them pushes it out', () => {
+    const memory = createMemory(SMALL);
+    memory.setBotRole(made(900));
+
+    for (let n = 1; n <= 10; n += 1) {
+      memory.learn(made(n), 'thread');
+      memory.learn(made(100 + n), 'elsewhere');
+      memory.rememberAuthor(top(n), IDS.owner);
+      memory.rememberFirstLine(made(n), `task ${n}`);
+    }
+    const full = memory.held();
+    // A channel is not a role, also when the two are named by one number.
+    memory.learn(made(900), 'thread');
+    memory.forget(made(900));
+
+    assert.deepEqual(full, SMALL);
+    assert.equal(memory.botRole(), made(900));
+    assert.equal(memory.standingOf(made(900)), undefined);
+  });
+
+  it('starts without one each time, and never throws for what it is handed as the role', () => {
+    const before = createMemory();
+    before.setBotRole(made(1));
+    const after = createMemory();
+
+    assert.equal(after.botRole(), undefined);
+    for (const value of [undefined, null, 7, '', {}, [], hostile(), Symbol('id'), () => made(1)]) {
+      assert.doesNotThrow(() => after.setBotRole(value as never));
+      assert.equal(after.botRole(), undefined);
+    }
+    assert.equal(before.botRole(), made(1));
+  });
+});
+
 describe('the memory of the Discord adapter: its limits', () => {
   it('cannot be made with a limit that is no whole number of at least one', () => {
     for (const kind of Object.keys(MEMORY_LIMITS) as (keyof MemoryLimits)[]) {

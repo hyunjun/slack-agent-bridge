@@ -87,6 +87,7 @@ function bench(): Bench {
     if (outcome.kind === 'channel') channels.set(outcome.channelId, outcome.standing);
     else if (outcome.kind === 'forget') channels.delete(outcome.channelId);
     else if (outcome.kind === 'remember') authors.set(outcome.ref.ts, outcome.userId);
+    else if (outcome.kind === 'bot_role') known.botRoleId = outcome.roleId;
   };
   const take = (name: string, data: unknown): Outcome[] => {
     const outcomes = readDispatch(name, data, known);
@@ -195,6 +196,8 @@ function verdictOf(outcome: Outcome): string {
         : `nothing: ${outcome.reason} ${outcome.field}`;
     case 'channel':
       return outcome.standing;
+    case 'bot_role':
+      return outcome.roleId === undefined ? 'no bot role' : 'bot role';
     default:
       return outcome.kind;
   }
@@ -2391,10 +2394,12 @@ describe('what the adapter learns about channels', () => {
       (guild.threads as Json[]).every((thread) => !('guild_id' in thread)),
       true,
     );
+    // Behind the threads the server says which of its roles is the bot's own.
     assert.deepEqual(b.take('GUILD_CREATE', guild), [
       { kind: 'channel', channelId: mine.id, standing: 'thread' },
       { kind: 'channel', channelId: theirs.id, standing: 'elsewhere' },
       { kind: 'channel', channelId: post.id, standing: 'elsewhere' },
+      { kind: 'bot_role', roleId: IDS.botRole },
     ]);
     const broken = { ...guild, threads: [{ id: mine.id }, 7, ...(guild.threads as Json[]).slice(1)] };
     assert.deepEqual(verdicts(b.take('GUILD_CREATE', broken)), [
@@ -2402,6 +2407,7 @@ describe('what the adapter learns about channels', () => {
       'nothing: unreadable threads',
       'elsewhere',
       'elsewhere',
+      'bot role',
     ]);
   });
 
@@ -2409,7 +2415,7 @@ describe('what the adapter learns about channels', () => {
     const b = bench();
     const guild = b.world.guildCreateJson();
     assert.deepEqual(guild.threads, []);
-    assert.deepEqual(verdicts(b.take('GUILD_CREATE', guild)), ['nothing: nothing_listed']);
+    assert.deepEqual(verdicts(b.take('GUILD_CREATE', guild)), ['nothing: nothing_listed', 'bot role']);
     // documented: events/gateway-events (Guild Create): an unavailable guild is its id and a mark.
     assert.deepEqual(verdicts(b.take('GUILD_CREATE', { id: IDS.guild, unavailable: true })), [
       'nothing: nothing_listed',
@@ -2422,6 +2428,7 @@ describe('what the adapter learns about channels', () => {
     ]);
     assert.deepEqual(verdicts(b.take('GUILD_CREATE', { ...b.world.guildCreateJson(), threads: {} })), [
       'nothing: unreadable threads',
+      'bot role',
     ]);
     assert.equal(b.channels.size, 0);
   });
@@ -2534,6 +2541,689 @@ describe('what the adapter learns about channels', () => {
       assert.equal(text.parent_id, null);
       for (const parent of [undefined, null, 7, 'a category']) {
         assert.equal(verdictOf(readChannel({ ...text, parent_id: parent }, b.known)), 'elsewhere');
+      }
+    });
+  });
+});
+
+// ----------------------------------------------------------------------------- the bot's own role
+
+describe("the bot's own role", () => {
+  const BOT = IDS.bot;
+  const OTHER = IDS.stranger;
+  const ROLE = IDS.role;
+  const OWN = IDS.botRole;
+
+  /** A bench whose adapter was told the roles of the server, as it is when the bot connects. */
+  function connected(): Bench {
+    const b = bench();
+    b.take('GUILD_CREATE', b.world.guildCreateJson());
+    return b;
+  }
+
+  /** What Discord sends for what happens to a role: the one dispatch of it, not taken yet. */
+  function roleEvent(b: Bench, act: () => void): { name: string; data: Json } {
+    const from = b.world.emitted.length;
+    act();
+    const events = b.world.emitted.slice(from);
+    assert.equal(events.length, 1);
+    return { name: events[0]?.t ?? '', data: events[0]?.d ?? {} };
+  }
+
+  /** The roles a server lists, each as its id and its tags. */
+  const rolesOf = (guild: Json): unknown[] => (guild.roles as Json[]).map((role) => [role.id, role.tags]);
+
+  const NOTHING_OF_IT = { kind: 'nothing', reason: 'other_event' };
+
+  describe('as the server shows it', () => {
+    it('is the role whose tags name this bot: the server says which of its roles that is when the bot connects', () => {
+      // documented: topics/permissions (Role Tags Structure): `bot_id`, "the id of the bot this
+      // role belongs to"; resources/guild (Guild Structure): `roles`, "roles in the guild".
+      const b = bench();
+      const guild = b.world.guildCreateJson();
+      assert.deepEqual(rolesOf(guild), [
+        [IDS.guild, undefined],
+        [ROLE, undefined],
+        [OWN, { bot_id: BOT }],
+      ]);
+      assert.equal(b.known.botRoleId, undefined);
+      assert.deepEqual(b.take('GUILD_CREATE', guild), [
+        { kind: 'nothing', reason: 'nothing_listed' },
+        { kind: 'bot_role', roleId: OWN },
+      ]);
+      assert.equal(b.known.botRoleId, OWN);
+    });
+
+    it('is none of the roles of another bot, of an application, or of nobody', () => {
+      const b = bench();
+      b.world.removeRole(OWN);
+      const theirs = b.world.addRole({ name: 'other-bot', mentionable: false, botId: IDS.otherBot });
+      const guild = b.world.guildCreateJson();
+      assert.deepEqual(rolesOf(guild), [
+        [IDS.guild, undefined],
+        [ROLE, undefined],
+        [theirs.id, { bot_id: IDS.otherBot }],
+      ]);
+      const none = [{ kind: 'nothing', reason: 'nothing_listed' }, { kind: 'bot_role' }];
+      assert.deepEqual(b.take('GUILD_CREATE', guild), none);
+      assert.deepEqual(readDispatch('GUILD_CREATE', { ...guild, roles: [] }, b.known), none);
+      // The bot is told apart from its application, also where the two would be the same number.
+      const ofTheApplication = [{ id: far(7), name: 'bridge', tags: { bot_id: IDS.application } }];
+      assert.deepEqual(readDispatch('GUILD_CREATE', { ...guild, roles: ofTheApplication }, b.known), none);
+      // A tag of another kind makes no role the bot's.
+      const linked = [{ id: far(7), name: 'bridge', tags: { integration_id: BOT, guild_connections: null } }];
+      assert.deepEqual(readDispatch('GUILD_CREATE', { ...guild, roles: linked }, b.known), none);
+      assert.equal(b.known.botRoleId, undefined);
+    });
+
+    it('is the first of the roles the server lists for this bot when it lists two', () => {
+      const b = bench();
+      const second = b.world.addRole({ name: 'bridge-bot again', mentionable: false, botId: BOT });
+      const guild = b.world.guildCreateJson();
+      assert.deepEqual(b.take('GUILD_CREATE', guild).at(-1), { kind: 'bot_role', roleId: OWN });
+      const reversed = { ...guild, roles: [...(guild.roles as Json[])].reverse() };
+      assert.deepEqual(b.take('GUILD_CREATE', reversed).at(-1), { kind: 'bot_role', roleId: second.id });
+      assert.equal(b.known.botRoleId, second.id);
+    });
+
+    it('stays as it was known when a server lists no roles at all, and goes when the roles it lists name the bot no more', () => {
+      const b = connected();
+      const guild = b.world.guildCreateJson();
+      // documented: events/gateway-events (Guild Create): an unavailable guild is its id and a mark.
+      const unavailable = { id: IDS.guild, unavailable: true };
+      assert.deepEqual(verdicts(b.take('GUILD_CREATE', unavailable)), ['nothing: nothing_listed']);
+      for (const roles of [undefined, null]) {
+        assert.deepEqual(verdicts(b.take('GUILD_CREATE', { ...guild, roles })), ['nothing: nothing_listed']);
+      }
+      assert.equal(b.known.botRoleId, OWN);
+
+      b.world.removeRole(OWN);
+      assert.deepEqual(verdicts(b.take('GUILD_CREATE', b.world.guildCreateJson())), [
+        'nothing: nothing_listed',
+        'no bot role',
+      ]);
+      assert.equal(b.known.botRoleId, undefined);
+    });
+
+    it('is told of a server whose threads cannot be read, and the threads of a server whose roles cannot be read are learned', () => {
+      const b = connected();
+      const mine = b.world.owner.startThread(b.world.owner.post(IDS.channel, 'run the tests'), 'task');
+      const guild = b.world.guildCreateJson();
+      assert.deepEqual(verdicts(readDispatch('GUILD_CREATE', { ...guild, threads: 7 }, b.known)), [
+        'nothing: unreadable threads',
+        'bot role',
+      ]);
+      const unread: [what: string, roles: unknown, said: string][] = [
+        ['what is no list', 'none', 'nothing: unreadable roles'],
+        ['an object that looks like a list', { 0: {}, length: 1 }, 'nothing: unreadable roles'],
+        ['a role that is no object', [...(guild.roles as Json[]), 7], 'nothing: unreadable roles'],
+        [
+          'a role without an id',
+          [{ name: 'no id' }, ...(guild.roles as Json[])],
+          'nothing: unreadable roles.id',
+        ],
+        ['tags that are no object', [{ id: far(7), tags: 'bot' }], 'nothing: unreadable roles.tags'],
+        [
+          'a bot that is no id',
+          [...(guild.roles as Json[]), { id: far(7), tags: { bot_id: 'this bot' } }],
+          'nothing: unreadable roles.tags.bot_id',
+        ],
+      ];
+      for (const [what, roles, said] of unread) {
+        // One role that cannot be read: the list says nothing of the bot's role, and nothing is forgotten.
+        assert.deepEqual(verdicts(b.take('GUILD_CREATE', { ...guild, roles })), ['thread', said], what);
+        assert.equal(b.known.botRoleId, OWN, what);
+      }
+      assert.equal(b.channels.get(mine.id), 'thread');
+    });
+  });
+
+  describe('while the bot is connected', () => {
+    it('is learned from a role that is made or changed, when its tags name this bot', () => {
+      // documented: events/gateway-events (Guild Role Create, Guild Role Update): `guild_id` and `role`.
+      const b = bench();
+      b.world.removeRole(OWN);
+      b.take('GUILD_CREATE', b.world.guildCreateJson());
+      assert.equal(b.known.botRoleId, undefined);
+
+      const made = roleEvent(b, () => {
+        b.world.addRole({ name: 'bridge-bot', mentionable: false, botId: BOT });
+      });
+      const roleId = (made.data.role as Json).id;
+      assert.deepEqual(
+        [made.name, Object.keys(made.data).sort()],
+        ['GUILD_ROLE_CREATE', ['guild_id', 'role']],
+      );
+      assert.deepEqual(b.take(made.name, made.data), [{ kind: 'bot_role', roleId }]);
+      assert.equal(b.known.botRoleId, roleId);
+
+      const changed = roleEvent(b, () => {
+        b.world.changeRole(String(roleId), { name: 'bridge' });
+      });
+      assert.equal(changed.name, 'GUILD_ROLE_UPDATE');
+      assert.deepEqual(b.take(changed.name, changed.data), [{ kind: 'bot_role', roleId }]);
+      // An update is enough, also for an adapter that has not heard of the role before.
+      assert.deepEqual(readDispatch(changed.name, changed.data, bench().known), [
+        { kind: 'bot_role', roleId },
+      ]);
+    });
+
+    it('is not learned from a role of another bot or of nobody: such an event is nothing', () => {
+      const b = connected();
+      const outcomes = b.during(() => {
+        const auditors = b.world.addRole({ name: 'auditors' });
+        b.world.changeRole(auditors.id, { mentionable: false });
+        b.world.changeRole(ROLE, { name: 'ops' });
+        b.world.addRole({ name: 'other-bot', mentionable: false, botId: IDS.otherBot });
+        b.world.removeRole(auditors.id);
+      });
+      assert.deepEqual(
+        outcomes,
+        ['made', 'changed', 'changed', 'made', 'deleted'].map(() => NOTHING_OF_IT),
+      );
+      assert.equal(b.known.botRoleId, OWN);
+    });
+
+    it('is forgotten when the role is deleted', () => {
+      // documented: events/gateway-events (Guild Role Delete): `guild_id` and `role_id`.
+      const b = connected();
+      const deleted = roleEvent(b, () => b.world.removeRole(OWN));
+      assert.deepEqual(deleted, {
+        name: 'GUILD_ROLE_DELETE',
+        data: { guild_id: IDS.guild, role_id: OWN },
+      });
+      assert.deepEqual(b.take(deleted.name, deleted.data), [{ kind: 'bot_role' }]);
+      assert.equal(b.known.botRoleId, undefined);
+      // The same event once more is about a role the adapter knows nothing of.
+      assert.deepEqual(b.take(deleted.name, deleted.data), [NOTHING_OF_IT]);
+    });
+
+    it('is forgotten when an update of the role no longer names this bot in its tags', () => {
+      const b = connected();
+      const update = roleEvent(b, () => {
+        b.world.changeRole(OWN, { name: 'renamed' });
+      });
+      const { tags: _tags, ...untagged } = update.data.role as Json;
+      const noLonger: unknown[] = [
+        untagged,
+        { ...untagged, tags: null },
+        { ...untagged, tags: {} },
+        { ...untagged, tags: { bot_id: null } },
+        { ...untagged, tags: { bot_id: IDS.otherBot } },
+      ];
+      for (const role of noLonger) {
+        assert.deepEqual(readDispatch('GUILD_ROLE_UPDATE', { ...update.data, role }, b.known), [
+          { kind: 'bot_role' },
+        ]);
+      }
+      // The same update of a role the adapter did not take for the bot's own is nothing.
+      assert.deepEqual(readDispatch('GUILD_ROLE_UPDATE', { ...update.data, role: untagged }, bench().known), [
+        NOTHING_OF_IT,
+      ]);
+    });
+
+    it('is learned from no role event of another server, and from none that cannot be read', () => {
+      const b = connected();
+      const made = roleEvent(b, () => {
+        b.world.addRole({ name: 'bridge-bot again', mentionable: false, botId: BOT });
+      });
+      const deleted = roleEvent(b, () => b.world.removeRole(OWN));
+      const seen = (name: string, data: Json): string[] => verdicts(b.take(name, data));
+
+      for (const name of ['GUILD_ROLE_CREATE', 'GUILD_ROLE_UPDATE']) {
+        assert.deepEqual(seen(name, { ...made.data, guild_id: ANOTHER_GUILD }), ['nothing: other_guild']);
+        assert.deepEqual(seen(name, { ...made.data, guild_id: undefined }), ['nothing: unreadable guild_id']);
+        assert.deepEqual(seen(name, { ...made.data, role: undefined }), ['nothing: unreadable role']);
+        assert.deepEqual(seen(name, { ...made.data, role: [made.data.role] }), ['nothing: unreadable role']);
+        assert.deepEqual(seen(name, { ...made.data, role: { tags: { bot_id: BOT } } }), [
+          'nothing: unreadable role.id',
+        ]);
+      }
+      assert.deepEqual(seen('GUILD_ROLE_DELETE', { ...deleted.data, guild_id: ANOTHER_GUILD }), [
+        'nothing: other_guild',
+      ]);
+      assert.deepEqual(seen('GUILD_ROLE_DELETE', { role_id: OWN }), ['nothing: unreadable guild_id']);
+      assert.deepEqual(seen('GUILD_ROLE_DELETE', { guild_id: IDS.guild }), ['nothing: unreadable role_id']);
+      assert.deepEqual(seen('GUILD_ROLE_DELETE', { guild_id: IDS.guild, role_id: 7 }), [
+        'nothing: unreadable role_id',
+      ]);
+      assert.equal(b.known.botRoleId, OWN);
+    });
+
+    it('is not asked for while the adapter was not told who the bot is', () => {
+      const b = connected();
+      const made = roleEvent(b, () => {
+        b.world.addRole({ name: 'bridge-bot again', mentionable: false, botId: BOT });
+      });
+      const deleted = roleEvent(b, () => b.world.removeRole(OWN));
+      const untold: Known = { ...b.known, botUserId: '' };
+      for (const { name, data } of [made, deleted, { name: 'GUILD_ROLE_UPDATE', data: made.data }]) {
+        assert.deepEqual(verdicts(readDispatch(name, data, untold)), ['nothing: unconfigured'], name);
+      }
+    });
+  });
+
+  describe('in the mentions of a message', () => {
+    /** What Discord lists for a message: the users, the roles, and whether it mentions everyone. */
+    const lists = (users: string[] = [], roles: string[] = [], everyone = false): Listed => ({
+      users,
+      roles,
+      everyone,
+    });
+
+    /** Whom a text mentions for this bot, whose own role is known. */
+    const mentioned = (typed: string, listed: Listed): string[] => mentionsOf(typed, listed, BOT, OWN);
+
+    it('counts as a mention of this bot when Discord lists the role, in the place its token has in the text', () => {
+      const cases: [typed: string, listed: Listed, mentions: string[]][] = [
+        [`<@&${OWN}> fix the build`, lists([], [OWN]), [BOT]],
+        [`<@&${OWN}> ask <@${OTHER}>`, lists([OTHER], [OWN]), [BOT, OTHER]],
+        [`<@${OTHER}> and <@&${OWN}>`, lists([OTHER], [OWN]), [OTHER, BOT]],
+        [`<@&${OWN}> and <@&${ROLE}>`, lists([], [OWN, ROLE]), [BOT, NOT_A_USER]],
+        [`<@&${ROLE}> and <@&${OWN}>`, lists([], [ROLE, OWN]), [NOT_A_USER, BOT]],
+        [`@everyone <@&${OWN}> the build is red`, lists([], [OWN], true), [NOT_A_USER, BOT]],
+        [`<@&${OWN}> tell @here`, lists([], [OWN], true), [BOT, NOT_A_USER]],
+        [`no space<@&${OWN}>around`, lists([], [OWN]), [BOT]],
+        // The role and the user are one bot: it stands in the list once, where the first of its tokens stands.
+        [`<@&${OWN}> <@${BOT}> status`, lists([BOT], [OWN]), [BOT]],
+        [`<@${OTHER}> <@${BOT}> <@&${OWN}>`, lists([OTHER, BOT], [OWN]), [OTHER, BOT]],
+        [`<@&${OWN}> <@${OTHER}> <@${BOT}>`, lists([OTHER, BOT], [OWN]), [BOT, OTHER]],
+        [`<@&${OWN}> <@&${OWN}>`, lists([], [OWN, OWN]), [BOT]],
+        // The user of the bot stands in the text, and Discord lists the role alone: the role counts.
+        [`<@${OTHER}> <@${BOT}> <@&${OWN}>`, lists([OTHER], [OWN]), [OTHER, BOT]],
+      ];
+      assert.deepEqual(
+        cases.map(([typed, listed]) => mentioned(typed, listed)),
+        cases.map(([, , mentions]) => mentions),
+      );
+    });
+
+    it('is text that addresses nobody when Discord does not list the role: in code, or from somebody who may not mention it', () => {
+      const typed = [
+        `<@&${OWN}> fix the build`,
+        `\`<@&${OWN}>\` what is this role?`,
+        `<@&${OWN}`,
+        `<@& ${OWN}>`,
+        `<@&!${OWN}>`,
+        `<@&0${OWN}>`,
+      ];
+      assert.deepEqual(
+        typed.map((text) => mentioned(text, lists())),
+        typed.map(() => []),
+      );
+      assert.deepEqual(mentioned(`<@&${OWN}> <@${OTHER}> look`, lists([OTHER])), [OTHER]);
+      // The token of a user with the id of the role names no role, and nobody Discord lists.
+      assert.deepEqual(mentioned(`<@${OWN}> <@${OTHER}> look`, lists([OTHER])), [OTHER]);
+    });
+
+    it('comes last, as this bot does, when Discord lists the role and no token names it', () => {
+      const cases: [typed: string, listed: Listed, mentions: string[]][] = [
+        ['run the tests', lists([], [OWN]), [BOT]],
+        [`<@${OTHER}> look`, lists([OTHER], [OWN]), [OTHER, BOT]],
+        ['run the tests', lists([OTHER], [OWN]), [OTHER, BOT]],
+        // Another role without a token stands in front as somebody else; the bot's own does not.
+        ['run the tests', lists([], [ROLE, OWN]), [NOT_A_USER, BOT]],
+        ['run the tests', lists([BOT], [OWN]), [BOT]],
+        // A token of a user with the id of the role is no token of the role.
+        [`<@${OWN}> run the tests`, lists([], [OWN]), [BOT]],
+      ];
+      assert.deepEqual(
+        cases.map(([typed, listed]) => mentioned(typed, listed)),
+        cases.map(([, , mentions]) => mentions),
+      );
+    });
+
+    it('leaves every other role somebody else', () => {
+      const cases: [typed: string, listed: Listed, mentions: string[]][] = [
+        [`<@&${ROLE}> look`, lists([], [ROLE]), [NOT_A_USER]],
+        [`<@&${ROLE}> <@${BOT}> look`, lists([BOT], [ROLE]), [NOT_A_USER, BOT]],
+        [`<@&${far(5)}> <@&${OWN}> look`, lists([], [far(5), OWN]), [NOT_A_USER, BOT]],
+        ['run the tests', lists([], [ROLE]), [NOT_A_USER]],
+        ['run the tests', lists([BOT], [ROLE]), [NOT_A_USER, BOT]],
+      ];
+      assert.deepEqual(
+        cases.map(([typed, listed]) => mentioned(typed, listed)),
+        cases.map(([, , mentions]) => mentions),
+      );
+    });
+
+    it('is somebody else like any role while it is not known, or is known as what is no id of Discord', () => {
+      const text = `<@&${OWN}> fix the build`;
+      const unknown: unknown[] = [
+        ...[undefined, null, '', 'the role', 7, Number(OWN), {}, [OWN]],
+        ...[` ${OWN}`, `0${OWN}`, `<@&${OWN}>`, '1'.padEnd(16, '0'), '1'.padEnd(21, '0')],
+      ];
+      assert.deepEqual(mentionsOf(text, lists([], [OWN]), BOT), [NOT_A_USER]);
+      assert.deepEqual(
+        unknown.map((role) => mentionsOf(text, lists([], [OWN]), BOT, role as string)),
+        unknown.map(() => [NOT_A_USER]),
+      );
+      // A role that is known and is not this one changes nothing either.
+      assert.deepEqual(mentionsOf(text, lists([], [OWN]), BOT, ROLE), [NOT_A_USER]);
+      // What is no id is no role of the bot, also where the very same value stands in the list.
+      for (const role of ['', 'the role', `0${OWN}`]) {
+        assert.deepEqual(mentionsOf('run the tests', lists([], [role]), BOT, role), [NOT_A_USER], role);
+      }
+    });
+
+    it('lists whom a text names with the role exactly as it lists whom the same text names with the user of the bot', () => {
+      // Whatever else a text holds: a token of the role that Discord lists is read as a token of
+      // the bot's user that Discord lists. The texts here hold no token of that user themselves.
+      const next = random(20_261_209);
+      const pick = <Value>(values: readonly Value[]): Value =>
+        values[Math.floor(next() * values.length)] as Value;
+      const USERS: string[] = [OTHER, IDS.owner, IDS.otherBot];
+      const ROLES: string[] = [ROLE, far(5)];
+      const pieces = [
+        ...USERS.flatMap((user) => [`<@${user}>`, `<@!${user}>`, `\`<@${user}>\``]),
+        ...ROLES.flatMap((role) => [`<@&${role}>`, `<@&${role}`]),
+        ...[`<@&${OWN}>`, `<@&${OWN}>`, `<@&${OWN}>`, `<@&${OWN}`, `\`<@&${OWN}>\``],
+        ...['@everyone', '@here', 'all@everyone', '<@', '>', '&', '!', ' ', ' ', '\n', 'run', '```'],
+      ];
+      const some = <Value>(values: readonly Value[]): Value[] => values.filter(() => next() < 0.4);
+      let first = 0;
+      let unplaced = 0;
+      for (let round = 0; round < 20_000; round += 1) {
+        const text = Array.from({ length: 1 + Math.floor(next() * 8) }, () => pick(pieces)).join('');
+        const users = some(USERS);
+        const roles = some(ROLES);
+        const everyone = next() < 0.3;
+        const listsTheRole = next() < 0.7;
+        const withRole = mentionsOf(
+          text,
+          lists(users, listsTheRole ? [...roles, OWN] : roles, everyone),
+          BOT,
+          OWN,
+        );
+        const withUser = mentionsOf(
+          text.replaceAll(`<@&${OWN}>`, `<@${BOT}>`),
+          lists(listsTheRole ? [...users, BOT] : users, roles, everyone),
+          BOT,
+        );
+        assert.deepEqual(withRole, withUser, JSON.stringify([text, users, roles, everyone, listsTheRole]));
+        if (withRole[0] === BOT) first += 1;
+        if (listsTheRole && !text.includes(`<@&${OWN}>`)) unplaced += 1;
+      }
+      // Each happens often enough for the run to say something.
+      assert.ok(first > 300, `the role came first only ${first} times`);
+      assert.ok(unplaced > 1_000, `only ${unplaced} lists held the role without its token`);
+    });
+  });
+
+  describe('at the start of a text', () => {
+    it('is taken off the text when Discord lists it, with the comma or colon behind it and the white space around it', () => {
+      const cases: [typed: string, text: string][] = [
+        [`<@&${OWN}> fix the build`, 'fix the build'],
+        [`<@&${OWN}>fix the build`, 'fix the build'],
+        [`<@&${OWN}>, fix the build`, 'fix the build'],
+        [`<@&${OWN}>: fix the build`, 'fix the build'],
+        [`<@&${OWN}>， 빌드를 고쳐 주세요`, '빌드를 고쳐 주세요'],
+        [`<@&${OWN}>： 빌드를 고쳐 주세요`, '빌드를 고쳐 주세요'],
+        [`  \n<@&${OWN}> \n fix the build\n`, 'fix the build\n'],
+        [`<@&${OWN}>`, ''],
+        [`<@&${OWN}>,`, ''],
+        // A comma or a colon belongs to the mention only in front of white space or at the end.
+        [`<@&${OWN}>:smile: hello`, ':smile: hello'],
+        [`<@&${OWN}>,fix the build`, ',fix the build'],
+        [`<@&${OWN}> , fix the build`, ', fix the build'],
+        // One mention is taken off: what follows it stays, whoever it names.
+        [`<@&${OWN}> <@&${OWN}> fix`, `<@&${OWN}> fix`],
+        [`<@&${OWN}> <@${BOT}> fix`, `<@${BOT}> fix`],
+        [`<@&${OWN}> <@!${OTHER}> look`, `<@${OTHER}> look`],
+        // Anywhere else the token stays where it stands.
+        [`fix the build, <@&${OWN}>`, `fix the build, <@&${OWN}>`],
+        [`<@${BOT}> <@&${OWN}> fix`, `<@${BOT}> <@&${OWN}> fix`],
+        // A sign that is no white space stands in front: the mention is not at the start.
+        [`\u200b<@&${OWN}> fix`, `\u200b<@&${OWN}> fix`],
+        [`> <@&${OWN}> fix`, `> <@&${OWN}> fix`],
+        [`<@&${ROLE}> <@&${OWN}> fix`, `<@&${ROLE}> <@&${OWN}> fix`],
+        ['fix the build', 'fix the build'],
+        ['', ''],
+      ];
+      assert.deepEqual(
+        cases.map(([typed]) => typedText(typed, OWN)),
+        cases.map(([, text]) => text),
+      );
+    });
+
+    it('stays in the text when no role is named as the one Discord lists, or what is named is no id of Discord', () => {
+      const typed = `<@&${OWN}>, fix the build`;
+      assert.equal(typedText(typed), typed);
+      for (const role of [undefined, null, '', 'the role', 7, {}, [OWN], ` ${OWN}`, `0${OWN}`, ROLE]) {
+        assert.equal(typedText(typed, role as string), typed, String(role));
+      }
+      // The old form of a user mention is rewritten all the same.
+      assert.equal(typedText(`<@&${OWN}> <@!${OTHER}> look`), `<@&${OWN}> <@${OTHER}> look`);
+    });
+
+    it('is taken off as the core takes the mention of this bot off: what the core makes of the two texts is the same', () => {
+      // `core/router.ts` takes one leading mention of the bot's user off a text, with an address
+      // mark directly behind it and the white space around it. The core does not know a role, so
+      // the conversion takes the mention of the role off by the same rule.
+      const fronts = ['', ' ', '\n', '\t  ', '\u3000', '\ufeff'];
+      const rests = [
+        ...[' fix the build', 'fix the build', ', fix the build', ': fix the build', ',fix', ':smile: hi'],
+        ...['， 고쳐 주세요', '： 고쳐 주세요', '\n\nfix the build', '  ,  fix', ' , fix', ',', ', ', ':'],
+        ...['', ' ', '\n', ' !status', ', !stop', ': !help me', ' claude: fix the build', '\u200b fix'],
+        ...[` <@${OTHER}> look`, ` <@!${OTHER}>, look`, ' `code`', '|label> x', '> x', '>> x', ' auto: x'],
+      ];
+      const b = connected();
+      const { thread } = task(b);
+      let compared = 0;
+      for (const where of [IDS.channel, thread]) {
+        for (const front of fronts) {
+          for (const rest of rests) {
+            const viaRole = messageIn(
+              b.take('MESSAGE_CREATE', b.world.owner.post(where, `${front}<@&${OWN}>${rest}`)),
+            );
+            const viaUser = messageIn(
+              b.take('MESSAGE_CREATE', b.world.owner.post(where, `${front}<@${BOT}>${rest}`)),
+            );
+            const typed = JSON.stringify([where === thread ? 'in the thread' : 'at the top', front, rest]);
+            assert.ok(viaRole !== undefined && viaUser !== undefined, typed);
+            assert.deepEqual(viaRole.mentions, viaUser.mentions, typed);
+            // What the core hands an agent, or runs as a command: the same for both.
+            const made = [viaRole, viaUser].map((message) => {
+              const intent = routed(message, ownsEvery);
+              if (intent.kind === 'new_task') return ['new_task', intent.task];
+              if (intent.kind === 'follow_up') return ['follow_up', intent.text];
+              return intent.kind === 'command' ? ['command', intent.command] : [intent.kind];
+            });
+            assert.deepEqual(made[0], made[1], typed);
+            compared += 1;
+          }
+        }
+      }
+      assert.equal(compared, 2 * fronts.length * rests.length);
+    });
+  });
+
+  describe('in a message of the owner', () => {
+    type Line = { first: string; typed: string; becomes: string[]; text?: string; mentions?: string[] };
+    const HANDED_ON = ['allowed', 'remember'];
+    const lines: Line[] = [
+      {
+        first: 'the role of this bot',
+        typed: `<@&${OWN}> fix the build`,
+        becomes: HANDED_ON,
+        text: 'fix the build',
+        mentions: [BOT],
+      },
+      {
+        first: 'the role of this bot, with a comma behind it',
+        typed: `<@&${OWN}>, fix the build`,
+        becomes: HANDED_ON,
+        text: 'fix the build',
+        mentions: [BOT],
+      },
+      {
+        first: 'the role of this bot, with another user behind it',
+        typed: `<@&${OWN}> ask <@${OTHER}> about the build`,
+        becomes: HANDED_ON,
+        text: `ask <@${OTHER}> about the build`,
+        mentions: [BOT, OTHER],
+      },
+      {
+        first: 'the role of this bot, with its user behind it',
+        typed: `<@&${OWN}> <@${BOT}> fix the build`,
+        becomes: HANDED_ON,
+        text: `<@${BOT}> fix the build`,
+        mentions: [BOT],
+      },
+      {
+        first: 'this bot, with its role behind it',
+        typed: `<@${BOT}> <@&${OWN}> fix the build`,
+        becomes: HANDED_ON,
+        text: `<@${BOT}> <@&${OWN}> fix the build`,
+        mentions: [BOT],
+      },
+      {
+        first: 'the role of this bot, in the middle of the line',
+        typed: `please fix the build, <@&${OWN}>`,
+        becomes: HANDED_ON,
+        text: `please fix the build, <@&${OWN}>`,
+        mentions: [BOT],
+      },
+      {
+        first: 'nobody, with the role of this bot in inline code',
+        typed: `\`<@&${OWN}>\` what is this role?`,
+        becomes: HANDED_ON,
+        text: `\`<@&${OWN}>\` what is this role?`,
+        mentions: [],
+      },
+      {
+        first: 'another user, with the role of this bot behind it',
+        typed: `<@${OTHER}> and <@&${OWN}> status?`,
+        becomes: ['nothing: addressed_to_other'],
+      },
+      {
+        first: 'another role, with the role of this bot behind it',
+        typed: `<@&${ROLE}> <@&${OWN}> the build is red`,
+        becomes: ['nothing: addressed_to_other'],
+      },
+      {
+        first: 'everyone, with the role of this bot behind it',
+        typed: `@everyone <@&${OWN}> the build is red`,
+        becomes: ['nothing: addressed_to_other'],
+      },
+      {
+        first: 'another role',
+        typed: `<@&${ROLE}> the build is red`,
+        becomes: ['nothing: addressed_to_other'],
+      },
+    ];
+
+    for (const { first, typed, becomes, text, mentions } of lines) {
+      it(`at the top of the machine channel, a message whose first mention is ${first} is ${
+        text === undefined ? 'not handed on' : 'handed on'
+      }`, () => {
+        const b = connected();
+        const sent = b.world.owner.post(IDS.channel, typed);
+        const outcomes = b.take('MESSAGE_CREATE', sent);
+        assert.deepEqual(verdicts(outcomes), becomes);
+        assert.equal(messageIn(outcomes)?.text, text);
+        assert.deepEqual(messageIn(outcomes)?.mentions, mentions);
+      });
+    }
+
+    it('starts a task whose prompt is the line without the mention of the role', () => {
+      const b = connected();
+      for (const typed of [
+        `<@&${OWN}> fix the build`,
+        `<@&${OWN}>, fix the build`,
+        ` <@&${OWN}>\nfix the build`,
+      ]) {
+        const message = messageIn(b.take('MESSAGE_CREATE', b.world.owner.post(IDS.channel, typed)));
+        assert.ok(message !== undefined);
+        const intent = routed(message);
+        assert.equal(intent.kind === 'new_task' && intent.task.prompt, 'fix the build', typed);
+      }
+      const command = messageIn(
+        b.take('MESSAGE_CREATE', b.world.owner.post(IDS.channel, `<@&${OWN}> !status`)),
+      );
+      assert.ok(command !== undefined);
+      assert.deepEqual(routed(command), {
+        kind: 'command',
+        scope: 'top',
+        thread: { channel: IDS.channel, threadTs: command.ref.ts },
+        command: { name: 'status', args: [] },
+      });
+    });
+
+    it('in a thread of the bot, is a reply to this bot: the core goes on with the text behind the mention', () => {
+      const b = connected();
+      const { thread } = task(b);
+      const outcomes = b.take('MESSAGE_CREATE', b.world.owner.post(thread, `<@&${OWN}> and the linter`));
+      const message = messageIn(outcomes);
+      assert.deepEqual(verdicts(outcomes), HANDED_ON);
+      assert.deepEqual([message?.text, message?.mentions], ['and the linter', [BOT]]);
+      assert.ok(message !== undefined);
+      assert.deepEqual(routed(message, ownsEvery), {
+        kind: 'follow_up',
+        thread: { channel: IDS.channel, threadTs: thread },
+        text: 'and the linter',
+        attachmentsIgnored: false,
+      });
+      // Behind somebody else the role of the bot does not make the line the bot's.
+      const theirs = messageIn(
+        b.take('MESSAGE_CREATE', b.world.owner.post(thread, `<@${OTHER}> ask <@&${OWN}> about it`)),
+      );
+      assert.ok(theirs !== undefined);
+      assert.deepEqual(theirs.mentions, [OTHER, BOT]);
+      assert.deepEqual(routed(theirs, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
+    });
+
+    it('counts in an edit as in a new message', () => {
+      const b = connected();
+      const sent = b.world.owner.post(IDS.channel, 'fix the build');
+      b.take('MESSAGE_CREATE', sent);
+      const outcomes = b.take('MESSAGE_UPDATE', b.world.owner.edit(sent, `<@&${OWN}>: fix the tests`));
+      const message = messageIn(outcomes);
+      assert.deepEqual(verdicts(outcomes), ['allowed as message_changed', 'remember']);
+      assert.deepEqual(
+        [message?.subtype, message?.text, message?.mentions],
+        ['message_changed', 'fix the tests', [BOT]],
+      );
+    });
+
+    it('is text, and stays in the text, when Discord does not list the role for the message', () => {
+      const b = connected();
+      const sent = b.world.owner.post(IDS.channel, `<@&${OWN}> fix the build`);
+      assert.deepEqual(sent.mention_roles, [OWN]);
+      const outcomes = b.take('MESSAGE_CREATE', { ...sent, mention_roles: [] });
+      assert.deepEqual(verdicts(outcomes), HANDED_ON);
+      assert.deepEqual(
+        [messageIn(outcomes)?.text, messageIn(outcomes)?.mentions],
+        [`<@&${OWN}> fix the build`, []],
+      );
+      // Discord lists another role, and not the one whose token stands in front: nothing is taken off.
+      const other = b.take('MESSAGE_CREATE', { ...sent, id: far(31), mention_roles: [ROLE] });
+      assert.deepEqual(verdicts(other), ['nothing: addressed_to_other']);
+    });
+
+    it('is somebody else, as every role is, while the roles of the server have shown no role of the bot', () => {
+      const typed = `<@&${OWN}> fix the build`;
+      const untold = bench();
+      const inThread = task(untold).thread;
+      assert.deepEqual(verdicts(untold.take('MESSAGE_CREATE', untold.world.owner.post(IDS.channel, typed))), [
+        'nothing: addressed_to_other',
+      ]);
+      const reply = messageIn(untold.take('MESSAGE_CREATE', untold.world.owner.post(inThread, typed)));
+      assert.deepEqual([reply?.text, reply?.mentions], [typed, [NOT_A_USER]]);
+
+      // The same once the role is deleted, whatever a message still lists.
+      const b = connected();
+      const sent = b.world.owner.post(IDS.channel, typed);
+      b.during(() => b.world.removeRole(OWN));
+      assert.equal(b.known.botRoleId, undefined);
+      assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', sent)), ['nothing: addressed_to_other']);
+
+      // And what is known as the role and is no id of Discord is no role.
+      for (const role of ['', 'the role', `0${OWN}`, 7, {}, [OWN]]) {
+        const known: Known = { ...untold.known, botRoleId: role as string };
+        assert.deepEqual(verdicts(readDispatch('MESSAGE_CREATE', sent, known)), [
+          'nothing: addressed_to_other',
+        ]);
       }
     });
   });
@@ -3333,11 +4023,15 @@ describe('who drives the bridge through Discord', () => {
 
     const s = scene();
     const remembered = handedOn(s, s.thread);
-    /** The dispatches the search starts from: every row of the table, a deletion of several messages, and the threads of the server. */
+    /** The role Discord manages for the bot, as the server lists it. */
+    const ownRole = s.world.guildJson().roles as Json[];
+    /** The dispatches the search starts from: every row of the table, a deletion of several messages, the threads and the roles of the server, and a role that is changed. */
     const starts: Sent[] = [
       ...[...OF_THE_OWNER, ...TAKEN_BACK, ...OF_NOBODY].map(({ event }) => event(s)),
       ['MESSAGE_DELETE_BULK', { ids: [remembered.id, far(51)], channel_id: s.thread, guild_id: IDS.guild }],
       ['GUILD_CREATE', s.world.guildCreateJson()],
+      ['GUILD_ROLE_UPDATE', { guild_id: IDS.guild, role: ownRole.at(-1) }],
+      ['GUILD_ROLE_CREATE', { guild_id: IDS.guild, role: ownRole.at(1) }],
     ];
     // From here on the adapter learns nothing and remembers nothing more: both readings go by this.
     const standing = new Map(s.channels);
@@ -3506,6 +4200,8 @@ describe('who drives the bridge through Discord', () => {
       (pick) => ({ id: pick() }),
       (pick) => ({ id: pick(), bot: false }),
       (pick) => ({ user: { id: pick() } }),
+      (pick) => ({ bot_id: pick() }),
+      (pick) => ({ id: pick(), tags: { bot_id: pick() } }),
       (pick) => ({ toString: pick, valueOf: pick, [Symbol.toPrimitive]: pick }),
     ];
 
@@ -3516,6 +4212,7 @@ describe('who drives the bridge through Discord', () => {
       ...['edited_timestamp', 'data', 'custom_id', 'component_type', 'message', 'token', 'ids', 'threads'],
       ...['parent_id', 'flags', 'mentions', 'mention_roles', 'mention_everyone', 'subtype', 'kind', 'botId'],
       ...['userId', 'teamId', 'surface', '__proto__', 'constructor', 'toString', 'length'],
+      ...['roles', 'role', 'role_id', 'tags', 'bot_id'],
     ];
 
     /** The objects inside a value, itself included: where a key can be changed. One that cannot be read holds none. */
@@ -3563,6 +4260,7 @@ describe('who drives the bridge through Discord', () => {
       let acted = 0;
       let changed = 0;
       let others = 0;
+      let roles = 0;
       for (let round = 0; round < 40_000; round += 1) {
         const [name, start] = pick(starts);
         const data: unknown = structuredClone(start);
@@ -3650,6 +4348,27 @@ describe('who drives the bridge through Discord', () => {
                 holds(() => isBelow(listed[at])),
               );
             if (!below) failures.push(`${where}: a thread is learned`);
+          } else if (outcome.kind === 'bot_role' && outcome.roleId !== undefined) {
+            // A role is taken for the bot's own only when the server lists it with this bot in its tags.
+            const { roleId } = outcome;
+            const isOfTheBot = (role: unknown): boolean =>
+              holds(
+                () =>
+                  isObject(role) && role.id === roleId && isObject(role.tags) && role.tags.bot_id === IDS.bot,
+              );
+            const listed = holds(() => Array.isArray((data as Json).roles))
+              ? ((data as Json).roles as unknown[])
+              : [];
+            // The server lists its roles, and an event about one role of the server carries that role.
+            const ofTheBot =
+              name === 'GUILD_CREATE'
+                ? holds(() => (data as Json).id === IDS.guild) &&
+                  Array.from({ length: listed.length }, (_, at) => at).some((at) =>
+                    holds(() => isOfTheBot(listed[at])),
+                  )
+                : holds(() => (data as Json).guild_id === IDS.guild && isOfTheBot((data as Json).role));
+            if (ofTheBot) roles += 1;
+            else failures.push(`${where}: a role is taken for the bot's own`);
           }
         }
       }
@@ -3658,6 +4377,7 @@ describe('who drives the bridge through Discord', () => {
       assert.ok(acted > 2_000, `only ${acted} events were acted on`);
       assert.ok(changed > 200, `only ${changed} changes were taken`);
       assert.ok(others > 500, `only ${others} messages for somebody else were handed on`);
+      assert.ok(roles > 500, `the role of the bot was learned only ${roles} times`);
     });
   });
 });
@@ -3832,6 +4552,15 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   );
   b.take('THREAD_CREATE', otherThread);
   b.lookUp(IDS.otherChannel);
+  // The server has listed its roles: the adapter knows which of them is the bot's own.
+  b.take('GUILD_CREATE', { id: IDS.guild, roles: b.world.guildJson().roles });
+  assert.equal(everything.botRoleId, IDS.botRole);
+  /** A role of the server as Discord writes it. */
+  const roleOf = (roleId: string): Json => {
+    const role = b.world.roles.get(roleId);
+    assert.ok(role !== undefined);
+    return b.world.roleJson(role);
+  };
 
   const aMessage: Dispatch = { name: 'MESSAGE_CREATE', data: typedAtTop };
   const aReply: Dispatch = { name: 'MESSAGE_CREATE', data: typedInThread };
@@ -3864,6 +4593,19 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       members: [],
     },
   };
+  /** The role of the bot is changed, a role of nobody is made, and the role of the bot is deleted. */
+  const aRole: Dispatch = {
+    name: 'GUILD_ROLE_UPDATE',
+    data: { guild_id: IDS.guild, role: roleOf(IDS.botRole) },
+  };
+  const aRoleOfNobody: Dispatch = {
+    name: 'GUILD_ROLE_CREATE',
+    data: { guild_id: IDS.guild, role: roleOf(IDS.role) },
+  };
+  const aRoleDeletion: Dispatch = {
+    name: 'GUILD_ROLE_DELETE',
+    data: { guild_id: IDS.guild, role_id: IDS.botRole },
+  };
 
   it('starts from events that are handed on, or learned from, as they stand', () => {
     assert.deepEqual(verdicts(convert(aMessage)), ['allowed', 'remember']);
@@ -3882,8 +4624,11 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     assert.deepEqual(verdicts(convert(aClick)), ['allowed']);
     assert.deepEqual(verdicts(convert(aThread)), ['thread']);
     assert.deepEqual(verdicts(convert(aThreadDeletion)), ['forget']);
-    assert.deepEqual(verdicts(convert(aGuild)), ['thread', 'elsewhere']);
+    assert.deepEqual(verdicts(convert(aGuild)), ['thread', 'elsewhere', 'bot role']);
     assert.deepEqual(verdicts(convert(aThreadList)), ['thread', 'elsewhere']);
+    assert.deepEqual(verdicts(convert(aRole)), ['bot role']);
+    assert.deepEqual(verdicts(convert(aRoleOfNobody)), ['nothing: other_event']);
+    assert.deepEqual(verdicts(convert(aRoleDeletion)), ['no bot role']);
   });
 
   /** One test for each row: every value of the row is converted. */
@@ -4565,8 +5310,10 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     row('id', NO_KEY, ABSENT, aGuild, 'nothing: unreadable id'),
     row('id', NO_ID, noId(IDS.guild), aGuild, 'nothing: unreadable id'),
     row('id', 'another server', [['another server', ANOTHER_GUILD]], aGuild, 'nothing: other_guild'),
-    row('threads', NO_KEY_OR_NULL, NOTHING, aGuild, 'nothing: nothing_listed'),
-    row('threads', 'what is no list', there(NO_LIST), aGuild, 'nothing: unreadable threads'),
+    // The threads and the roles are read each on their own: behind what the threads come to
+    // stands which role is the bot's own.
+    row('threads', NO_KEY_OR_NULL, NOTHING, aGuild, 'nothing: nothing_listed', 'bot role'),
+    row('threads', 'what is no list', there(NO_LIST), aGuild, 'nothing: unreadable threads', 'bot role'),
     row(
       'threads.0',
       'what is no object',
@@ -4574,6 +5321,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aGuild,
       'nothing: unreadable threads',
       'elsewhere',
+      'bot role',
     ),
     row(
       'threads.0.id',
@@ -4582,6 +5330,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aGuild,
       'nothing: unreadable threads.id',
       'elsewhere',
+      'bot role',
     ),
     row(
       'threads.0.type',
@@ -4590,6 +5339,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aGuild,
       'nothing: unreadable threads.type',
       'elsewhere',
+      'bot role',
     ),
     row(
       'threads.0.parent_id',
@@ -4598,6 +5348,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aGuild,
       'nothing: unreadable threads.parent_id',
       'elsewhere',
+      'bot role',
     ),
     row(
       'threads.1.parent_id',
@@ -4606,6 +5357,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aGuild,
       'thread',
       'nothing: unreadable threads.parent_id',
+      'bot role',
     ),
     row(
       'threads.1.parent_id',
@@ -4614,6 +5366,69 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aGuild,
       'thread',
       'thread',
+      'bot role',
+    ),
+    // The roles of the server: the third one is the bot's own.
+    row('roles', NO_KEY_OR_NULL, NOTHING, aGuild, 'thread', 'elsewhere'),
+    row(
+      'roles',
+      'what is no list',
+      there(NO_LIST),
+      aGuild,
+      'thread',
+      'elsewhere',
+      'nothing: unreadable roles',
+    ),
+    row(
+      'roles.2',
+      'what is no object',
+      [...ABSENT, ...noObject({})],
+      aGuild,
+      'thread',
+      'elsewhere',
+      'nothing: unreadable roles',
+    ),
+    row(
+      'roles.2.id',
+      NO_ID,
+      [...ABSENT, ...noId(IDS.botRole)],
+      aGuild,
+      'thread',
+      'elsewhere',
+      'nothing: unreadable roles.id',
+    ),
+    row('roles.2.id', 'another id', [['another id', far(61)]], aGuild, 'thread', 'elsewhere', 'bot role'),
+    row('roles.2.tags', NO_KEY_OR_NULL, NOTHING, aGuild, 'thread', 'elsewhere', 'no bot role'),
+    row(
+      'roles.2.tags',
+      'what is no object',
+      there(noObject({})),
+      aGuild,
+      'thread',
+      'elsewhere',
+      'nothing: unreadable roles.tags',
+    ),
+    row('roles.2.tags.bot_id', NO_KEY_OR_NULL, NOTHING, aGuild, 'thread', 'elsewhere', 'no bot role'),
+    row(
+      'roles.2.tags.bot_id',
+      NO_ID,
+      there(noId(IDS.bot)),
+      aGuild,
+      'thread',
+      'elsewhere',
+      'nothing: unreadable roles.tags.bot_id',
+    ),
+    row(
+      'roles.2.tags.bot_id',
+      'another bot, or the application of this one',
+      [
+        ['another bot', IDS.otherBot],
+        ['the application of this bot', IDS.application],
+      ],
+      aGuild,
+      'thread',
+      'elsewhere',
+      'no bot role',
     ),
   ];
 
@@ -4678,8 +5493,108 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
 
     decideMissing('a thread', threadRows, ['guild_id']);
     decideMissing('a thread that was deleted', threadDeletionRows, ['guild_id']);
-    decideMissing('the threads of the server', guildRows, ['threads']);
+    decideMissing('the threads and the roles of the server', guildRows, [
+      'roles',
+      'roles.2.tags',
+      'roles.2.tags.bot_id',
+      'threads',
+    ]);
     decideMissing('a list of threads', threadListRows, []);
+  });
+
+  // --------------------------------------------------------------------------- the bot's own role
+
+  const roleRows: Row[] = [
+    row('guild_id', NO_KEY, ABSENT, aRole, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_ID, noId(IDS.guild), aRole, 'nothing: unreadable guild_id'),
+    row('guild_id', 'another server', [['another server', ANOTHER_GUILD]], aRole, 'nothing: other_guild'),
+    row('role', 'what is no object', [...ABSENT, ...noObject({})], aRole, 'nothing: unreadable role'),
+    row('role.id', NO_ID, [...ABSENT, ...noId(IDS.botRole)], aRole, 'nothing: unreadable role.id'),
+    row('role.id', 'another id', [['another id', far(61)]], aRole, 'bot role'),
+    row('role.tags', NO_KEY_OR_NULL, NOTHING, aRole, 'no bot role'),
+    row('role.tags', 'what is no object', there(noObject({})), aRole, 'nothing: unreadable role.tags'),
+    row('role.tags.bot_id', NO_KEY_OR_NULL, NOTHING, aRole, 'no bot role'),
+    row('role.tags.bot_id', NO_ID, there(noId(IDS.bot)), aRole, 'nothing: unreadable role.tags.bot_id'),
+    row(
+      'role.tags.bot_id',
+      'another bot, or the application of this one',
+      [
+        ['another bot', IDS.otherBot],
+        ['the application of this bot', IDS.application],
+      ],
+      aRole,
+      'no bot role',
+    ),
+    // A role the adapter does not take for the bot's own.
+    row('role.tags', NO_KEY_OR_NULL, NOTHING, aRoleOfNobody, 'nothing: other_event'),
+    row(
+      'role.tags',
+      'what is no object',
+      there(noObject({})),
+      aRoleOfNobody,
+      'nothing: unreadable role.tags',
+    ),
+    row('role.tags', 'no bot', [['no bot', {}]], aRoleOfNobody, 'nothing: other_event'),
+    row(
+      'role.tags',
+      'another bot',
+      [['another bot', { bot_id: IDS.otherBot }]],
+      aRoleOfNobody,
+      'nothing: other_event',
+    ),
+    row('role.tags', 'this bot', [['this bot', { bot_id: IDS.bot }]], aRoleOfNobody, 'bot role'),
+  ];
+
+  const roleDeletionRows: Row[] = [
+    row('guild_id', NO_KEY, ABSENT, aRoleDeletion, 'nothing: unreadable guild_id'),
+    row('guild_id', NO_ID, noId(IDS.guild), aRoleDeletion, 'nothing: unreadable guild_id'),
+    row(
+      'guild_id',
+      'another server',
+      [['another server', ANOTHER_GUILD]],
+      aRoleDeletion,
+      'nothing: other_guild',
+    ),
+    row('role_id', NO_KEY, ABSENT, aRoleDeletion, 'nothing: unreadable role_id'),
+    row('role_id', NO_ID, noId(IDS.botRole), aRoleDeletion, 'nothing: unreadable role_id'),
+    row('role_id', 'another role', [['another role', IDS.role]], aRoleDeletion, 'nothing: other_event'),
+  ];
+
+  describe("which role is the bot's own", () => {
+    decide(roleRows);
+    decide(roleDeletionRows);
+
+    it('has a row for every place the conversion reads of an event about a role', () => {
+      assert.deepEqual(placesRead(roleRows), placesOf(roleRows));
+      assert.deepEqual(placesRead(roleDeletionRows), placesOf(roleDeletionRows));
+    });
+
+    decideMissing('a role', roleRows, ['role.tags', 'role.tags.bot_id']);
+    decideMissing('a role that was deleted', roleDeletionRows, []);
+
+    it('is nothing when the data of an event about a role is no object, or every field of it throws', () => {
+      const hostile = new Proxy(
+        {},
+        {
+          get() {
+            throw new Error('unreadable');
+          },
+        },
+      );
+      for (const name of ['GUILD_ROLE_CREATE', 'GUILD_ROLE_UPDATE', 'GUILD_ROLE_DELETE']) {
+        for (const [what, data] of [
+          ...ABSENT,
+          ...noObject(aRole.data),
+          ['what cannot be read', hostile] as Held,
+        ]) {
+          assert.deepEqual(
+            readDispatch(name, data, everything),
+            [{ kind: 'nothing', reason: 'unreadable' }],
+            `${name} with ${what}`,
+          );
+        }
+      }
+    });
   });
 
   // --------------------------------------------------------------------------- the data itself
@@ -4761,7 +5676,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   /**
    * What an event leads to, each as one line: a message or a click the bridge acts on, with the
    * message, the thread, the addressee and the button it names; a message that is remembered with
-   * its author; a channel that is taken for a thread of the machine; a lookup.
+   * its author; a channel that is taken for a thread of the machine; a lookup; a role that is
+   * taken for the bot's own.
    */
   function effectsOf(outcomes: readonly Outcome[]): string[] {
     return outcomes.flatMap((outcome): string[] => {
@@ -4782,6 +5698,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
           return outcome.standing === 'thread' ? [`thread ${outcome.channelId}`] : [];
         case 'lookup':
           return [`lookup ${outcome.channelId}`];
+        case 'bot_role':
+          return outcome.roleId === undefined ? [] : [`bot role ${outcome.roleId}`];
         default:
           return [];
       }
@@ -4873,6 +5791,16 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
         data: { id: IDS.guild, unavailable: false, threads: (aGuild.data.threads as Json[]).slice(0, 2) },
       },
       'a list of threads': aThreadList,
+      'a typed message that names the role of the bot': message(
+        b.world.owner.post(IDS.channel, `<@&${IDS.botRole}> status`),
+      ),
+      'the roles of the server': {
+        name: 'GUILD_CREATE',
+        data: { id: IDS.guild, unavailable: false, roles: aGuild.data.roles },
+      },
+      'the role of the bot, changed': aRole,
+      'a role of nobody, made': aRoleOfNobody,
+      'the role of the bot, deleted': aRoleDeletion,
     };
   })();
 
@@ -5061,6 +5989,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
         threadDeletionRows,
         guildRows,
         threadListRows,
+        roleRows,
+        roleDeletionRows,
       ];
       for (const { place, values, base } of tables.flat()) {
         for (const [, value] of values) {

@@ -236,6 +236,25 @@ describe('Discord REST client: each call is one request, and resolves with what 
     assert.equal(fake.requests.length, 1);
   });
 
+  it(
+    'takes an application that shows no flags for an application: with null in their place, and without them',
+    LIMIT,
+    async (t) => {
+      const { fake, rest } = await setup(t);
+
+      fake.world.applicationFlagsShown = 'null';
+      const withNull = valueFrom(await rest.currentApplication());
+      fake.world.applicationFlagsShown = 'missing';
+      const without = valueFrom(await rest.currentApplication());
+
+      assert.deepEqual([withNull.id, withNull.flags, withNull.flags_new], [IDS.application, null, null]);
+      assert.deepEqual(
+        [without.id, 'flags' in without, 'flags_new' in without],
+        [IDS.application, false, false],
+      );
+    },
+  );
+
   it('asks for the address of the gateway and the session starts that are left', LIMIT, async (t) => {
     const { fake, rest } = await setup(t);
     fake.setSessionStarts({ remaining: 437, resetAfterMs: 3_600_000 });
@@ -1106,17 +1125,68 @@ describe('Discord REST client: a rate limit is data', () => {
 });
 
 describe('Discord REST client: what is no answer of Discord', () => {
-  it('takes the page of a proxy for no answer of the API, whatever its status', LIMIT, async (t) => {
-    const { fake, rest } = await setup(t);
-    const page = '<html><body><h1>not here</h1></body></html>';
+  it(
+    'takes the page of a proxy for no answer of the API, whatever its status but a 401',
+    LIMIT,
+    async (t) => {
+      const { fake, rest } = await setup(t);
+      const page = '<html><body><h1>not here</h1></body></html>';
 
-    for (const status of [200, 400, 401, 403, 404, 502]) {
-      fake.script(ROUTES.currentUser, () => answers.notJson(status, page));
-      const failure = failureOf(await rest.currentUser());
-      assert.deepEqual(failure, { route: ROUTE.currentUser, kind: 'unreadable', status, why: 'not_json' });
-      assert.equal(chatErrorCodeOf(failure), 'unavailable');
-    }
-  });
+      for (const status of [200, 400, 403, 404, 502]) {
+        fake.script(ROUTES.currentUser, () => answers.notJson(status, page));
+        const failure = failureOf(await rest.currentUser());
+        assert.deepEqual(failure, { route: ROUTE.currentUser, kind: 'unreadable', status, why: 'not_json' });
+        assert.equal(chatErrorCodeOf(failure), 'unavailable');
+      }
+    },
+  );
+
+  it(
+    'takes a 401 for a refused token whatever its body is: a page, nothing at all, JSON that is no object, or more than it reads',
+    LIMIT,
+    async (t) => {
+      const { fake, rest } = await setup(t);
+      const page = '<html><body><h1>401 Authorization Required</h1></body></html>';
+      const bodies = [
+        answers.notJson(401, page),
+        answers.status(401),
+        answers.notJson(401, 'Unauthorized'),
+        answers.json(401, 'Unauthorized'),
+        answers.json(401, [{ message: '401: Unauthorized', code: 0 }]),
+        answers.json(401, null),
+        answers.notJson(401, `<html>${'x'.repeat(MAX_ANSWER_BYTES)}</html>`),
+        answers.json(401, { message: 'm'.repeat(2 * MAX_ANSWER_BYTES), code: 0 }),
+      ];
+      const seen: unknown[] = [];
+
+      for (const answer of bodies) {
+        fake.script(ROUTES.currentUser, () => answer);
+        fake.script(ROUTES.gatewayBot, () => answer);
+        fake.script(ROUTES.createMessage, () => answer);
+        const failures = [
+          failureOf(await rest.currentUser()),
+          failureOf(await rest.gatewayBot()),
+          failureOf(await rest.createMessage(IDS.channel, { content: 'on it' })),
+        ];
+        seen.push(failures.map((failure) => [failure, chatErrorCodeOf(failure), describeFailure(failure)]));
+      }
+
+      const refused = (route: string): unknown[] => [
+        { route, kind: 'refused', status: 401 },
+        'unauthorized',
+        `${route}: refused with status 401`,
+      ];
+      assert.deepEqual(
+        seen,
+        bodies.map(() => [
+          refused(ROUTE.currentUser),
+          refused(ROUTE.gatewayBot),
+          refused(ROUTE.createMessage),
+        ]),
+      );
+      assert.deepEqual(fake.pendingScripts(), []);
+    },
+  );
 
   it('takes JSON of another shape than the call is due for no answer of the API', LIMIT, async (t) => {
     const { fake, rest } = await setup(t);

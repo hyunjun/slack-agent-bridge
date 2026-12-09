@@ -19,7 +19,8 @@
  * click on a button: such an event is nothing for where it stands, whatever else it holds. The
  * adapter is told the server, the channel, the bot's own user and the bot's application; while
  * one of the four is no id of Discord (`isDiscordId`), nothing is handed on and nothing is
- * asked for.
+ * asked for. It may know the bot's own role beside them (see "The bot's own role"); while it
+ * knows none, no role is the bot's.
  *
  * The machine channel is handed to the core as a direct message: `surface` is `dm` for a
  * message at its top and for a message in a thread below it, and `teamId` is the server. So a
@@ -41,7 +42,11 @@
  * | INTERACTION_CREATE             | a click on a button of a message                             |
  * | THREAD_CREATE, THREAD_UPDATE   | where the thread hangs                                       |
  * | THREAD_DELETE                  | the request to forget the thread                             |
- * | GUILD_CREATE, THREAD_LIST_SYNC | where each thread it lists hangs, each on its own            |
+ * | THREAD_LIST_SYNC               | where each thread it lists hangs, each on its own            |
+ * | GUILD_CREATE                   | the same, and which of the roles it lists is the bot's own   |
+ * | GUILD_ROLE_CREATE              | which role is the bot's own, when the role is that or was    |
+ * | GUILD_ROLE_UPDATE              | the same                                                     |
+ * | GUILD_ROLE_DELETE              | that the bot has no role of its own, when the role was that  |
  * | any other                      | nothing                                                      |
  *
  * # A message
@@ -53,12 +58,15 @@
  * - Only the types 0 (a plain message) and 19 (a reply) are a new message of a person. A
  *   message of any other type carries the subtype `type_` and the number, which authorization
  *   refuses: so the name the owner gives a thread is no prompt.
- * - `text` is the content as it was typed. Nothing is decoded. One thing is rewritten: the old
- *   form of a user mention, `<@!id>`, becomes `<@id>`, the form the core reads.
+ * - `text` is the content as it was typed. Nothing is decoded. Two things are done to it: the
+ *   old form of a user mention, `<@!id>`, becomes `<@id>`, the form the core reads; and a
+ *   mention of the bot's own role that the text begins with is taken off, as the core takes a
+ *   leading mention of the bot's user off (see "The bot's own role").
  * - `mentions` lists whom the message mentions, each once (`mentionsOf`). A mention counts only
  *   when Discord itself lists it: a user when the message's `mentions` hold that user, a role
  *   when its `mention_roles` hold that role, everyone and here when its `mention_everyone` is
  *   true. A role and everyone stand in the list as `NOT_A_USER`: they address somebody else.
+ *   The bot's own role is the one exception: it stands in the list as this bot.
  *   The text says only in which order: whom its tokens name, in the order the tokens first
  *   stand in it. A token that Discord does not list is text and addresses nobody: it stood in
  *   code, or names nobody. What Discord lists and no token names is a mention all the same, as
@@ -122,6 +130,45 @@
  * holds "Member properties for this message's author". A `user` beside the member of a click,
  * and a user inside the member of a message, is not read, whoever it names.
  *
+ * # The bot's own role
+ *
+ * Discord gives a bot a role of its own in a server, and its client offers that role beside the
+ * bot to a person who types the bot's name. A mention of that role is meant for the bot. So
+ * the adapter keeps which role of the server is the bot's own (`Known.botRoleId`), and the
+ * conversion tells it which one that is (the outcome `bot_role`):
+ *
+ * - GUILD_CREATE lists the roles of the server. The bot's own is the first of them whose tags
+ *   name this bot's user, and a list that holds no such role says that the bot has none. A
+ *   server that lists no roles says nothing of it, and what was known stays. One role of the
+ *   list that cannot be read makes the list say nothing either. The threads and the roles of a
+ *   server are read each on their own: what cannot be read of the one keeps nothing of the
+ *   other back.
+ * - GUILD_ROLE_CREATE and GUILD_ROLE_UPDATE carry one role. When its tags name this bot's user,
+ *   it is the bot's own from now on. When they do not, and the role is the one that was known
+ *   as the bot's own, the bot has none from now on. Any other role is nothing.
+ * - GUILD_ROLE_DELETE names one role. When it is the one that was known as the bot's own, the
+ *   bot has none from now on. Any other role is nothing.
+ *
+ * While the bot's own role is known, a mention of it that Discord lists for a message counts
+ * as a mention of this bot, in the place its token has in the text; listed without a token it
+ * comes last, as this bot does. A text that begins with that mention is handed on without it:
+ * without the token, a comma or a colon directly behind it when white space or the end of the
+ * text follows, and the white space around them. That is how the core takes a leading mention
+ * of the bot's user off a text (`core/router.ts`); it knows no role, so the role is taken off
+ * here. A token of the role that Discord does not list is text, like any token it does not
+ * list. Every other role addresses somebody else, and so does every role while the bot's own
+ * is not known.
+ *
+ * documented: topics/permissions (Role Structure): `tags`, "the tags this role has", may be
+ * missing; (Role Tags Structure): `bot_id`, "the id of the bot this role belongs to", may be
+ * missing; resources/guild (Guild Structure): `roles`, "roles in the guild"; events/
+ * gateway-events (Guild Role Create, Guild Role Update): `guild_id` and `role`; (Guild Role
+ * Delete): `guild_id` and `role_id`; events/gateway (List of Intents): GUILDS carries the three
+ * events of a role.
+ * recalled, to be measured: `bot_id` holds the id of the bot's user; the role the client offers
+ * beside the bot is the role with that tag; a bot has one such role in a server at the most;
+ * and Discord lists the role in `mention_roles` when a person who may mention it names it.
+ *
  * # Where a channel hangs
  *
  * An event names its channel and not what that channel is. The adapter keeps what it learned
@@ -145,11 +192,11 @@
  *   of a message, an edit, a deletion, a click and a thread; `bot` of an author; `webhook_id`,
  *   `application_id`, `sticker_items` and `message_snapshots` of a message; `edited_timestamp`
  *   of an update, where `null` says that the message was never edited; `channel_id` of an
- *   interaction; `threads` of a server.
+ *   interaction; `threads` and `roles` of a server; `tags` of a role, and `bot_id` of its tags.
  * - A field that must be there cannot be read when it is absent, and `null` is no value of
  *   one: the ids, the type, the author, the content, the attachments, the time of a new
- *   message, and what a message says of whom it mentions (`mentions`, `mention_roles` and
- *   `mention_everyone`).
+ *   message, what a message says of whom it mentions (`mentions`, `mention_roles` and
+ *   `mention_everyone`), and the role and the server of an event about a role.
  * - A field that is there and does not hold what belongs there cannot be read: an id that is
  *   no id of Discord (`isDiscordId`), a text that is no text, a list that is no list. It is
  *   never read as absent, whether it may be missing or not.
@@ -223,6 +270,12 @@ export type Known = {
    */
   applicationId: string;
   /**
+   * The bot's own role in the server: the one role whose mention is a mention of the bot. It is
+   * what the outcome `bot_role` said last. Undefined, or anything else that is no id of
+   * Discord, while the server has shown no such role: then every role is somebody else's.
+   */
+  botRoleId?: string | undefined;
+  /**
    * What the adapter has learned of a channel that is not the machine channel; undefined when
    * it has learned nothing of it yet. Anything else than `thread` and undefined counts as
    * `elsewhere`.
@@ -239,7 +292,10 @@ export type Known = {
 export type NothingReason =
   /** One of the four ids the adapter was told is no id of Discord. */
   | 'unconfigured'
-  /** An event the bridge does not act on. */
+  /**
+   * An event the bridge does not act on: one that is not of the table, or one about a role that
+   * is not the bot's own.
+   */
   | 'other_event'
   /** A field the conversion reads is missing, holds what does not belong there, or throws when it is read. */
   | 'unreadable'
@@ -285,6 +341,8 @@ export type Outcome =
   | { kind: 'channel'; channelId: string; standing: ChannelStanding }
   /** The thread was deleted: forget what was learned of it. */
   | { kind: 'forget'; channelId: string }
+  /** This is the bot's own role from now on; without a `roleId` the bot has no role of its own. */
+  | { kind: 'bot_role'; roleId?: string }
   /** Nothing. `field` is the name of the field that cannot be read, where one cannot. */
   | { kind: 'nothing'; reason: NothingReason; field?: string };
 
@@ -416,17 +474,39 @@ function timeOf(value: unknown): number | undefined {
 // ----------------------------------------------------------------------------- text and mentions
 
 /**
+ * The comma or colon people put behind a name, ASCII or full-width, as `core/router.ts` reads
+ * one: it belongs to the mention in front of it when white space or the end of the text follows.
+ */
+const ADDRESS_MARK = /^[,:\uFF0C\uFF1A](?=\s|$)/u;
+
+/**
  * The text a person typed, as the core reads it: the content of the message with the old form
- * of a user mention, `<@!id>`, rewritten as `<@id>`. Nothing else is changed.
+ * of a user mention, `<@!id>`, rewritten as `<@id>`, and without the mention of the bot's own
+ * role it begins with. Nothing else is changed.
+ *
+ * The mention of the role is taken off as `core/router.ts` takes a leading mention of the bot's
+ * user off: the token, a comma or a colon directly behind it when white space or the end of
+ * the text follows, and the white space around them. One mention is taken off, and only where
+ * nothing but white space stands in front of it.
  *
  * documented: reference (Message Formatting): "User mentions with an exclamation point are
- * deprecated and should be handled like any other user mention."
+ * deprecated and should be handled like any other user mention", and a role is written
+ * `<@&ROLE_ID>`.
  * recalled, to be measured: the content of a message is what was typed, with nothing escaped.
+ *
+ * @param ownRole The bot's own role when Discord lists it for the message. What is no id of
+ *   Discord is no role, and nothing is taken off for it.
  */
-export function typedText(content: string): string {
-  return content.replace(/<@!([^<>]*)>/g, (whole, inner: string) =>
+export function typedText(content: string, ownRole?: string): string {
+  const text = content.replace(/<@!([^<>]*)>/g, (whole, inner: string) =>
     isDiscordId(inner) ? `<@${inner}>` : whole,
   );
+  if (!isDiscordId(ownRole)) return text;
+  const start = text.trimStart();
+  const token = `<@&${ownRole}>`;
+  if (!start.startsWith(token)) return text;
+  const rest = start.slice(token.length);
+  return rest.slice(ADDRESS_MARK.exec(rest)?.[0].length ?? 0).trimStart();
 }
 
 /**
@@ -472,6 +552,9 @@ const PLACES_A_MENTION = /<@([!&]?)(\d+)>|@everyone|@here/g;
  * 3. Last this bot, when Discord lists it and no token names it: the owner answered a message
  *    of this bot.
  *
+ * The bot's own role is this bot: where Discord lists that role, its token places this bot in
+ * the list, and listed without a token it is this bot without a token. It is never `NOT_A_USER`.
+ *
  * A token that Discord does not list is text: it stood in code, or names nobody. So no text
  * puts into the list whom Discord does not list, and none keeps out of it whom Discord lists.
  *
@@ -484,10 +567,13 @@ const PLACES_A_MENTION = /<@([!&]?)(\d+)>|@everyone|@here/g;
  * in which order `mentions` lists its users, which is why the text gives the order.
  *
  * @param botUserId The user of this bot: the one mention without a token that comes last.
+ * @param botRoleId The bot's own role, when one is known. What is no id of Discord is no role.
  */
-export function mentionsOf(content: string, listed: Listed, botUserId: string): string[] {
+export function mentionsOf(content: string, listed: Listed, botUserId: string, botRoleId?: string): string[] {
   const users = new Set(listed.users);
   const roles = new Set(listed.roles);
+  /** The bot's own role where Discord lists it for this message: it is this bot there. */
+  const ownRole = isDiscordId(botRoleId) && roles.has(botRoleId) ? botRoleId : undefined;
   /** Whom the tokens that count name, in the order they first stand in the text. */
   const named = new Set<string>();
   const namedRoles = new Set<string>();
@@ -500,16 +586,18 @@ export function mentionsOf(content: string, listed: Listed, botUserId: string): 
     } else if (mark === '&') {
       if (!roles.has(id)) continue;
       namedRoles.add(id);
-      named.add(NOT_A_USER);
+      named.add(id === ownRole ? botUserId : NOT_A_USER);
     } else if (users.has(id)) {
       named.add(id);
     }
   }
   const others = listed.users.filter((user) => user !== botUserId && !named.has(user));
   const unnamedMark =
-    (listed.everyone && !namesEveryone) || listed.roles.some((role) => !namedRoles.has(role));
+    (listed.everyone && !namesEveryone) ||
+    listed.roles.some((role) => role !== ownRole && !namedRoles.has(role));
   const first = unnamedMark ? [...others, NOT_A_USER] : others;
-  const last = users.has(botUserId) && !named.has(botUserId) ? [botUserId] : [];
+  const listsBot = users.has(botUserId) || ownRole !== undefined;
+  const last = listsBot && !named.has(botUserId) ? [botUserId] : [];
   return [...new Set([...first, ...named, ...last])];
 }
 
@@ -683,14 +771,18 @@ function writtenIn(message: Json, known: Known): Written {
     listIn(message, 'attachments').length +
     listIfThere(message, 'sticker_items').length +
     listIfThere(message, 'message_snapshots').length;
+  const listed = listedIn(message);
+  // The bot's own role counts in a message only where Discord lists it for that message.
+  const { botRoleId } = known;
+  const ownRole = listed.roles.find((role) => role === botRoleId);
   return {
     messageId,
     userId,
     botId: marked || userId === known.botUserId ? userId : (webhookId ?? applicationId),
     typed: TYPED.has(type),
     type,
-    text: typedText(content),
-    mentions: mentionsOf(content, listedIn(message), known.botUserId),
+    text: typedText(content, ownRole),
+    mentions: mentionsOf(content, listed, known.botUserId, ownRole),
     hasFiles: unread > 0,
   };
 }
@@ -919,18 +1011,80 @@ function threadsIn(threads: readonly unknown[], known: Known): Outcome[] {
 
 /**
  * documented: events/gateway-events (Guild Create): the guild, by its `id`, with `threads`, "all
- * active threads in the guild that current user has permission to view"; a guild that is not
- * available comes as its id alone and lists none.
+ * active threads in the guild that current user has permission to view", and with the roles a
+ * guild lists; a guild that is not available comes as its id alone and lists neither.
+ *
+ * The threads and the roles are read each on their own: what cannot be read of the one keeps
+ * nothing of the other back.
  */
 function readGuild(data: Json, known: Known): Outcome[] {
   if (idIn(data, 'id') !== known.guildId) return [nothing('other_guild')];
-  return threadsIn(listIfThere(data, 'threads'), known);
+  return [
+    ...guarded(() => threadsIn(listIfThere(data, 'threads'), known)),
+    ...guarded(() => rolesIn(data, known)),
+  ];
 }
 
 /** documented: events/gateway-events (Thread List Sync): `guild_id` and `threads`, the active threads of some channels. */
 function readThreadList(data: Json, known: Known): Outcome[] {
   if (idIn(data, 'guild_id') !== known.guildId) return [nothing('other_guild')];
   return threadsIn(listIn(data, 'threads'), known);
+}
+
+// ----------------------------------------------------------------------------- the bot's own role
+
+/** The outcome that says which role is the bot's own from now on, or that the bot has none. */
+function botRole(roleId: string | undefined): Outcome {
+  return roleId === undefined ? { kind: 'bot_role' } : { kind: 'bot_role', roleId };
+}
+
+/**
+ * The id of a role of the server, and whether the role is the bot's own: its tags name this
+ * bot's user.
+ *
+ * documented: topics/permissions (Role Structure): `id`, and `tags`, which may be missing; (Role
+ * Tags Structure): `bot_id`, "the id of the bot this role belongs to", which may be missing.
+ *
+ * @param within The field the role stands in, for the name of a field that cannot be read.
+ */
+function roleIn(role: unknown, known: Known, within: string): { roleId: string; own: boolean } {
+  if (!isRecord(role)) return cannotRead(within);
+  const roleId = idIn(role, 'id', `${within}.id`);
+  const tags = role.tags;
+  if (isMissing(tags)) return { roleId, own: false };
+  if (!isRecord(tags)) return cannotRead(`${within}.tags`);
+  return { roleId, own: idIfThere(tags, 'bot_id', `${within}.tags.bot_id`) === known.botUserId };
+}
+
+/**
+ * Which of the roles a server lists is the bot's own: the first one whose tags name this bot,
+ * or none of them. A server that lists no roles says nothing of it.
+ * documented: resources/guild (Guild Structure): `roles`, "roles in the guild".
+ */
+function rolesIn(data: Json, known: Known): Outcome[] {
+  const roles = data.roles;
+  if (isMissing(roles)) return [];
+  if (!Array.isArray(roles)) return cannotRead('roles');
+  const read = Array.from({ length: roles.length }, (_, index) => roleIn(roles[index], known, 'roles'));
+  return [botRole(read.find((role) => role.own)?.roleId)];
+}
+
+/**
+ * documented: events/gateway-events (Guild Role Create, Guild Role Update): `guild_id`, and
+ * `role`, the role that was created or updated.
+ */
+function readRole(data: Json, known: Known): Outcome[] {
+  if (idIn(data, 'guild_id') !== known.guildId) return [nothing('other_guild')];
+  const { roleId, own } = roleIn(data.role, known, 'role');
+  if (own) return [botRole(roleId)];
+  // The role that was the bot's own is that no more; any other role was never it.
+  return [roleId === known.botRoleId ? botRole(undefined) : nothing('other_event')];
+}
+
+/** documented: events/gateway-events (Guild Role Delete): `guild_id` and `role_id`. */
+function readRoleDeletion(data: Json, known: Known): Outcome[] {
+  if (idIn(data, 'guild_id') !== known.guildId) return [nothing('other_guild')];
+  return [idIn(data, 'role_id') === known.botRoleId ? botRole(undefined) : nothing('other_event')];
 }
 
 // ----------------------------------------------------------------------------- public API
@@ -947,6 +1101,9 @@ const READERS: ReadonlyMap<unknown, (data: Json, known: Known) => Outcome[]> = n
   ['THREAD_DELETE', readThreadDeletion],
   ['GUILD_CREATE', readGuild],
   ['THREAD_LIST_SYNC', readThreadList],
+  ['GUILD_ROLE_CREATE', readRole],
+  ['GUILD_ROLE_UPDATE', readRole],
+  ['GUILD_ROLE_DELETE', readRoleDeletion],
 ]);
 
 /**
