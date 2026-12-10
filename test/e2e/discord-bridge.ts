@@ -14,6 +14,15 @@
  * with an environment of four variables (the search path, the home directory, the temporary
  * directory and the language) and nothing of the environment of the test.
  *
+ * A daemon here waits by the times of production but for the waits its machine names
+ * (`DaemonWaits`), which go through the door `entry.ts` has for them. A wait is named where a
+ * scenario would otherwise sit it out although its length shows nothing: it changes how long
+ * the daemon waits, and nothing of what it does. Every machine names the pace of the outbox
+ * (`PACE_MS`), because hardly a scenario does not wait for a message of the bot; the others are
+ * named by the scenario that would wait for them, which says why. What these times are in
+ * production, and that a daemon that is named none waits by them, is held by unit tests
+ * (`test/unit/app-waits.test.ts`).
+ *
  * Chat is what the stand-in's model of the server holds (`FakeDiscord.world`). A person writes
  * and clicks through the builders of the stand-in, so Discord sends the daemon what it sends
  * for that, and what the bot wrote is read as the server shows it at that moment: a message at
@@ -29,8 +38,10 @@
  *
  * Every wait in here is a wait for a fact (a record of a stand-in, a file, a process that is
  * gone) with a time limit, and a wait that runs out says what the machine looked like at that
- * moment. A daemon that refuses an event leaves no record at the stand-in; `Machine.caughtUp`
- * is the wait for that: Discord's own word of how far its client has read.
+ * moment. A fact is looked for every few milliseconds (`Machine.until`), and one that the
+ * stand-in Discord records itself is waited for there (`Machine.recorded`): that wait is over
+ * with the record. A daemon that refuses an event leaves no record at the stand-in;
+ * `Machine.caughtUp` is the wait for that: Discord's own word of how far its client has read.
  *
  * What `doctor` says of a daemon is the row of the real checks about the health file the daemon
  * wrote, run in the test process (`Machine.doctorOnDaemon`). The command itself is not started:
@@ -132,8 +143,54 @@ const DISCORD_DOOR = 'discord';
 /** How a line of a daemon's error output begins that reports a connection its loopback guard refused. */
 const REFUSED_CONNECTION = 'e2e entry: refused a connection that leaves this machine: ';
 
-/** How often a fact that no event announces is looked at. */
-const LOOK_EVERY_MS = 25;
+/**
+ * Waits of a daemon that a machine names in place of the times the daemon waits by in
+ * production, in milliseconds, under the names `entry.ts` takes them by.
+ */
+export type DaemonWaits = {
+  /** The least time between two messages into one conversation. A second in production. */
+  postIntervalMs?: number;
+  /** How long what is still to be sent gets to leave when the daemon stops. Fifteen seconds in production. */
+  shutdownSendMs?: number;
+  /**
+   * The shortest and the longest wait before an attempt to reach Discord that follows a failed
+   * one. One second and fifteen in production.
+   */
+  reconnectMinMs?: number;
+  reconnectMaxMs?: number;
+  /** The least time between two Identifies of one daemon. Five and a half seconds in production. */
+  identifySpacingMs?: number;
+};
+
+/**
+ * The pace every machine names for its daemon: the least time between two messages into one
+ * conversation, ten milliseconds where production waits a second. No scenario holds the daemon
+ * to the length of that second, which is held with a clock of its own
+ * (`test/unit/outbox.test.ts`, `test/unit/app-waits.test.ts`): a scenario would only sit it out
+ * with every message of a thread. The pace is not nothing, so the outbox still gives every
+ * message of a conversation its turn by the clock.
+ */
+export const PACE_MS = 10;
+
+/**
+ * The waits a scenario names whose daemon has to reach Discord again: it tries again at once,
+ * where production waits one second and up to fifteen before an attempt that follows a failed
+ * one, and five and a half between two Identifies. How long a daemon waits before it tries
+ * again is held by the unit tests of the gateway client, with a clock of their own
+ * (`test/unit/discord-gateway.test.ts`).
+ */
+export const TRIES_AGAIN_AT_ONCE: DaemonWaits = {
+  reconnectMinMs: 20,
+  reconnectMaxMs: 100,
+  identifySpacingMs: 0,
+};
+
+/**
+ * How often a fact that no event announces is looked at: a file of the daemon, and what the
+ * stand-ins hold. A look reads a small file or a list in this process, so it costs next to
+ * nothing, and what a wait takes beyond the fact it waits for is half of this on average.
+ */
+const LOOK_EVERY_MS = 10;
 
 const ENTRY = join(import.meta.dirname, 'entry.ts');
 
@@ -577,8 +634,8 @@ export class Person {
   /** What Discord has of a click once the daemon has answered it. */
   async #answered(interaction: FakeInteraction, actionId: string): Promise<Click> {
     const machine = this.#machine;
-    await machine.until(
-      () => interaction.answered !== undefined || interaction.refused.length > 0,
+    await machine.recorded(
+      () => (interaction.answered !== undefined || interaction.refused.length > 0 ? true : undefined),
       `the daemon to answer a click on ${actionId}`,
     );
     const refused = interaction.refused.map((refusal) => refusal.code).join(', ');
@@ -723,6 +780,8 @@ export type MachineOptions = {
   discord?: FakeDiscordOptions;
   /** What the agents of the machine get on top of what every machine gives them. */
   agentEnvironment?: Readonly<Record<string, string>>;
+  /** The waits the machine names for its daemons beside the pace every machine names, or in its place. */
+  waits?: DaemonWaits;
 };
 
 /** What the fake model of a machine answers at this moment. */
@@ -755,6 +814,7 @@ export class Machine {
   readonly #groups = new Set<number>();
   readonly #script: Script;
   readonly #agentEnvironment: Readonly<Record<string, string>>;
+  readonly #waits: DaemonWaits;
   #over = false;
 
   private constructor(
@@ -763,6 +823,7 @@ export class Machine {
     model: FakeAnthropic,
     script: Script,
     agentEnvironment: Readonly<Record<string, string>>,
+    waits: DaemonWaits,
   ) {
     this.root = root;
     this.home = join(root, 'home');
@@ -783,6 +844,7 @@ export class Machine {
     this.model = model;
     this.#script = script;
     this.#agentEnvironment = agentEnvironment;
+    this.#waits = waits;
     this.owner = new Person(this, discord.owner);
     this.stranger = new Person(this, discord.stranger);
     this.otherBot = new Person(this, discord.otherBot);
@@ -805,7 +867,8 @@ export class Machine {
     try {
       discord = await new FakeDiscord(options.discord).start();
       model = await FakeAnthropic.start((view) => script.router(view));
-      const machine = new Machine(root, discord, model, script, options.agentEnvironment ?? {});
+      const waits = { postIntervalMs: PACE_MS, ...options.waits };
+      const machine = new Machine(root, discord, model, script, options.agentEnvironment ?? {}, waits);
       for (const directory of [machine.project, machine.tmp, dirname(machine.files.config)]) {
         mkdirSync(directory, { recursive: true, mode: 0o700 });
       }
@@ -859,11 +922,12 @@ export class Machine {
    * scratch files of Claude Code, which it would otherwise keep in a directory of the system
    * that all its sessions of one user share (docs/probes.md). Told the temporary directory of
    * the machine, it keeps them inside the root, and they go with it. What the machine was made
-   * with for its agents comes last.
+   * with for its agents comes last. Behind them stand the waits the machine names for its
+   * daemons.
    */
-  entryArguments(): [door: string, address: string, additions: string] {
+  entryArguments(): [door: string, address: string, additions: string, waits: string] {
     const additions = { ...this.model.env(), CLAUDE_CODE_TMPDIR: this.tmp, ...this.#agentEnvironment };
-    return [DISCORD_DOOR, this.chat.fake.apiUrl, JSON.stringify(additions)];
+    return [DISCORD_DOOR, this.chat.fake.apiUrl, JSON.stringify(additions), JSON.stringify(this.#waits)];
   }
 
   /**
@@ -1046,6 +1110,27 @@ export class Machine {
   }
 
   /**
+   * Wait for a fact the stand-in Discord holds (a request, a frame, an answer to a click): what
+   * `probe` returns once that is not undefined. The stand-in asks `probe` again whenever it has
+   * recorded or answered something, so the wait is over with the record and not at the next
+   * look. It is looked at as often as `until` looks all the same: the stand-in tells of what it
+   * records, and not of what it makes of an answer it keeps back.
+   * @throws after `WAIT_MS`, with what the machine looked like then; and when the scenario is over.
+   */
+  async recorded<T>(probe: () => T | undefined, what: string): Promise<T> {
+    const deadline = Date.now() + WAIT_MS;
+    for (;;) {
+      // A stand-in that was stopped ends every wait at once: the scenario is over then.
+      this.#refuseWhenOver();
+      const value = await this.chat.fake.until(probe, LOOK_EVERY_MS);
+      if (value !== undefined) return value;
+      if (Date.now() > deadline) {
+        throw new Error(`timed out after ${WAIT_MS} ms waiting for ${what}\n${this.report()}`);
+      }
+    }
+  }
+
+  /**
    * Wait until the daemon that is connected has read everything Discord sent it before this
    * call, and has done with it what it does at once. The stand-in asks for a heartbeat over the
    * same socket, and a heartbeat names the last event its client has taken (documented:
@@ -1069,13 +1154,13 @@ export class Machine {
     for (const which of ['the first', 'the second']) {
       const from = fake.heartbeats.length;
       fake.requestHeartbeat(connection.id);
-      await this.until(
+      await this.recorded(
         () =>
           fake.heartbeats
             .slice(from)
-            .some(
-              (beat) => beat.connId === connection.id && typeof beat.seq === 'number' && beat.seq >= last,
-            ),
+            .some((beat) => beat.connId === connection.id && typeof beat.seq === 'number' && beat.seq >= last)
+            ? true
+            : undefined,
         `the daemon to say that it has read what Discord sent it (${which} heartbeat)`,
       );
     }
@@ -1157,22 +1242,29 @@ export class Machine {
       // What runs below a daemon is noted while its parent still tells of it.
       for (const daemon of this.daemons) if (daemon.exit === undefined) daemon.descendants();
       const table = processTable();
-      killProcesses(this.running(table), table);
+      let left = this.running(table);
+      killProcesses(left, table);
       const ended = await Promise.allSettled(this.daemons.map((daemon) => daemon.exited(10_000)));
       for (const [index, outcome] of ended.entries()) {
         if (outcome.status === 'rejected') {
           findings.push(`daemon ${this.daemons[index]?.pid} of ${this.root} could not be killed`);
         }
       }
-      // A process that was killed is gone a moment later; one that started meanwhile is killed too.
-      for (let round = 0; round < 40; round += 1) {
-        const now = processTable();
-        const left = this.running(now);
-        if (left.length === 0) break;
-        killProcesses(left, now);
-        await pause(50);
+      // Where that look found nothing of the machine running, nothing of it is there that could
+      // start anything: the machine is at rest, and the one look was enough. Else a process that
+      // was killed is gone a moment later, and one that started meanwhile is killed too.
+      if (left.length > 0) {
+        for (let round = 0; round < 40; round += 1) {
+          const now = processTable();
+          left = this.running(now);
+          if (left.length === 0) break;
+          killProcesses(left, now);
+          await pause(50);
+        }
+        // What the last round killed gets one more look before it counts as still there.
+        if (left.length > 0) left = this.running();
       }
-      for (const row of this.running()) {
+      for (const row of left) {
         findings.push(`process ${row.pid} of ${this.root} is still running: ${row.command.slice(0, 120)}`);
       }
     });

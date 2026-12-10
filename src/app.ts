@@ -100,7 +100,7 @@ import {
   writeHealth,
 } from './health.ts';
 import type { AgentDriver } from './ports.ts';
-import { createRuntime } from './runtime.ts';
+import { createRuntime, type RuntimeWaits } from './runtime.ts';
 
 export type AppOptions = {
   /** Home directory of the account the bridge runs as. */
@@ -121,12 +121,17 @@ export type AppOptions = {
    * - `sandbox`: the result of the sandbox check, to skip the real one.
    * - `drivers`: agent drivers to use instead of the real ones.
    * - `writeHealth`: writes the health file in place of `writeHealth`, to see every state.
+   * - `waits`: waits of the bridge in place of its own (`RuntimeWaits` of `runtime.ts`): the
+   *   pace of the outbox, and how long what is still to be sent gets to leave at a stop. A test
+   *   names them so that it does not sit out a time whose length shows nothing: they change how
+   *   long the bridge waits, and nothing of what it does.
    */
   overrides?: ChatOverrides & {
     agentEnvironment?: typeof agentEnvironment;
     sandbox?: SandboxCheck;
     drivers?: Partial<Record<AgentKind, AgentDriver>>;
     writeHealth?: typeof writeHealth;
+    waits?: RuntimeWaits;
   };
 };
 
@@ -359,6 +364,7 @@ export async function startApp(options: AppOptions): Promise<App> {
       ...(options.overrides?.agentEnvironment === undefined
         ? {}
         : { agentEnvironment: options.overrides.agentEnvironment }),
+      ...(options.overrides?.waits === undefined ? {} : { waits: options.overrides.waits }),
     });
 
     let stopping: Promise<number> | undefined;

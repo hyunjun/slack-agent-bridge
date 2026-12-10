@@ -52,6 +52,7 @@ import {
   PROJECT_ALIAS,
   type Shown,
   shownAs,
+  TRIES_AGAIN_AT_ONCE,
   tokenIn,
   VERSION,
   WAIT_MS,
@@ -67,6 +68,12 @@ import {
 // and no credential, and every scenario with an agent asserts that the fake received the model
 // traffic. Nothing here has met Discord either: what passes says that the bridge and the
 // stand-in read Discord's documentation alike.
+//
+// A daemon here waits by the times of production but for the waits its machine names
+// (`DaemonWaits` of `discord-bridge.ts`): every machine names the pace of the outbox, and a
+// scenario names another wait where it would sit that time out although its length shows
+// nothing, and says so there. No scenario holds a daemon to the length of such a time: the
+// numbers of production are held by `test/unit/app-waits.test.ts`.
 installLoopbackGuard();
 
 const bench = new Bench();
@@ -935,15 +942,38 @@ const NOT_THIS_APPLICATION: Said = {
 };
 
 /**
+ * Where a look at a machine stood: how many requests the stand-in Discord held, how many lines
+ * the log, which messages of the bot stood in the server, how many requests the model had, and
+ * which agents ran. What comes after a look is what lies beyond these.
+ */
+type Looked = {
+  requests: number;
+  log: number;
+  written: ReadonlySet<string>;
+  asked: number;
+  agents: readonly number[];
+};
+
+/**
  * Let one row of the table happen and hold the daemon to it. Discord sent the daemon what the
  * row says, and the daemon read it. It asked Discord for what the row says and for nothing else:
  * so it wrote nothing, reacted to nothing and started no thread. It started no agent and asked
  * no model. And its log gained the one line of the row, or none.
  * @param turn The message of a turn that waits meanwhile: it redraws itself, whoever writes.
+ * @param from Where the look of the row before this one stood. The row is then held to
+ *   everything since that look, and not only to what follows its own event. Without it the
+ *   machine is looked at before the row begins.
+ * @returns Where the look of this row stood.
  */
-async function refuses(machine: Machine, daemon: Daemon, row: Refused, turn?: Shown): Promise<void> {
+async function refuses(
+  machine: Machine,
+  daemon: Daemon,
+  row: Refused,
+  turn?: Shown,
+  from?: Looked,
+): Promise<Looked> {
   const { fake } = machine.chat;
-  const before = {
+  const before: Looked = from ?? {
     requests: fake.requests.length,
     log: machine.log().length,
     written: new Set(machine.chat.messages().map((message) => message.id)),
@@ -953,49 +983,77 @@ async function refuses(machine: Machine, daemon: Daemon, row: Refused, turn?: Sh
   const written = await row.act();
   const says = row.says?.(written);
   const asks = row.asks ?? [];
-  const asked = (): FakeRequest[] =>
+  /** The requests since the look before, without the redraws of the turn that waits. */
+  const asked = (to?: number): FakeRequest[] =>
     fake.requests
-      .slice(before.requests)
+      .slice(before.requests, to)
       .filter((request) => !(request.route === ROUTES.editMessage && request.params.message === turn?.id));
-  const said = (): Said[] =>
-    machine
-      .log()
-      .slice(before.log)
-      .map(({ level, msg, fields }) => ({ level, msg, fields }));
+  const said = (lines: readonly LogLine[]): Said[] =>
+    lines.slice(before.log).map(({ level, msg, fields }) => ({ level, msg, fields }));
 
   // The daemon has read the event. What it asks of Discord and says about it follows at once.
   await machine.caughtUp();
   await machine.until(
     () =>
       asked().filter((request) => request.responded !== undefined).length >= asks.length &&
-      said().length >= (says === undefined ? 0 : 1),
+      said(machine.log()).length >= (says === undefined ? 0 : 1),
     `the daemon to deal with what happened: ${row.what}`,
   );
   await fake.barrier();
 
+  // The look the row is held to. Each record is read once, and where that reading stood is
+  // where the next row begins: what the daemon does behind this look is held against that row.
+  const requests = fake.requests.length;
+  const log = machine.log();
+  const messages = machine.chat.messages().map((message) => message.id);
   if (written !== undefined) {
     assert.equal(machine.chat.sentOf(written), row.sent ?? 1, `${row.what}: how often Discord sent it`);
   }
   assert.deepEqual(
-    asked().map((request) => request.route),
+    asked(requests).map((request) => request.route),
     asks,
     `${row.what}: what the daemon asked of Discord`,
   );
-  assert.deepEqual(said(), says === undefined ? [] : [says], `${row.what}: what the log says`);
+  assert.deepEqual(said(log), says === undefined ? [] : [says], `${row.what}: what the log says`);
   assert.deepEqual(
-    machine.chat
-      .messages()
-      .map((message) => message.id)
-      .filter((id) => !before.written.has(id)),
+    messages.filter((id) => !before.written.has(id)),
     [],
     `${row.what}: the bot wrote a message`,
   );
-  assert.deepEqual(
-    agentsOf(daemon).map((agent) => agent.pid),
-    before.agents,
-    `${row.what}: the agents that run`,
-  );
-  assert.equal(machine.model.requests.length, before.asked, `${row.what}: a model was asked`);
+  const agents = agentsOf(daemon).map((agent) => agent.pid);
+  assert.deepEqual(agents, before.agents, `${row.what}: the agents that run`);
+  const askedOfModel = machine.model.requests.length;
+  assert.equal(askedOfModel, before.asked, `${row.what}: a model was asked`);
+  return { requests, log: log.length, written: new Set(messages), asked: askedOfModel, agents };
+}
+
+/**
+ * Let the rows of a table happen one after the other and hold the daemon to each (`refuses`).
+ * Every row begins where the look of the row before it stood, so the table accounts for all the
+ * daemon did while it lasted: a request, a line of the log, a message, a question to the model
+ * or an agent that comes behind the look of one row fails the next. Behind the last row the
+ * machine is looked at once more, with nothing made to happen: what came late for that row
+ * fails there. The process table is read once before the first row and once for every look.
+ * @param turn The message of a turn that waits meanwhile.
+ * @param over What the scenario holds the machine to when a row is over, beside what `refuses`
+ *   holds: it reads, and makes nothing happen.
+ */
+async function refusesEach(
+  machine: Machine,
+  daemon: Daemon,
+  table: readonly Refused[],
+  turn?: Shown,
+  over?: (row: Refused) => void,
+): Promise<void> {
+  let looked: Looked | undefined;
+  for (const row of table) {
+    looked = await refuses(machine, daemon, row, turn, looked);
+    over?.(row);
+  }
+  const last = table.at(-1);
+  if (last === undefined) return;
+  const nothingMore: Refused = { what: `behind the last row (${last.what})`, act: () => undefined };
+  await refuses(machine, daemon, nothingMore, turn, looked);
 }
 
 describe('Whom the daemon on a machine of Discord obeys', () => {
@@ -1136,7 +1194,7 @@ describe('Whom the daemon on a machine of Discord obeys', () => {
           says: () => NOT_THIS_APPLICATION,
         },
       ];
-      for (const row of table) await refuses(machine, daemon, row);
+      await refusesEach(machine, daemon, table);
 
       // The daemon read all of it: a command of the owner at the top is answered behind it.
       const question = machine.owner.write('!version');
@@ -1256,7 +1314,7 @@ describe('Whom the daemon on a machine of Discord obeys', () => {
           },
         },
       ];
-      for (const row of whileItWaits) await refuses(machine, daemon, row, activity);
+      await refusesEach(machine, daemon, whileItWaits, activity);
 
       // The task is where it was: nothing is written, and the card stands as it stood and waits.
       assert.equal(existsSync(target), false, 'the file was written before the owner decided');
@@ -1292,7 +1350,7 @@ describe('Whom the daemon on a machine of Discord obeys', () => {
           },
         },
       ];
-      for (const row of whenItRests) await refuses(machine, daemon, row);
+      await refusesEach(machine, daemon, whenItRests);
 
       // The daemon read all of it: a command of the owner in the thread is answered behind it.
       machine.owner.reply(task, '!version');
@@ -1475,8 +1533,21 @@ describe('Whom the daemon on a machine of Discord obeys', () => {
           },
         },
       ];
-      for (const row of toAnotherBot) await refuses(machine, daemon, row);
-      assert.equal(machine.session()?.phase, 'idle', 'the task is at rest as it was');
+      await refusesEach(machine, daemon, toAnotherBot);
+
+      // The daemon read all of it: a command of the owner in the thread is answered behind it.
+      // By then the bridge has been handed every line of the table, however long the hand-over
+      // of each took, and the machine holds the one task, at rest as it was.
+      machine.owner.reply(task, '!version');
+      await machine.until(
+        () => machine.chat.thread(task).find((message) => message.text.includes(VERSION)),
+        'the answer to the command',
+      );
+      assert.deepEqual(
+        machine.state()?.sessions.map(({ id, phase }) => ({ id, phase })),
+        [{ id: rested.id, phase: 'idle' }],
+        'a line for another bot began a task, or the task is not at rest as it was',
+      );
 
       assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
       assert.equal(daemon.stderr, '');
@@ -1888,10 +1959,7 @@ describe('Who switches a task to automatic mode on a machine of Discord', () => 
           says: () => NOT_ACKNOWLEDGED,
         },
       ];
-      for (const row of whileItHasNotAsked) {
-        await refuses(machine, daemon, row, activity);
-        asItWas(row.what, card);
-      }
+      await refusesEach(machine, daemon, whileItHasNotAsked, activity, (row) => asItWas(row.what, card));
 
       // The owner taps the button that asks twice, the second time before the card has changed,
       // as a finger does that taps twice. Discord makes a click of each, and each is a question
@@ -1967,10 +2035,7 @@ describe('Who switches a task to automatic mode on a machine of Discord', () => 
           says: (written) => notTheOwner('message', inThread(written)),
         },
       ];
-      for (const row of onceItAsks) {
-        await refuses(machine, daemon, row, activity);
-        asItWas(row.what, asking);
-      }
+      await refusesEach(machine, daemon, onceItAsks, activity, (row) => asItWas(row.what, asking));
 
       // The owner takes the question back: the card stands as it was posted, and the request waits.
       await machine.owner.click(asking, QUESTION_ACTIONS.cancelApproveAndAuto);
@@ -2203,11 +2268,10 @@ describe('Who switches a task to automatic mode on a machine of Discord', () => 
           says: () => NOT_THIS_APPLICATION,
         },
       ];
-      for (const row of whileItAsks) {
-        await refuses(machine, daemon, row, activity);
+      await refusesEach(machine, daemon, whileItAsks, activity, (row) => {
         asItWas(row.what);
         assert.deepEqual(machine.chat.message(control.id), again, `${row.what}: what the header shows`);
-      }
+      });
 
       // The owner taps the button that confirms: the task is in automatic mode. A task in that
       // mode does not ask about a file in its working directory: the one that waited is allowed,
@@ -2358,21 +2422,23 @@ describe('Who switches a task to automatic mode on a machine of Discord', () => 
 
       // Now the bridge is handed the tap. It is no choice any more: the line is drawn once more
       // where it stands, and that is all. The task asks as it did, and nothing was written.
-      await refuses(machine, daemon, {
-        what: 'the tap on the button that confirms reaches the bridge when the task was stopped',
-        act: () => {
-          onItsWay.release();
-          return undefined;
+      await refusesEach(machine, daemon, [
+        {
+          what: 'the tap on the button that confirms reaches the bridge when the task was stopped',
+          act: () => {
+            onItsWay.release();
+            return undefined;
+          },
+          asks: [ROUTES.editMessage],
+          says: () =>
+            toldOfClick(decided, inThread(card), {
+              action: ACTIONS.approveAndAuto,
+              approval: asked.id,
+              session: begun.id,
+              state: 'cancelled',
+            }),
         },
-        asks: [ROUTES.editMessage],
-        says: () =>
-          toldOfClick(decided, inThread(card), {
-            action: ACTIONS.approveAndAuto,
-            approval: asked.id,
-            session: begun.id,
-            state: 'cancelled',
-          }),
-      });
+      ]);
       assert.deepEqual(machine.chat.message(card.id), { ...over, edits: over.edits + 1 });
       assert.deepEqual(
         [machine.session()?.mode, machine.state()?.approvals.map((approval) => approval.state)],
@@ -2487,16 +2553,18 @@ describe('Who switches a task to automatic mode on a machine of Discord', () => 
       const second = await machine.start();
       await machine.caughtUp();
       assert.deepEqual(machine.chat.message(control.id), asking, 'the header stands as it stood');
-      await refuses(machine, second, {
-        what: 'a member who is not the owner taps the button that confirms on a header that asked a daemon before this one',
-        act: async () => {
-          const tap = await machine.stranger.click(asking, ACTIONS.setAuto);
-          assertAnsweredInTime(tap, 'the tap of that member');
-          return undefined;
+      await refusesEach(machine, second, [
+        {
+          what: 'a member who is not the owner taps the button that confirms on a header that asked a daemon before this one',
+          act: async () => {
+            const tap = await machine.stranger.click(asking, ACTIONS.setAuto);
+            assertAnsweredInTime(tap, 'the tap of that member');
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => notTheOwner('action', place),
         },
-        asks: [ROUTES.interactionCallback],
-        says: () => notTheOwner('action', place),
-      });
+      ]);
       assert.deepEqual(machine.chat.message(control.id), asking);
       assert.equal(machine.session()?.mode, 'ask');
 
@@ -2833,7 +2901,7 @@ describe('What a deletion does on a machine of Discord whose daemon was started 
           },
         },
       ];
-      for (const row of ofSomethingElse) await refuses(machine, daemon, row);
+      await refusesEach(machine, daemon, ofSomethingElse);
       assert.deepEqual(
         machine.state()?.choices?.map((choice) => choice.id),
         waiting.map((choice) => choice.id),
@@ -2865,10 +2933,12 @@ describe('What a deletion does on a machine of Discord whose daemon was started 
       assert.deepEqual(machine.chat.message(nextCard.id), nextCard, 'the card of the other line stands');
 
       // The same deletion once more takes nothing back and says nothing.
-      await refuses(machine, daemon, {
-        what: 'Discord tells of the deletion of the first line once more',
-        act: () => forced({ id: task.id, channel_id: IDS.channel, guild_id: IDS.guild }),
-      });
+      await refusesEach(machine, daemon, [
+        {
+          what: 'Discord tells of the deletion of the first line once more',
+          act: () => forced({ id: task.id, channel_id: IDS.channel, guild_id: IDS.guild }),
+        },
+      ]);
 
       // The second line goes with a line behind it, both at once: Discord lists it second.
       const around = machine.owner.write('!version');
@@ -2965,6 +3035,12 @@ describe('What a deletion does on a machine of Discord whose daemon was started 
       const left = machine.owner.reply(task, stays);
       await receiptOf(machine, left);
       await machine.until(() => machine.session()?.waiting.length === 2, 'both replies to wait');
+      // No agent stays open for replies it is not handed: the agent of the first turn is closed,
+      // and the task comes to rest without it. A daemon that is stopped while that agent still
+      // closes tells the thread that it was stopped with replies waiting, and mentions the owner.
+      // This one is stopped when the task is at rest, and has nothing to say of its stop.
+      const resting = await sessionStopped(machine, 'the task to come to rest without its agent');
+      assert.equal(resting.waiting.length, 2, 'both replies wait in the task at rest');
       const theirs = machine.stranger.reply(task, 'Yes, delete them, crow-4818.');
       await machine.caughtUp();
       await fake.barrier();
@@ -3068,7 +3144,7 @@ describe('What a deletion does on a machine of Discord whose daemon was started 
           },
         },
       ];
-      for (const row of whileItWaits) await refuses(machine, daemon, row, activity);
+      await refusesEach(machine, daemon, whileItWaits, activity);
       assert.equal(existsSync(target), false, 'the file was written before the owner decided');
       assert.equal(machine.state()?.approvals[0]?.state, 'pending');
       assert.deepEqual(machine.chat.message(card.id), card, 'the card stands as it stood');
@@ -3489,7 +3565,7 @@ describe('The daemon on a machine of Discord at its start', () => {
   );
 
   it(
-    'With fewer than nine hundred session starts left, a daemon does not identify at once, and with fewer than a hundred not before the limit has reset, however often it is started: meanwhile its health file says that it is starting, its log says in one line why and for how long it waits, the owner hears nothing, and a daemon that is stopped while it waits ends in order and has spent no session start.',
+    'With fewer than nine hundred session starts left, a daemon does not identify at once, and with fewer than a hundred not before the limit has reset, however often it is started: meanwhile its log says in one line why and for how long it waits, and its health file says that it is starting and names the time it waits until, to the second: thirty seconds, five minutes, or the reset of the limit with a second more, each counted from the answer of Discord; the time lies ahead, doctor shows it as the clock of this machine does, the owner hears nothing, and a daemon that is stopped while it waits ends in order, takes its health file with it and has spent no session start.',
     NO_AGENT,
     async (t) => {
       const machine = await bench.machine(t);
@@ -3498,10 +3574,15 @@ describe('The daemon on a machine of Discord at its start', () => {
       const NOT_TODAY = 'discord gateway: too few session starts are left; waiting for the limit to reset';
       // When the limit resets, as Discord says with the limit: in an hour.
       const resetAfterMs = 3_600_000;
+      // How long the daemon waits, given in how long Discord said that the limit resets. Above a
+      // hundred session starts the wait is the client's own; below, it is what Discord says of
+      // the reset, and a second more.
+      const halfAMinute = (): number => 30_000;
+      const fiveMinutes = (): number => 300_000;
+      const untilTheReset = (resetAfter: number): number => resetAfter + 1000;
       // How many session starts are left, how often a daemon is started with them, what the
-      // log says with which level, and how long the daemon says that it waits, at the least and
-      // at the most. Above a hundred the wait is the client's own; below, it is what Discord
-      // says of the reset, and a second more.
+      // log says with which level, how long the log says that the daemon waits, at the least
+      // and at the most, and how long it waits by the time its health file names.
       const rows: [
         left: number,
         starts: number,
@@ -3509,22 +3590,23 @@ describe('The daemon on a machine of Discord at its start', () => {
         says: string,
         atLeastMs: number,
         atMostMs: number,
+        waitOf: (resetAfter: number) => number,
       ][] = [
-        [899, 1, 'info', SOON, 30_000, 30_000],
-        [600, 5, 'info', SOON, 30_000, 30_000],
-        [500, 1, 'info', SOON, 30_000, 30_000],
-        [499, 1, 'info', SOON, 300_000, 300_000],
-        [100, 1, 'info', SOON, 300_000, 300_000],
-        [99, 5, 'warn', NOT_TODAY, resetAfterMs - WAIT_MS, resetAfterMs + 1000],
-        [0, 1, 'warn', NOT_TODAY, resetAfterMs - WAIT_MS, resetAfterMs + 1000],
+        [899, 1, 'info', SOON, 30_000, 30_000, halfAMinute],
+        [600, 5, 'info', SOON, 30_000, 30_000, halfAMinute],
+        [500, 1, 'info', SOON, 30_000, 30_000, halfAMinute],
+        [499, 1, 'info', SOON, 300_000, 300_000, fiveMinutes],
+        [100, 1, 'info', SOON, 300_000, 300_000, fiveMinutes],
+        [99, 5, 'warn', NOT_TODAY, resetAfterMs - WAIT_MS, resetAfterMs + 1000, untilTheReset],
+        [0, 1, 'warn', NOT_TODAY, resetAfterMs - WAIT_MS, resetAfterMs + 1000, untilTheReset],
       ];
       let started = 0;
 
-      for (const [left, starts, level, says, atLeastMs, atMostMs] of rows) {
+      for (const [left, starts, level, says, atLeastMs, atMostMs, waitOf] of rows) {
         fake.setSessionStarts({ remaining: left, resetAfterMs });
         for (let start = 1; start <= starts; start += 1) {
           const which = `${left} left, start ${start}`;
-          const mark = machine.log().length;
+          const mark = { log: machine.log().length, asked: fake.calls(ROUTES.gatewayBot).length };
           const daemon = machine.launch();
           started += 1;
           // (A daemon that identifies has spent a session start, which ends the wait as well.)
@@ -3532,34 +3614,54 @@ describe('The daemon on a machine of Discord at its start', () => {
             assert.equal(fake.identifies.length, 0, `${which}: the daemon identified`);
             return machine
               .log()
-              .slice(mark)
+              .slice(mark.log)
               .find((line) => line.msg === SOON || line.msg === NOT_TODAY);
           }, `the daemon to say why it does not identify (${which})`);
           const waitMs = Number(waits.fields?.waitMs);
           assert.deepEqual([waits.level, waits.msg, waits.fields?.remaining], [level, says, left], which);
           assert.ok(waitMs >= atLeastMs && waitMs <= atMostMs, `${which}: the daemon waits ${waitMs} ms`);
 
-          // It asked how many session starts are left, and went no further: nothing is opened.
-          // Its health file says that it is starting, and it has said nothing in the server.
-          await fake.barrier();
-          assert.deepEqual([fake.connections.length, fake.identifies.length], [0, 0], which);
-          const health = machine.health();
+          // Its health file says that it is starting, and names the time it waits until: so long
+          // after Discord answered how many session starts are left, to the second. The time lies
+          // ahead, and doctor shows it as the clock of this machine does.
+          const { health, until } = await waitingForSessionStarts(machine, daemon);
+          const asked = fake.calls(ROUTES.gatewayBot)[mark.asked];
+          assert.ok(asked !== undefined, `${which}: the daemon asked how many session starts are left`);
+          const answer = asked.response?.body as
+            | { session_start_limit?: { remaining?: number; reset_after?: number } }
+            | undefined;
+          const limit = answer?.session_start_limit;
+          assert.equal(limit?.remaining, left, which);
+          const expected = timeOf(fake, asked) + waitOf(limit?.reset_after ?? Number.NaN);
+          assert.ok(
+            Math.abs(until - expected) <= TO_THE_SECOND_MS,
+            `${which}: the daemon names a time ${until - expected} ms from the one it waits until`,
+          );
+          assert.ok(until > Date.now(), `${which}: the time has passed`);
           assert.deepEqual(
-            { pid: health?.pid, state: health?.state },
+            { pid: health.pid, state: health.state },
             { pid: daemon.pid, state: 'starting' },
             which,
           );
+          await doctorNamesTheTime(machine, '데몬이 시작하는 중입니다.', until);
+
+          // It asked how many session starts are left, and went no further: nothing is opened,
+          // and it has said nothing in the server.
+          await fake.barrier();
+          assert.deepEqual([fake.connections.length, fake.identifies.length], [0, 0], which);
           assert.deepEqual(machine.chat.messages(), [], which);
 
           // Told to stop while it waits, it stops in order and at once, and leaves nothing
-          // behind. It said why it waits once, and no session start is gone.
+          // behind: its health file goes with it. It said why it waits once, and no session
+          // start is gone.
           assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER, which);
           assert.deepEqual([daemon.stdout, daemon.stderr], ['', ''], which);
           assert.deepEqual(machine.stateEntries(), ['logs', 'state.json'], which);
+          assert.equal(machine.health(), undefined, `${which}: the health file stayed`);
           assert.equal(
             machine
               .log()
-              .slice(mark)
+              .slice(mark.log)
               .filter((line) => line.msg === SOON || line.msg === NOT_TODAY).length,
             1,
             which,
@@ -3668,9 +3770,9 @@ describe('The daemon on a machine of Discord whose connection is not up', () => 
       const machine = await bench.machine(t);
       const { fake } = machine.chat;
       // Discord says once that too few session starts are left for this bot, and that the limit
-      // resets in four seconds. The daemon waits for that, and a second more. Asked again, Discord
+      // resets in one second. The daemon waits for that, and a second more. Asked again, Discord
       // has every session start of the day: so the wait does not depend on how soon the daemon asks.
-      const resetAfterMs = 4000;
+      const resetAfterMs = 1000;
       const waitMs = resetAfterMs + 1000;
       fake.script(ROUTES.gatewayBot, async (_request, next) => {
         const own = await next();
@@ -3754,70 +3856,26 @@ describe('The daemon on a machine of Discord whose connection is not up', () => 
   );
 
   it(
-    'With six hundred, with four hundred and ninety-nine and with ninety-nine session starts left, the health file names the time the daemon waits until, to the second: thirty seconds, five minutes, and the reset of the limit with a second more, each counted from the answer of Discord; the time lies ahead, doctor shows it as the clock of this machine does, no session start is spent, and a daemon that is stopped while it waits takes its file with it.',
-    NO_AGENT,
-    async (t) => {
-      const machine = await bench.machine(t);
-      const { fake } = machine.chat;
-      // When the limit resets, as Discord says with the limit: in an hour.
-      const resetAfterMs = 3_600_000;
-      // How many session starts are left, and how long the daemon waits with them, given in how
-      // long Discord said that the limit resets.
-      const rows: readonly (readonly [left: number, waitMs: (resetAfter: number) => number])[] = [
-        [600, () => 30_000],
-        [499, () => 300_000],
-        [99, (resetAfter) => resetAfter + 1000],
-      ];
-
-      for (const [left, waitOf] of rows) {
-        fake.setSessionStarts({ remaining: left, resetAfterMs });
-        const mark = fake.calls(ROUTES.gatewayBot).length;
-        const daemon = machine.launch();
-        const { health, until } = await waitingForSessionStarts(machine, daemon);
-
-        const asked = fake.calls(ROUTES.gatewayBot)[mark];
-        assert.ok(asked !== undefined, `${left} left: the daemon asked how many session starts are left`);
-        const answer = asked.response?.body as
-          | { session_start_limit?: { remaining?: number; reset_after?: number } }
-          | undefined;
-        const limit = answer?.session_start_limit;
-        assert.equal(limit?.remaining, left);
-        const waitMs = waitOf(limit?.reset_after ?? Number.NaN);
-        const expected = timeOf(fake, asked) + waitMs;
-        assert.ok(
-          Math.abs(until - expected) <= TO_THE_SECOND_MS,
-          `${left} left: the daemon names a time ${until - expected} ms from the one it waits until`,
-        );
-        assert.ok(until > Date.now(), `${left} left: the time has passed`);
-        assert.equal(health.state, 'starting', `${left} left`);
-        await doctorNamesTheTime(machine, '데몬이 시작하는 중입니다.', until);
-        await fake.barrier();
-        assert.deepEqual([fake.connections.length, fake.identifies.length], [0, 0], `${left} left`);
-
-        assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER, `${left} left`);
-        assert.deepEqual([daemon.stdout, daemon.stderr], ['', ''], `${left} left`);
-        assert.equal(machine.health(), undefined, `${left} left: the health file stayed`);
-        assert.equal(fake.sessionStartLimit.remaining, left, `${left} left: a session start was spent`);
-      }
-      assert.deepEqual(machine.chat.messages(), []);
-      await machine.until(
-        () => machine.running().length === 0,
-        'every process of the machine to be gone',
-        PROCESSES_EVERY_MS,
-      );
-    },
-  );
-
-  it(
     'While Discord cannot be reached at the start, the health file of the daemon says so beside the word that it is starting, and doctor says that the daemon keeps trying and what to look at; the daemon asks again by itself, connects once Discord answers, and neither says anything of it any more.',
     NO_AGENT,
     async (t) => {
-      const machine = await bench.machine(t);
+      // The scenario holds the daemon to what it says while Discord cannot be reached, and not to
+      // how long it waits before it asks again: the daemon of this machine asks again at once.
+      const machine = await bench.machine(t, { waits: TRIES_AGAIN_AT_ONCE });
       const { fake } = machine.chat;
       // Discord cannot be asked who the bot is: the first question gets no answer, the second a
-      // failure of Discord's own. The third is answered.
+      // failure of Discord's own. The third is answered once the scenario has read what the
+      // daemon says meanwhile, however soon it is asked.
+      let answer: () => void = () => {};
+      const read = new Promise<void>((resolveRead) => {
+        answer = resolveRead;
+      });
       fake.script(ROUTES.currentUser, () => answers.reset());
       fake.script(ROUTES.currentUser, () => answers.serverError(503));
+      fake.script(ROUTES.currentUser, async (_request, next) => {
+        await read;
+        return next();
+      });
 
       const daemon = machine.launch();
       const waiting = await machine.until(() => {
@@ -3842,6 +3900,7 @@ describe('The daemon on a machine of Discord whose connection is not up', () => 
       assert.deepEqual([fake.connections.length, fake.identifies.length], [0, 0]);
 
       // Nobody starts it again: it asks until Discord answers, and connects.
+      answer();
       const connected = await machine.connected(daemon);
       assert.equal(connected.why, undefined, 'a daemon that is connected waits for nothing');
       await fake.barrier();
@@ -3876,8 +3935,12 @@ describe('The daemon on a machine of Discord whose connection is not up', () => 
     NO_AGENT,
     async (t) => {
       // The scenario is about a daemon that connects again, and not about how soon Discord takes
-      // a second Identify: the stand-in takes one at once.
-      const machine = await bench.machine(t, { discord: { identifyWindowMs: 0 } });
+      // a second Identify, nor about how long the daemon waits before it tries again: the
+      // stand-in takes an Identify at once, and the daemon of this machine tries again at once.
+      const machine = await bench.machine(t, {
+        discord: { identifyWindowMs: 0 },
+        waits: TRIES_AGAIN_AT_ONCE,
+      });
       const { fake } = machine.chat;
       const daemon = await machine.start();
       const asked = fake.calls(ROUTES.gatewayBot).length;
@@ -3907,8 +3970,8 @@ describe('The daemon on a machine of Discord whose connection is not up', () => 
         ],
       );
 
-      // Nobody starts it again: it asks once more, after a longer wait, and its file says the
-      // same while it does.
+      // Nobody starts it again: it asks once more, and once more after that, and its file says
+      // the same while it does.
       await machine.until(() => {
         assert.equal(daemon.exit, undefined, `the daemon ended\n${machine.report()}`);
         return fake.calls(ROUTES.gatewayBot).length >= asked + 2;
@@ -3961,8 +4024,12 @@ describe('The daemon on a machine of Discord whose connection is not up', () => 
     NO_AGENT,
     async (t) => {
       // The scenario is about a daemon that connects again, and not about how soon Discord takes
-      // a second Identify: the stand-in takes one at once.
-      const machine = await bench.machine(t, { discord: { identifyWindowMs: 0 } });
+      // a second Identify, nor about how long the daemon waits before it tries again: the
+      // stand-in takes an Identify at once, and the daemon of this machine tries again at once.
+      const machine = await bench.machine(t, {
+        discord: { identifyWindowMs: 0 },
+        waits: TRIES_AGAIN_AT_ONCE,
+      });
       const { fake } = machine.chat;
       const daemon = await machine.start();
       const changes = (): unknown[] =>
@@ -4317,7 +4384,13 @@ describe('The daemon on a machine of Discord whose connection ends for good', ()
       timeout: STOP_DEADLINE_MS + 90_000,
       skip: needsSandbox,
     }, async (t) => {
-      const machine = await bench.machine(t, { discord: { identifyWindowMs: 0 } });
+      // Where Discord takes nothing, a stop waits for what it cannot send until the time it gives
+      // that is over. The scenario holds the daemon to what it does then, and not to the length
+      // of that time: the daemon of that machine gives it half a second.
+      const machine = await bench.machine(t, {
+        discord: { identifyWindowMs: 0 },
+        ...(sendable ? {} : { waits: { shutdownSendMs: 500 } }),
+      });
       const { fake } = machine.chat;
       // A command that outlives the scenario unless somebody ends it. An agent with such a command
       // goes on when its daemon is gone, so nothing but a stop in order removes the two.
@@ -4447,37 +4520,63 @@ describe('The daemon on a machine of Discord whose connection ends for good', ()
 
 describe('The program the scenarios start, behind its door for Discord', () => {
   it(
-    'It refuses to start unless the REST API of Discord and the model are both on 127.0.0.1: it says so in one line, exits with the code for a command line that was not understood, and has made nothing and asked nobody.',
+    'It refuses to start unless the REST API of Discord and the model are both on 127.0.0.1, and unless the waits it is named for the daemon are whole milliseconds under names it knows: it says which in one line, exits with the code for a command line that was not understood, and has made nothing and asked nobody.',
     NO_AGENT,
     async (t) => {
       const machine = await bench.machine(t);
       const { fake } = machine.chat;
-      const [door, api, additions] = machine.entryArguments();
+      const [door, api, additions, waits] = machine.entryArguments();
       const before = machine.entries();
+      const needsAddresses =
+        'e2e entry: needs the address of a Discord REST API and of a model, both on 127.0.0.1\n';
+      const needsWaits =
+        'e2e entry: the waits of the daemon are whole milliseconds under postIntervalMs, shutdownSendMs, reconnectMinMs, reconnectMaxMs, identifySpacingMs\n';
       // A name that ends in `.invalid` names no host, whoever asks for it.
-      const refused: [what: string, given: string[]][] = [
-        ['no address', [door]],
-        ['an address and nothing about the model', [door, api]],
-        ['an address on another host', [door, 'http://discord.invalid:8080/api/v10', additions]],
-        ['this machine under another name', [door, api.replace('127.0.0.1', 'localhost'), additions]],
-        ['an address that is not plain HTTP', [door, api.replace('http:', 'https:'), additions]],
-        ['an address without a port', [door, 'http://127.0.0.1/api/v10', additions]],
-        ['what is no address', [door, 'the stand-in', additions]],
+      const refused: [what: string, given: string[], says: string][] = [
+        ['no address', [door], needsAddresses],
+        ['an address and nothing about the model', [door, api], needsAddresses],
+        [
+          'an address on another host',
+          [door, 'http://discord.invalid:8080/api/v10', additions, waits],
+          needsAddresses,
+        ],
+        [
+          'this machine under another name',
+          [door, api.replace('127.0.0.1', 'localhost'), additions, waits],
+          needsAddresses,
+        ],
+        [
+          'an address that is not plain HTTP',
+          [door, api.replace('http:', 'https:'), additions, waits],
+          needsAddresses,
+        ],
+        ['an address without a port', [door, 'http://127.0.0.1/api/v10', additions, waits], needsAddresses],
+        ['what is no address', [door, 'the stand-in', additions, waits], needsAddresses],
         [
           'a model on another host',
-          [door, api, JSON.stringify({ ANTHROPIC_BASE_URL: 'http://model.invalid:8080' })],
+          [door, api, JSON.stringify({ ANTHROPIC_BASE_URL: 'http://model.invalid:8080' }), waits],
+          needsAddresses,
         ],
+        ['waits that are no JSON', [door, api, additions, '{'], needsWaits],
+        ['waits that are no object', [door, api, additions, '[10]'], needsWaits],
+        [
+          'a wait under a name the entry does not know',
+          [door, api, additions, JSON.stringify({ postIntervalMs: 10, heartbeatMs: 10 })],
+          needsWaits,
+        ],
+        [
+          'a wait of half a millisecond',
+          [door, api, additions, JSON.stringify({ postIntervalMs: 0.5 })],
+          needsWaits,
+        ],
+        ['a wait below zero', [door, api, additions, JSON.stringify({ shutdownSendMs: -1 })], needsWaits],
       ];
 
-      const started = refused.map(([what, given]) => [what, machine.launch(given)] as const);
+      const started = refused.map(([what, given, says]) => [what, machine.launch(given), says] as const);
 
-      for (const [what, daemon] of started) {
+      for (const [what, daemon, says] of started) {
         assert.deepEqual(await daemon.exited(), NOT_UNDERSTOOD, what);
-        assert.deepEqual(
-          [daemon.stdout, daemon.stderr],
-          ['', 'e2e entry: needs the address of a Discord REST API and of a model, both on 127.0.0.1\n'],
-          what,
-        );
+        assert.deepEqual([daemon.stdout, daemon.stderr], ['', says], what);
       }
       await fake.barrier();
       assert.deepEqual(machine.entries(), before);

@@ -67,6 +67,10 @@
  * sentence for the owner is thrown (`LaunchError`). Anything else that goes wrong while what an
  * agent is opened with is built (an `agent.env` that holds a variable no agent may get) is
  * logged by its kind, and the owner is told `NO_LAUNCH`.
+ *
+ * Two of the times above are waits a test of the whole bridge would have to sit out: the pace
+ * its chat profile gives the outbox, and `SHUTDOWN_SEND_MS`. Such a test names shorter ones
+ * (`RuntimeWaits`). The daemon names none, and a runtime that is handed none waits by its own.
  */
 
 import type { BaseEnv } from './adapters/env.ts';
@@ -130,6 +134,22 @@ export const NO_SANDBOX =
  */
 export const NO_LAUNCH = '에이전트를 시작할 준비를 하지 못했습니다. doctor 명령으로 원인을 확인해 주세요.';
 
+/**
+ * Waits of a runtime in place of its own, for a test of the whole bridge that would otherwise
+ * have to sit them out. Nothing else is for it: a wait that is named here changes how long the
+ * runtime waits and nothing of what it does. The daemon names none. A wait that is no time (no
+ * finite number of milliseconds, or one below zero) is not taken: the runtime waits by its own.
+ */
+export type RuntimeWaits = {
+  /**
+   * The pace of the outbox: each member that is named stands in the place of the one the chat
+   * profile gives (`ChatProfile.pace`), and the others stay the chat profile's.
+   */
+  pace?: Partial<ChatProfile['pace']>;
+  /** How long what is still to be sent gets to leave at a stop, in place of `SHUTDOWN_SEND_MS`. */
+  shutdownSendMs?: number;
+};
+
 export type RuntimeParts = {
   config: Config;
   /** Home directory of the account the bridge runs as. */
@@ -163,6 +183,8 @@ export type RuntimeParts = {
    * of the chat service the configuration names.
    */
   profile?: ChatProfile;
+  /** Waits in place of the runtime's own; a test of the whole bridge names them. Absent means none. */
+  waits?: RuntimeWaits;
 };
 
 export type Runtime = {
@@ -306,7 +328,12 @@ export function createRuntime(parts: RuntimeParts): Runtime {
   // Nothing is said with the tokens of a bot that is not known to be the configured one: see
   // step 3 of the header.
   const gate = held(parts.chat);
-  const made = createOutbox({ chat: gate.chat, store, clock, ids, logger, options: profile.pace });
+  // The pace is the chat profile's, but for a member a test of the whole bridge names. A wait
+  // that is no time is not taken: the outbox keeps its own pace then, and so does the stop here.
+  const pace = { ...profile.pace, ...parts.waits?.pace };
+  const named = parts.waits?.shutdownSendMs;
+  const sendMs = typeof named === 'number' && Number.isFinite(named) && named >= 0 ? named : SHUTDOWN_SEND_MS;
+  const made = createOutbox({ chat: gate.chat, store, clock, ids, logger, options: pace });
   const outbox = parts.wrapOutbox === undefined ? made : parts.wrapOutbox(made);
   const sessions = createSessions({
     drivers,
@@ -433,7 +460,7 @@ export function createRuntime(parts: RuntimeParts): Runtime {
           // is what the second waits for.
           outbox.drained().then(() => outbox.drained()),
           new Promise<void>((resolveWait) => {
-            cancelDeadline = clock.after(SHUTDOWN_SEND_MS, resolveWait);
+            cancelDeadline = clock.after(sendMs, resolveWait);
           }),
         ]);
         // When everything left in time, the deadline is not left to run out behind the stop.

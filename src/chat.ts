@@ -81,7 +81,7 @@
  * are the adapter's to change.
  */
 
-import type { DiscordStatus, StartRefusalReason } from './adapters/discord.ts';
+import type { DiscordAdapterOptions, DiscordStatus, StartRefusalReason } from './adapters/discord.ts';
 import type { ChatServiceName, Config, DiscordConfig, SlackConfig } from './config.ts';
 import type { OwnerIdentity } from './core/authz.ts';
 import { type ChatProfile, slackProfile } from './core/profile.ts';
@@ -155,8 +155,9 @@ export type StartRefusal = {
 export type DiscordRefusalReason = StartRefusalReason | 'other_application';
 
 /**
- * Where the clients of a chat service go in place of the real service. Production names none; a
- * test of the whole bridge names a stand-in on this machine.
+ * Where the clients of a chat service go in place of the real service, and what they wait by in
+ * place of their own times. Production names none; a test of the whole bridge names a stand-in
+ * on this machine, and the waits it would otherwise have to sit out.
  */
 export type ChatOverrides = {
   /** A local stand-in for the Slack API. */
@@ -166,6 +167,14 @@ export type ChatOverrides = {
    * stand-in hands out, as the real one is.
    */
   discordRestBaseUrl?: string;
+  /**
+   * Times of the gateway client of Discord in place of its defaults, as the adapter takes them
+   * (`DiscordAdapterOptions.timing`): each one that is named stands in the place of the default,
+   * and the others stay. A test names the waits between two attempts to connect and between
+   * two Identifies, so that it does not sit out a time whose length shows nothing: they change
+   * how long the connection waits, and nothing of what it does.
+   */
+  discordTiming?: DiscordAdapterOptions['timing'];
 };
 
 /** What a connection is made with, beside the tokens. */
@@ -391,6 +400,7 @@ function discordOf(config: DiscordConfig): ChatService {
           ...(overrides?.discordRestBaseUrl === undefined
             ? {}
             : { restBaseUrl: overrides.discordRestBaseUrl }),
+          ...(overrides?.discordTiming === undefined ? {} : { timing: overrides.discordTiming }),
           onInbound,
           onStatus: hearing({ onConnection, onWait, onEnded }),
           // The same judgement as `ownerOf`, made before the gateway is connected: a start with
