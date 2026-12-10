@@ -193,6 +193,7 @@ describe('the questions to Discord: each is one request, and says what Discord s
       messageContent: true,
       interactionsEndpoint: false,
       publicBot: false,
+      requiresCodeGrant: false,
       ownedByTeam: false,
       ownerUserId: IDS.owner,
       clockSkewMs: 7000,
@@ -224,6 +225,10 @@ describe('the questions to Discord: each is one request, and says what Discord s
 
     fake.world.botPublic = true;
     assert.deepEqual(await asked(), { ...AS_MADE, publicBot: true });
+    fake.world.botPublic = false;
+
+    fake.world.botRequiresCodeGrant = true;
+    assert.deepEqual(await asked(), { ...AS_MADE, requiresCodeGrant: true });
   });
 
   it(
@@ -1050,6 +1055,40 @@ describe('doctor, asking the stand-in Discord through the questions', () => {
         '이 머신의 시계를 자동으로 맞추도록 설정해 주세요.',
       ]);
       assert.equal(fake.sessionStartLimit.remaining, 499, 'doctor spent no session start');
+    },
+  );
+
+  it(
+    'warns in the row about the bot when the application requires the full OAuth2 code grant, and fails nothing over it',
+    LIMIT,
+    async (t) => {
+      const fake = await new FakeDiscord({ now: () => DISCORD_NOW }).start();
+      t.after(async () => {
+        await fake.stop();
+        assert.deepEqual(fake.failures, [], 'the stand-in itself failed');
+        assert.deepEqual(fake.connections, [], 'doctor opened a socket of the gateway');
+      });
+      const home = machineFor(t, {
+        guildId: IDS.guild,
+        channelId: IDS.channel,
+        applicationId: IDS.application,
+      });
+      fake.world.botRequiresCodeGrant = true;
+
+      const rows = await doctorOver(fake, home);
+
+      assert.deepEqual(
+        [rows['discord.bot']?.status, rows['discord.bot']?.detail, rows['discord.bot']?.hint],
+        [
+          'warn',
+          '애플리케이션의 Requires OAuth2 Code Grant가 켜져 있어 봇을 서버에 추가하는 주소로는 봇을 추가할 수 없습니다.',
+          'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Requires OAuth2 Code Grant를 꺼 주세요.',
+        ],
+      );
+      assert.deepEqual(
+        ['discord.channel', 'discord.starts', 'discord.clock'].map((id) => rows[id]?.status),
+        ['ok', 'ok', 'ok'],
+      );
     },
   );
 });

@@ -426,6 +426,35 @@ describe('readApplication', () => {
     }
   });
 
+  it('says whether the bot joins a server only through the full OAuth2 code grant only where the answer says so plainly', () => {
+    assert.deepEqual(read({ bot_require_code_grant: true }), { ...BARE, requiresCodeGrant: true });
+    assert.deepEqual(read({ bot_require_code_grant: false }), { ...BARE, requiresCodeGrant: false });
+    for (const value of [undefined, null, 'true', 'false', 1, 0, {}, []]) {
+      const answer = read(value === undefined ? {} : { bot_require_code_grant: value });
+      assert.deepEqual(answer, BARE, JSON.stringify(value));
+      assert.equal('requiresCodeGrant' in answer, false);
+    }
+    // It is a switch of its own: whether anybody may add the bot says nothing of it.
+    assert.deepEqual(read({ bot_public: true, bot_require_code_grant: false }), {
+      ...BARE,
+      publicBot: true,
+      requiresCodeGrant: false,
+    });
+    assert.deepEqual(
+      readApplication(yes({ ...APPLICATION_JSON, bot_require_code_grant: true }), SILENT, TOKEN),
+      {
+        ok: true,
+        applicationId: APPLICATION,
+        messageContent: true,
+        interactionsEndpoint: false,
+        publicBot: false,
+        requiresCodeGrant: true,
+        ownedByTeam: false,
+        ownerUserId: OWNER,
+      },
+    );
+  });
+
   it('names who owns the application: its owner, or the user who owns the team it belongs to', () => {
     const teamUser = { id: TEAM, username: `team${TEAM}`, flags: 1 << 10 };
     const team = { id: TEAM, name: 'a team', owner_user_id: OTHER, members: [{ user: { id: OTHER } }] };

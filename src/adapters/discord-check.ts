@@ -164,6 +164,12 @@ export type ApplicationAnswer =
       interactionsEndpoint: boolean;
       /** Whether anybody may add the bot to a server (Public Bot). Left out where the answer does not say. */
       publicBot?: boolean;
+      /**
+       * Whether the bot joins a server only through the full OAuth2 code grant (Requires OAuth2
+       * Code Grant): the address of the bot authorization alone adds no such bot. Left out where
+       * the answer does not say.
+       */
+      requiresCodeGrant?: boolean;
       /** Whether the application belongs to a team. */
       ownedByTeam: boolean;
       /**
@@ -519,12 +525,15 @@ function ownerOf(
  * What the answer to GET /applications/@me comes to.
  *
  * documented: resources/application (Get Current Application, Application Structure):
- * `bot_public`, "When `false`, only the app owner can add the app to guilds", and
- * `interactions_endpoint_url?`, a text or `null`; interactions/receiving-and-responding
- * (Receiving an Interaction): an application receives its interactions over the gateway or at
- * that address, and "These two methods are mutually exclusive". So an application that names an
- * address there is sent no click over the gateway. A text that is not empty is such an address;
- * anything else in its place is none.
+ * `bot_public`, "When `false`, only the app owner can add the app to guilds",
+ * `bot_require_code_grant`, "When `true`, the app's bot will only join upon completion of the
+ * full OAuth2 code grant flow", and `interactions_endpoint_url?`, a text or `null`;
+ * interactions/receiving-and-responding (Receiving an Interaction): an application receives its
+ * interactions over the gateway or at that address, and "These two methods are mutually
+ * exclusive". So an application that names an address there is sent no click over the gateway.
+ * A text that is not empty is such an address; anything else in its place is none. Each of the
+ * two switches of the bot is handed on where the answer says it as a plain yes or no, and left
+ * out otherwise.
  */
 export function readApplication(
   result: RestResult<DiscordApplication>,
@@ -537,6 +546,7 @@ export function readApplication(
   if (applicationId === undefined) return { ...NOT_SAID };
   const endpoint = application.interactions_endpoint_url;
   const anybody = application.bot_public;
+  const codeGrant = application.bot_require_code_grant;
   return yesWithoutToken(
     told(
       {
@@ -545,6 +555,7 @@ export function readApplication(
         messageContent: showsMessageContent(application),
         interactionsEndpoint: typeof endpoint === 'string' && endpoint !== '',
         ...(typeof anybody === 'boolean' ? { publicBot: anybody } : {}),
+        ...(typeof codeGrant === 'boolean' ? { requiresCodeGrant: codeGrant } : {}),
         ...ownerOf(application, token),
       },
       heard,

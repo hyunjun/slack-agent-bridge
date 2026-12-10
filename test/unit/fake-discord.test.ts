@@ -879,6 +879,21 @@ describe('FakeDiscord: who the bot is and where', SUITE, () => {
     assert.equal(switchedOn.json.bot_public, true);
   });
 
+  it('shows in the application whether the bot joins a server only through the full code grant: it does not, unless the test switched Requires OAuth2 Code Grant on', async (t) => {
+    // documented: resources/application (Application Structure): `bot_require_code_grant`, "When
+    // `true`, the app's bot will only join upon completion of the full OAuth2 code grant flow".
+    const fake = await setup(t);
+
+    const asMade = await call(fake, 'GET', '/applications/@me');
+    fake.world.botRequiresCodeGrant = true;
+    const switchedOn = await call(fake, 'GET', '/applications/@me');
+
+    assert.equal(asMade.json.bot_require_code_grant, false);
+    assert.equal(switchedOn.json.bot_require_code_grant, true);
+    // It is a switch of its own: whether anybody may add the bot stays as it was.
+    assert.deepEqual([asMade.json.bot_public, switchedOn.json.bot_public], [false, false]);
+  });
+
   it('names who owns the application: the owner of the bridge, another person, a team with its owner and its members, or nobody', async (t) => {
     // documented: resources/application (Application Structure): `owner?`, "Partial user object for
     // the owner of the app", and `team`, "If the app belongs to a team, this will be a list of the

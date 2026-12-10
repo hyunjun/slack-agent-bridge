@@ -555,18 +555,52 @@ describe('judgePairingMessage: the decision table', () => {
     }
   });
 
-  it('ignores the code in another server than the one the owner chose', () => {
+  it('tells the code in another server than the one the owner chose apart: it makes nobody the owner, and nothing is looked up for it', () => {
     const b = bench();
     const message = b.world.owner.post(IDS.channel, CODE);
     const elsewhere = { t: 'MESSAGE_CREATE', d: { ...message, guild_id: ANOTHER_GUILD } };
-    assert.deepEqual(judgePairingMessage(elsewhere, EXPECTED), { is: 'ignored' });
-    assert.deepEqual(judgePairingMessage(elsewhere, EXPECTED, b.channelOf(IDS.channel)), { is: 'ignored' });
-    // Another code there is no try either.
-    const guess = { t: 'MESSAGE_CREATE', d: { ...message, content: '482914', guild_id: ANOTHER_GUILD } };
-    assert.deepEqual(judgePairingMessage(guess, EXPECTED), { is: 'ignored' });
+    const told: PairingVerdict = { is: 'in_other_server', messageId: message.id };
+    assert.deepEqual(judgePairingMessage(elsewhere, EXPECTED), told);
+    // Whatever the channel is said to be: the message names another server.
+    assert.deepEqual(judgePairingMessage(elsewhere, EXPECTED, b.channelOf(IDS.channel)), told);
+    assert.deepEqual(
+      judgePairingMessage(elsewhere, EXPECTED, { ...b.channelOf(IDS.channel), guild_id: ANOTHER_GUILD }),
+      told,
+    );
+    // With white space around it the code is the code there as well.
+    const spaced = { t: 'MESSAGE_CREATE', d: { ...message, content: ` ${CODE}\n`, guild_id: ANOTHER_GUILD } };
+    assert.deepEqual(judgePairingMessage(spaced, EXPECTED), told);
     // And the same message is the owner's for a pairing that expects that server.
     const there = judgePairingMessage(elsewhere, { ...EXPECTED, guildId: ANOTHER_GUILD });
     assert.deepEqual(there, { is: 'look_up', channelId: IDS.channel, messageId: message.id });
+  });
+
+  it('ignores another code in another server, and the code there from anybody who is no person: whoever writes in another server ends no pairing', () => {
+    const b = bench();
+    const message = b.world.owner.post(IDS.channel, CODE);
+    for (const guess of ['482914', '000000', '999999']) {
+      const dispatch = { t: 'MESSAGE_CREATE', d: { ...message, content: guess, guild_id: ANOTHER_GUILD } };
+      assert.deepEqual(judgePairingMessage(dispatch, EXPECTED), { is: 'ignored' }, guess);
+      assert.deepEqual(
+        judgePairingMessage(dispatch, EXPECTED, b.channelOf(IDS.channel)),
+        { is: 'ignored' },
+        guess,
+      );
+    }
+    const fromABot = b.world.otherBot.post(IDS.channel, CODE);
+    const notAPerson: readonly (readonly [what: string, message: Json])[] = [
+      ['another bot', { ...fromABot, guild_id: ANOTHER_GUILD }],
+      ['a message that names a webhook', { ...message, webhook_id: IDS.webhook, guild_id: ANOTHER_GUILD }],
+      ['a message of a type no person types', { ...message, type: 18, guild_id: ANOTHER_GUILD }],
+      ['a server that is no id', { ...message, guild_id: 'friends' }],
+    ];
+    for (const [what, data] of notAPerson) {
+      assert.deepEqual(
+        judgePairingMessage({ t: 'MESSAGE_CREATE', d: data }, EXPECTED),
+        { is: 'ignored' },
+        what,
+      );
+    }
   });
 
   it('ignores a message it cannot read: a field that must be there is missing or holds what does not belong there', () => {

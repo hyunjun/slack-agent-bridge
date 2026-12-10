@@ -36,26 +36,30 @@
  * Its author is the owner, and its channel the machine channel. Of the table the first row that
  * fits decides:
  *
- * | the event                                                               | verdict     |
- * | ----------------------------------------------------------------------- | ----------- |
- * | no new message, or a pairing that expects no code, no server or no bot  | `ignored`   |
- * | a message that cannot be read, or whose reading throws                  | `ignored`   |
- * | a message no person wrote                                               | `ignored`   |
- * | a text that is no code: not `PAIRING_CODE_DIGITS` decimal digits        | `ignored`   |
- * | no server (a direct message), and the code                              | `in_dm`     |
- * | no server, and another code                                             | `ignored`   |
- * | another server than the expected one                                    | `ignored`   |
- * | the expected server, and another code                                   | `wrong`     |
- * | the code, and its channel was not asked for yet                         | `look_up`   |
- * | the code, in a channel that is that text channel of the server          | `owner`     |
- * | the code, in a channel that is a thread                                 | `in_thread` |
- * | the code, in any other channel, or one whose answer cannot be read      | `elsewhere` |
+ * | the event                                                               | verdict           |
+ * | ----------------------------------------------------------------------- | ----------------- |
+ * | no new message, or a pairing that expects no code, no server or no bot  | `ignored`         |
+ * | a message that cannot be read, or whose reading throws                  | `ignored`         |
+ * | a message no person wrote                                               | `ignored`         |
+ * | a text that is no code: not `PAIRING_CODE_DIGITS` decimal digits        | `ignored`         |
+ * | no server (a direct message), and the code                              | `in_dm`           |
+ * | no server, and another code                                             | `ignored`         |
+ * | another server than the expected one, and the code                      | `in_other_server` |
+ * | another server than the expected one, and another code                  | `ignored`         |
+ * | the expected server, and another code                                   | `wrong`           |
+ * | the code, and its channel was not asked for yet                         | `look_up`         |
+ * | the code, in a channel that is that text channel of the server          | `owner`           |
+ * | the code, in a channel that is a thread                                 | `in_thread`       |
+ * | the code, in any other channel, or one whose answer cannot be read      | `elsewhere`       |
  *
  * So talk in the server is nothing to a pairing, a wrong code is a wrong try wherever it stands
- * in the server, and the code itself pairs in one place and is told apart everywhere else. The
- * rules of reading are those of `discord-text.ts` ("Reading fails closed"): a field that may be
- * missing is absent when it is missing or `null`, and a field that holds what does not belong
- * there cannot be read.
+ * in the server, and the code itself pairs in one place and is told apart everywhere else: in
+ * another server the bot is in as well, whose messages the session is sent like those of the
+ * expected one. Another code in another server is nothing to a pairing: nobody there was shown
+ * the code, and whoever writes there is not to end the pairing of a server they are not in.
+ * The rules of reading are those of `discord-text.ts` ("Reading fails closed"): a field that
+ * may be missing is absent when it is missing or `null`, and a field that holds what does not
+ * belong there cannot be read.
  *
  * documented: events/gateway-events (Message Create): `guild_id?` is the "ID of the guild the
  * message was sent in", `member?` holds "Member properties for this message's author";
@@ -74,7 +78,9 @@
  *
  * One session of the gateway, with the intents of the adapter (`PAIRING_INTENTS`) and no other.
  * Discord sends no direct message to a session with those intents, so a code in a direct
- * message is told apart only where Discord sends one all the same.
+ * message is told apart only where Discord sends one all the same. It sends the messages of
+ * every server the bot is in, so the code in another server than the expected one is seen, and
+ * the caller hears of it.
  *
  * - The budget comes first. The gateway client asks for the session starts before it opens a
  *   socket, through a function of this file, which makes that request (GET /gateway/bot). With
@@ -112,10 +118,11 @@
  *   that holds the code in the server, the channel is asked for (GET /channels/{id}), one
  *   request.
  * - A message that held a code and did not pair is a try: a wrong code, the code in a thread,
- *   in a direct message or in a channel that is no text channel, and the code in a channel
- *   Discord did not answer for (`unchecked`). Tries are counted by message. Of all but a wrong
- *   code the caller hears through `onNote`, so that the person can be told where the code
- *   belongs. After `PAIRING_TRY_LIMIT` tries the pairing ends as `tries`.
+ *   in a direct message, in another server or in a channel that is no text channel, and the
+ *   code in a channel Discord did not answer for (`unchecked`). Tries are counted by message.
+ *   Of all but a wrong code the caller hears through `onNote` when the message is judged, so
+ *   that the person can be told where the code belongs while the pairing waits. After
+ *   `PAIRING_TRY_LIMIT` tries the pairing ends as `tries`.
  * - A message that repeats the token, wherever in it, makes nobody the owner and is no try:
  *   nothing of such a message is read, so nothing of it can be shown or written.
  * - It resolves with who wrote the pairing message, where, and under which names, once its
@@ -135,7 +142,8 @@
  * requests allowed per 5 seconds. If you hit this limit, the Gateway will respond with an
  * Invalid Session (opcode 9)".
  * recalled, to be measured: Discord sends the events of a server to a session only once it has
- * sent the server itself (GUILD_CREATE).
+ * sent the server itself (GUILD_CREATE); one session is sent the messages of every server the
+ * bot is in, and not those of one server alone.
  *
  * # The proof (`proveChannel`)
  *
@@ -265,7 +273,15 @@ export const BRIDGE_PERMISSION_NUMBER: string = permissionNumber(BRIDGE_PERMISSI
  *
  * documented: topics/oauth2 (Bot Authorization Flow): `https://discord.com/oauth2/authorize`
  * with `client_id`, `scope=bot` and `permissions`, "an integer corresponding to the permission
- * calculations for the bot".
+ * calculations for the bot"; the address has no `response_type` and no `redirect_uri`, "because
+ * there is no need to retrieve the user's access token". (Advanced Bot Authorization): "consider
+ * requiring the Oauth2 code grant in your bot's settings. Enabling it requires anyone adding
+ * your bot to a server to go through a full OAuth2 authorization code grant flow". So this
+ * address, which is no such flow, adds no bot of an application with that switch on
+ * (`requiresCodeGrant` of `askApplication` in `discord-check.ts`), and `init` shows it for no
+ * such application.
+ * recalled, to be measured: the Bot page of the Developer Portal names that switch Requires
+ * OAuth2 Code Grant; what the page behind this address says of such a bot.
  *
  * @returns undefined for what is no id of Discord: nothing else is written into an address.
  */
@@ -322,6 +338,8 @@ export type PairingVerdict =
   | { is: 'in_thread'; messageId: string }
   /** The code in a direct message: the same. */
   | { is: 'in_dm'; messageId: string }
+  /** The code in another server than the expected one: the same. */
+  | { is: 'in_other_server'; messageId: string }
   /** The code in a channel of the server that is neither a text channel nor a thread: the same. */
   | { is: 'elsewhere'; messageId: string }
   /** Another code, from a person, in the server: a wrong try. */
@@ -414,7 +432,7 @@ function judged(dispatch: unknown, expected: unknown, channel: unknown): Pairing
   if (!isPairingCode(text)) return ignored;
   const { messageId, channelId } = written;
   if (written.guildId === undefined) return text === code ? { is: 'in_dm', messageId } : ignored;
-  if (written.guildId !== guildId) return ignored;
+  if (written.guildId !== guildId) return text === code ? { is: 'in_other_server', messageId } : ignored;
   if (text !== code) return { is: 'wrong', messageId };
   if (channel === undefined) return { is: 'look_up', channelId, messageId };
   if (!isRecord(channel) || channel.id !== channelId) return { is: 'elsewhere', messageId };
@@ -503,6 +521,8 @@ export type PairingNote =
   | 'in_thread'
   /** The code came as a direct message. */
   | 'in_dm'
+  /** The code stood in another server the bot is in than the one that is expected. */
+  | 'in_other_server'
   /** The code stood in a channel that is neither a text channel nor a thread. */
   | 'elsewhere'
   /** Discord did not say what the channel of the code is. */
@@ -792,6 +812,7 @@ export async function pairInChannel(options: PairingOptions): Promise<Paired> {
       }
       case 'in_thread':
       case 'in_dm':
+      case 'in_other_server':
       case 'elsewhere':
         tried(verdict.messageId, verdict.is);
         return;

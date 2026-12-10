@@ -39,7 +39,7 @@
  * | `health`        | the health file (`readHealth`) names a live process whose state is `connected` | warn when there is no file, and when the process lives and its state is `starting`, `disconnected` or `stopping`; when the state is `failed` or the process is gone, fail while the service is loaded and running and warn otherwise; skip with `fit`. Where the record says why the daemon is not connected, or why its start failed, the row says it (below) |
  * | `slack.bot`     | Slack confirms the bot token, the workspace is the configured one, the token carries every scope of the manifest, and the clocks agree | fail; for the clock see below; skip without `deps.slack` |
  * | `slack.app`     | Slack confirms the app-level token                                             | fail; skip without `deps.slack` |
- * | `discord.bot`   | Discord takes the bot token and says who the bot is, and the application of the bot is the configured one, shows the switch for the content of messages and has no interactions endpoint | fail, each in a sentence of its own; warn when anybody may add the bot to a server; skip without `deps.discord`, and with `fit` |
+ * | `discord.bot`   | Discord takes the bot token and says who the bot is, and the application of the bot is the configured one, shows the switch for the content of messages and has no interactions endpoint | fail, each in a sentence of its own; warn when anybody may add the bot to a server, and when the bot joins a server only through the full OAuth2 code grant; skip without `deps.discord`, and with `fit` |
  * | `discord.channel` | the machine channel of the configuration is a text channel of the server of the configuration, and the bot can see it | fail; skip without `deps.discord`, and with `fit` |
  * | `discord.starts` | Discord allows the bot `SESSION_STARTS_WARN` session starts or more before its limit resets | warn below that; fail below `SESSION_STARTS_FAIL`; skip without `deps.discord`, and with `fit` |
  * | `discord.clock` | the clock of this machine and the clock of Discord agree                       | fail and warn as the clock of `slack.bot`; skip where no answer of Discord told its time, without `deps.discord`, and with `fit` |
@@ -93,9 +93,12 @@
  *   that was refused over it (`DISCORD_REFUSED`), and what to do in the Developer Portal. An
  *   Interactions Endpoint URL fails the row as well: Discord sends the clicks on a button there
  *   and none to the daemon, which starts all the same. A bot anybody may add to a server (Public
- *   Bot) only warns, and only where Discord plainly says so. Everything the row found is said,
- *   and the status and the hints are those of the worst of it. The application is compared with
- *   the configuration where that is read, and the row says so where it is not.
+ *   Bot) only warns, and only where Discord plainly says so. So does a bot that joins a server
+ *   only through the full OAuth2 code grant (Requires OAuth2 Code Grant): the address by which
+ *   the owner adds the bot to a server (`invitationAddress` of `adapters/discord-pairing.ts`)
+ *   adds no such bot, and a bot that is in its server works all the same. Everything the row
+ *   found is said, and the status and the hints are those of the worst of it. The application
+ *   is compared with the configuration where that is read, and the row says so where it is not.
  * - `discord.channel` asks what the machine channel of the configuration is. It fails for a
  *   channel that is no text channel, for one of another server, for one the bot may not see and
  *   for one Discord does not know, each in a sentence of its own. The last two each say to look
@@ -1679,14 +1682,18 @@ function askingDiscord(machine: Machine): { discord: NonNullable<DoctorDeps['dis
  * the application the bot belongs to (GET /applications/@me) is the configured one, shows the
  * switch for the content of messages and has no interactions endpoint. Each of these fails the
  * row in a sentence of its own, with what to do about it in the Developer Portal. A bot that
- * anybody may add to a server only warns. The application is not asked for where Discord did
- * not say who the bot is.
+ * anybody may add to a server only warns, and so does a bot that joins a server only through
+ * the full OAuth2 code grant. The application is not asked for where Discord did not say who
+ * the bot is.
  *
  * documented: quick-start/getting-started: the Bot page of the app's settings has the token
  * ("Reset Token") and the privileged intents, and its General Information page the Application
  * ID and the Interactions Endpoint URL; topics/oauth2 (Bot Authorization Flow): "you can leave
  * the `Public Bot` option unchecked in your application's settings. If unchecked, only you can
- * add the bot to guilds".
+ * add the bot to guilds"; (Advanced Bot Authorization): "consider requiring the Oauth2 code
+ * grant in your bot's settings. Enabling it requires anyone adding your bot to a server to go
+ * through a full OAuth2 authorization code grant flow".
+ * recalled, to be measured: the Bot page names that switch Requires OAuth2 Code Grant.
  */
 async function checkDiscordBot(machine: Machine): Promise<Outcome> {
   const { discord, token } = askingDiscord(machine);
@@ -1750,6 +1757,15 @@ async function checkDiscordBot(machine: Machine): Promise<Outcome> {
       status: 'warn',
       detail: '누구나 이 봇을 자기 서버에 추가할 수 있습니다.',
       hint: 'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Public Bot을 꺼 주세요.',
+    });
+  }
+  // Only a plain yes says that the bot needs the full code grant, as for the switch above.
+  if (application.requiresCodeGrant === true) {
+    findings.push({
+      status: 'warn',
+      detail:
+        '애플리케이션의 Requires OAuth2 Code Grant가 켜져 있어 봇을 서버에 추가하는 주소로는 봇을 추가할 수 없습니다.',
+      hint: 'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Requires OAuth2 Code Grant를 꺼 주세요.',
     });
   }
   return verdictOf(findings, notes, '봇 토큰과 애플리케이션 설정을 확인했습니다.');

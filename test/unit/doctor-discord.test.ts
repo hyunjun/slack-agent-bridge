@@ -148,6 +148,7 @@ const applicationAnswer = (fields: Partial<Yes<ApplicationAnswer>> = {}): Applic
   messageContent: true,
   interactionsEndpoint: false,
   publicBot: false,
+  requiresCodeGrant: false,
   ownedByTeam: false,
   ownerUserId: OWNER,
   clockSkewMs: 0,
@@ -1740,6 +1741,10 @@ describe('the discord.bot check', () => {
     'Developer Portal에서 애플리케이션의 General Information 페이지에 있는 Interactions Endpoint URL을 비워 주세요.';
   const ANYBODY = '누구나 이 봇을 자기 서버에 추가할 수 있습니다.';
   const SWITCH_IT_OFF = 'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Public Bot을 꺼 주세요.';
+  const CODE_GRANT =
+    '애플리케이션의 Requires OAuth2 Code Grant가 켜져 있어 봇을 서버에 추가하는 주소로는 봇을 추가할 수 없습니다.';
+  const SWITCH_THE_GRANT_OFF =
+    'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Requires OAuth2 Code Grant를 꺼 주세요.';
 
   const bot = (answers: Answers): Promise<CheckResult> =>
     check(healthy({ deps: { discord: discordOf(answers) } }), 'discord.bot');
@@ -1870,6 +1875,57 @@ describe('the discord.bot check', () => {
     for (const application of [unsaid, { ...unsaid, publicBot: 'true' }, { ...unsaid, publicBot: 1 }]) {
       assert.equal((await bot({ application })).status, 'ok', JSON.stringify(application));
     }
+  });
+
+  it('only warns when the bot joins a server only through the full OAuth2 code grant, and says nothing where Discord does not say whether it does', async () => {
+    const report = await runDoctor(
+      healthy({
+        deps: { discord: discordOf({ application: applicationAnswer({ requiresCodeGrant: true }) }) },
+      }).deps,
+    );
+    assert.deepEqual(resultOf(report, 'discord.bot'), {
+      id: 'discord.bot',
+      title: 'Discord 봇',
+      status: 'warn',
+      detail: CODE_GRANT,
+      hint: SWITCH_THE_GRANT_OFF,
+    });
+    assert.equal(report.ok, true);
+    // No hint of a machine of Discord names init, and neither does this row.
+    assert.doesNotMatch(`${CODE_GRANT} ${SWITCH_THE_GRANT_OFF}`, /\binit\b|\n/);
+    assert.match(CODE_GRANT, /[가-힣]/);
+    assert.match(SWITCH_THE_GRANT_OFF, /Developer Portal.*Bot 페이지.*Requires OAuth2 Code Grant/);
+    const { requiresCodeGrant: _, ...unsaid } = applicationAnswer() as Yes<ApplicationAnswer>;
+    const notPlainlyOn = [
+      unsaid,
+      { ...unsaid, requiresCodeGrant: false },
+      { ...unsaid, requiresCodeGrant: 'true' },
+      { ...unsaid, requiresCodeGrant: 1 },
+      { ...unsaid, requiresCodeGrant: null },
+    ];
+    for (const application of notPlainlyOn) {
+      const result = await bot({ application });
+      assert.deepEqual(
+        [result.status, result.detail],
+        ['ok', '봇 토큰과 애플리케이션 설정을 확인했습니다.'],
+        JSON.stringify(application),
+      );
+    }
+  });
+
+  it('says both warnings, with the hints of both, of a bot anybody may add that joins only through the code grant, and neither hint beside a failure', async () => {
+    const both = await bot({ application: applicationAnswer({ publicBot: true, requiresCodeGrant: true }) });
+    assert.deepEqual(
+      [both.status, both.detail, both.hint],
+      ['warn', `${ANYBODY} ${CODE_GRANT}`, `${SWITCH_IT_OFF} ${SWITCH_THE_GRANT_OFF}`],
+    );
+    const beside = await bot({
+      application: applicationAnswer({ messageContent: false, requiresCodeGrant: true }),
+    });
+    assert.deepEqual(
+      [beside.status, beside.detail, beside.hint],
+      ['fail', `${CONTENT_OFF} ${CODE_GRANT}`, SWITCH_IT_ON],
+    );
   });
 
   it('says everything it found, with the status and the hints of the worst of it', async () => {

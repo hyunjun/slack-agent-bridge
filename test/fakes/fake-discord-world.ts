@@ -515,6 +515,13 @@ export class DiscordWorld {
    * the app owner can add the app to guilds". Off, as the bot of a bridge is meant to be.
    */
   botPublic = false;
+  /**
+   * The switch Requires OAuth2 Code Grant of the Developer Portal: whether the bot joins a server
+   * only through the full OAuth2 code grant. documented: resources/application (Application
+   * Structure): `bot_require_code_grant`, "When `true`, the app's bot will only join upon
+   * completion of the full OAuth2 code grant flow". Off, as the bot of a bridge is meant to be.
+   */
+  botRequiresCodeGrant = false;
   /** Who owns the application: the owner of the bridge, unless a test names somebody else. */
   applicationOwner: ApplicationOwner = { user: IDS.owner };
   /**
@@ -1132,7 +1139,7 @@ export class DiscordWorld {
       icon: null,
       description: '',
       bot_public: this.botPublic,
-      bot_require_code_grant: false,
+      bot_require_code_grant: this.botRequiresCodeGrant,
       bot: this.userJson(this.bot),
       ...(owner === undefined ? {} : { owner }),
       verify_key: '0'.repeat(64),

@@ -142,26 +142,58 @@
  * - D4. **The server.** Discord is asked which servers the bot is in (`askGuilds`). In exactly
  *   one: that is the server, and a line names it. In none: `init` shows the address that adds
  *   the bot to a server with the permissions of the bridge (`invitationAddress`), waits for
- *   Enter and asks Discord again. In several: a line says that the bot belongs in the owner's
- *   own server alone, the servers are listed by name under numbers, and the person names one by
- *   its number.
+ *   Enter and asks Discord again. That address adds no bot of an application that requires the
+ *   full OAuth2 code grant (`requiresCodeGrant` of `askApplication`), so for such an
+ *   application `init` shows no address: two lines say that the switch is on and where in the
+ *   Developer Portal it is turned off, `init` waits for Enter, and asks Discord again how the
+ *   application is set up and which servers the bot is in. Of a bot that is in a server, that
+ *   switch keeps nothing from working, and nothing is said of it. In several: a line says that
+ *   the bot belongs in the owner's own server alone, the servers are listed by name under
+ *   numbers, and the person names one by its number.
  * - D5. **The owner and the machine channel.** As step 4, with `deps.pair` in the place of the
  *   pairing of Slack: the code is a pairing code of Discord (`isPairingCode`), it is shown when
  *   the pairing says that it listens, and the person writes it at the top of the text channel
  *   that is to be the channel of the machine. While it waits, the pairing tells of a code that
  *   came where it makes nobody the owner (`PairingNote`), and `init` says in one line each
- *   where the code belongs: not in a thread, not in a direct message, in a text channel. The
- *   time limits are those of step 4. A code that did not come in time is followed by a line
- *   about the two codes that never come: one in a direct message, which Discord does not send
- *   to the pairing, and one in a channel the bot cannot see. `deps.pair` resolves, its
- *   connection closed, with who wrote the code and in which channel. `init` shows the name
- *   Discord shows for that account, with its user name beside it where the two differ; says so
- *   when Discord named an owner of the application and that is another account; and asks
- *   whether the account is the owner. The question has no default: an empty line that was
- *   typed while the pairing waited confirms nobody. A no ends `init` as `failed`, and a line
- *   says what to do: to run the command again, named as it was run (with `--force` where it
- *   replaces a configuration), and to write the new code with the account that is to be the
- *   owner.
+ *   where the code belongs: not in a thread, not in a direct message, in a text channel, and
+ *   not in another server the bot is in. That last line names the server of step D4, by the
+ *   name that step showed for it. The time limits are those of step 4. A code that did not
+ *   come in time is followed by a line about the two codes that never come: one in a direct
+ *   message, which Discord does not send to the pairing, and one in a channel the bot cannot
+ *   see. `deps.pair` resolves, its connection closed, with who wrote the code and in which
+ *   channel. `init` shows the name Discord shows for that account, with its user name beside
+ *   it where the two differ; says so when Discord named an owner of the application and that
+ *   is another account; and asks whether the account is the owner.
+ *   The answer that makes the account the owner cannot be typed before the account is shown.
+ *   The terminal hands a line that was typed while the pairing waited to the next question
+ *   (`adapters/terminal.ts`), so a yes would confirm whoever wrote the code, unseen. The
+ *   question therefore names a number of `CONFIRMATION_DIGITS` digits, which is made when the
+ *   pairing has settled and not before, and the account becomes the owner when the person
+ *   types that number. The number is the first digits of a fresh code of the source the
+ *   pairing code came from (`deps.pairingCode`). It is never `000`, and never stands in a row
+ *   in the pairing code, which has been on the screen for as long as the pairing waited: a
+ *   code that begins so, or is no pairing code, gives no number, and another is drawn. When
+ *   `CONFIRMATION_DRAWS` codes gave none, a line says that no number could be made and `init`
+ *   ends as `failed`, with nobody shown and nothing asked. The question has no default. A no,
+ *   in the words every question of yes or no takes for one (`n`, `no`, `아니오`, `아니요`), ends
+ *   `init` as `failed`, and a line says what to do: to run the command again, named as it was
+ *   run (with `--force` where it replaces a configuration), and to write the new code with
+ *   the account that is to be the owner. Any other answer, a yes and an empty line among them,
+ *   is asked for again like every answer a question does not take ("Rules"), and a line says
+ *   what to type.
+ *   A number of three digits can be guessed, and a question takes `ASK_LIMIT` answers: lines
+ *   that were typed ahead would be that many guesses, made unseen. So a line that was typed
+ *   before the number was shown is no answer, whatever it says: the number, a no, anything.
+ *   The terminal hands such a line to the question at once, and nobody reads a number and
+ *   types it in less than `CONFIRMATION_READ_MS`: a line that comes before the number has
+ *   been on the screen for that long is not looked at, a line says which lines are taken, and
+ *   the question is asked again, which counts like every asking. So the lines that waited are
+ *   used up, `ASK_LIMIT` of them at the most, long before that time is over: however many
+ *   were typed ahead, none of them comes late enough to be looked at. The time is counted with
+ *   `deps.after` from the first asking, in two halves, one timer after the other: a program
+ *   that stood still for a while (a machine that slept) finds a timer due the moment it runs
+ *   again, before it has read the lines that waited, and it does not find two. The number
+ *   stands in the question and in no other line, and goes to no file and to no chat.
  * - D6. **The proof.** Before anything is written, the bot shows that it can work in that
  *   channel (`deps.prove`): it adds the receipt of the bridge to the message with the code,
  *   starts a thread on it and posts one line there, which says that the channel is the channel
@@ -306,6 +338,22 @@ export const PAIRING_CODE_DIGITS = 8;
 /** How often one question is asked before `init` gives up. */
 export const ASK_LIMIT = 3;
 
+/** How many digits the number has that the person types to make an account the owner (step D5). */
+export const CONFIRMATION_DIGITS = 3;
+
+/**
+ * How many fresh codes are drawn for that number before `init` gives up. Of the thousand ways
+ * a code can begin, at most five give no number.
+ */
+export const CONFIRMATION_DRAWS = 5;
+
+/**
+ * How long that number has to be on the screen before a line is taken as an answer to the
+ * question that names it: longer than the terminal takes to hand over a line that waited, and
+ * shorter than anybody takes to read a number and type it.
+ */
+export const CONFIRMATION_READ_MS = 1000;
+
 /** The terminal, as `init` uses it. */
 export type Prompter = {
   /** Shows one line. */
@@ -368,7 +416,11 @@ export type DiscordInitDeps = {
     askApplication(token: string): Promise<ApplicationAnswer>;
     askGuilds(token: string): Promise<GuildsAnswer>;
   };
-  /** A fresh pairing code of Discord (`isPairingCode`), from a cryptographic source. */
+  /**
+   * A fresh pairing code of Discord (`isPairingCode`), from a cryptographic source. It is asked
+   * for the code of the pairing, and again, once the pairing has settled, for the digits of
+   * the number that confirms the owner (step D5).
+   */
   pairingCode(): string;
   /**
    * Waits for the pairing message (`pairInChannel` of `adapters/discord-pairing.ts`). It calls
@@ -553,10 +605,10 @@ const SAY = {
 /**
  * The lines and questions of the conversation for Discord, beside those of `SAY` that the two
  * conversations share. Beyond its own words a line names a server or an account by the name
- * Discord gave it (`shownName`), the address that invites the bot, the pairing code, permissions
- * as the client of Discord shows them, the status and the code of an answer, and a time in
- * hours and minutes. None is built from a token, a key or an id, but for that address, which
- * names the application.
+ * Discord gave it (`shownName`), the address that invites the bot, the pairing code, the number
+ * that confirms the owner, permissions as the client of Discord shows them, the status and the
+ * code of an answer, and a time in hours and minutes. None is built from a token, a key or an
+ * id, but for that address, which names the application.
  *
  * `threadName` and `channelLine` are not shown at the terminal: they are what the proof sends to
  * chat. `channelLine` is handed the machine name as inert text.
@@ -590,6 +642,11 @@ const ON_DISCORD = {
   invite: (address: string): string =>
     `소유자 혼자 쓰는 서버를 정하고, 브라우저에서 이 주소를 열어 봇을 그 서버에 추가해 주세요: ${address}`,
   invited: '봇을 서버에 추가한 뒤 Enter를 누르세요:',
+  codeGrantOn:
+    '애플리케이션의 Requires OAuth2 Code Grant가 켜져 있어 봇을 서버에 추가하는 주소로는 봇을 추가할 수 없습니다.',
+  codeGrantRepair:
+    'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Requires OAuth2 Code Grant를 꺼 주세요.',
+  codeGrantOff: 'Requires OAuth2 Code Grant를 끈 뒤 Enter를 누르세요:',
   severalServers: (count: number): string => `봇이 서버 ${count}곳에 들어가 있습니다.`,
   ownServerAlone: '봇은 소유자 혼자 쓰는 서버 한 곳에만 들어가 있어야 합니다.',
   listed: (number: number, name: string): string => `${number}번: ${name === '' ? '(이름 없음)' : name}`,
@@ -606,6 +663,10 @@ const ON_DISCORD = {
     elsewhere: '코드가 온 곳은 텍스트 채널이 아닙니다. 서버의 텍스트 채널에 써 주세요.',
     unchecked: '코드가 온 채널을 Discord에 확인하지 못했습니다. 코드를 한 번 더 써 주세요.',
   },
+  inOtherServer: (server: string): string =>
+    server === ''
+      ? '다른 서버에 쓴 코드는 받지 않습니다. 이 머신이 쓸 서버의 텍스트 채널에 써 주세요.'
+      : `다른 서버에 쓴 코드는 받지 않습니다. 이 서버의 텍스트 채널에 써 주세요: ${server}`,
   notSeen:
     'DM으로 보낸 코드와 봇이 볼 수 없는 채널에 쓴 코드는 오지 않습니다. ' +
     '서버의 텍스트 채널에 쓰고, 그 채널에서 봇에게 View Channels 권한이 있는지 확인해 주세요.',
@@ -620,7 +681,11 @@ const ON_DISCORD = {
   writerUnreadable: '코드를 쓴 계정을 Discord의 답에서 읽지 못했습니다.',
   writer: (name: string): string => `코드를 쓴 계정: ${name}`,
   notTheMaker: '이 계정은 Developer Portal에서 봇 애플리케이션을 가진 계정이 아닙니다.',
-  isOwner: '이 계정이 이 머신의 소유자입니까? (y/n)',
+  noNumber: '확인 번호를 만들지 못했습니다.',
+  isOwner: (number: string): string =>
+    `이 계정이 이 머신의 소유자입니까? 맞으면 확인 번호 ${number}, 아니면 n을 입력하세요:`,
+  numberOrNo: `확인 번호 ${CONFIRMATION_DIGITS}자리 또는 n으로 답해 주세요.`,
+  typedAhead: '확인 번호가 화면에 나온 뒤에 입력한 줄만 받습니다.',
   notOwner: '소유자가 아니라고 답해 설정을 중단합니다.',
   pairAgain: (force: boolean): string =>
     `init --discord${force ? ' --force' : ''}를 다시 실행하고, 새로 나오는 코드를 소유자가 될 계정으로 써 주세요.`,
@@ -684,6 +749,7 @@ type QuestionId =
   | 'alias'
   | 'discord-token'
   | 'invited'
+  | 'code-grant'
   | 'server'
   | 'owner';
 
@@ -1944,6 +2010,8 @@ type Application = {
   applicationId: string;
   /** The account that owns the application, where Discord named one. */
   ownerUserId: string | undefined;
+  /** Whether the bot joins a server only through the full OAuth2 code grant, as Discord last said. */
+  requiresCodeGrant: boolean;
 };
 
 /** What `askApplication` said, read as untrusted: undefined for what is no such answer. */
@@ -1960,8 +2028,9 @@ function readApplication(
     ownerUserId: isDiscordId(ownerUserId) ? ownerUserId : undefined,
     messageContent,
     interactionsEndpoint,
-    // Only a plain yes says that anybody may add the bot.
+    // Only a plain yes says that anybody may add the bot, and that the bot needs the code grant.
     publicBot: publicBot === true,
+    requiresCodeGrant: answer.requiresCodeGrant === true,
   };
 }
 
@@ -2017,7 +2086,8 @@ async function discordBot(
     );
     if (!application.ok) return application;
     if (application.value === undefined) continue;
-    const { applicationId, ownerUserId, messageContent, interactionsEndpoint, publicBot } = application.value;
+    const { applicationId, ownerUserId, requiresCodeGrant } = application.value;
+    const { messageContent, interactionsEndpoint, publicBot } = application.value;
     if (!messageContent) {
       say(talk, ON_DISCORD.contentOff);
       say(talk, ON_DISCORD.contentRepair);
@@ -2035,7 +2105,7 @@ async function discordBot(
       say(talk, ON_DISCORD.publicRepair);
     }
     say(talk, ON_DISCORD.confirmed);
-    return got({ token, application: { applicationId, ownerUserId } });
+    return got({ token, application: { applicationId, ownerUserId, requiresCodeGrant } });
   }
 }
 
@@ -2056,15 +2126,26 @@ function readServers(
 }
 
 /**
+ * The server of the machine: its id, and its name as a line shows it (`shownName`), which is
+ * empty where there is none to show.
+ */
+type Server = { id: string; name: string };
+
+/**
  * Step D4: the server of the machine. One server is the server. With none, the person adds the
  * bot by the address that is shown, and Discord is asked again. With several, the person names
  * one by its number.
+ *
+ * While the application requires the full OAuth2 code grant, the address would add no bot. It
+ * is not shown: the person is told where the switch is, and after their Enter Discord is asked
+ * how the application is set up now, before it is asked for the servers again.
  */
 async function server(
   talk: Talk<DiscordInitDeps>,
   token: string,
-  applicationId: string,
-): Promise<Step<string>> {
+  application: Application,
+): Promise<Step<Server>> {
+  let { requiresCodeGrant } = application;
   for (;;) {
     const listed = await answeredByDiscord(talk, () =>
       saidByDiscord(
@@ -2078,9 +2159,28 @@ async function server(
     const servers = listed.value;
     const [only] = servers;
     if (only === undefined) {
-      const address = invitationAddress(applicationId);
-      if (address === undefined) throw new TypeError('the application has no id an address can name');
       say(talk, ON_DISCORD.noServer);
+      if (requiresCodeGrant) {
+        say(talk, ON_DISCORD.codeGrantOn);
+        say(talk, ON_DISCORD.codeGrantRepair);
+        const switched = await question(talk, {
+          id: 'code-grant',
+          text: ON_DISCORD.codeGrantOff,
+          check: () => accept(true),
+        });
+        if (!switched.ok) return switched;
+        // Whether the switch is off now is asked of Discord, not taken from the Enter.
+        const now = await answeredByDiscord(talk, () =>
+          saidByDiscord(() => talk.deps.discord.askApplication(token), readApplication),
+        );
+        if (!now.ok) return now;
+        // Discord refuses the token now, which two lines have said: there is nothing to go on with.
+        if (now.value === undefined) return stop('failed');
+        requiresCodeGrant = now.value.requiresCodeGrant;
+        continue;
+      }
+      const address = invitationAddress(application.applicationId);
+      if (address === undefined) throw new TypeError('the application has no id an address can name');
       say(talk, ON_DISCORD.invite(address));
       const added = await question(talk, {
         id: 'invited',
@@ -2092,7 +2192,7 @@ async function server(
     }
     if (servers.length === 1) {
       say(talk, ON_DISCORD.server(only.name));
-      return got(only.id);
+      return got(only);
     }
     say(talk, ON_DISCORD.severalServers(servers.length));
     say(talk, ON_DISCORD.ownServerAlone);
@@ -2102,7 +2202,7 @@ async function server(
       text: ON_DISCORD.whichServer,
       check: (answer) => {
         const chosen = /^[0-9]{1,3}$/.test(answer) ? servers[Number(answer) - 1] : undefined;
-        return chosen === undefined ? refuse(ON_DISCORD.serverNumber(servers.length)) : accept(chosen.id);
+        return chosen === undefined ? refuse(ON_DISCORD.serverNumber(servers.length)) : accept(chosen);
       },
     });
   }
@@ -2137,10 +2237,61 @@ function whyNotPaired(error: unknown, late: boolean, shown: boolean): string[] {
   }
 }
 
-/** The line for what a pairing tells of a code that made nobody the owner; undefined for what is no such note. */
-function noteLine(note: unknown): string | undefined {
+/**
+ * The line for what a pairing tells of a code that made nobody the owner; undefined for what is
+ * no such note.
+ *
+ * @param server The name of the server the pairing waits in, as step D4 showed it: the line
+ *   about a code in another server names it.
+ */
+function noteLine(note: unknown, server: string): string | undefined {
+  if (note === 'in_other_server') return ON_DISCORD.inOtherServer(server);
   const notes: Readonly<Record<string, string>> = ON_DISCORD.notes;
   return typeof note === 'string' && Object.hasOwn(notes, note) ? notes[note] : undefined;
+}
+
+/**
+ * The number the person types to make the account that wrote the code the owner: the first
+ * `CONFIRMATION_DIGITS` digits of a fresh code of the source the pairing code came from. A
+ * fresh code that is no pairing code gives no number, and neither does one whose first digits
+ * are zeros alone or stand in a row in the pairing code; another is drawn then.
+ *
+ * It is called when the pairing has settled and not before: nobody who typed a line until then
+ * knew the number, and a line that guessed it is no answer (`CONFIRMATION_READ_MS`).
+ *
+ * @param code The pairing code of this conversation.
+ * @returns undefined when `CONFIRMATION_DRAWS` codes gave no number.
+ */
+function confirmationNumber(talk: Talk<DiscordInitDeps>, code: string): string | undefined {
+  for (let draw = 0; draw < CONFIRMATION_DRAWS; draw += 1) {
+    const fresh: unknown = talk.deps.pairingCode();
+    if (!isPairingCode(fresh)) continue;
+    const number = fresh.slice(0, CONFIRMATION_DIGITS);
+    if (!/^0+$/.test(number) && !code.includes(number)) return number;
+  }
+  return undefined;
+}
+
+/**
+ * Counts how long the number has been on the screen. It is called the moment before the
+ * question that names the number is asked for the first time, and counts on while that
+ * question is asked again.
+ *
+ * The time is counted in two halves, one timer after the other. A program that stood still for
+ * a while (a machine that slept) finds a timer due the moment it runs again, before it has read
+ * the lines that waited for it. It does not find two: the second half is counted from then, and
+ * the lines that waited are read meanwhile.
+ *
+ * @returns `longEnough` says whether `ms` are over, and `stop` ends the count.
+ */
+function shownSince(talk: Talk, ms: number): { longEnough(): boolean; stop(): void } {
+  let longEnough = false;
+  let cancel = talk.deps.after(ms / 2, () => {
+    cancel = talk.deps.after(ms / 2, () => {
+      longEnough = true;
+    });
+  });
+  return { longEnough: () => longEnough, stop: () => cancel() };
 }
 
 /**
@@ -2160,12 +2311,16 @@ type PairedPlace = { userId: string; channelId: string; messageId: string };
 /**
  * Step D5: the owner and the machine channel. The pairing runs under the time limits of step 4.
  * Whoever wrote the code is shown by name, and becomes the owner only when the person at the
- * terminal says so in a word: the question has no default.
+ * terminal types the number the question names, which is made once the pairing has settled.
+ * The question has no default, and a line that was typed while the pairing waited is no answer
+ * to it: it comes before the number has been on the screen for `CONFIRMATION_READ_MS`.
+ *
+ * @param guild The server of step D4.
  */
 async function channelOwner(
   talk: Talk<DiscordInitDeps>,
   token: string,
-  guildId: string,
+  guild: Server,
   application: Application,
 ): Promise<Step<PairedPlace>> {
   const code: unknown = talk.deps.pairingCode();
@@ -2181,8 +2336,8 @@ async function channelOwner(
     talk,
     () => say(talk, ON_DISCORD.writeCode(code)),
     (signal, listening, tell) =>
-      talk.deps.pair(token, { code, guildId }, signal, listening, (note) => {
-        const line = noteLine(note);
+      talk.deps.pair(token, { code, guildId: guild.id }, signal, listening, (note) => {
+        const line = noteLine(note, guild.name);
         if (line !== undefined) tell(line);
       }),
     (error, late, shown) => {
@@ -2203,12 +2358,34 @@ async function channelOwner(
     say(talk, ON_DISCORD.writerUnreadable);
     return stop('failed');
   }
+  // Made now, when the pairing has settled: whoever typed a line before did not know it.
+  const number = confirmationNumber(talk, code);
+  if (number === undefined) {
+    say(talk, ON_DISCORD.noNumber);
+    return stop('failed');
+  }
   say(talk, ON_DISCORD.writer(account));
   if (application.ownerUserId !== undefined && application.ownerUserId !== userId) {
     say(talk, ON_DISCORD.notTheMaker);
   }
-  // No default: an empty line that was typed while the pairing waited confirms nobody.
-  const confirmed = await question(talk, { id: 'owner', text: ON_DISCORD.isOwner, check: yesOrNo });
+  // No default, no yes, and no line that was there before the number was: whatever was typed
+  // while the pairing waited confirms nobody, a guess at the number included.
+  const onScreen = shownSince(talk, CONFIRMATION_READ_MS);
+  let confirmed: Step<boolean>;
+  try {
+    confirmed = await question(talk, {
+      id: 'owner',
+      text: ON_DISCORD.isOwner(number),
+      check: (answer) => {
+        // The terminal hands over a line that waited at once: this one was typed unseen, and is not looked at.
+        if (!onScreen.longEnough()) return refuse(ON_DISCORD.typedAhead);
+        if (answer === number) return accept(true);
+        return NO.includes(answer.toLowerCase()) ? accept(false) : refuse(ON_DISCORD.numberOrNo);
+      },
+    });
+  } finally {
+    onScreen.stop();
+  }
   if (!confirmed.ok) return confirmed;
   if (!confirmed.value) {
     say(talk, ON_DISCORD.notOwner);
@@ -2346,9 +2523,9 @@ async function askForDiscord(talk: Talk<DiscordInitDeps>): Promise<Step<Answers>
   const bot = await discordBot(talk, machine.value);
   if (!bot.ok) return bot;
   const { token, application } = bot.value;
-  const guildId = await server(talk, token, application.applicationId);
-  if (!guildId.ok) return guildId;
-  const paired = await channelOwner(talk, token, guildId.value, application);
+  const guild = await server(talk, token, application);
+  if (!guild.ok) return guild;
+  const paired = await channelOwner(talk, token, guild.value, application);
   if (!paired.ok) return paired;
   const proved = await proof(talk, token, machine.value, paired.value);
   if (!proved.ok) return proved;
@@ -2363,7 +2540,7 @@ async function askForDiscord(talk: Talk<DiscordInitDeps>): Promise<Step<Answers>
   if (!alias.ok) return alias;
   const written: DiscordValues = {
     machine: machine.value,
-    guildId: guildId.value,
+    guildId: guild.value.id,
     channelId: paired.value.channelId,
     ownerUserId: paired.value.userId,
     applicationId: application.applicationId,

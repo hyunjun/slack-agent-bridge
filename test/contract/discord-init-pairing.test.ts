@@ -3,8 +3,10 @@ import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { PassThrough } from 'node:stream';
 import type { TestContext } from 'node:test';
 import { after, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { askApplication, askBot, askGuilds } from '../../src/adapters/discord-check.ts';
 import type { GatewayTiming } from '../../src/adapters/discord-gateway.ts';
@@ -28,10 +30,11 @@ import {
 } from '../../src/adapters/discord-pairing.ts';
 import type { OpenSocket } from '../../src/adapters/discord-socket.ts';
 import { openSocket } from '../../src/adapters/discord-socket.ts';
+import { createTerminalPrompter } from '../../src/adapters/terminal.ts';
 import { chatOf } from '../../src/chat.ts';
 import { loadSecrets, readConfigFile } from '../../src/config.ts';
 import type { InitResult, Prompter } from '../../src/init.ts';
-import { runDiscordInit } from '../../src/init.ts';
+import { ASK_LIMIT, CONFIRMATION_READ_MS, runDiscordInit } from '../../src/init.ts';
 import type { FakeDiscordOptions, FakeMessage, FakeRequest, MessagePayload } from '../fakes/fake-discord.ts';
 import {
   answers,
@@ -99,6 +102,9 @@ const far = (n: number): string => String(FIRST_MADE_ID + 900_000n + BigInt(n));
 
 /** An id nothing in the stand-in has. */
 const NOWHERE = far(0);
+
+/** Where a message of another server the bot is in stands: a server and a channel the stand-in has not. */
+const IN_ANOTHER_SERVER = { guild_id: far(1), channel_id: far(2) };
 
 /** One turn of the event loop. */
 function turn(): Promise<void> {
@@ -855,23 +861,109 @@ describe('pairInChannel: the code where it makes nobody the owner', () => {
   );
 
   it(
-    'ignores the code in another server the bot is in: it is no try, nobody is told, and nothing is asked for it',
+    'tells the code in another server the bot is in apart, asks nothing for it, and goes on waiting',
     LIMIT,
     async (t) => {
       const pairing = await pair(t);
       const { fake } = pairing;
       const typed = fake.owner.post(IDS.otherChannel, 'a line in the server of the pairing');
+
+      // The same person writes the code in a text channel of another server.
+      fake.dispatch('MESSAGE_CREATE', { ...typed, ...IN_ANOTHER_SERVER, id: far(10), content: CODE });
+      assert.equal(await pairing.noted(1), true, 'the pairing did not tell');
+      await turn();
+      const afterIt = [pairing.state(), [...pairing.notes], fake.calls(ROUTES.channel).length];
+      const message = fake.owner.post(IDS.channel, CODE);
+
+      assert.deepEqual(afterIt, ['pending', ['in_other_server'], 0]);
+      assert.deepEqual(await pairing.result, { ...OWNER, messageId: message.id });
+      // Nothing was asked for the message of the other server: it names the server it stands in.
+      assert.deepEqual(
+        fake.calls(ROUTES.channel).map((request) => request.params.channel),
+        [IDS.channel],
+      );
+    },
+  );
+
+  it(
+    'takes the code of its own server when the same code is written in two servers at once: written in the other server first, that one is told apart and the one in its own server pairs',
+    LIMIT,
+    async (t) => {
+      const pairing = await pair(t);
+      const { fake } = pairing;
+      const typed = fake.owner.post(IDS.otherChannel, 'a line in the server of the pairing');
+
+      // The two messages leave Discord one behind the other, with nothing between them.
+      fake.dispatch('MESSAGE_CREATE', { ...typed, ...IN_ANOTHER_SERVER, id: far(10), content: CODE });
+      const message = fake.owner.post(IDS.channel, CODE);
+
+      assert.deepEqual(await pairing.result, { ...OWNER, messageId: message.id });
+      assert.deepEqual(pairing.notes, ['in_other_server']);
+    },
+  );
+
+  it(
+    'takes the code of its own server when the same code is written in two servers at once: written in its own server first, it pairs, and of the one in the other server nobody is told',
+    LIMIT,
+    async (t) => {
+      const pairing = await pair(t);
+      const { fake } = pairing;
+      const typed = fake.owner.post(IDS.otherChannel, 'a line in the server of the pairing');
+
+      const message = fake.owner.post(IDS.channel, CODE);
+      // This one arrives while Discord is asked what the channel of the first is.
+      fake.dispatch('MESSAGE_CREATE', { ...typed, ...IN_ANOTHER_SERVER, id: far(10), content: CODE });
+
+      assert.deepEqual(await pairing.result, { ...OWNER, messageId: message.id });
+      await fake.barrier();
+      await turn();
+      await turn();
+      assert.deepEqual(pairing.notes, []);
+      assert.deepEqual(
+        fake.calls(ROUTES.channel).map((request) => request.params.channel),
+        [IDS.channel],
+      );
+    },
+  );
+
+  it(
+    'tells the code apart in a server the bot joins while the pairing waits, and says only once that it listens',
+    LIMIT,
+    async (t) => {
+      const pairing = await pair(t);
+      const { fake } = pairing;
+      const typed = fake.owner.post(IDS.otherChannel, 'a line in the server of the pairing');
+
+      // Somebody adds the bot to another server: Discord shows that server to the session.
+      fake.dispatch('GUILD_CREATE', { id: IN_ANOTHER_SERVER.guild_id, name: 'friends', channels: [] });
+      fake.dispatch('MESSAGE_CREATE', { ...typed, ...IN_ANOTHER_SERVER, id: far(10), content: CODE });
+      assert.equal(await pairing.noted(1), true, 'the pairing did not tell');
+      const afterIt = [pairing.state(), pairing.listened(), [...pairing.notes]];
+      const message = fake.owner.post(IDS.channel, CODE);
+
+      assert.deepEqual(afterIt, ['pending', 1, ['in_other_server']]);
+      assert.deepEqual(await pairing.result, { ...OWNER, messageId: message.id });
+      assert.equal(pairing.listened(), 1);
+    },
+  );
+
+  it(
+    'ignores another code in another server the bot is in: it is no try, nobody is told, and nothing is asked for it',
+    LIMIT,
+    async (t) => {
+      const pairing = await pair(t);
+      const { fake } = pairing;
+      const typed = fake.stranger.post(IDS.otherChannel, 'a line in the server of the pairing');
       const written = PAIRING_TRY_LIMIT + 1;
 
-      // The same person writes the code in a text channel of another server, more often than a
-      // pairing takes tries.
+      // Somebody writes codes in a text channel of another server, more often than a pairing
+      // takes tries: whoever writes there is not to end the pairing of a server they are not in.
       for (let index = 0; index < written; index += 1) {
         fake.dispatch('MESSAGE_CREATE', {
           ...typed,
+          ...IN_ANOTHER_SERVER,
           id: far(10 + index),
-          channel_id: far(2),
-          guild_id: far(1),
-          content: CODE,
+          content: `48291${index + 4}`,
         });
       }
       await fake.barrier();
@@ -1049,6 +1141,33 @@ describe('pairInChannel: tries', () => {
         pairing.notes,
         Array.from({ length: PAIRING_TRY_LIMIT }, () => 'in_thread'),
       );
+      await assertClosed(fake);
+    },
+  );
+
+  it(
+    'counts the code in another server the bot is in as a try as well, and tells of each',
+    LIMIT,
+    async (t) => {
+      const pairing = await pair(t);
+      const { fake } = pairing;
+      const typed = fake.owner.post(IDS.otherChannel, 'a line in the server of the pairing');
+
+      for (let written = 0; written < PAIRING_TRY_LIMIT; written += 1) {
+        fake.dispatch('MESSAGE_CREATE', {
+          ...typed,
+          ...IN_ANOTHER_SERVER,
+          id: far(10 + written),
+          content: CODE,
+        });
+      }
+
+      await assertFailed(pairing, 'tries');
+      assert.deepEqual(
+        pairing.notes,
+        Array.from({ length: PAIRING_TRY_LIMIT }, () => 'in_other_server'),
+      );
+      assert.equal(fake.calls(ROUTES.channel).length, 0, 'nothing is asked for a code in another server');
       await assertClosed(fake);
     },
   );
@@ -2061,11 +2180,19 @@ describe('runDiscordInit: against Discord', () => {
   const KEY = ['not', 'a', 'real', 'bedrock', 'key'].join('-');
   const THREAD = '머신 연결';
   const LINE = '이 채널은 이제 머신 studio의 채널입니다.';
-  const IS_OWNER = '이 계정이 이 머신의 소유자입니까? (y/n)';
+  /**
+   * What the source of pairing codes hands out after the pairing code of a run, and the number
+   * that confirms the owner, which `init` makes of it.
+   */
+  const AFTER_THE_CODE = '507266';
+  const NUMBER = '507';
+  const IS_OWNER = `이 계정이 이 머신의 소유자입니까? 맞으면 확인 번호 ${NUMBER}, 아니면 n을 입력하세요:`;
+  /** In what the person types: the number the question about the owner names, read off the terminal. */
+  const THE_NUMBER = 'the number that is shown';
   const NOTHING_WRITTEN = '설정 파일은 쓰지 않았습니다.';
 
   /** The answers of a fresh machine: see `conversation`. */
-  const FRESH: readonly string[] = ['', BOT_TOKEN, 'y', KEY, '', 'test-model', '', ''];
+  const FRESH: readonly string[] = ['', BOT_TOKEN, THE_NUMBER, KEY, '', 'test-model', '', ''];
 
   /** A timer `init` set, for a test that fires it by hand. */
   type Timer = { ms: number; fire(): void; cancelled: boolean };
@@ -2087,6 +2214,13 @@ describe('runDiscordInit: against Discord', () => {
     whenAsked(): { closed: boolean; written: string[] } | undefined;
     /** How often this conversation identified to the stand-in, once it has ended. */
     identified(): number | undefined;
+    /** Types at the terminal of a conversation that has one (`setup.terminal`), whatever is asked just then. */
+    type(text: string): void;
+    /**
+     * Resolves once the number of a conversation with a terminal has been on the screen for
+     * its whole time: both timers of the real program that count it have fired.
+     */
+    stood(): Promise<void>;
     result: Promise<InitResult>;
   };
 
@@ -2096,11 +2230,15 @@ describe('runDiscordInit: against Discord', () => {
 
   /**
    * `init --discord` on a machine whose person types the answers of a fresh setup, reads the
-   * pairing code off the terminal and writes it in the server at the moment it appears there.
+   * pairing code off the terminal and writes it in the server at the moment it appears there,
+   * and reads the number that confirms the owner off the question that names it. They read
+   * every question before they answer it: that number has been on the screen for its time by
+   * then.
    * Discord, the pairing and the proof are the real ones, pointed at the stand-in.
    *
    * @param setup.typed What the person types, question by question: the answers of a fresh
-   *   machine unless the test says otherwise.
+   *   machine unless the test says otherwise. `THE_NUMBER` stands for the number the question
+   *   it answers names.
    * @param setup.writes What the person does in the server when the code is shown: they write
    *   it at the top of the machine channel unless the test says otherwise.
    * @param setup.asked Called with every question before it is answered.
@@ -2108,6 +2246,10 @@ describe('runDiscordInit: against Discord', () => {
    * @param setup.on An earlier conversation: this one runs on its machine and against its
    *   stand-in, as the next run of the command does.
    * @param setup.timers `by hand`: the timers `init` sets fire when the test fires them.
+   * @param setup.terminal In the place of the scripted person, a terminal of its own with the
+   *   real prompter, and the timers of the real program for the time the number has to be on
+   *   the screen as well: what the test types (`type`) is read there when it is asked for, as
+   *   a line that waits at a terminal is. `setup.typed` is not used.
    * @param setup.window The time in which the stand-in takes one Identify, as Discord does in
    *   five seconds: none unless the test says otherwise. With one, the conversation is a
    *   process of its own that began when it was started, and its pairing keeps two Identifies
@@ -2124,6 +2266,7 @@ describe('runDiscordInit: against Discord', () => {
       force?: boolean;
       on?: Conversation;
       timers?: 'by hand';
+      terminal?: true;
       window?: number;
     } = {},
   ): Promise<Conversation> {
@@ -2153,12 +2296,32 @@ describe('runDiscordInit: against Discord', () => {
     });
     const at = { restBaseUrl: fake.apiUrl };
     const code = setup.code ?? CODE;
-    // Enter for the name, the token, yes to the writer of the code, the key, Enter for the region,
-    // the model, Enter for the directory of the project and Enter for its alias.
+    // The source of pairing codes of the run: the pairing code first, and then another.
+    let drawn = 0;
+    // Enter for the name, the token, the number that confirms the writer of the code, the key,
+    // Enter for the region, the model, Enter for the directory of the project and Enter for its alias.
     const typed = [...(setup.typed ?? FRESH)];
     const shown: string[] = [];
     const asked: Conversation['asked'] = [];
     const timers: Timer[] = [];
+    // The timers that count how long the number has been on the screen, which pass while the scripted person reads.
+    const standing: { fire(): void; done: boolean }[] = [];
+    const read = (): void => {
+      // A timer that fires may set the next one, which is read through as well.
+      for (let next = 0; next < standing.length; next += 1) {
+        const timer = standing[next];
+        if (timer === undefined || timer.done) continue;
+        timer.done = true;
+        timer.fire();
+      }
+    };
+    const input = new PassThrough();
+    const terminal =
+      setup.terminal === true ? createTerminalPrompter(input, new PassThrough().resume()) : undefined;
+    t.after(() => terminal?.close());
+    // How many of the timers of the real program that count that time have fired, and who waits for them.
+    let halves = 0;
+    const waitingForHalves = new Set<() => void>();
     let whenAsked: { closed: boolean; written: string[] } | undefined;
     const prompter: Prompter = {
       say: (line) => {
@@ -2175,8 +2338,12 @@ describe('runDiscordInit: against Discord', () => {
           const closed = await fake.waitForNoConnections();
           whenAsked = { closed, written: writtenTo(fake) };
         }
+        if (terminal !== undefined) return terminal.ask(question, options);
+        read();
         const answer = typed.shift();
         if (answer === undefined) throw new Error('the input ended');
+        // The person types the number they read in the question, whatever number that is.
+        if (answer === THE_NUMBER) return /확인 번호 ([0-9]+)/.exec(question)?.[1] ?? '';
         return answer === '' && options.default !== undefined ? options.default : answer;
       },
     };
@@ -2198,11 +2365,21 @@ describe('runDiscordInit: against Discord', () => {
         askApplication: (token) => askApplication(token, at),
         askGuilds: (token) => askGuilds(token, at),
       },
-      pairingCode: () => code,
+      pairingCode: () => {
+        drawn += 1;
+        return drawn === 1 ? code : AFTER_THE_CODE;
+      },
       pair: (token, expected, signal, listening, note) =>
         pairInChannel({ token, ...expected, signal, listening, onNote: note, ...at, ...pairing }),
       prove: (token, place, said) => proveChannel({ token, ...place, ...said, ...at }),
       after: (ms, fn) => {
+        if (terminal === undefined && ms <= CONFIRMATION_READ_MS) {
+          const set = { fire: fn, done: false };
+          standing.push(set);
+          return () => {
+            set.done = true;
+          };
+        }
         if (setup.timers === 'by hand') {
           const set: Timer = { ms, fire: fn, cancelled: false };
           timers.push(set);
@@ -2210,7 +2387,12 @@ describe('runDiscordInit: against Discord', () => {
             set.cancelled = true;
           };
         }
-        const timer = setTimeout(fn, ms);
+        const timer = setTimeout(() => {
+          fn();
+          if (ms > CONFIRMATION_READ_MS) return;
+          halves += 1;
+          for (const told of [...waitingForHalves]) told();
+        }, ms);
         return () => clearTimeout(timer);
       },
     });
@@ -2224,6 +2406,20 @@ describe('runDiscordInit: against Discord', () => {
       window,
       whenAsked: () => whenAsked,
       identified: () => identified,
+      type: (text) => {
+        assert.ok(terminal !== undefined, 'this conversation has no terminal to type at');
+        input.write(text);
+      },
+      stood: () =>
+        new Promise((resolve) => {
+          const told = (): void => {
+            if (halves < 2) return;
+            waitingForHalves.delete(told);
+            resolve();
+          };
+          waitingForHalves.add(told);
+          told();
+        }),
       result: result.finally(() => {
         identified = fake.identifies.length - identifiedBefore;
       }),
@@ -2291,7 +2487,10 @@ describe('runDiscordInit: against Discord', () => {
         assert.equal(line.includes(KEY), false, line);
       }
       assert.ok(shown.includes('봇이 들어가 있는 서버: machines'));
-      assert.ok(shown.includes('코드를 쓴 계정: Owner (owner)'));
+      // The account that wrote the code, and right below it the question that names the number.
+      const account = shown.indexOf('코드를 쓴 계정: Owner (owner)');
+      assert.ok(account >= 0, 'the writer of the code was not shown');
+      assert.equal(shown[account + 1], IS_OWNER);
     },
   );
 
@@ -2393,7 +2592,7 @@ describe('runDiscordInit: against Discord', () => {
     async (t) => {
       const { fake, shown, result } = await conversation(t, {
         prepare: (discord) => discord.script(ROUTES.currentUserGuilds, () => answers.json(200, [])),
-        typed: ['', BOT_TOKEN, '', 'y', KEY, '', 'test-model', '', ''],
+        typed: ['', BOT_TOKEN, '', THE_NUMBER, KEY, '', 'test-model', '', ''],
       });
 
       assert.equal((await result).outcome, 'configured');
@@ -2417,7 +2616,7 @@ describe('runDiscordInit: against Discord', () => {
         prepare: (discord) => {
           discord.world.privilegedIntents = 0;
         },
-        typed: ['', refused, BOT_TOKEN, BOT_TOKEN, 'y', KEY, '', 'test-model', '', ''],
+        typed: ['', refused, BOT_TOKEN, BOT_TOKEN, THE_NUMBER, KEY, '', 'test-model', '', ''],
         asked: (question, discord) => {
           if (!question.startsWith('봇 토큰')) return;
           asked += 1;
@@ -2471,6 +2670,314 @@ describe('runDiscordInit: against Discord', () => {
       // The channel the code was written in is the machine channel, whichever text channel it is.
       const config = readConfigFile(join(dir, 'config.json'), { home }, ['discord']);
       assert.equal(config.discord.channelId, IDS.otherChannel);
+    },
+  );
+
+  it(
+    'says at the terminal that a code in another server the bot is in is not taken, names the server it waits in, and takes the code that is written there',
+    LIMIT,
+    async (t) => {
+      const { fake, shown, dir, home, result } = await conversation(t, {
+        prepare: (discord) =>
+          discord.script(ROUTES.currentUserGuilds, () =>
+            answers.json(200, [
+              { id: IN_ANOTHER_SERVER.guild_id, name: 'friends' },
+              { id: IDS.guild, name: 'machines' },
+            ]),
+          ),
+        // Of the two servers the bot is in, the second is the one of the machine.
+        typed: ['', BOT_TOKEN, '2', ...FRESH.slice(2)],
+        writes: (discord) => {
+          const typed = discord.owner.post(IDS.otherChannel, 'a line in the server of the machine');
+          discord.dispatch('MESSAGE_CREATE', { ...typed, ...IN_ANOTHER_SERVER, id: far(10), content: CODE });
+          discord.owner.post(IDS.channel, CODE);
+        },
+      });
+
+      assert.equal((await result).outcome, 'configured');
+      const from = shown.findIndex((line) => line.includes(CODE));
+      assert.deepEqual(shown.slice(from + 1, from + 3), [
+        '다른 서버에 쓴 코드는 받지 않습니다. 이 서버의 텍스트 채널에 써 주세요: machines',
+        '코드를 쓴 계정: Owner (owner)',
+      ]);
+      const config = readConfigFile(join(dir, 'config.json'), { home }, ['discord']);
+      assert.deepEqual([config.discord.guildId, config.discord.channelId], [IDS.guild, IDS.channel]);
+      // Nothing was asked for the message of the other server.
+      assert.deepEqual(
+        fake.calls(ROUTES.channel).map((request) => request.params.channel),
+        [IDS.channel],
+      );
+    },
+  );
+
+  it(
+    'names the server it found the bot in when the bot joins another server while it waits and the code is written there: that code is not taken, and the one in its own server is',
+    LIMIT,
+    async (t) => {
+      const { shown, dir, home, result } = await conversation(t, {
+        writes: (discord) => {
+          const typed = discord.owner.post(IDS.otherChannel, 'a line in the server of the machine');
+          // Somebody adds the bot to another server, and the code is written there first.
+          discord.dispatch('GUILD_CREATE', { id: IN_ANOTHER_SERVER.guild_id, name: 'friends', channels: [] });
+          discord.dispatch('MESSAGE_CREATE', { ...typed, ...IN_ANOTHER_SERVER, id: far(10), content: CODE });
+          discord.owner.post(IDS.channel, CODE);
+        },
+      });
+
+      assert.equal((await result).outcome, 'configured');
+      // The bot was in one server when it was asked: nobody chose among several.
+      assert.ok(shown.includes('봇이 들어가 있는 서버: machines'));
+      const from = shown.findIndex((line) => line.includes(CODE));
+      assert.deepEqual(shown.slice(from + 1, from + 3), [
+        '다른 서버에 쓴 코드는 받지 않습니다. 이 서버의 텍스트 채널에 써 주세요: machines',
+        '코드를 쓴 계정: Owner (owner)',
+      ]);
+      const config = readConfigFile(join(dir, 'config.json'), { home }, ['discord']);
+      assert.deepEqual([config.discord.guildId, config.discord.channelId], [IDS.guild, IDS.channel]);
+    },
+  );
+
+  it(
+    'makes nobody the owner over a yes: the question takes the number it names alone, and nothing is written to Discord before that number is typed',
+    LIMIT,
+    async (t) => {
+      const { fake, dir, shown, asked, whenAsked, result } = await conversation(t, {
+        typed: ['', BOT_TOKEN, 'y', '', THE_NUMBER, KEY, '', 'test-model', '', ''],
+      });
+
+      assert.equal((await result).outcome, 'configured');
+      const from = shown.indexOf('코드를 쓴 계정: Owner (owner)');
+      assert.deepEqual(shown.slice(from + 1, from + 7), [
+        IS_OWNER,
+        '확인 번호 3자리 또는 n으로 답해 주세요.',
+        IS_OWNER,
+        '확인 번호 3자리 또는 n으로 답해 주세요.',
+        IS_OWNER,
+        '이 계정이 이 머신의 소유자이고, 코드를 쓴 채널이 이 머신의 채널입니다.',
+      ]);
+      // The question offers nothing for an Enter.
+      assert.deepEqual(
+        asked.filter(({ question }) => question === IS_OWNER).map(({ fallback }) => fallback),
+        [undefined, undefined, undefined],
+      );
+      // When it was asked for the third time, the bot had still done nothing in the server.
+      assert.deepEqual(whenAsked(), { closed: true, written: [] });
+      assert.deepEqual(writtenTo(fake), PROOF);
+      assert.deepEqual(readdirSync(dir).sort(), ['agent.env', 'config.json', 'discord.env']);
+    },
+  );
+
+  const TYPED_AHEAD = '확인 번호가 화면에 나온 뒤에 입력한 줄만 받습니다.';
+  const NOT_THE_MAKER = '이 계정은 Developer Portal에서 봇 애플리케이션을 가진 계정이 아닙니다.';
+
+  /** Resolves once a conversation has asked `times` times whether the writer of the code is the owner. */
+  async function ownerAsked(c: Conversation, times: number): Promise<void> {
+    for (let waited = 0; c.shown.filter((line) => line === IS_OWNER).length < times; waited += 1) {
+      assert.ok(waited < 2000, `the owner was not asked for ${times} times`);
+      await sleep(5);
+    }
+  }
+
+  it(
+    'makes a stranger who writes the code first the owner of nothing, whatever the owner had typed at the terminal by then: the terminal hands those lines over at once and none is taken, not the number itself, and init writes no file and nothing to Discord',
+    LIMIT,
+    async (t) => {
+      assert.equal(ASK_LIMIT, 3);
+      const c: Conversation = await conversation(t, {
+        terminal: true,
+        writes: (discord) => {
+          // While the code is on its way the owner types ahead: the number this run will name,
+          // as the number of an earlier run is once in a thousand runs, and a yes behind it.
+          c.type(`${NUMBER}\n${NUMBER}\n${NUMBER}\ny\n`);
+          // Somebody else is quicker in the channel.
+          discord.stranger.post(IDS.channel, CODE);
+        },
+      });
+      const { fake, dir, shown, whenAsked } = c;
+      // Enter for the name of the machine, and the token.
+      c.type(`\n${BOT_TOKEN}\n`);
+
+      assert.deepEqual(await c.result, { outcome: 'failed' });
+      assert.deepEqual(shown.slice(-10), [
+        '코드를 쓴 계정: Stranger (stranger)',
+        NOT_THE_MAKER,
+        IS_OWNER,
+        TYPED_AHEAD,
+        IS_OWNER,
+        TYPED_AHEAD,
+        IS_OWNER,
+        TYPED_AHEAD,
+        '같은 질문을 3번 넘게 물을 수 없어 설정을 중단합니다.',
+        NOTHING_WRITTEN,
+      ]);
+      assert.deepEqual(whenAsked(), { closed: true, written: [] });
+      assert.deepEqual(writtenTo(fake), [], 'init wrote to Discord');
+      assert.deepEqual(fake.world.botMessages(), []);
+      for (const message of fake.world.messagesIn(IDS.channel)) assert.equal(message.reactions.size, 0);
+      assert.deepEqual(readdirSync(dir), []);
+    },
+  );
+
+  it(
+    'lets the owner say no to a stranger who wrote the code first once they have read who it is: the number that was typed ahead is not taken, the no that is typed after it is, and nothing is written',
+    LIMIT,
+    async (t) => {
+      const c: Conversation = await conversation(t, {
+        terminal: true,
+        writes: (discord) => {
+          c.type(`${NUMBER}\n`);
+          discord.stranger.post(IDS.channel, CODE);
+        },
+      });
+      const { fake, dir, shown } = c;
+      c.type(`\n${BOT_TOKEN}\n`);
+
+      // The line that was typed ahead is used up, and the question is asked again: the owner reads it.
+      await ownerAsked(c, 2);
+      await c.stood();
+      c.type('n\n');
+
+      assert.deepEqual(await c.result, { outcome: 'failed' });
+      assert.deepEqual(shown.slice(-8), [
+        '코드를 쓴 계정: Stranger (stranger)',
+        NOT_THE_MAKER,
+        IS_OWNER,
+        TYPED_AHEAD,
+        IS_OWNER,
+        '소유자가 아니라고 답해 설정을 중단합니다.',
+        'init --discord를 다시 실행하고, 새로 나오는 코드를 소유자가 될 계정으로 써 주세요.',
+        NOTHING_WRITTEN,
+      ]);
+      assert.deepEqual(writtenTo(fake), [], 'init wrote to Discord');
+      assert.deepEqual(fake.world.botMessages(), []);
+      assert.deepEqual(readdirSync(dir), []);
+    },
+  );
+
+  it(
+    'makes the writer of the code the owner over the number that is typed once it has been on the screen for its time, and not over the same number typed ahead: nothing is written to Discord before that',
+    LIMIT,
+    async (t) => {
+      let firstShown: number | undefined;
+      const c: Conversation = await conversation(t, {
+        terminal: true,
+        writes: (discord) => {
+          c.type(`${NUMBER}\n`);
+          discord.owner.post(IDS.channel, CODE);
+        },
+        asked: (question) => {
+          if (question === IS_OWNER) firstShown ??= performance.now();
+        },
+      });
+      const { fake, dir, home, shown } = c;
+      c.type(`\n${BOT_TOKEN}\n`);
+
+      await ownerAsked(c, 2);
+      const afterTheLine = writtenTo(fake);
+      await c.stood();
+      const shownFor = performance.now() - (firstShown ?? Number.NaN);
+      const whenItHadStood = writtenTo(fake);
+      // The number, and then the key, Enter for the region, the model, and Enter for the directory and the alias.
+      c.type(`${NUMBER}\n${KEY}\n\ntest-model\n\n\n`);
+
+      assert.equal((await c.result).outcome, 'configured');
+      assert.deepEqual([afterTheLine, whenItHadStood], [[], []]);
+      // The timers of the real program: the number had been on the screen for about a second by then.
+      assert.equal(CONFIRMATION_READ_MS, 1000);
+      assert.ok(shownFor > 900, `the number had been shown for ${Math.round(shownFor)}ms`);
+      const from = shown.indexOf('코드를 쓴 계정: Owner (owner)');
+      assert.deepEqual(shown.slice(from + 1, from + 5), [
+        IS_OWNER,
+        TYPED_AHEAD,
+        IS_OWNER,
+        '이 계정이 이 머신의 소유자이고, 코드를 쓴 채널이 이 머신의 채널입니다.',
+      ]);
+      assert.deepEqual(writtenTo(fake), PROOF);
+      const config = readConfigFile(join(dir, 'config.json'), { home }, ['discord']);
+      assert.deepEqual([config.discord.ownerUserId, config.discord.channelId], [IDS.owner, IDS.channel]);
+    },
+  );
+
+  it(
+    'shows no address while the application requires the full OAuth2 code grant and the bot is in no server: it says where the switch is turned off, and shows the address once it is off',
+    LIMIT,
+    async (t) => {
+      const { fake, shown, result } = await conversation(t, {
+        prepare: (discord) => {
+          discord.world.botRequiresCodeGrant = true;
+          discord.script(ROUTES.currentUserGuilds, () => answers.json(200, []));
+          discord.script(ROUTES.currentUserGuilds, () => answers.json(200, []));
+        },
+        // Enter once the switch is off, and Enter once the bot is in the server.
+        typed: ['', BOT_TOKEN, '', '', THE_NUMBER, KEY, '', 'test-model', '', ''],
+        asked: (question, discord) => {
+          // The owner turns the switch off before they press Enter.
+          if (question.startsWith('Requires OAuth2 Code Grant')) discord.world.botRequiresCodeGrant = false;
+        },
+      });
+
+      assert.equal((await result).outcome, 'configured');
+      const from = shown.indexOf('봇이 아직 어느 서버에도 들어가 있지 않습니다.');
+      assert.deepEqual(shown.slice(from + 1, from + 8), [
+        '애플리케이션의 Requires OAuth2 Code Grant가 켜져 있어 봇을 서버에 추가하는 주소로는 봇을 추가할 수 없습니다.',
+        'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Requires OAuth2 Code Grant를 꺼 주세요.',
+        'Requires OAuth2 Code Grant를 끈 뒤 Enter를 누르세요:',
+        '봇이 아직 어느 서버에도 들어가 있지 않습니다.',
+        `소유자 혼자 쓰는 서버를 정하고, 브라우저에서 이 주소를 열어 봇을 그 서버에 추가해 주세요: https://discord.com/oauth2/authorize?client_id=${IDS.application}&scope=bot&permissions=309237746752`,
+        '봇을 서버에 추가한 뒤 Enter를 누르세요:',
+        '봇이 들어가 있는 서버: machines',
+      ]);
+      // The address was shown once, when the switch was off.
+      assert.equal(shown.filter((line) => line.includes('oauth2/authorize')).length, 1);
+      // Discord was asked how the application is set up once more, after the Enter.
+      assert.deepEqual(fake.requests.map(routeOf).slice(0, 7), [
+        ROUTES.currentUser,
+        ROUTES.currentApplication,
+        ROUTES.currentUserGuilds,
+        ROUTES.currentApplication,
+        ROUTES.currentUserGuilds,
+        ROUTES.currentUserGuilds,
+        ROUTES.gatewayBot,
+      ]);
+    },
+  );
+
+  it(
+    'goes on without an address when the bot is in a server by the time the owner presses Enter, although the application still requires the code grant: nothing more is said of the switch',
+    LIMIT,
+    async (t) => {
+      const { fake, shown, result } = await conversation(t, {
+        prepare: (discord) => {
+          discord.world.botRequiresCodeGrant = true;
+          // The bot is in no server when init asks first, and has been added by the time it asks again.
+          discord.script(ROUTES.currentUserGuilds, () => answers.json(200, []));
+        },
+        // Enter once the bot is in the server: the switch was left as it is.
+        typed: ['', BOT_TOKEN, '', THE_NUMBER, KEY, '', 'test-model', '', ''],
+      });
+
+      assert.equal((await result).outcome, 'configured');
+      const from = shown.indexOf('봇이 아직 어느 서버에도 들어가 있지 않습니다.');
+      assert.deepEqual(shown.slice(from + 1, from + 5), [
+        '애플리케이션의 Requires OAuth2 Code Grant가 켜져 있어 봇을 서버에 추가하는 주소로는 봇을 추가할 수 없습니다.',
+        'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Requires OAuth2 Code Grant를 꺼 주세요.',
+        'Requires OAuth2 Code Grant를 끈 뒤 Enter를 누르세요:',
+        '봇이 들어가 있는 서버: machines',
+      ]);
+      assert.deepEqual(
+        shown.filter((line) => line.includes('oauth2/authorize')),
+        [],
+      );
+      assert.equal(shown.filter((line) => line.includes('Code Grant')).length, 3);
+      assert.equal(fake.world.botRequiresCodeGrant, true);
+      assert.deepEqual(fake.requests.map(routeOf).slice(0, 6), [
+        ROUTES.currentUser,
+        ROUTES.currentApplication,
+        ROUTES.currentUserGuilds,
+        ROUTES.currentApplication,
+        ROUTES.currentUserGuilds,
+        ROUTES.gatewayBot,
+      ]);
     },
   );
 
@@ -2686,6 +3193,18 @@ describe('runDiscordInit: against Discord', () => {
         NOTHING_WRITTEN,
       ],
     },
+    {
+      what: 'the person answers three times with what is neither the number that confirms the owner nor a no',
+      run: (t) => conversation(t, { typed: ['', BOT_TOKEN, 'y', 'yes', ''], window: WINDOW_MS }),
+      outcome: 'failed',
+      identified: 1,
+      written: [],
+      last: [
+        '확인 번호 3자리 또는 n으로 답해 주세요.',
+        '같은 질문을 3번 넘게 물을 수 없어 설정을 중단합니다.',
+        NOTHING_WRITTEN,
+      ],
+    },
     ...(
       [
         ['Read Message History, Add Reactions', '봇이 코드를 쓴 메시지에 반응을 달지 못했습니다.'],
@@ -2822,8 +3341,8 @@ describe('runDiscordInit: against Discord', () => {
     LIMIT,
     async (t) => {
       const c = await conversation(t, {
-        // Yes to trying again, and yes to the writer of the code.
-        typed: ['', BOT_TOKEN, 'y', 'y'],
+        // Yes to trying again, and the number that confirms the writer of the code.
+        typed: ['', BOT_TOKEN, 'y', THE_NUMBER],
         prepare: (discord) => {
           discord.script(ROUTES.currentUser, () =>
             answers.json(500, { message: `no answer for ${BOT_TOKEN}`, code: 0 }),
