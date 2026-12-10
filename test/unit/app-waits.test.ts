@@ -94,6 +94,17 @@ const WITHIN_MS = 20_000;
 const A_SECOND_AT_THE_LEAST_MS = 900;
 const AT_ONCE_WITHIN_MS = 500;
 
+/**
+ * What tells the pace of production from a short one between two messages of the outbox. The
+ * outbox counts its pace from the moment it hands a message over, and the stand-in sees when a
+ * message arrives, so the time a message was on its way comes off the distance the stand-in
+ * sees: most for the first message of a connection, which has to be opened first (on a busy CI
+ * runner that took a fifth of a second). Two messages that go over a connection that is open
+ * already and are paced a second apart are seen more than six tenths of a second apart; paced
+ * ten milliseconds apart they never are.
+ */
+const PACED_APART_MS = 600;
+
 // ----------------------------------------------------------------------------- the numbers
 
 describe('the waits the daemon runs with in production', () => {
@@ -380,12 +391,9 @@ describe('over a stand-in for Discord', LIMIT, () => {
     return sent.map((request) => request.t);
   }
 
-  it('startApp hands its runtime no wait when it is named none: the answer to a command leaves a second behind the word that the bridge is up', async () => {
-    const [word = Number.NaN, answer = Number.NaN] = await messagesSentAt(1);
-    assert.ok(
-      answer - word >= A_SECOND_AT_THE_LEAST_MS,
-      `the answer left ${answer - word} ms behind the word`,
-    );
+  it('startApp hands its runtime no wait when it is named none: the answers to two commands leave apart by the pace of production, not at once', async () => {
+    const [, first = Number.NaN, second = Number.NaN] = await messagesSentAt(2);
+    assert.ok(second - first >= PACED_APART_MS, `the answers left ${second - first} ms apart`);
   });
 
   it('startApp hands its runtime the waits it is named: with a pace of ten milliseconds two answers leave at once', async () => {
