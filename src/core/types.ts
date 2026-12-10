@@ -56,7 +56,13 @@ export type InboundMessage = {
   sentAt?: number;
   surface: 'dm' | 'channel';
   teamId: string;
-  /** Absent for some system messages; authorization fails closed when it is. */
+  /**
+   * Absent for some system messages; authorization fails closed when it is. It is absent as
+   * well from a deletion whose chat service does not say who wrote the message, where the
+   * adapter does not remember that itself (`ChatProfile.deletionNamesAuthor`): such a deletion
+   * can take back the message of its id that still waits, and nothing else (`bridge.ts`, "A
+   * deletion that names no user").
+   */
   userId?: string;
   /**
    * Present when a bot or app authored the message: its bot id or, when the event names only an
@@ -73,6 +79,8 @@ export type InboundMessage = {
    * User ids mentioned in the message, in order of appearance. A mention that names nobody
    * readable, or a part of the message that may hold one and cannot be read, stands in the list
    * as a mark that is no user id, so that it still counts as somebody else being addressed.
+   * The first of them is whom the message addresses (`router.ts`), so the adapter of a chat
+   * service on which some mentions address nobody leaves those out.
    */
   mentions: string[];
   hasFiles: boolean;

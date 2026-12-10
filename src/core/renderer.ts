@@ -6,8 +6,9 @@
  * messages with them, and `bridge.ts` answers commands and everything outside a session with
  * them. Nothing else in the core builds a card or a text for chat, so everything the runtime
  * says has its function here. Every size and every sign of a chat service comes from the chat
- * profile: this module writes none itself, and `render.ts` is the renderer of Slack's chat
- * profile under the names its builders had before there was one.
+ * profile, and so does every sentence that names the place where a task is started
+ * (`ChatProfile.taskPlace`): this module writes none itself, and `render.ts` is the renderer of
+ * Slack's chat profile under the names its builders had before there was one.
  *
  * What reads no chat profile stands outside the renderer and is the same for every chat
  * service: the ids of the buttons (`ACTIONS`), what the runner says in the place of a driver's
@@ -28,7 +29,8 @@
  * - `Card.code` is raw text with invisible characters removed (`sanitizeCode`). The adapter shows
  *   it preformatted and must make sure nothing in it is read as markup. Where the chat service
  *   ends preformatted text at a run of three backticks (`limits.fenceInCode` is false), no such
- *   run reaches `code`.
+ *   run reaches `code`: what holds one is cut in front of it or goes into a file, and an answer
+ *   shown as plain text has it written by the chat profile (`card.unfenced`).
  * - A button carries an approval id, a session id or the id of a task that waits for its project,
  *   never text to act on. A mode button names the mode it switches TO, and the one that switches
  *   to automatic asks for confirmation. A button whose question cannot be asked is left out: the
@@ -62,6 +64,11 @@
  *   `limits.card.codeLength`, and shows no more: the detail of a request that does not fit, or
  *   that preformatted text cannot hold, goes into a file whole and the card shows an excerpt
  *   with its mark; the text of a failure and an answer shown as plain text are cut, with a mark.
+ *   A piece of an answer is not cut for its length: a chat profile keeps its pieces within what
+ *   the card that shows one as plain text holds beside its two lines and the line of a mention
+ *   (`ChatProfile.answer`). It is not cut for a block of code in it either: where preformatted
+ *   text cannot hold a run of three backticks, an answer shown as plain text has every such run
+ *   as the chat profile writes it there (`card.unfenced`), and loses nothing.
  * - An approval keeps room for the detail of its request ahead of its lines, because the detail
  *   is what the owner decides on: a third of `limits.card.totalLength` and the mark of an
  *   excerpt, and never more than `limits.card.codeLength`. The lines get what the detail
@@ -96,8 +103,9 @@
  *   of an excerpt;
  * - a file name of 20 characters (`approval-command.txt`);
  * - a Markdown message as long as the help text with every agent, every command and a machine
- *   name of 60 characters (1,060 with Slack's writers), since the texts of this file's own
- *   words cannot be cut; and `mention.room` of `mention.longest` + 2.
+ *   name of 60 characters (1,060 with Slack's writers and sentences), since the texts of this
+ *   file's own words and the sentences of the chat profile cannot be cut; and `mention.room` of
+ *   `mention.longest` + 2.
  * The sizes of a fallback, a header, the lines and the code hold together: where each is at
  * least its smallest, a card fits, whichever of them are larger. At these sizes every sentence
  * is cut to a few characters. With Slack's writers no sentence of this file's own is cut where
@@ -1116,15 +1124,6 @@ export type ProjectsView = {
   projects: readonly ListedProject[];
 };
 
-/** What becomes of a direct message that names no project, on a machine with that many projects and that default. */
-function withoutProject(projects: number, named: boolean): string | undefined {
-  if (projects > 1) {
-    const first = named ? ' 기본 프로젝트가 첫 버튼입니다.' : '';
-    return `프로젝트를 고르지 않은 DM에는 어느 프로젝트에서 실행할지 버튼으로 묻습니다.${first}`;
-  }
-  return named ? '프로젝트를 고르지 않은 DM은 기본 프로젝트에서 실행합니다.' : undefined;
-}
-
 /** What `versionText` reports. */
 export type VersionView = {
   machine: string;
@@ -1139,6 +1138,9 @@ export function createRenderer(profile: ChatProfile) {
   /** What fits into one card, and how a card line is written. */
   const sizes = profile.limits.card;
   const markup = profile.card;
+
+  /** The sentences that name the place where a task is started on the chat service. */
+  const taskPlace = profile.taskPlace;
 
   /** How many projects one card offers at most: a button each, and the last button of the card cancels. */
   const projectsOffered = Math.max(0, sizes.buttons - 1);
@@ -1331,6 +1333,17 @@ export function createRenderer(profile: ChatProfile) {
    */
   function upToFence(text: string): string {
     return holds(text) ? text : text.slice(0, text.indexOf(FENCE)).trimEnd();
+  }
+
+  /**
+   * `text` as preformatted text can show it whole: as it is where preformatted text holds it,
+   * and otherwise with its runs of three backticks as the chat profile writes them there
+   * (`card.unfenced`), which is as long. Under a chat profile that has no such writer the text
+   * stays as it is, and under one whose writer leaves such a run, a run is left: whoever shows
+   * the text then cuts it in front of that run (`upToFence`).
+   */
+  function unfenced(text: string): string {
+    return holds(text) || markup.unfenced === undefined ? text : markup.unfenced(text);
   }
 
   // ----------------------------------------------------------------------------- session cards
@@ -1858,14 +1871,19 @@ export function createRenderer(profile: ChatProfile) {
    * Guarantees:
    * - The text is the card's `code`: preformatted, so nothing in it acts as markup. Invisible
    *   characters, the blank lines it starts with and the whitespace it ends in are removed, and
-   *   every line ending is written as a line feed (`sanitizeCode`); nothing visible is changed. A
-   *   line above it says that formatting was not applied.
+   *   every line ending is written as a line feed (`sanitizeCode`); nothing visible is changed
+   *   but what the next point names. A line above it says that formatting was not applied.
+   * - Where preformatted text cannot hold a run of three backticks (`limits.fenceInCode` is
+   *   false), every such run of the text is shown as the chat profile writes it there
+   *   (`card.unfenced`): in as many characters, so a block of code in an answer keeps its place
+   *   and the text is as long as it was.
    * - A text longer than `code` may be (`limits.card.codeLength`), or than the card has room for
    *   beside its lines and the line of a mention (`limits.card.totalLength`), is cut so that it fits
    *   together with a mark at its end that says how much of it is shown; the cut lies at a line
    *   break when that keeps at least half of what fits, and a second line of the card says that the
-   *   end is missing. A text that preformatted text cannot hold (a run of three backticks, where
-   *   `limits.fenceInCode` is false) is cut in front of that run in the same way.
+   *   end is missing. A piece of an answer is never that long (`ChatProfile.answer`). Under a
+   *   chat profile that does not write a run of three backticks for preformatted text although
+   *   that text cannot hold one, the text is cut in front of the run in the same way.
    * - The fallback is the first line of the text that is not blank, made inert.
    * - A blank text, and a value that is not text, gives a card that says there is nothing to show.
    *
@@ -1879,16 +1897,17 @@ export function createRenderer(profile: ChatProfile) {
     if (body === '') return notice('표시할 내용이 없습니다.');
     const lineEnd = body.indexOf('\n');
     const fallback = inertLine(lineEnd === -1 ? body : body.slice(0, lineEnd));
-    const room = plainTextRoom(body.length);
-    if (holds(body) && body.length <= room) {
-      return buildCard({ fallback, lines: [PLAIN_TEXT_NOTE], code: body });
+    const shown = unfenced(body);
+    const room = plainTextRoom(shown.length);
+    if (holds(shown) && shown.length <= room) {
+      return buildCard({ fallback, lines: [PLAIN_TEXT_NOTE], code: shown });
     }
     // The mark is longest when it names the largest count that can be shown, so this much room always holds it.
-    const head = headOf(upToFence(body), room - cutMark(body.length, room).length);
+    const head = headOf(upToFence(shown), room - cutMark(shown.length, room).length);
     return buildCard({
       fallback,
       lines: [PLAIN_TEXT_NOTE, PLAIN_TEXT_CUT_NOTE],
-      code: head + cutMark(body.length, head.length),
+      code: head + cutMark(shown.length, head.length),
     });
   }
 
@@ -2604,9 +2623,11 @@ export function createRenderer(profile: ChatProfile) {
    * The answer to `!help`, as Markdown.
    *
    * Guarantees: describes how a task starts and continues, the directives (and that a colon needs a
-   * space after it to count), what becomes of a direct message that names no project (with one
-   * project it runs there, with several the owner is asked with buttons, the default first), every
-   * available command with its Korean synonym, and the two modes.
+   * space after it to count), what becomes of a message that starts a task and names no project
+   * (with one project it runs there, with several the owner is asked with buttons, the default
+   * first), every available command with its Korean synonym, and the two modes. The place where
+   * a task is started is named by the chat profile, in the two sentences that name it
+   * (`taskPlace.starts` and `taskPlace.withoutProject`): no word of this file names one.
    * Static apart from the machine name, which is shown as inline code. Agents and commands are named
    * from the lists in this file, each once and only when the caller says it is available, so nothing
    * the caller hands over is printed but the machine name. The text is a fixed point of the
@@ -2627,7 +2648,7 @@ export function createRenderer(profile: ChatProfile) {
     const lines = [
       title,
       '',
-      '- 봇에게 DM을 보내면 새 작업이 시작됩니다.',
+      `- ${taskPlace.starts}`,
       '- 작업 스레드에 답글을 달면 그 작업을 이어갑니다.',
       '- 메시지를 받으면 👀 반응을 답니다. 10초 안에 반응이 없으면 이 머신이 메시지를 받지 못한 것입니다.',
       '',
@@ -2635,7 +2656,7 @@ export function createRenderer(profile: ChatProfile) {
       agents.length === 0 ? undefined : `- ${agents.join(' ')}: 에이전트 선택`,
       '- `ask:` `auto:`: 시작 모드 선택',
       '- `<별칭>:` 또는 `[별칭]`: 프로젝트 선택',
-      '- 프로젝트를 고르지 않은 DM은 등록된 프로젝트가 하나면 그 프로젝트에서 실행하고, 여러 개면 어느 프로젝트에서 실행할지 버튼으로 묻습니다(기본 프로젝트가 첫 버튼).',
+      `- ${taskPlace.withoutProject}`,
       '- 콜론 뒤는 띄어 씁니다(`auto: 고쳐줘`). `auto:complete`처럼 붙여 쓰면 지시어가 아니라 본문으로 읽습니다.',
       '',
       '**명령**',
@@ -2753,6 +2774,19 @@ export function createRenderer(profile: ChatProfile) {
   }
 
   /**
+   * What becomes of a message that starts a task and names no project, on a machine with that
+   * many projects and that default: the sentence of the chat profile for it, which names the
+   * place where a task is started.
+   */
+  function withoutProject(projects: number, named: boolean): string | undefined {
+    if (projects > 1) {
+      const first = named ? ' 기본 프로젝트가 첫 버튼입니다.' : '';
+      return `${taskPlace.asksForProject}${first}`;
+    }
+    return named ? taskPlace.runsInDefault : undefined;
+  }
+
+  /**
    * The answer to `!projects`, as Markdown.
    *
    * Guarantees: names the machine, counts the projects, names the default one and lists at most 40
@@ -2760,10 +2794,12 @@ export function createRenderer(profile: ChatProfile) {
    * default marked; the rest are counted, not dropped silently. A project with a `problem` is
    * listed as unusable with the reason, on one inert line of at most 160 characters, in place of
    * its directory; a problem that is blank, or no text, is none. It ends with how a project is
-   * chosen, and with what becomes of a direct message that names none: with one project it runs
-   * there, and with several the owner is asked with buttons, the default project first. Aliases,
-   * paths and reasons are inert, and the text is a fixed point of the neutraliser of the chat
-   * profile whatever they hold. The text fits into one message.
+   * chosen, and with what becomes of a message that starts a task and names none: with one
+   * project it runs there, and with several the owner is asked with buttons, the default project
+   * first. That last sentence is the chat profile's (`taskPlace.runsInDefault`,
+   * `taskPlace.asksForProject`), which names the place where a task is started. Aliases, paths
+   * and reasons are inert, and the text is a fixed point of the neutraliser of the chat profile
+   * whatever they hold. The text fits into one message.
    */
   function projectsText(view: ProjectsView): string {
     const fields = fieldsOf(view);

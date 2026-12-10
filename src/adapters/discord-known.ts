@@ -1,22 +1,27 @@
 /**
  * What the Discord adapter remembers from one event to the next, and how much of it.
  *
- * It remembers four things, and each of them only as Discord said it:
+ * It remembers five things, and each of them only as Discord said it:
  *
  * - What a channel is: a thread below the machine channel, or anything else
  *   (`ChannelStanding` of `discord-text.ts`). An event names its channel and not what that
  *   channel is, and a request goes only into a channel that is known to be such a thread.
  * - Who wrote a message the adapter handed on, by the name of the message: a deletion names no
- *   author on Discord, and the core takes a deletion only from whoever wrote the message.
+ *   author on Discord, and a deletion that names the owner counts in the core for more than
+ *   one that names nobody (`core/bridge.ts`, "A deletion that names no user").
  * - The first line of a message at the top of the machine channel: what the thread is called
  *   that the adapter starts from that message.
  * - Which role of the server is the bot's own: a mention of that role is a mention of the bot
  *   (`discord-text.ts`, "The bot's own role").
+ * - Which roles of the server are other bots' own: a mention of such a role calls another bot
+ *   (`discord-text.ts`, "The roles of other bots").
  *
  * Bounded: of each kind at most as many entries are held as `MemoryLimits` says. One more
  * pushes out the entry of its kind that was learned the longest ago, and what is learned again
  * counts as learned now. So a kind that is full forgets its oldest first. The bot's own role is
- * one id at the most: it is of none of those kinds and takes no place of theirs.
+ * one id at the most, and the roles of other bots are `OTHER_BOT_ROLES` at the most, of which
+ * one more pushes out the one that was learned the longest ago: they are of none of those
+ * kinds and take no place of theirs.
  *
  * Nothing is written anywhere. A memory starts empty, so a process that starts again knows no
  * thread, no author, no first line and no role of the one before it.
@@ -59,6 +64,13 @@ export type MemoryLimits = {
  *   its message, moments after the message was handed on.
  */
 export const MEMORY_LIMITS: MemoryLimits = { threads: 2000, elsewhere: 2000, authors: 5000, firstLines: 500 };
+
+/**
+ * How many roles of other bots a memory holds at the most: as many roles as a server has.
+ * documented: topics/opcodes-and-status-codes (JSON Error Codes): 30005, "Maximum number of
+ * guild roles reached (250)".
+ */
+export const OTHER_BOT_ROLES = 250;
 
 // ----------------------------------------------------------------------------- the name of a thread
 
@@ -131,6 +143,14 @@ export type Memory = {
    * and what is no id of Discord, says that the bot has none.
    */
   setBotRole(roleId: string | undefined): void;
+  /** Whether the role was learned to be another bot's own. */
+  isOtherBotRole(roleId: string): boolean;
+  /**
+   * The role is another bot's own from now on (`is` is `true`), or is none any more (anything
+   * else). It counts as learned now, also when the same was known before. What is no id of
+   * Discord teaches nothing.
+   */
+  learnOtherBotRole(roleId: string, is: boolean): void;
   /** How many entries of each kind are held now. */
   held(): MemoryLimits;
 };
@@ -175,6 +195,7 @@ export function createMemory(limits: Partial<MemoryLimits> = {}): Memory {
   const elsewhere = new Map<string, true>();
   const authors = new Map<string, string>();
   const firstLines = new Map<string, string>();
+  const otherBotRoles = new Map<string, true>();
   let botRole: string | undefined;
 
   return {
@@ -226,6 +247,16 @@ export function createMemory(limits: Partial<MemoryLimits> = {}): Memory {
 
     setBotRole(roleId) {
       botRole = isDiscordId(roleId) ? roleId : undefined;
+    },
+
+    isOtherBotRole(roleId) {
+      return otherBotRoles.has(roleId);
+    },
+
+    learnOtherBotRole(roleId, is) {
+      if (!isDiscordId(roleId)) return;
+      if (is === true) hold(otherBotRoles, roleId, true, OTHER_BOT_ROLES);
+      else otherBotRoles.delete(roleId);
     },
 
     held() {

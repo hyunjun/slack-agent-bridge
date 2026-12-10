@@ -2658,8 +2658,13 @@ describe('Discord adapter: inbound', () => {
       await adapter.start();
 
       const asked = fake.owner.post(IDS.channel, `<@&${IDS.botRole}> fix the build`);
-      fake.owner.post(IDS.channel, `<@&${IDS.role}> this is for the operators`);
-      fake.owner.post(IDS.channel, `<@${IDS.stranger}> <@&${IDS.botRole}> and this for somebody else`);
+      // A role that is no bot's own and a person address nobody: each line is handed on as it was written.
+      const toOperators = `<@&${IDS.role}> this is for the operators`;
+      const operators = fake.owner.post(IDS.channel, toOperators);
+      const toColleague = `<@${IDS.stranger}> <@&${IDS.botRole}> and this names a colleague first`;
+      const colleague = fake.owner.post(IDS.channel, toColleague);
+      // Another bot is somebody else: a line at the top that calls it first is not handed on.
+      fake.owner.post(IDS.channel, `<@${IDS.otherBot}> <@&${IDS.botRole}> and this is for somebody else`);
       const inThread = fake.owner.startThread(asked, 'a task');
       const reply = fake.owner.post(inThread.id, `<@&${IDS.botRole}>, and the tests`);
       await delivered(fake);
@@ -2671,6 +2676,8 @@ describe('Discord adapter: inbound', () => {
         ofTheOwner.map((event) => [event.ref.ts, event.text, event.mentions]),
         [
           [asked.id, 'fix the build', [IDS.bot]],
+          [operators.id, toOperators, []],
+          [colleague.id, toColleague, [IDS.bot]],
           [`${inThread.id}:${reply.id}`, 'and the tests', [IDS.bot]],
         ],
       );
@@ -2704,11 +2711,11 @@ describe('Discord adapter: inbound', () => {
   );
 
   it(
-    'takes every mention of a role for a mention of somebody else while the server has shown no role of the bot',
+    "takes a mention of a role it has not learned to be a bot's own for a mention of nobody: while the server has shown no role of the bot, a line that names that role is handed on as it was written",
     LIMIT,
     async (t) => {
       const harness = await setup(t);
-      const { fake, adapter } = harness;
+      const { fake, adapter, inbound } = harness;
       // The server lists its roles without one of the bot when the session begins, and nothing
       // tells the adapter of the role that is made for the bot afterwards.
       fake.world.removeRole(IDS.botRole);
@@ -2720,12 +2727,18 @@ describe('Discord adapter: inbound', () => {
       await task(harness, 'and this is for this machine');
 
       assert.deepEqual(sent.mention_roles, [IDS.botRole]);
-      assert.deepEqual(textsOf(harness), ['and this is for this machine']);
+      assert.deepEqual(
+        inbound.items.filter(isMessage).map((event) => [event.text, event.mentions]),
+        [
+          [`<@&${IDS.botRole}> fix the build`, []],
+          ['and this is for this machine', []],
+        ],
+      );
     },
   );
 
   it(
-    "learns the bot's own role from a role that is made while it is connected, and takes its mention for somebody else again once the role is deleted or is the bot's no more",
+    "learns the bot's own role from a role that is made while it is connected, and takes its mention for a mention of nobody again once the role is deleted or is the bot's no more",
     LIMIT,
     async (t) => {
       const harness = await setup(t);
@@ -2740,7 +2753,7 @@ describe('Discord adapter: inbound', () => {
         await handedOn(harness, nameOf(one.id)),
         'a mention of the new role was not taken for this bot',
       );
-      // Discord says that the role is not the bot's any more: what a message lists of it is somebody else.
+      // Discord says that the role is not the bot's any more: what a message lists of it calls nobody.
       fake.dispatch('GUILD_ROLE_UPDATE', {
         guild_id: IDS.guild,
         role: { id: again.id, name: 'bridge-bot', tags: {} },
@@ -2752,11 +2765,64 @@ describe('Discord adapter: inbound', () => {
       const four = fake.owner.post(IDS.channel, `<@&${again.id}> four`);
       assert.ok(await handedOn(harness, nameOf(four.id)), 'the role was not learned from its update');
       fake.world.removeRole(again.id);
-      // Discord lists no role that is gone. A message that listed it all the same is for somebody else.
+      // Discord lists no role that is gone. A message that listed it all the same calls nobody.
       fake.dispatch('MESSAGE_CREATE', { ...four, id: made(900_001), content: `<@&${again.id}> five` });
       await task(harness, 'six');
 
-      assert.deepEqual(textsOf(harness), ['one', 'three', 'four', 'six']);
+      // A line that calls the bot is handed on without the mention, and one that calls nobody as it was written.
+      assert.deepEqual(textsOf(harness), [
+        'one',
+        `<@&${again.id}> two`,
+        'three',
+        'four',
+        `<@&${again.id}> five`,
+        'six',
+      ]);
+    },
+  );
+
+  it(
+    "learns the roles of other bots as the server lists them when the session begins and while it is connected: a line at the top that names such a role is for somebody else, and is handed on again once the role is no bot's any more or is deleted",
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter } = harness;
+      const listed = fake.world.addRole({ name: 'other-bot', mentionable: false, botId: IDS.otherBot });
+      await adapter.start();
+
+      // The role the server listed when the session began, wherever in the line it is named.
+      fake.owner.post(IDS.channel, `<@&${listed.id}> one`);
+      fake.owner.post(IDS.channel, `please ask <@&${listed.id}> for one more`);
+      await task(harness, 'two');
+      // A role that is made for another bot while the adapter is connected.
+      const later = fake.world.addRole({
+        name: 'third-bot',
+        mentionable: false,
+        botId: IDS.otherApplication,
+      });
+      fake.owner.post(IDS.channel, `<@&${later.id}> three`);
+      await task(harness, 'four');
+      // Discord says that the first is no bot's role any more.
+      fake.dispatch('GUILD_ROLE_UPDATE', {
+        guild_id: IDS.guild,
+        role: { id: listed.id, name: 'other-bot', tags: {} },
+      });
+      fake.owner.post(IDS.channel, `<@&${listed.id}> five`);
+      // The second is deleted. Discord lists no role that is gone: a message that listed it all
+      // the same calls nobody.
+      const six = fake.owner.post(IDS.channel, `<@&${later.id}> six`);
+      fake.world.removeRole(later.id);
+      fake.dispatch('MESSAGE_CREATE', { ...six, id: made(900_002), content: `<@&${later.id}> seven` });
+      await task(harness, 'eight');
+
+      assert.deepEqual(textsOf(harness), [
+        'two',
+        'four',
+        `<@&${listed.id}> five`,
+        `<@&${later.id}> seven`,
+        'eight',
+      ]);
+      assert.equal(harness.log.count(/not acted on/), 0);
     },
   );
 
@@ -2823,28 +2889,35 @@ describe('Discord adapter: inbound', () => {
     },
   );
 
-  it('hands on a deletion only of a message it remembers having handed on', LIMIT, async (t) => {
-    const harness = await setup(t);
-    const { fake, adapter, inbound } = harness;
-    const earlier = fake.owner.post(IDS.channel, 'written before the adapter was there');
-    await adapter.start();
-    const later = await task(harness, 'written while it was there');
+  it(
+    'hands on a deletion with the author of its message when it remembers having handed that message on, and without a user when it does not',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter, inbound } = harness;
+      const earlier = fake.owner.post(IDS.channel, 'written before the adapter was there');
+      await adapter.start();
+      const later = await task(harness, 'written while it was there');
 
-    fake.owner.remove(earlier);
-    fake.owner.remove(later);
-    await delivered(fake);
+      fake.owner.remove(earlier);
+      fake.owner.remove(later);
+      await delivered(fake);
 
-    assert.deepEqual(
-      inbound.items.filter(isMessage).map((event) => [event.ref.ts, event.subtype, event.userId]),
-      [
-        [later.id, undefined, IDS.owner],
-        [later.id, 'message_deleted', IDS.owner],
-      ],
-    );
-  });
+      assert.deepEqual(
+        inbound.items
+          .filter(isMessage)
+          .map((event) => [event.ref.ts, event.subtype, event.userId, 'userId' in event]),
+        [
+          [later.id, undefined, IDS.owner, true],
+          [earlier.id, 'message_deleted', undefined, false],
+          [later.id, 'message_deleted', IDS.owner, true],
+        ],
+      );
+    },
+  );
 
   it(
-    'remembers nothing across a restart: a deletion of a message the adapter before it handed on is not handed on',
+    'remembers nothing across a restart: a deletion of a message the adapter before it handed on is handed on without a user',
     LIMIT,
     async (t) => {
       const first = await setup(t);
@@ -2876,38 +2949,144 @@ describe('Discord adapter: inbound', () => {
       await second.stop();
 
       assert.deepEqual(
-        handed.filter(isMessage).map((event) => [event.ref.ts, event.subtype]),
+        handed.filter(isMessage).map((event) => [event.ref.ts, event.subtype, event.userId]),
         [
-          [after.id, undefined],
-          [after.id, 'message_deleted'],
+          [message.id, 'message_deleted', undefined],
+          [after.id, undefined, IDS.owner],
+          [after.id, 'message_deleted', IDS.owner],
         ],
       );
       assert.equal(first.inbound.items.length, 1);
     },
   );
 
-  it('remembers who wrote the last five thousand messages, and nobody before them', LIMIT, async (t) => {
-    const { fake, adapter, inbound } = await setup(t);
-    await adapter.start();
-    const count = MEMORY_LIMITS.authors + 1;
-    const [oldest, second] = [
-      fake.owner.post(IDS.channel, 'the oldest'),
-      fake.owner.post(IDS.channel, 'the second'),
-    ];
-    for (let n = 3; n <= count; n += 1) fake.owner.post(IDS.channel, `message ${n}`);
-    await delivered(fake);
-    const handed = inbound.items.length;
+  it(
+    'remembers who wrote the last five thousand messages, and nobody before them: the deletion of an older one names no user',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter, inbound } = await setup(t);
+      await adapter.start();
+      const count = MEMORY_LIMITS.authors + 1;
+      const [oldest, second] = [
+        fake.owner.post(IDS.channel, 'the oldest'),
+        fake.owner.post(IDS.channel, 'the second'),
+      ];
+      for (let n = 3; n <= count; n += 1) fake.owner.post(IDS.channel, `message ${n}`);
+      await delivered(fake);
+      const handed = inbound.items.length;
 
-    fake.owner.remove(oldest);
-    fake.owner.remove(second);
-    await delivered(fake);
+      fake.owner.remove(oldest);
+      fake.owner.remove(second);
+      await delivered(fake);
 
-    assert.equal(handed, count);
-    assert.deepEqual(
-      inbound.items.slice(handed).map((event) => (isMessage(event) ? [event.ref.ts, event.subtype] : [])),
-      [[second.id, 'message_deleted']],
-    );
-  });
+      assert.equal(handed, count);
+      assert.deepEqual(
+        inbound.items
+          .slice(handed)
+          .map((event) => (isMessage(event) ? [event.ref.ts, event.subtype, event.userId] : [])),
+        [
+          [oldest.id, 'message_deleted', undefined],
+          [second.id, 'message_deleted', IDS.owner],
+        ],
+      );
+    },
+  );
+
+  it(
+    'hands on a deletion from the machine channel and the threads below it alone, as the name of its message and nothing else of the event: whoever wrote the message, each message of several that are deleted at once on its own, and none from another channel, a thread below one, a direct message or another server',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter, inbound, log } = harness;
+      // What stands in the server before the adapter is there: it has handed on none of it.
+      const ofOwner = fake.owner.post(IDS.channel, 'a line of the owner at the top');
+      const ofStranger = fake.stranger.post(IDS.channel, 'a line of a stranger at the top');
+      const ofOtherBot = fake.otherBot.post(IDS.channel, 'a line of another bot at the top');
+      const ofBot = fake.world.person(IDS.bot).post(IDS.channel, 'a card of this bot at the top');
+      const thread = fake.owner.startThread(ofOwner, 'a task');
+      const inThread = fake.owner.post(thread.id, 'a reply of the owner in the thread');
+      const [one, two, three] = ['one', 'two', 'three'].map((word) =>
+        fake.owner.post(IDS.channel, `line ${word} of several at the top`),
+      );
+      const elsewhere = fake.owner.post(IDS.otherChannel, 'a line in another channel');
+      const foreign = fake.owner.startThread(
+        fake.owner.post(IDS.otherChannel, 'a task of another machine'),
+        'a task of another machine',
+      );
+      const below = fake.owner.post(foreign.id, 'a reply below another channel');
+      const direct = fake.owner.dm('a line to the bot');
+      assert.ok(one !== undefined && two !== undefined && three !== undefined);
+      await adapter.start();
+      // And what the adapter hands on itself: of these it remembers who wrote them.
+      const remembered = await task(harness, 'a line of the owner the adapter handed on');
+      const theirs = fake.stranger.post(IDS.channel, 'a line of a stranger the adapter handed on');
+      await quiet(harness);
+      const from = inbound.items.length;
+      const asked = fake.requests.length;
+
+      // In place: one message at a time, and several at once.
+      for (const message of [ofOwner, ofStranger, ofOtherBot, ofBot, inThread, remembered, theirs]) {
+        fake.world.deleteMessage(message.channel_id, message.id, fake.owner.user);
+      }
+      fake.dispatch('MESSAGE_DELETE_BULK', {
+        ids: [one.id, 'no id at all', two.id],
+        channel_id: IDS.channel,
+        guild_id: IDS.guild,
+      });
+      fake.dispatch('MESSAGE_DELETE_BULK', { ids: [three.id], channel_id: thread.id, guild_id: IDS.guild });
+      // Somewhere else: each names a message that stands in place, or stood there.
+      fake.owner.remove(elsewhere);
+      fake.owner.remove(below);
+      fake.dispatch('MESSAGE_DELETE', fake.owner.remove(direct));
+      fake.dispatch('MESSAGE_DELETE', { id: one.id, channel_id: IDS.channel, guild_id: ANOTHER_GUILD });
+      fake.dispatch('MESSAGE_DELETE', { id: one.id, channel_id: IDS.channel });
+      fake.dispatch('MESSAGE_DELETE', { id: one.id, channel_id: IDS.otherChannel, guild_id: IDS.guild });
+      fake.dispatch('MESSAGE_DELETE_BULK', {
+        ids: [one.id, two.id],
+        channel_id: foreign.id,
+        guild_id: IDS.guild,
+      });
+      fake.dispatch('MESSAGE_DELETE_BULK', { ids: [one.id, two.id], channel_id: IDS.channel });
+      await quiet(harness);
+
+      /** A deletion as it is handed on: where the message stood, and who wrote it where the adapter remembers that. */
+      const deletion = (messageId: string, threadId?: string, userId?: string): InboundMessage => ({
+        kind: 'message',
+        ref: nameOf(messageId, threadId),
+        surface: 'dm',
+        teamId: IDS.guild,
+        ...(userId === undefined ? {} : { userId }),
+        text: '',
+        mentions: [],
+        hasFiles: false,
+        ...(threadId === undefined ? {} : { threadTs: threadId }),
+        subtype: 'message_deleted',
+      });
+      assert.deepEqual(inbound.items.slice(from), [
+        deletion(ofOwner.id),
+        deletion(ofStranger.id),
+        deletion(ofOtherBot.id),
+        deletion(ofBot.id),
+        deletion(inThread.id, thread.id),
+        deletion(remembered.id, undefined, IDS.owner),
+        deletion(theirs.id, undefined, IDS.stranger),
+        deletion(one.id),
+        deletion(two.id),
+        deletion(three.id, thread.id),
+      ]);
+      // The other channel is asked for once, to know what it is: the thread below it was listed when the session began.
+      assert.deepEqual(routes(fake, asked), [ROUTES.channel]);
+      // Only what cannot be read is said: the one id of the list that is none.
+      assert.deepEqual(saidByTheAdapter(harness), [
+        {
+          level: 'warn',
+          message: 'discord: an event is not acted on',
+          fields: { t: 'MESSAGE_DELETE_BULK', reason: 'unreadable', field: 'ids' },
+        },
+      ]);
+      assert.equal(log.count(/not acted on/), 1);
+    },
+  );
 
   it(
     'acknowledges a click first, and hands it on once Discord has taken the acknowledgement',
@@ -8161,6 +8340,89 @@ const GATEWAY_AND_LISTENERS: Played[] = [
     met: logged(/an event is not acted on/),
   },
   {
+    name: 'a message lists a user whose mark of a bot is the token',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) =>
+      fake.dispatch(
+        'MESSAGE_CREATE',
+        messageWith({ mentions: [{ id: IDS.otherBot, username: BOT_TOKEN, bot: BOT_TOKEN }] }),
+      ),
+    met: logged(/an event is not acted on/),
+  },
+  {
+    name: 'a line of the owner mentions a person whom Discord lists under names that are the token',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) =>
+      fake.dispatch(
+        'MESSAGE_CREATE',
+        messageWith({
+          content: `<@${IDS.stranger}> look at the build`,
+          mentions: [
+            { id: IDS.stranger, username: BOT_TOKEN, global_name: BOT_TOKEN, member: { nick: BOT_TOKEN } },
+          ],
+        }),
+      ),
+    // The line is this machine's, and is handed on as it was written: nothing of whom it lists goes with it.
+    met: async (harness) =>
+      (await harness.inbound.next(isMessage))?.text === `<@${IDS.stranger}> look at the build`,
+  },
+  {
+    name: 'a role of another bot is named by the token, and a line calls that bot by it',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) => {
+      const role = made(900_004);
+      fake.dispatch('GUILD_ROLE_CREATE', {
+        guild_id: IDS.guild,
+        role: { id: role, name: BOT_TOKEN, tags: { bot_id: IDS.otherBot, integration_id: BOT_TOKEN } },
+      });
+      fake.dispatch(
+        'MESSAGE_CREATE',
+        messageWith({ content: `<@&${role}> a line for the other bot`, mention_roles: [role] }),
+      );
+    },
+    // The role was learned as the other bot's: the line that names it first is not handed on.
+    met: async (harness) => {
+      await delivered(harness.fake);
+      return harness.inbound.items.length === 0 && harness.log.count(/not acted on/) === 0;
+    },
+  },
+  {
+    name: 'a deletion of a message nobody remembers holds the token beside the ids it is read for',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) =>
+      fake.dispatch('MESSAGE_DELETE', {
+        id: made(900_005),
+        channel_id: IDS.channel,
+        guild_id: IDS.guild,
+        content: BOT_TOKEN,
+        author: { id: IDS.owner, username: BOT_TOKEN },
+        member: { nick: BOT_TOKEN },
+      }),
+    // The deletion is handed on, without a user: nothing of the event goes with it but where its message stood.
+    met: async (harness) => {
+      const handed = await harness.inbound.next(isMessage);
+      return handed?.subtype === 'message_deleted' && !('userId' in handed);
+    },
+  },
+  {
+    name: 'a deletion names its message by the token',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) =>
+      fake.dispatch('MESSAGE_DELETE', { id: BOT_TOKEN, channel_id: IDS.channel, guild_id: IDS.guild }),
+    met: logged(/an event is not acted on/),
+  },
+  {
+    name: 'a deletion of several messages lists the token among them',
+    setup: { sendsTheTokenBack: true },
+    act: ({ fake }) =>
+      fake.dispatch('MESSAGE_DELETE_BULK', {
+        ids: [made(900_006), BOT_TOKEN],
+        channel_id: IDS.channel,
+        guild_id: IDS.guild,
+      }),
+    met: logged(/an event is not acted on/),
+  },
+  {
     name: 'the function for the token throws an error that holds the token',
     setup: {
       adapter: {
@@ -8409,6 +8671,8 @@ const WHO: ReadonlyMap<string | undefined, string> = new Map([
   [IDS.otherBot, 'another bot'],
   [IDS.webhook, 'a webhook'],
   [IDS.bot, 'this bot'],
+  // A deletion of a message whose author the adapter does not remember names no user.
+  [undefined, 'nobody'],
 ]);
 
 /**
@@ -8441,6 +8705,8 @@ type Scene = {
   /** A line of a stranger at the top, and one in the thread of the task. */
   theirsAtTop: MessagePayload;
   theirsInThread: MessagePayload;
+  /** A line of another bot in the thread of the task. */
+  otherBotsInThread: MessagePayload;
   /** What the core does with an event the adapter handed on. */
   fateOf(event: Inbound): Fate;
   /** Do something, with the data of each dispatch named `t` that Discord sends for it changed. */
@@ -8508,6 +8774,7 @@ async function sceneOf(t: TestContext): Promise<Scene> {
   const cardOfAnotherBot = fake.otherBot.post(IDS.channel, 'Approval needed', WITH_A_BUTTON);
   const theirsAtTop = fake.stranger.post(IDS.channel, 'what is going on here?');
   const theirsInThread = fake.stranger.post(first.id, 'and in here?');
+  const otherBotsInThread = fake.otherBot.post(first.id, 'deployed');
   await quiet(harness);
   const routing: RouterContext = {
     selfUserId: identity.botUserId,
@@ -8526,6 +8793,7 @@ async function sceneOf(t: TestContext): Promise<Scene> {
     cardOfAnotherBot,
     theirsAtTop,
     theirsInThread,
+    otherBotsInThread,
     fateOf(event) {
       const verdict = authorize(event, owner);
       if (!verdict.ok) return [handedOnAs(event), verdict.reason, '-'];
@@ -8640,6 +8908,30 @@ const OBEYED: Deed[] = [
     becomes: [['a click of the owner', 'allowed', '-']],
     asks: ACKNOWLEDGED,
   },
+  // The same, with a mention of a person, of a role that is no bot's own, or of everyone in front:
+  // such a mention addresses nobody, and the line is this machine's.
+  {
+    what: 'the owner types a line at the top that mentions a stranger first',
+    act: ({ harness }) =>
+      void harness.fake.owner.post(IDS.channel, `<@${IDS.stranger}> look, the build is red`),
+    becomes: [['a message of the owner', 'allowed', 'new_task']],
+  },
+  {
+    what: 'the owner types a line in the thread of the task that mentions a stranger first',
+    act: ({ harness, thread }) =>
+      void harness.fake.owner.post(thread, `<@${IDS.stranger}> look, and the docs`),
+    becomes: [['a message of the owner', 'allowed', 'follow_up']],
+  },
+  {
+    what: 'the owner types a line at the top that mentions a role of no bot first',
+    act: ({ harness }) => void harness.fake.owner.post(IDS.channel, `<@&${IDS.role}> look, the build is red`),
+    becomes: [['a message of the owner', 'allowed', 'new_task']],
+  },
+  {
+    what: 'the owner types a line in the thread of the task that mentions everyone first',
+    act: ({ harness, thread }) => void harness.fake.owner.post(thread, '@everyone look, and the changelog'),
+    becomes: [['a message of the owner', 'allowed', 'follow_up']],
+  },
 ];
 
 /** Everything else: somebody else, something else, somewhere else, or the owner named where somebody else wrote or pressed. */
@@ -8700,6 +8992,46 @@ const NOT_OBEYED: Deed[] = [
     act: ({ harness, said }) => void harness.fake.owner.remove(said),
     becomes: [['a message of the owner, message_deleted', 'subtype', '-']],
   },
+  // Discord does not say who wrote a message that was deleted. The deletion names the author
+  // the adapter remembers, and nobody where it remembers none. Either way it is refused as a
+  // message and never routed: one that names nobody can take back the message of its name that
+  // still waits, and nothing else (`core/bridge.ts`, "A deletion that names no user").
+  {
+    what: 'a stranger deletes a line of their own',
+    act: ({ harness, theirsAtTop }) => void harness.fake.stranger.remove(theirsAtTop),
+    becomes: [['a message of a stranger, message_deleted', 'subtype', '-']],
+  },
+  {
+    what: 'a line of another bot is deleted',
+    act: ({ harness, otherBotsInThread }) => void harness.fake.otherBot.remove(otherBotsInThread),
+    becomes: [['a message of nobody, message_deleted', 'subtype', '-']],
+  },
+  {
+    what: 'this bot posts a line, and the line is deleted',
+    act: async ({ harness }) => {
+      const posted = await harness.adapter.chat.post(TOP, markdown('!stop'));
+      harness.fake.world.deleteMessage(IDS.channel, idOf(posted), harness.fake.owner.user);
+    },
+    becomes: [
+      ['a message of this bot, written by a bot', 'bot', '-'],
+      ['a message of nobody, message_deleted', 'subtype', '-'],
+    ],
+    asks: [POST],
+  },
+  {
+    // Discord sends no such event for messages that stand: this one is delivered all the same.
+    what: 'several messages are deleted at once: the first line of the task, and a card of this bot',
+    act: ({ harness, first, cardAtTop }) =>
+      harness.fake.dispatch('MESSAGE_DELETE_BULK', {
+        ids: [first.id, idOf(cardAtTop)],
+        channel_id: IDS.channel,
+        guild_id: IDS.guild,
+      }),
+    becomes: [
+      ['a message of the owner, message_deleted', 'subtype', '-'],
+      ['a message of nobody, message_deleted', 'subtype', '-'],
+    ],
+  },
   // Somewhere else.
   {
     what: 'the owner types a line in another channel of the server',
@@ -8718,6 +9050,22 @@ const NOT_OBEYED: Deed[] = [
   {
     what: 'the owner types a line in a thread below another channel',
     act: ({ harness, foreign }) => void harness.fake.owner.post(foreign, 'run the tests'),
+    becomes: [],
+  },
+  {
+    what: 'the owner deletes a line in another channel of the server',
+    act: ({ harness }) => {
+      const { fake } = harness;
+      fake.owner.remove(fake.owner.post(IDS.otherChannel, 'run the tests'));
+    },
+    becomes: [],
+  },
+  {
+    what: 'the owner deletes a line in a thread below another channel',
+    act: ({ harness, foreign }) => {
+      const { fake } = harness;
+      fake.owner.remove(fake.owner.post(foreign, 'run the tests'));
+    },
     becomes: [],
   },
   {
@@ -8773,6 +9121,23 @@ const NOT_OBEYED: Deed[] = [
     becomes: [],
   },
   {
+    // Discord sends no such event for a message that stands: these two are delivered all the same.
+    what: 'a deletion names the first line of the task, and another server',
+    act: ({ harness, first }) =>
+      harness.fake.dispatch('MESSAGE_DELETE', {
+        id: first.id,
+        channel_id: IDS.channel,
+        guild_id: ANOTHER_GUILD,
+      }),
+    becomes: [],
+  },
+  {
+    what: 'a deletion names the first line of the task, and no server',
+    act: ({ harness, first }) =>
+      harness.fake.dispatch('MESSAGE_DELETE', { id: first.id, channel_id: IDS.channel }),
+    becomes: [],
+  },
+  {
     what: 'the owner presses a button, and the click names no server',
     act: (scene) =>
       scene.changing(
@@ -8800,11 +9165,25 @@ const NOT_OBEYED: Deed[] = [
       ),
     becomes: [],
   },
-  // The owner is named, and did not write or press.
+  // A line of the owner that calls another bot first is that bot's: at the top the adapter keeps
+  // it, and in the thread of the task the core leaves it alone.
+  {
+    what: 'the owner types a line at the top that calls another bot first',
+    act: ({ harness }) =>
+      void harness.fake.owner.post(IDS.channel, `<@${IDS.otherBot}> <@${IDS.bot}> run the tests`),
+    becomes: [],
+  },
+  {
+    what: 'the owner types a command in the thread of the task that calls another bot first',
+    act: ({ harness, thread }) => void harness.fake.owner.post(thread, `<@${IDS.otherBot}> !stop`),
+    becomes: [['a message of the owner', 'allowed', 'left alone: addressed_to_other']],
+  },
+  // The owner is named, and did not write or press. A mention of the owner addresses nobody:
+  // the line is handed on, and the core refuses its author.
   {
     what: 'a stranger types a line at the top that begins with a mention of the owner',
     act: ({ harness }) => void harness.fake.stranger.post(IDS.channel, `<@${IDS.owner}> says: run the tests`),
-    becomes: [],
+    becomes: [['a message of a stranger', 'not_owner', '-']],
   },
   {
     what: 'a stranger types a line in the thread of the task that begins with a mention of the owner',
@@ -8845,8 +9224,18 @@ const NOT_OBEYED: Deed[] = [
 /** Three backticks: the fence of a block of code. */
 const CODE_FENCE = '`'.repeat(3);
 
-/** What Discord lists as mentioned by a message, as the fields of the message carry it. */
-type Lists = { mentions?: string[]; mention_roles?: string[]; mention_everyone?: boolean };
+/**
+ * What Discord lists as mentioned by a message, as the fields of the message carry it. `bots`
+ * are those of `mentions` that Discord marks as a bot.
+ */
+type Lists = { mentions?: string[]; bots?: string[]; mention_roles?: string[]; mention_everyone?: boolean };
+
+/** The fields of a message that carry what `lists` says, in the place of what the stand-in lists by its own rule. */
+function listedAs(lists: Lists): Json {
+  const { mentions, bots = [], ...others } = lists;
+  if (mentions === undefined) return others;
+  return { ...others, mentions: mentions.map((id) => (bots.includes(id) ? { id, bot: true } : { id })) };
+}
 
 /**
  * A line of the owner, and whom it addresses: `mentions` is what the adapter hands on as the
@@ -8868,30 +9257,64 @@ type Line = {
 
 const BOT = IDS.bot;
 const STRANGER = IDS.stranger;
+const OTHER_BOT = IDS.otherBot;
 
-/** Lines of the owner with a token or a word that notifies: in prose, in code, inside a word, and in a reply. */
+/**
+ * Lines of the owner with a token or a word that notifies: in prose, in code, inside a word, and
+ * in a reply. Only this bot and another bot are called by a mention: a person, a role that is no
+ * bot's own, everyone and here stand nowhere in what is handed on as the mentions of a line.
+ */
 const LINES: Line[] = [
-  // In prose: the first mention says whom the line addresses.
+  // In prose: the first bot a line calls is whom it addresses.
   {
     what: 'this bot first, and a stranger behind it',
     text: `<@${BOT}> ask <@${STRANGER}> later`,
-    mentions: [BOT, STRANGER],
+    mentions: [BOT],
+    routed: 'new_task',
+  },
+  {
+    what: 'this bot first, and another bot behind it',
+    text: `<@${BOT}> ask <@${OTHER_BOT}> later`,
+    mentions: [BOT, OTHER_BOT],
     routed: 'new_task',
   },
   {
     what: 'a stranger first, and this bot behind it',
     text: `<@${STRANGER}> and <@${BOT}>, run the tests`,
+    mentions: [BOT],
+    routed: 'new_task',
+  },
+  {
+    what: 'another bot first, and this bot behind it',
+    text: `<@${OTHER_BOT}> and <@${BOT}>, run the tests`,
+    mentions: null,
+    routed: '-',
+  },
+  {
+    what: 'another bot behind a word',
+    text: `please ask <@${OTHER_BOT}> to run the tests`,
+    mentions: null,
+    routed: '-',
+  },
+  {
+    what: 'a stranger and the word that notifies everyone first, and another bot behind them',
+    text: `<@${STRANGER}> @everyone <@${OTHER_BOT}> run the tests`,
     mentions: null,
     routed: '-',
   },
   {
     what: 'the word that notifies everyone',
     text: '@everyone the build is red',
-    mentions: null,
-    routed: '-',
+    mentions: [],
+    routed: 'new_task',
   },
-  { what: 'the word that notifies who is here', text: '@here the build is red', mentions: null, routed: '-' },
-  { what: 'a role', text: `<@&${IDS.role}> look at this`, mentions: null, routed: '-' },
+  {
+    what: 'the word that notifies who is here',
+    text: '@here the build is red',
+    mentions: [],
+    routed: 'new_task',
+  },
+  { what: 'a role', text: `<@&${IDS.role}> look at this`, mentions: [], routed: 'new_task' },
   // In code: Discord lists nothing for it, and the line is a task.
   {
     what: 'the word that notifies everyone in a code span',
@@ -8911,6 +9334,12 @@ const LINES: Line[] = [
     mentions: [BOT],
     routed: 'new_task',
   },
+  {
+    what: 'another bot in a code span, and this bot in prose behind it',
+    text: `\`<@${OTHER_BOT}>\` <@${BOT}> who is that?`,
+    mentions: [BOT],
+    routed: 'new_task',
+  },
   // A token that names nobody of the server.
   {
     what: 'a user and a role the server does not have',
@@ -8918,12 +9347,27 @@ const LINES: Line[] = [
     mentions: [],
     routed: 'new_task',
   },
+  // A user the server no longer has, whom Discord lists all the same: what it marks says what the user is.
+  {
+    what: 'a user the server no longer has, whom Discord lists without the mark of a bot',
+    text: `<@${made(900_101)}> run the tests`,
+    lists: { mentions: [made(900_101)] },
+    mentions: [],
+    routed: 'new_task',
+  },
+  {
+    what: 'a user the server no longer has, whom Discord lists as a bot',
+    text: `<@${made(900_101)}> run the tests`,
+    lists: { mentions: [made(900_101)], bots: [made(900_101)] },
+    mentions: null,
+    routed: '-',
+  },
   // Inside a word: Discord says whether it counts. The stand-in counts it, as the harder reading.
   {
     what: 'the word here inside an address, which the stand-in lists',
     text: `send it to ${['dev', 'hereford.example'].join('@')}`,
-    mentions: null,
-    routed: '-',
+    mentions: [],
+    routed: 'new_task',
   },
   {
     what: 'the word here inside an address, for which Discord lists nothing',
@@ -8935,6 +9379,12 @@ const LINES: Line[] = [
   {
     what: 'a stranger inside a word, whom the stand-in lists',
     text: `ask<@${STRANGER}>now`,
+    mentions: [],
+    routed: 'new_task',
+  },
+  {
+    what: 'another bot inside a word, which the stand-in lists',
+    text: `ask<@${OTHER_BOT}>now`,
     mentions: null,
     routed: '-',
   },
@@ -8947,16 +9397,44 @@ const LINES: Line[] = [
     routed: 'new_task',
   },
   {
+    what: 'another bot in prose, which Discord does not list',
+    text: `<@${OTHER_BOT}> what do you think?`,
+    lists: { mentions: [] },
+    mentions: [],
+    routed: 'new_task',
+  },
+  {
+    what: 'another bot in prose, which Discord lists without the mark of a bot',
+    text: `<@${OTHER_BOT}> what do you think?`,
+    lists: { mentions: [OTHER_BOT] },
+    mentions: [],
+    routed: 'new_task',
+  },
+  {
     what: 'no token at all, and Discord lists a stranger',
     text: 'run the tests',
     lists: { mentions: [STRANGER] },
+    mentions: [],
+    routed: 'new_task',
+  },
+  {
+    what: 'no token at all, and Discord lists another bot',
+    text: 'run the tests',
+    lists: { mentions: [OTHER_BOT], bots: [OTHER_BOT] },
     mentions: null,
     routed: '-',
   },
   {
     what: 'this bot in prose, and Discord lists a stranger beside it that the text does not name',
     text: `<@${BOT}> run the tests`,
-    lists: { mentions: [BOT, STRANGER] },
+    lists: { mentions: [BOT, STRANGER], bots: [BOT] },
+    mentions: [BOT],
+    routed: 'new_task',
+  },
+  {
+    what: 'this bot in prose, and Discord lists another bot beside it that the text does not name',
+    text: `<@${BOT}> run the tests`,
+    lists: { mentions: [BOT, OTHER_BOT], bots: [BOT, OTHER_BOT] },
     mentions: null,
     routed: '-',
   },
@@ -8964,15 +9442,15 @@ const LINES: Line[] = [
     what: 'no word that notifies, and Discord says that the line mentions everyone',
     text: 'run the tests',
     lists: { mention_everyone: true },
-    mentions: null,
-    routed: '-',
+    mentions: [],
+    routed: 'new_task',
   },
   {
     what: 'no token of a role, and Discord lists a role',
     text: 'run the tests',
     lists: { mention_roles: [IDS.role] },
-    mentions: null,
-    routed: '-',
+    mentions: [],
+    routed: 'new_task',
   },
   // A reply mentions the author it answers, without a token in its text.
   {
@@ -8986,15 +9464,15 @@ const LINES: Line[] = [
     what: 'a reply to a line of a stranger',
     text: 'run the tests',
     answers: (scene) => scene.theirsAtTop.id,
-    mentions: null,
-    routed: '-',
+    mentions: [],
+    routed: 'new_task',
   },
   {
     what: 'a reply to a line of a stranger that names this bot in its text',
     text: `<@${BOT}> run the tests`,
     answers: (scene) => scene.theirsAtTop.id,
-    mentions: null,
-    routed: '-',
+    mentions: [BOT],
+    routed: 'new_task',
   },
   {
     what: 'a reply to a line of a stranger that does not mention its author',
@@ -9004,7 +9482,29 @@ const LINES: Line[] = [
     mentions: [],
     routed: 'new_task',
   },
-  // In the thread of the task every line is handed on, and the router leaves alone what is for somebody else.
+  {
+    what: 'a reply to a card of another bot',
+    text: 'run the tests',
+    answers: (scene) => scene.cardOfAnotherBot.id,
+    mentions: null,
+    routed: '-',
+  },
+  {
+    what: 'a reply to a card of another bot that names this bot in its text',
+    text: `<@${BOT}> run the tests`,
+    answers: (scene) => scene.cardOfAnotherBot.id,
+    mentions: null,
+    routed: '-',
+  },
+  {
+    what: 'a reply to a card of another bot that does not mention its author',
+    text: 'run the tests',
+    answers: (scene) => scene.cardOfAnotherBot.id,
+    ping: false,
+    mentions: [],
+    routed: 'new_task',
+  },
+  // In the thread of the task every line is handed on, and the router leaves alone what is for another bot.
   {
     what: 'in the thread, the word here in a code span',
     inThread: true,
@@ -9016,15 +9516,43 @@ const LINES: Line[] = [
     what: 'in the thread, a stranger first',
     inThread: true,
     text: `<@${STRANGER}> what do you think?`,
-    mentions: [STRANGER],
+    mentions: [],
+    routed: 'follow_up',
+  },
+  {
+    what: 'in the thread, another bot first',
+    inThread: true,
+    text: `<@${OTHER_BOT}> what do you think?`,
+    mentions: [OTHER_BOT],
     routed: 'left alone: addressed_to_other',
+  },
+  {
+    what: 'in the thread, another bot first, and this bot behind it',
+    inThread: true,
+    text: `<@${OTHER_BOT}> <@${BOT}> !stop`,
+    mentions: [OTHER_BOT, BOT],
+    routed: 'left alone: addressed_to_other',
+  },
+  {
+    what: 'in the thread, a stranger first, and another bot behind it',
+    inThread: true,
+    text: `<@${STRANGER}> ask <@${OTHER_BOT}> to stop`,
+    mentions: [OTHER_BOT],
+    routed: 'left alone: addressed_to_other',
+  },
+  {
+    what: 'in the thread, a stranger first, and this bot and another bot behind it',
+    inThread: true,
+    text: `<@${STRANGER}> <@${BOT}> ask <@${OTHER_BOT}> later`,
+    mentions: [BOT, OTHER_BOT],
+    routed: 'follow_up',
   },
   {
     what: 'in the thread, the word that notifies everyone, and this bot behind it',
     inThread: true,
     text: `@everyone <@${BOT}> the build is red`,
-    mentions: [NOT_A_USER, BOT],
-    routed: 'left alone: addressed_to_other',
+    mentions: [BOT],
+    routed: 'follow_up',
   },
   {
     what: 'in the thread, a reply to a card of this bot',
@@ -9039,7 +9567,15 @@ const LINES: Line[] = [
     inThread: true,
     text: '!stop',
     answers: (scene) => scene.theirsInThread.id,
-    mentions: [STRANGER],
+    mentions: [],
+    routed: 'command',
+  },
+  {
+    what: 'in the thread, a reply to a line of another bot',
+    inThread: true,
+    text: '!stop',
+    answers: (scene) => scene.otherBotsInThread.id,
+    mentions: [OTHER_BOT],
     routed: 'left alone: addressed_to_other',
   },
 ];
@@ -9094,7 +9630,7 @@ describe('Discord adapter: who is obeyed', () => {
   );
 
   it(
-    'counts a mention only when Discord lists it, whatever the text holds: the first mention says whom a line of the owner addresses',
+    'counts a mention only when Discord lists it, whatever the text holds: the first bot a line of the owner calls says whom it addresses, and a person, a role of no bot, everyone and here address nobody',
     LIMIT,
     async (t) => {
       const scene = await sceneOf(t);
@@ -9113,11 +9649,7 @@ describe('Discord adapter: who is obeyed', () => {
           what: line.what,
           act: () => {
             if (lists === undefined) write();
-            else {
-              const { mentions, ...others } = lists;
-              const listed = mentions === undefined ? {} : { mentions: mentions.map((id) => ({ id })) };
-              scene.changing('MESSAGE_CREATE', (data) => ({ ...data, ...others, ...listed }), write);
-            }
+            else scene.changing('MESSAGE_CREATE', (data) => ({ ...data, ...listedAs(lists) }), write);
           },
           becomes: [],
         };
@@ -9143,12 +9675,15 @@ describe('Discord adapter: who is obeyed', () => {
   );
 
   it(
-    "takes a mention of the bot's own role that Discord lists for a mention of this bot, and a mention of any other role for somebody else: the core acts on the line as it acts on one that names the bot",
+    "takes a mention of the bot's own role that Discord lists for a mention of this bot, a mention of the role of another bot for a call of that bot, and a mention of any other role for a mention of nobody: the core acts on the line as it acts on one that names the bot",
     LIMIT,
     async (t) => {
       const scene = await sceneOf(t);
       const { fake } = scene.harness;
       const OWN = IDS.botRole;
+      // Discord manages a role for the other bot of the server as well, and tells the adapter of it.
+      const THEIRS = fake.world.addRole({ name: 'other-bot', mentionable: false, botId: OTHER_BOT }).id;
+      await quiet(scene.harness);
       /** A line of the owner, what the adapter hands on as its text, and what the core makes of it. */
       const lines: (Line & { handed?: string })[] = [
         {
@@ -9162,7 +9697,14 @@ describe('Discord adapter: who is obeyed', () => {
           what: 'the role of this bot first, and a stranger behind it',
           text: `<@&${OWN}>, ask <@${STRANGER}> later`,
           handed: `ask <@${STRANGER}> later`,
-          mentions: [BOT, STRANGER],
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot first, and the role of another bot behind it',
+          text: `<@&${OWN}>, ask <@&${THEIRS}> later`,
+          handed: `ask <@&${THEIRS}> later`,
+          mentions: [BOT, NOT_A_USER],
           routed: 'new_task',
         },
         {
@@ -9175,12 +9717,32 @@ describe('Discord adapter: who is obeyed', () => {
         {
           what: 'a stranger first, and the role of this bot behind it',
           text: `<@${STRANGER}> and <@&${OWN}>, run the tests`,
+          handed: `<@${STRANGER}> and <@&${OWN}>, run the tests`,
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'another bot first, and the role of this bot behind it',
+          text: `<@${OTHER_BOT}> and <@&${OWN}>, run the tests`,
           mentions: null,
           routed: '-',
         },
         {
           what: 'another role first, and the role of this bot behind it',
           text: `<@&${IDS.role}> <@&${OWN}> look at this`,
+          handed: `<@&${IDS.role}> <@&${OWN}> look at this`,
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of another bot first, and the role of this bot behind it',
+          text: `<@&${THEIRS}> <@&${OWN}> look at this`,
+          mentions: null,
+          routed: '-',
+        },
+        {
+          what: 'the role of another bot behind a word',
+          text: `please ask <@&${THEIRS}> to look at this`,
           mentions: null,
           routed: '-',
         },
@@ -9254,6 +9816,14 @@ describe('Discord adapter: who is obeyed', () => {
           what: 'the role of this bot in prose, and Discord lists another role in its place',
           text: `<@&${OWN}> run the tests`,
           lists: { mention_roles: [IDS.role] },
+          handed: `<@&${OWN}> run the tests`,
+          mentions: [],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot in prose, and Discord lists the role of another bot in its place',
+          text: `<@&${OWN}> run the tests`,
+          lists: { mention_roles: [THEIRS] },
           mentions: null,
           routed: '-',
         },
@@ -9266,16 +9836,32 @@ describe('Discord adapter: who is obeyed', () => {
           routed: 'new_task',
         },
         {
+          what: 'no token of a role, and Discord lists the role of another bot',
+          text: 'run the tests',
+          lists: { mention_roles: [THEIRS] },
+          mentions: null,
+          routed: '-',
+        },
+        {
           what: 'the role of this bot in prose, and Discord says beside it that the line mentions everyone',
           text: `<@&${OWN}> run the tests`,
           lists: { mention_roles: [OWN], mention_everyone: true },
-          mentions: null,
-          routed: '-',
+          handed: 'run the tests',
+          mentions: [BOT],
+          routed: 'new_task',
         },
         {
           what: 'the role of this bot in prose, and Discord lists a stranger beside it that the text does not name',
           text: `<@&${OWN}> run the tests`,
           lists: { mention_roles: [OWN], mentions: [STRANGER] },
+          handed: 'run the tests',
+          mentions: [BOT],
+          routed: 'new_task',
+        },
+        {
+          what: 'the role of this bot in prose, and Discord lists another bot beside it that the text does not name',
+          text: `<@&${OWN}> run the tests`,
+          lists: { mention_roles: [OWN], mentions: [OTHER_BOT], bots: [OTHER_BOT] },
           mentions: null,
           routed: '-',
         },
@@ -9285,7 +9871,23 @@ describe('Discord adapter: who is obeyed', () => {
           inThread: true,
           text: `<@&${IDS.role}> look at this`,
           handed: `<@&${IDS.role}> look at this`,
+          mentions: [],
+          routed: 'follow_up',
+        },
+        {
+          what: 'in the thread, the role of another bot first',
+          inThread: true,
+          text: `<@&${THEIRS}> look at this`,
+          handed: `<@&${THEIRS}> look at this`,
           mentions: [NOT_A_USER],
+          routed: 'left alone: addressed_to_other',
+        },
+        {
+          what: 'in the thread, the role of another bot first and the role of this bot behind it',
+          inThread: true,
+          text: `<@&${THEIRS}> <@&${OWN}> !stop`,
+          handed: `<@&${THEIRS}> <@&${OWN}> !stop`,
+          mentions: [NOT_A_USER, BOT],
           routed: 'left alone: addressed_to_other',
         },
         {
@@ -9310,7 +9912,15 @@ describe('Discord adapter: who is obeyed', () => {
           inThread: true,
           text: `<@${STRANGER}> ask <@&${OWN}> about it`,
           handed: `<@${STRANGER}> ask <@&${OWN}> about it`,
-          mentions: [STRANGER, BOT],
+          mentions: [BOT],
+          routed: 'follow_up',
+        },
+        {
+          what: 'in the thread, another bot first and the role of this bot behind it',
+          inThread: true,
+          text: `<@${OTHER_BOT}> ask <@&${OWN}> about it`,
+          handed: `<@${OTHER_BOT}> ask <@&${OWN}> about it`,
+          mentions: [OTHER_BOT, BOT],
           routed: 'left alone: addressed_to_other',
         },
       ];
@@ -9324,11 +9934,7 @@ describe('Discord adapter: who is obeyed', () => {
           what: line.what,
           act: () => {
             if (lists === undefined) write();
-            else {
-              const { mentions, ...others } = lists;
-              const listed = mentions === undefined ? {} : { mentions: mentions.map((id) => ({ id })) };
-              scene.changing('MESSAGE_CREATE', (data) => ({ ...data, ...others, ...listed }), write);
-            }
+            else scene.changing('MESSAGE_CREATE', (data) => ({ ...data, ...listedAs(lists) }), write);
           },
           becomes: [],
         };
@@ -9479,7 +10085,7 @@ describe('Discord adapter: who is obeyed', () => {
   );
 
   it(
-    "takes a role that only looks like the bot's own for somebody else: a role of its name, the role of another bot, and a role whose tags name this bot in another place than as its bot",
+    "takes a role that only looks like the bot's own for what it is: a role of its name and a role whose tags name this bot in another place than as its bot call nobody, and the role of another bot calls that bot",
     LIMIT,
     async (t) => {
       const harness = await setup(t);
@@ -9537,18 +10143,19 @@ describe('Discord adapter: who is obeyed', () => {
         .slice(from)
         .filter(isMessage)
         .map((event) => [event.text, event.mentions]);
-      const inTheThread = (word: string): unknown[][] =>
-        lookalikes.map((role) => [`<@&${role.id}> ${word} in the thread`, [NOT_A_USER]]);
-      assert.deepEqual(handed, [
-        // At the top a line for somebody else is not handed on; in the thread it is, as it was typed.
-        ...inTheThread('one'),
-        ['one at the top', [IDS.bot]],
-        ['one in the thread', [IDS.bot]],
-        ...inTheThread('two'),
-        ['two at the top', [IDS.bot]],
-        ['two in the thread', [IDS.bot]],
-        ['three at the top', [IDS.bot]],
-      ]);
+      /** What is handed on of one round: the lines as they were typed, but for the bot's own role. */
+      const ofRound = (word: string): unknown[][] => [
+        // A role that is no bot's own calls nobody, at the top and in the thread.
+        [`<@&${named.id}> ${word} at the top`, []],
+        [`<@&${named.id}> ${word} in the thread`, []],
+        // The role of another bot calls that bot: at the top the line is not handed on.
+        [`<@&${ofAnotherBot.id}> ${word} in the thread`, [NOT_A_USER]],
+        [`<@&${linked.id}> ${word} at the top`, []],
+        [`<@&${linked.id}> ${word} in the thread`, []],
+        [`${word} at the top`, [IDS.bot]],
+        [`${word} in the thread`, [IDS.bot]],
+      ];
+      assert.deepEqual(handed, [...ofRound('one'), ...ofRound('two'), ['three at the top', [IDS.bot]]]);
       assert.equal(harness.log.count(/not acted on/), 0);
     },
   );

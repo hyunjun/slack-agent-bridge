@@ -149,7 +149,12 @@
  *   application is set up and which servers the bot is in. Of a bot that is in a server, that
  *   switch keeps nothing from working, and nothing is said of it. In several: a line says that
  *   the bot belongs in the owner's own server alone, the servers are listed by name under
- *   numbers, and the person names one by its number.
+ *   numbers, and the person names one by its number. A number that was typed before the list
+ *   was shown would choose a server unseen, so it is no answer: as in step D5, a line that
+ *   comes before the list has been on the screen for `CONFIRMATION_READ_MS` is not looked at,
+ *   a line says which lines are taken, and the question is asked again, which counts like
+ *   every asking. A line of its own then names the server that was chosen, by its name, or by
+ *   its number where it has no name to show, before the pairing begins.
  * - D5. **The owner and the machine channel.** As step 4, with `deps.pair` in the place of the
  *   pairing of Slack: the code is a pairing code of Discord (`isPairingCode`), it is shown when
  *   the pairing says that it listens, and the person writes it at the top of the text channel
@@ -350,7 +355,8 @@ export const CONFIRMATION_DRAWS = 5;
 /**
  * How long that number has to be on the screen before a line is taken as an answer to the
  * question that names it: longer than the terminal takes to hand over a line that waited, and
- * shorter than anybody takes to read a number and type it.
+ * shorter than anybody takes to read a number and type it. The list of the servers the bot is
+ * in has to be on the screen for as long before a line names one of them (step D4).
  */
 export const CONFIRMATION_READ_MS = 1000;
 
@@ -652,6 +658,9 @@ const ON_DISCORD = {
   listed: (number: number, name: string): string => `${number}번: ${name === '' ? '(이름 없음)' : name}`,
   whichServer: '이 머신이 쓸 서버의 번호:',
   serverNumber: (count: number): string => `1부터 ${count}까지의 번호로 답해 주세요.`,
+  serverTypedAhead: '서버 목록이 화면에 나온 뒤에 입력한 줄만 받습니다.',
+  chosenServer: (number: number, name: string): string =>
+    `이 머신이 쓸 서버: ${name === '' ? `${number}번 (이름 없음)` : name}`,
 
   pairing: '이 머신의 소유자와 채널을 정합니다.',
   connecting: 'Discord에 연결합니다.',
@@ -2134,7 +2143,9 @@ type Server = { id: string; name: string };
 /**
  * Step D4: the server of the machine. One server is the server. With none, the person adds the
  * bot by the address that is shown, and Discord is asked again. With several, the person names
- * one by its number.
+ * one by its number, and a line names the server that number chose. A line that was typed
+ * while Discord was asked is no answer to that question: it comes before the list has been on
+ * the screen for `CONFIRMATION_READ_MS`.
  *
  * While the application requires the full OAuth2 code grant, the address would add no bot. It
  * is not shown: the person is told where the switch is, and after their Enter Discord is asked
@@ -2197,14 +2208,31 @@ async function server(
     say(talk, ON_DISCORD.severalServers(servers.length));
     say(talk, ON_DISCORD.ownServerAlone);
     for (const [index, each] of servers.entries()) say(talk, ON_DISCORD.listed(index + 1, each.name));
-    return question(talk, {
-      id: 'server',
-      text: ON_DISCORD.whichServer,
-      check: (answer) => {
-        const chosen = /^[0-9]{1,3}$/.test(answer) ? servers[Number(answer) - 1] : undefined;
-        return chosen === undefined ? refuse(ON_DISCORD.serverNumber(servers.length)) : accept(chosen);
-      },
-    });
+    // No line that was there before the list was: a number that was typed while Discord was
+    // asked would choose a server nobody has seen named.
+    const onScreen = shownSince(talk, CONFIRMATION_READ_MS);
+    let chosen: Step<{ number: number; named: Server }>;
+    try {
+      chosen = await question(talk, {
+        id: 'server',
+        text: ON_DISCORD.whichServer,
+        check: (answer) => {
+          // The terminal hands over a line that waited at once: this one was typed unseen, and is not looked at.
+          if (!onScreen.longEnough()) return refuse(ON_DISCORD.serverTypedAhead);
+          const number = /^[0-9]{1,3}$/.test(answer) ? Number(answer) : 0;
+          const named = servers[number - 1];
+          return named === undefined
+            ? refuse(ON_DISCORD.serverNumber(servers.length))
+            : accept({ number, named });
+        },
+      });
+    } finally {
+      onScreen.stop();
+    }
+    if (!chosen.ok) return chosen;
+    // The server the number chose, on a line of its own: the pairing waits in that one.
+    say(talk, ON_DISCORD.chosenServer(chosen.value.number, chosen.value.named.name));
+    return got(chosen.value.named);
   }
 }
 
@@ -2273,9 +2301,10 @@ function confirmationNumber(talk: Talk<DiscordInitDeps>, code: string): string |
 }
 
 /**
- * Counts how long the number has been on the screen. It is called the moment before the
- * question that names the number is asked for the first time, and counts on while that
- * question is asked again.
+ * Counts how long something has been on the screen that a line is to answer: the list of
+ * servers (step D4), and the number that confirms the owner (step D5). It is called the moment
+ * before the question about it is asked for the first time, and counts on while that question
+ * is asked again.
  *
  * The time is counted in two halves, one timer after the other. A program that stood still for
  * a while (a machine that slept) finds a timer due the moment it runs again, before it has read

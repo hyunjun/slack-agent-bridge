@@ -1541,13 +1541,14 @@ describe('what does not fit is refused, never cut', () => {
   });
 
   it('the largest card of the chat profile, whose header holds no sign, fits with 47 characters to spare', () => {
-    // As many lines as a card has, the longest code, and a first line that fills what is left of the card.
-    const short = Array.from({ length: sizes.lines - 1 }, () => '줄');
-    const left = sizes.totalLength - sizes.headerLength - sizes.codeLength - short.length;
+    // As many lines as a card has, the longest code, and a header that fills what is left of the card.
+    const lines = Array.from({ length: sizes.lines }, () => '줄');
+    const left = sizes.totalLength - sizes.codeLength - lines.length;
+    assert.ok(left >= 1 && left <= sizes.headerLength, `the header would hold ${left} characters`);
     const largest: Card = {
       fallback: 'f',
-      header: 'h'.repeat(sizes.headerLength),
-      lines: ['x'.repeat(left), ...short],
+      header: 'h'.repeat(left),
+      lines,
       code: 'c'.repeat(sizes.codeLength),
       buttons: cardWithButtons(sizes.buttons).buttons ?? [],
     };

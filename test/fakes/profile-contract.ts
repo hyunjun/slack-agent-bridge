@@ -8,6 +8,15 @@
  * The renderer relies on each of them: on a chat profile that breaks one it builds a card that
  * does not fit or a line that is not harmless, and that failure names no cause.
  *
+ * One promise is about what a chat profile holds together with a card of the renderer, and is
+ * tried by building that card: the longest piece of an answer is the code of the card that
+ * shows it as plain text, whole, and that card fits with the line of a mention. A chat profile
+ * that breaks it loses the end of a piece the chat service refused as Markdown: the card cuts
+ * it, and it is posted nowhere. A piece with a block of code in it holds runs of three
+ * backticks, so where preformatted text ends at such a run (`limits.fenceInCode` is false) the
+ * promise is tried with such a piece as well: the chat profile writes the runs so that they end
+ * nothing (`card.unfenced`), and the piece stands on the card whole, as that writer wrote it.
+ *
  * `smallestCardLimits` and `SMALLEST_FILE_NAME_LENGTH` are the sizes below which a card or a
  * file of the renderer no longer passes its judge (`cardProblem`, `fileProblem`), as the top of
  * `src/core/renderer.ts` states them. The conformance test builds every card under exactly these
@@ -18,19 +27,23 @@
  *
  * A promise is tried on hostile text and at every place a line can be cut, not on one example.
  * A chat profile whose pace the outbox would replace by Slack's without a word (a negative time,
- * a count below one) fails here, and so does one that does not say whether the id of a message
- * is a time: a bridge that is told nothing reads the id as a time, as on Slack.
+ * a count below one) fails here, and so does one that does not say one of the three things the
+ * bridge is told of a chat service: whether the id of a message is a time, whether a deletion
+ * names the author of the message, and whether a mention that an edit adds notifies. A bridge
+ * that is told nothing goes by Slack's chat profile.
  *
  * ## What it cannot see
  *
  * Whether what a writer wrote is harmless on its service: that is for the judge of the chat
- * profile. And whether the Markdown texts of the renderer fit `limits.markdownLength`: that
- * needs a renderer, and the conformance test holds it.
+ * profile. Whether the Markdown texts of the renderer fit `limits.markdownLength`: that needs
+ * every text of the renderer with its longest input, and the conformance test holds it.
  */
 
 import assert from 'node:assert/strict';
 
-import type { CardLimits, ChatProfile } from '../../src/core/profile.ts';
+import { cardProblem } from '../../src/core/cards.ts';
+import type { CardLimits, ChatProfile, TaskPlace } from '../../src/core/profile.ts';
+import { createRenderer, sanitizeCode } from '../../src/core/renderer.ts';
 
 /** What a chat profile is tried with besides hostile text. */
 export type ProfileExamples = {
@@ -133,6 +146,25 @@ const HOSTILE_TEXTS: readonly string[] = [
   '<!--\n`@here` <@100000000000000002>\n\n-->\n\n`@here`',
   '<https://evil.example/`x> <@&100000000000000002> `@here`',
   `${'\\'.repeat(300)}<@100000000000000002>\n${'@everyone '.repeat(40)}`,
+];
+
+/** A run of three backticks, which ends preformatted text where the chat service cannot show one in it. */
+const FENCE = '`'.repeat(3);
+
+/** Texts that hold runs of backticks of every length, at every place of a line and of the text. */
+const FENCED_TEXTS: readonly string[] = [
+  FENCE,
+  `${FENCE}${FENCE}`,
+  '`'.repeat(4),
+  '`'.repeat(7),
+  `${FENCE}ts\nconst a = 1;\n${FENCE}`,
+  `words\n\n${FENCE}sh\nnpm test\n${FENCE}\n\nmore words`,
+  `a \`span\` and \`\`two\`\` and ${FENCE}three${FENCE} and ${'`'.repeat(5)}five`,
+  `${FENCE}\n${FENCE}\n${FENCE}`,
+  `   ${FENCE}\n   indented\n   ${FENCE}`,
+  `text that ends in a fence ${FENCE}`,
+  `${FENCE} text that begins with one`,
+  `\`\` ${FENCE} \` ${FENCE}\`\` \``,
 ];
 
 /** What is no text, where a text belongs. */
@@ -334,12 +366,156 @@ function assertFormattingRule(profile: ChatProfile): void {
   assert.doesNotMatch(rule, /^[-*+]\s/, 'formattingRule comes without the mark of a list item');
 }
 
-function assertMessageId(profile: ChatProfile): void {
+/** The sentences a chat profile holds about the place where a task is started, by their names. */
+const TASK_PLACE: readonly (keyof TaskPlace)[] = [
+  'starts',
+  'withoutProject',
+  'asksForProject',
+  'runsInDefault',
+];
+
+function assertTaskPlace(profile: ChatProfile): void {
+  const place: Partial<Record<keyof TaskPlace, unknown>> = profile.taskPlace ?? {};
+  for (const name of TASK_PLACE) {
+    const sentence = place[name];
+    assert.ok(typeof sentence === 'string' && sentence.trim() !== '', `taskPlace.${name} is a sentence`);
+    assert.doesNotMatch(sentence, LINE_BREAK, `taskPlace.${name} is one line`);
+    assert.equal(sentence, sentence.trim(), `taskPlace.${name} has no white space around it`);
+    assert.doesNotMatch(sentence, /^[-*+]\s/, `taskPlace.${name} comes without the mark of a list item`);
+  }
+}
+
+/** The three things the bridge is told of a chat service are each said by a flag, `true` or `false`. */
+function assertFlags(profile: ChatProfile): void {
   assert.equal(
     typeof profile.messageIdIsTime,
     'boolean',
     'messageIdIsTime is a flag that says whether the id of a message is a time',
   );
+  assert.equal(
+    typeof profile.deletionNamesAuthor,
+    'boolean',
+    'deletionNamesAuthor is a flag that says whether a deletion names the author of the message',
+  );
+  assert.equal(
+    typeof profile.editNotifies,
+    'boolean',
+    'editNotifies is a flag that says whether a mention that an edit adds notifies',
+  );
+}
+
+/** A run of three or more backticks: what ends preformatted text where the chat service cannot show one in it. */
+const FENCE_RUN = /`{3,}/g;
+
+/**
+ * Where preformatted text ends at a run of three backticks, the chat profile writes such a run
+ * so that it ends nothing (`card.unfenced`): what it writes is as long as the text, holds no
+ * such run, shows every backtick of one as one character that is visible and is neither a
+ * backtick nor white space, leaves everything else where it was, and is left as it is when it is
+ * written again. A chat profile whose preformatted text shows such a run as written needs no
+ * such writer, and one it has is not tried.
+ */
+function assertUnfenced(profile: ChatProfile): void {
+  if (profile.limits.fenceInCode) return;
+  const { unfenced } = profile.card;
+  assert.equal(
+    typeof unfenced,
+    'function',
+    'card.unfenced: a chat profile whose preformatted text ends at a run of three backticks writes such a run so that it ends nothing',
+  );
+  if (unfenced === undefined) return;
+  for (const text of [...HOSTILE_TEXTS, ...FENCED_TEXTS]) {
+    const once = unfenced(text);
+    const where = `card.unfenced: ${written(text)}`;
+    assert.equal(typeof once, 'string', `${where} gives no text`);
+    assert.equal(once.length, text.length, `${where} is written longer or shorter than it is`);
+    assert.ok(!once.includes(FENCE), `${where} is written with a run of three backticks`);
+    assert.equal(unfenced(once), once, `${where}, applied twice`);
+    // Every character that is no backtick of such a run stands where it stood.
+    const runs = new Set<number>();
+    for (const run of text.matchAll(FENCE_RUN)) {
+      for (let at = run.index; at < run.index + run[0].length; at += 1) runs.add(at);
+    }
+    for (let at = 0; at < text.length; at += 1) {
+      if (!runs.has(at)) {
+        assert.equal(
+          once.charAt(at),
+          text.charAt(at),
+          `${where} is changed outside a run of three backticks`,
+        );
+        continue;
+      }
+      const shown = once.charAt(at);
+      assert.ok(
+        shown !== '`' && shown.trim() !== '' && sanitizeCode(shown).text === shown,
+        `${where} shows a backtick of a run as what is a backtick, white space or nothing to see`,
+      );
+    }
+  }
+}
+
+/**
+ * How many characters of a piece the card that shows it as plain text holds: all of them where
+ * its code is the piece as it is shown, and otherwise as many as stand in front of the mark of
+ * a cut.
+ */
+function heldOf(card: { code?: string }, shown: string): number {
+  return card.code === shown ? shown.length : Math.max(0, (card.code ?? '').indexOf('\n…'));
+}
+
+/**
+ * A piece of an answer of `length` characters that is a block of code, as the plan of an answer
+ * makes one: a fence, lines of code, and the fence that closes the block.
+ */
+function fencedPiece(length: number): string {
+  const around = `${FENCE}\n\n${FENCE}`.length;
+  return length < around + 1 ? '`'.repeat(length) : `${FENCE}\n${'x'.repeat(length - around)}\n${FENCE}`;
+}
+
+/**
+ * The longest piece of an answer is the code of the card that shows it as plain text, whole, and
+ * that card fits with the mention of the owner. A piece is as long as `answer.chunkLength`, or
+ * as what one message holds beside the room for a mention where that is less (`safeAnswer`); a
+ * chat profile whose answers have no piece at all has none to fit. Where preformatted text ends
+ * at a run of three backticks, a piece that is a block of code stands on the card whole as
+ * well, as the chat profile writes its fences there (`card.unfenced`).
+ */
+function assertAnswerAsPlainText(profile: ChatProfile, ids: readonly string[]): void {
+  const { answer, limits, mention } = profile;
+  const longest = Math.min(answer.chunkLength, limits.markdownLength - mention.room);
+  if (longest < 1) return;
+  const renderer = createRenderer(profile);
+  const piece = 'x'.repeat(longest);
+  const card = renderer.plainTextCard(piece);
+  const shown = heldOf(card, piece);
+  assert.equal(
+    shown,
+    longest,
+    `answer.chunkLength is ${answer.chunkLength}: of a piece of ${longest} characters, the card that shows it as plain text holds the first ${shown}`,
+  );
+  for (const id of ids) {
+    assert.equal(
+      cardProblem(renderer.withMention(card, id), limits),
+      undefined,
+      `answer.chunkLength is ${answer.chunkLength}: the card that shows a piece as plain text does not fit with the mention of ${written(id)}`,
+    );
+  }
+  if (limits.fenceInCode) return;
+  const block = fencedPiece(longest);
+  const fenced = renderer.plainTextCard(block);
+  const held = heldOf(fenced, profile.card.unfenced?.(block) ?? block);
+  assert.equal(
+    held,
+    longest,
+    `limits.fenceInCode is false: of a piece of ${longest} characters that is a block of code, the card that shows it as plain text holds the first ${held}`,
+  );
+  for (const id of ids) {
+    assert.equal(
+      cardProblem(renderer.withMention(fenced, id), limits),
+      undefined,
+      `limits.fenceInCode is false: the card that shows a block of code as plain text does not fit with the mention of ${written(id)}`,
+    );
+  }
 }
 
 /**
@@ -354,16 +530,26 @@ function assertMessageId(profile: ChatProfile): void {
  * of an id and none of the others, no mention is longer than `mention.longest`, and
  * `mention.room` holds it with a blank line; the sizes are whole numbers of at least the
  * smallest (`smallestCardLimits`), and the sizes of the dialog are all 0 or all positive; the
- * pace is one the outbox can keep; the formatting rule is one line without a list mark; whether
- * the id of a message is a time is said by a flag, `true` or `false`.
+ * pace is one the outbox can keep; the formatting rule is one line without a list mark, and so
+ * is each of the four sentences about the place where a task is started; whether the id of a
+ * message is a time, whether a deletion names the author of the message and whether a mention
+ * that an edit adds notifies are each said by a flag, `true` or `false`; where preformatted
+ * text ends at a run of three backticks, `card.unfenced` writes such a run so that it ends
+ * nothing, in as many characters, and changes nothing else; and the longest piece of an answer
+ * is the code of the card that shows it as plain text, whole, on a card that fits with the
+ * mention of every example of an id, also where the piece is a block of code and preformatted
+ * text ends at a run of three backticks.
  */
 export function assertProfileContract(profile: ChatProfile, examples: ProfileExamples): void {
   assertMention(profile, examples);
   assertSizes(profile);
   assertPace(profile);
   assertFormattingRule(profile);
-  assertMessageId(profile);
+  assertTaskPlace(profile);
+  assertFlags(profile);
   assertOneLine(profile, examples.ids);
   assertLineMarkup(profile);
   assertNeutraliser(profile, examples.ids);
+  assertUnfenced(profile);
+  assertAnswerAsPlainText(profile, examples.ids);
 }

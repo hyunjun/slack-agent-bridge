@@ -130,15 +130,14 @@
  *   expects that says so: `await world.unheard(owner.dm('...'))`, which resolves with where the
  *   message stands and with the word of the conversion for why. The Slack adapter hands every
  *   event on. The Discord adapter keeps a line outside the machine's channel and its threads
- *   (`other_channel`), a line at the top of that channel whose first mention is somebody else
- *   (`addressed_to_other`), the preview of a link (`not_an_edit`), and the deletion of a message
- *   that its process did not hand on (`not_remembered`).
+ *   (`other_channel`), a line at the top of that channel that calls another bot first
+ *   (`addressed_to_other`), and the preview of a link (`not_an_edit`). The deletion of a message
+ *   that its process did not hand on it hands on all the same, without a user.
  * - Two actions that are not awaited in between reach the bridge back to back, before anything
  *   the first one started has run: `await Promise.all([owner.reply(t, 'a'), owner.reply(t, 'b')])`.
  * - Every message, edit and file of the bridge comes back to it as an event, as it does from the
  *   real service (`Handed.echo`). The bridge has to drop them; a scenario has nothing to do.
- *   Under Discord the thread the bridge started comes back as well, with the notice of it, and
- *   what the bridge says at the top with a mention of the owner does not: the adapter keeps it.
+ *   Under Discord the thread the bridge started comes back as well, with the notice of it.
  * - While the bridge is down nobody can act: an action throws. `world.chat.userMessage` plants a
  *   message that no event tells of, and `world.chat.deleteMessage` removes one the same way.
  *   Under Discord such a message is in the fake chat alone and not on the stand-in's server.

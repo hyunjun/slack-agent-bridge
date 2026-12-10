@@ -19,7 +19,8 @@
  * the fallback is not sent. So a line of a card and a Markdown message are one language,
  * Discord's Markdown, and `card` and `markdown` share their writers.
  *
- * No wiring names this chat profile yet: the daemon runs with Slack's (`startApp`).
+ * The daemon names this chat profile in one place, as the chat profile of a machine that is
+ * configured for Discord (`chat.ts`).
  *
  * This module imports `markdown-safety.ts`, and the type of a chat profile.
  *
@@ -80,6 +81,20 @@ function inert(text: string): string {
  */
 function code(text: string): string {
   return `\`${text.replaceAll('`', 'ˋ')}\``;
+}
+
+/** A run of three or more backticks: the fence the adapter shows code in ends at the first of them. */
+const FENCE_RUN = /`{3,}/g;
+
+/**
+ * Text of several lines for the code of a card: every backtick of a run of three or more is
+ * shown as U+02CB, as inline code shows a backtick, so that no such run ends the fence the
+ * adapter shows the code in. A backtick alone and two in a row end nothing there, and stay.
+ * recalled, to be measured (g1, T3a): Discord reads nothing inside a fence but the run of three
+ * backticks that ends it, and U+02CB is the letter it looks like.
+ */
+function unfenced(text: string): string {
+  return text.replace(FENCE_RUN, (run) => 'ˋ'.repeat(run.length));
 }
 
 /** A run of asterisks that no backslash and no inline code keeps from being read: where it starts, and how long it is. */
@@ -209,7 +224,8 @@ export const discordProfile = {
       headerLength: 100,
       lines: 40,
       lineLength: 1000,
-      codeLength: 1500,
+      // As much as a piece of an answer holds: the card that shows one as plain text holds it whole.
+      codeLength: 1800,
       // documented: components/reference (Action Row): a message holds up to 5 rows of up to 5 buttons.
       buttons: 25,
       // documented: components/reference (Button): a `custom_id` holds up to 100 characters. The
@@ -227,14 +243,16 @@ export const discordProfile = {
       totalLength: 1900,
     },
     // The adapter shows code in a fence of three backticks, which a run of three backticks ends.
+    // An answer that is shown as plain text has its runs written by `card.unfenced`.
     fenceInCode: false,
     // recalled, to be measured: no page says how long the name of an attached file may be.
     fileNameLength: 255,
   },
 
-  // The bridge's own: pieces that fit one `content` behind the mention, and six of them before
-  // an answer goes out as a file.
-  answer: { chunkLength: 1900, maxChunks: 6 },
+  // The bridge's own: pieces that fit one `content` behind the mention, and that fit the code of
+  // a card beside the two lines of the card that shows a piece as plain text and the line of a
+  // mention; and six of them before an answer goes out as a file.
+  answer: { chunkLength: 1800, maxChunks: 6 },
 
   card: {
     // documented: Help Center (Markdown Text 101): two asterisks on each side.
@@ -244,6 +262,7 @@ export const discordProfile = {
     afterCut,
     // The adapter sets the header in bold, so a sign in it would be read: every sign is removed.
     plain: (text: string): string => text.replace(SIGN, ''),
+    unfenced,
   },
 
   // A Markdown message is the language of a card line, so untrusted text is written into both in one way.
@@ -273,8 +292,28 @@ export const discordProfile = {
   formattingRule:
     'Use Markdown: headings of up to three levels, lists and fenced code blocks. A table is not drawn, so write a list in its place. Mentions of people, roles and channels do not work from your text, and a link is shown with its address.',
 
+  // A task is started by a line at the top of the machine's channel, which needs no mention
+  // (`adapters/discord-text.ts`). A direct message to the bot is not handed on, and no sentence
+  // names one.
+  taskPlace: {
+    starts: '이 머신의 채널에 메시지를 쓰면 새 작업이 시작됩니다. 봇을 멘션하지 않아도 됩니다.',
+    withoutProject:
+      '프로젝트를 고르지 않은 새 작업 메시지는 등록된 프로젝트가 하나면 그 프로젝트에서 실행하고, 여러 개면 어느 프로젝트에서 실행할지 버튼으로 묻습니다(기본 프로젝트가 첫 버튼).',
+    asksForProject: '프로젝트를 고르지 않은 새 작업 메시지에는 어느 프로젝트에서 실행할지 버튼으로 묻습니다.',
+    runsInDefault: '프로젝트를 고르지 않은 새 작업 메시지는 기본 프로젝트에서 실행합니다.',
+  },
+
   // documented: reference (Snowflakes): the id of a message holds the time it was made, in
   // milliseconds since the first second of 2015 and in its upper bits. It is no decimal number of
   // seconds, and the adapter names a message in a thread by two ids: no id is read as a time.
   messageIdIsTime: false,
+
+  // documented: events/gateway-events (Message Delete): the event carries the id of the message,
+  // of its channel and of its server, and nothing of who wrote it.
+  deletionNamesAuthor: false,
+
+  // documented: resources/message (Edit Message): an edit rebuilds whom the message mentions.
+  // recalled, to be measured: a client notifies for a mention when its message arrives, and not
+  // when an edit adds one.
+  editNotifies: false,
 } as const satisfies ChatProfile;

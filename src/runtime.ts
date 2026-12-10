@@ -13,11 +13,14 @@
  *
  * The runtime writes for one chat profile (`core/profile.ts`): the one of the chat service the
  * configuration names, unless its caller names another. It is read here once and handed on from
- * here: its renderer to the session runner and the bridge, whether the id of a message is a time
- * to the bridge, its pace to the outbox, and what it has an agent told about formatting to what
- * an agent is opened with. Nothing behind the runtime names a chat profile of its own. The
- * bridge is told that the id of a message is a time only where the chat profile says exactly
- * that: one that does not say has no id read as a time.
+ * here: its renderer to the session runner and the bridge, what it says of the id of a message,
+ * of a deletion and of a mention that an edit adds to the bridge, its pace to the outbox, and
+ * what it has an agent told about formatting to what an agent is opened with. Nothing behind
+ * the runtime names a chat profile of its own. The bridge is told that the id of a message is a
+ * time only where the chat profile says exactly that: one that does not say has no id read as a
+ * time. In the same way it is told that a deletion names no author, and that a mention that an
+ * edit adds notifies, only where the chat profile says exactly that: under one that does not
+ * say, a deletion that names no user is dropped, and no mention is added by an edit.
  *
  * The life of a runtime, in order:
  *
@@ -400,6 +403,11 @@ export function createRuntime(parts: RuntimeParts): Runtime {
         // Said in every case: a bridge that is told nothing reads the id as a time, so a chat
         // profile that does not say is handed on as one whose ids are no time.
         messageIdIsTime: profile.messageIdIsTime === true,
+        // Said in every case as well: a deletion that names no user counts only where the chat
+        // profile says exactly that a deletion names no author, and a mention is added by an
+        // edit only where it says exactly that such a mention notifies.
+        deletionNamesAuthor: profile.deletionNamesAuthor !== false,
+        editNotifies: profile.editNotifies === true,
       });
       // A runtime that was stopped tells nobody that it is up: the word could not leave.
       if (gate.isOpen()) announce();

@@ -360,7 +360,7 @@ describe("a fake chat for Discord's chat profile", () => {
     const tooMuch: readonly (readonly [Outgoing, string])[] = [
       [md('m'.repeat(2001)), 'markdown text has 2001 characters (limit 2000)'],
       [card({ lines: ['l'.repeat(1001)] }), 'card line 1 has 1001 characters (limit 1000)'],
-      [card({ code: 'c'.repeat(1501) }), 'card code has 1501 characters (limit 1500)'],
+      [card({ code: 'c'.repeat(1801) }), 'card code has 1801 characters (limit 1800)'],
       [
         card({ lines: ['l'.repeat(500)], code: 'c'.repeat(1401) }),
         'card header, lines and code have 1901 characters together (limit 1900)',

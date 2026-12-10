@@ -505,7 +505,8 @@ describe('A world of Discord', SUITE, () => {
       teamId: SERVER.guild,
       userId: SERVER.owner,
       text: words,
-      mentions: [SERVER.bot, SERVER.stranger],
+      // A person the line mentions is nobody the line calls: only the bot stands here.
+      mentions: [SERVER.bot],
       hasFiles: false,
       sentAt: written + 5_000 + (world.clock.now() - written - 5_000),
     });
@@ -873,7 +874,7 @@ describe('A world of Discord', SUITE, () => {
     assert.equal(at(world, task, -1).text, 'Done: Write the file notes.txt', world.transcript(task));
   });
 
-  it('keeps what the adapter keeps to itself, and says why: a line of the owner in the channel of another machine, a line at the top for somebody else, the preview of a link.', async () => {
+  it('keeps what the adapter keeps to itself, and says why: a line of the owner in the channel of another machine, a line at the top that calls another bot, the preview of a link.', async () => {
     const world = await createWorld({ chat: 'discord' });
     world.driver.script(plainAnswer(ANSWER));
     const handed = world.handed.length;
@@ -883,7 +884,7 @@ describe('A world of Discord', SUITE, () => {
     assert.deepEqual([elsewhere.reason, elsewhere.ref.channel], ['other_channel', SERVER.otherChannel]);
     const below = await world.unheard(world.outsider.reply(elsewhere.ref, 'and its receipts as well'));
     assert.deepEqual([below.reason, below.ref.ts.split(':')[0]], ['other_channel', elsewhere.ref.ts]);
-    const colleague = `<@${SERVER.stranger}> can you look at the notes of this machine`;
+    const colleague = `<@${SERVER.otherBot}> can you look at the notes of this machine`;
     const forSomebody = await world.unheard(world.owner.dm(colleague));
     assert.deepEqual([forSomebody.reason, forSomebody.ref.channel], ['addressed_to_other', SERVER.channel]);
     assert.equal(world.handed.length, handed, 'the bridge was handed something of it');
@@ -929,7 +930,7 @@ describe('A world of Discord', SUITE, () => {
     const { model } = discordOf(world);
     const say = createRenderer(discordProfile);
     // A line the adapter keeps: the bridge says nothing to it, so Discord has no thread on it.
-    const line = await world.unheard(world.owner.dm(`<@${SERVER.stranger}> can you look at the notes`));
+    const line = await world.unheard(world.owner.dm(`<@${SERVER.otherBot}> can you look at the notes`));
     assert.deepEqual(
       model.threads().map((thread) => thread.id),
       [],
@@ -957,7 +958,7 @@ describe('A world of Discord', SUITE, () => {
     assert.equal(typed.event, reply.event);
     assert.deepEqual(
       world.thread(reply).map((seen) => seen.card ?? seen.text),
-      [`<@${SERVER.stranger}> can you look at the notes`, reply.text, say.notices.noSession()],
+      [`<@${SERVER.otherBot}> can you look at the notes`, reply.text, say.notices.noSession()],
       world.transcript(reply),
     );
   });
@@ -998,7 +999,7 @@ describe('A world of Discord', SUITE, () => {
     assert.deepEqual([...discord.problems], []);
   });
 
-  it('forgets with its process what an adapter remembers: after a restart the threads are known again, and the deletion of a message the process before handed on is kept.', async () => {
+  it('forgets with its process what an adapter remembers: after a restart the threads are known again, and the deletion of a message the process before handed on names no user.', async () => {
     const world = await createWorld({ chat: 'discord' });
     const agent = answersWhenReleased(ANSWER);
     world.driver.script(agent.script);
@@ -1021,9 +1022,13 @@ describe('A world of Discord', SUITE, () => {
     // The server lists its open threads to the process that connects: a reply is heard at once.
     const third = await world.owner.reply(task, 'and please add the place to the line');
     assert.equal(third.event.threadTs, task.thread.threadTs);
-    // An edit says who wrote the message. A deletion does not, and nobody remembers.
-    const kept = await world.unheard(world.owner.delete(second));
-    assert.deepEqual(kept, { ref: second.ref, reason: 'not_remembered' });
+    // An edit says who wrote the message. A deletion does not, and nobody remembers: it is
+    // handed on without a user.
+    const nameless = await world.owner.delete(second);
+    assert.deepEqual(
+      [nameless.event.subtype, 'userId' in nameless.event, nameless.event.ref],
+      ['message_deleted', false, second.ref],
+    );
     // What the new process handed on itself, it remembers.
     const edited = await world.owner.edit(third, 'and please add the room to the line');
     assert.equal(edited.event.subtype, 'message_changed');
@@ -1052,14 +1057,14 @@ describe('A world of Discord', SUITE, () => {
       echoes.filter((event) => event.subtype === subtype).length;
     assert.deepEqual(
       { messages: of(undefined), edits: of('message_changed'), notices: of('type_18') },
-      // One notice: Discord writes into the channel that the bot started a thread there. And one
-      // message less than the bridge posted: what it said at the top begins with the mention of
-      // the owner, which is a line at the top for somebody else, and the adapter keeps that.
-      { messages: inTheThread, edits, notices: 1 },
+      // One notice: Discord writes into the channel that the bot started a thread there. And
+      // every message the bridge posted: what it said at the top begins with the mention of the
+      // owner, which addresses nobody, so the adapter hands that one on as well.
+      { messages: inTheThread + atTheTop, edits, notices: 1 },
     );
     assert.equal(
       echoes.filter((event) => event.threadTs === undefined && event.subtype === undefined).length,
-      0,
+      atTheTop,
     );
     assert.equal(echoes.filter((event) => event.hasFiles).length, 1);
     assert.deepEqual(

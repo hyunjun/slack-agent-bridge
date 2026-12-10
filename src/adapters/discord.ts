@@ -98,8 +98,9 @@
  *   further channel waits its turn, in the order in which the first dispatch of each channel
  *   came, and the dispatches of that channel wait for it as they wait for one that is under way.
  *   A lookup that a call of `chat` makes is a request of that call and waits for no turn.
- * - What the conversion asks to be remembered, learned or forgotten is, and the role it says is
- *   the bot's own is kept as that (`discord-text.ts`, "The bot's own role").
+ * - What the conversion asks to be remembered, learned or forgotten is, the role it says is
+ *   the bot's own is kept as that (`discord-text.ts`, "The bot's own role"), and so is every
+ *   role it says is another bot's own ("The roles of other bots").
  * - Of what comes to nothing, a log line names the event and the reason when the reason says
  *   that something is wrong (`LOGGED`): a field that cannot be read, a click for another
  *   application, a button the bridge did not write.
@@ -118,8 +119,10 @@
  * nothing a second time.
  *
  * What the adapter remembers (`discord-known.ts`) is bounded, the oldest goes first, and none of
- * it outlives the process: after a restart a deletion of an earlier message is not handed on,
- * because nobody remembers who wrote the message.
+ * it outlives the process: after a restart a deletion of an earlier message is handed on
+ * without a user, because nobody remembers who wrote the message. The core lets such a
+ * deletion take back the message while it still waits, and nothing else (`core/bridge.ts`, "A
+ * deletion that names no user").
  *
  * # What goes out
  *
@@ -738,6 +741,7 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
     get botRoleId() {
       return memory.botRole();
     },
+    isOtherBotRole: (id) => memory.isOtherBotRole(id),
     standingOf: (id) => memory.standingOf(id),
     authorOf: (ref) => memory.authorOf(ref),
   };
@@ -1046,6 +1050,9 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
           break;
         case 'bot_role':
           memory.setBotRole(outcome.roleId);
+          break;
+        case 'other_bot_role':
+          memory.learnOtherBotRole(outcome.roleId, outcome.is);
           break;
         case 'nothing':
           // Only an event of the table of `discord-text.ts` comes to one of these reasons: its name

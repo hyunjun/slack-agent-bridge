@@ -33,8 +33,10 @@ machine. One daemon and one Slack app per machine; there is no central server.
    the child-process environment, protected paths, approvals and text sent to chat. Decision tables
    live with the module in `test/unit/`; invariants that need the real agent binaries live in
    `test/security/`.
-7. **The core knows no chat service.** Sizes, markup, the rule that makes an agent's text harmless and
-   the shape of a mention come from the chat profile (`src/core/profile.ts`; Slack's there, Discord's
+7. **The core knows no chat service.** Sizes, markup, the rule that makes an agent's text harmless, the
+   shape of a mention, the sentences that name where a task is started and what the bridge is told of
+   the service (whether a message id is a time, whether a deletion names its author, whether a mention
+   added by an edit notifies) come from the chat profile (`src/core/profile.ts`; Slack's there, Discord's
    in `src/core/profile-discord.ts`), which the daemon names once, in `src/chat.ts`: the one module
    that turns the configured chat service into its adapter, chat profile and owner. A new consumer of
    the renderer gets a link in `test/unit/profile-wiring.test.ts` and a name in

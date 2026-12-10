@@ -18,7 +18,9 @@
  * 1. `authorize`. Anything that is not a new message typed by the owner is dropped here, before
  *    anything is stored: the bridge's own posts and edits come back as events and must stay
  *    cheap. One exception: an edit or a deletion (subtype `message_changed` or `message_deleted`)
- *    of a message the owner wrote (no bot, the owner's user and workspace) goes to step 5.
+ *    of a message the owner wrote (no bot, the owner's user and workspace) goes to step 5. Under
+ *    a chat profile whose deletions name no author, a deletion that names no user goes there as
+ *    well, for the one thing it can do: see "A deletion that names no user".
  * 2. `route`. A message this bot does not act on is dropped.
  * 3. `Store.claim` with the key `message:<channel>:<ts>`; a message seen before is dropped.
  *    When the claim cannot be written, `handle` rejects and nothing has happened.
@@ -98,6 +100,35 @@
  * deletion (step 5) is never late. An edit or a deletion of a message the owner wrote leads to
  * nothing but a line in the log when one of its fields cannot be read, and `sentAt` is such a
  * field.
+ *
+ * ## A deletion that names no user
+ *
+ * A chat service may report that a message was deleted without saying who wrote it. Its chat
+ * profile says so (`ChatProfile.deletionNamesAuthor` is false), and its adapter hands such a
+ * deletion on without a user (`InboundMessage.userId` is absent) where it does not remember the
+ * author itself. The bridge is told what the chat profile says
+ * (`BridgeDeps.deletionNamesAuthor`); one that is told nothing goes by Slack's chat profile,
+ * where a deletion names its author, and only `false` says that it does not.
+ *
+ * Where a deletion names its author, one that names no user is dropped in step 1, as every
+ * event is that names nobody.
+ *
+ * Where it does not, a deletion that names no user goes to step 5 when no bot is named as its
+ * author and it comes from the owner's workspace: with the owner in the place of the user it
+ * does not name, it would be the deletion of a message the owner wrote. In step 5 it does what
+ * the owner's own deletion does, which is one thing: it takes back the message of its id that
+ * the bridge still holds waiting, in the session of its thread or as the message of the task
+ * that waits for its project there, with the notice of that. What waits under the id of a
+ * message of the chat service is a message of the owner: the one other thing that waits, the
+ * message the continue button makes, has an id of the bridge's own, which no deletion names.
+ * So whoever deleted it, a message of the owner is not carried out once it is deleted, also
+ * when the process that took it is gone.
+ *
+ * Nothing else comes of such a deletion. It is not claimed and nothing is stored for it, it
+ * starts no task, stops no turn, is answered with nothing and gets no receipt. A deletion of a
+ * message that does not wait (one an agent has taken, one of the bridge, one of somebody else,
+ * one the bridge never saw) is dropped without a word. An edit that names no user is dropped
+ * under every chat profile, and so is a deletion that names a user who is not the owner.
  *
  * ## A task that waits for its project
  *
@@ -211,8 +242,9 @@
  * set for what is left; one that finds the time not over, because the clock was set back, waits
  * for the rest), a click, and a reply, a command, an edit or a deletion in its thread, and the
  * start of the bridge. The line says that the task was not started because no project was
- * chosen and that the message is to be sent again, and it mentions the owner. What looked at
- * the record gets nothing more for it: a reply, `!stop`, `!mode` and `!new` are answered by
+ * chosen and that the message is to be sent again, and it mentions the owner, so that the
+ * owner is told ("Where the line goes" says in which message the mention stands). What looked
+ * at the record gets nothing more for it: a reply, `!stop`, `!mode` and `!new` are answered by
  * that line alone.
  *
  * When the bridge is created it reads the records the previous run left, before it takes its
@@ -242,6 +274,18 @@
  * learned keeps its buttons, and a click on it is answered then as a click that finds no open
  * choice is ("A click on the card"). These two replacements are not durable: a card that keeps
  * its buttons starts nothing.
+ *
+ * The line of a choice whose time ran out mentions the owner. Where it takes the place of the
+ * card, the mention is added by an edit: the one place where the bridge adds a mention by an
+ * edit. Whether such a mention notifies, the chat profile says (`ChatProfile.editNotifies`),
+ * and the bridge is told (`BridgeDeps.editNotifies`); one that is told nothing goes by Slack's
+ * chat profile, where it is taken to, and what is there and is not `true` says that it does
+ * not. Where it does not, the line takes the place of the card without the mention, and the
+ * line with the mention is posted into the thread as a message of its own: the two are handed
+ * to the outbox as durable in the one write that removes the record, the edit first. Where the
+ * owner cannot be mentioned, the line takes the place of the card and nothing more is posted.
+ * A line that is posted because the place of the card is not known carries the mention under
+ * every chat profile.
  *
  * A card the outbox gives up in the run that made it (the chat service refused it, or its thread
  * is gone) leaves the owner nothing to choose on. The choice ends then, whatever is left of its
@@ -483,6 +527,19 @@ export type BridgeDeps = {
    * what Slack's chat profile says. What is there and is not `true` says that it is no time.
    */
   messageIdIsTime?: boolean;
+  /**
+   * Whether a deletion names the author of the message, as the chat profile this machine posts
+   * under says (`ChatProfile.deletionNamesAuthor`): see "A deletion that names no user". Absent
+   * means what Slack's chat profile says. Only `false` says that it names none: what is there
+   * and is anything else leaves a deletion that names no user dropped.
+   */
+  deletionNamesAuthor?: boolean;
+  /**
+   * Whether a mention that an edit adds to a message notifies, as the chat profile this machine
+   * posts under says (`ChatProfile.editNotifies`): see "Where the line goes". Absent means what
+   * Slack's chat profile says. What is there and is not `true` says that it does not.
+   */
+  editNotifies?: boolean;
 };
 
 export interface Bridge {
@@ -629,7 +686,9 @@ const ID_SHAPED = /^[\w.:-]{1,80}$/;
  * - `handle` never throws, and rejects only as its comment says.
  * - Nothing is stored, posted or handed to a session for an event that `authorize` refuses,
  *   except what step 5 does for an edit or a deletion of a message the owner wrote: the
- *   `retract`, and the end of a task that waits for its project.
+ *   `retract`, and the end of a task that waits for its project. Under a chat profile whose
+ *   deletions name no author, step 5 does the same for a deletion that names no user, and
+ *   nothing else comes of one.
  * - A message leads to at most one action, however often the chat service delivers it, and so
  *   does a click.
  * - A `!command` is never handed to an agent, and neither is the value of a button.
@@ -662,6 +721,16 @@ export function createBridge(deps: BridgeDeps): Bridge {
   // nothing. Only `true` says that the id is a time.
   const told: unknown = deps.messageIdIsTime;
   const idIsTime = (told === undefined ? profileOr(undefined).messageIdIsTime : told) === true;
+
+  // Whether a deletion names the author of its message, and whether a mention that an edit adds
+  // notifies: what the bridge is told of each, or what Slack's chat profile says where it is
+  // told nothing. Only `false` says that a deletion names no author, and only `true` that such
+  // a mention notifies.
+  const toldOfDeletions: unknown = deps.deletionNamesAuthor;
+  const deletionNamesAuthor =
+    (toldOfDeletions === undefined ? profileOr(undefined).deletionNamesAuthor : toldOfDeletions) !== false;
+  const toldOfEdits: unknown = deps.editNotifies;
+  const editNotifies = (toldOfEdits === undefined ? profileOr(undefined).editNotifies : toldOfEdits) === true;
 
   let closed = false;
 
@@ -742,7 +811,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
       else if (inbound.kind === 'action') takeClick(inbound);
       return;
     }
-    if (verdict.reason === 'subtype' && isChange(inbound) && wroteIt(inbound)) {
+    if (verdict.reason === 'subtype' && isChange(inbound) && (wroteIt(inbound) || namesNoUser(inbound))) {
       takeChange(inbound);
       return;
     }
@@ -755,6 +824,19 @@ export function createBridge(deps: BridgeDeps): Bridge {
    */
   function wroteIt(change: InboundMessage): boolean {
     return authorize({ ...change, subtype: undefined }, deps.owner).ok;
+  }
+
+  /**
+   * Whether an event is a deletion that names no user and counts for the one thing such a
+   * deletion can do: the chat profile says that a deletion names no author, the event names
+   * none, and with the owner in that place it would be the deletion of a message the owner
+   * wrote (no bot, the owner's workspace). See "A deletion that names no user".
+   */
+  function namesNoUser(change: InboundMessage): boolean {
+    if (deletionNamesAuthor || change.subtype !== 'message_deleted' || change.userId !== undefined) {
+      return false;
+    }
+    return wroteIt({ ...change, userId: deps.owner.ownerUserId });
   }
 
   function refuse(inbound: Inbound, reason: DenyReason): void {
@@ -1640,7 +1722,9 @@ export function createBridge(deps: BridgeDeps): Bridge {
 
   /**
    * End a choice: the record is removed and the line that says how it ended is handed to the
-   * outbox, in one write. See "Where the line goes".
+   * outbox, in one write. See "Where the line goes". The line of a time that ran out mentions
+   * the owner; where a mention that an edit adds notifies nobody, it takes the place of the
+   * card without the mention, and is posted into the thread with it in the same write.
    * @param place Where the card is, when that is known: the line takes its place. Otherwise the
    *   line is posted into the thread.
    * @param alias The project that was chosen, for the line of `chosen`.
@@ -1653,15 +1737,26 @@ export function createBridge(deps: BridgeDeps): Bridge {
     alias?: string,
   ): boolean {
     const fields = { choice: idOf(record.id), how };
-    const line = how === 'expired' ? mentioning(projectChoiceEnded(how)) : projectChoiceEnded(how, alias);
+    const line = projectChoiceEnded(how, alias);
+    // The line of a time that ran out mentions the owner, where the owner can be mentioned.
+    const mentioned = how === 'expired' ? mentioning(line) : line;
+    // Where a mention that an edit adds notifies nobody, the line takes the place of the card as
+    // it is, and the line with the mention is a message of its own.
+    const apart = place !== undefined && mentioned !== line && !editNotifies;
     const to: PostTarget = { channel: record.thread.channel, threadTs: record.thread.threadTs };
     let said = false;
     try {
       deps.store.batch(() => {
         deps.store.removeChoice(record.id);
-        if (place === undefined) unawaited(deps.outbox.post(to, cardMessage(line), { durable: true }));
-        else unawaited(deps.outbox.update(refOf(place), cardMessage(line), to, { durable: true }));
-        said = true;
+        if (place !== undefined) {
+          const shown = apart ? line : mentioned;
+          unawaited(deps.outbox.update(refOf(place), cardMessage(shown), to, { durable: true }));
+          said = true;
+        }
+        if (place === undefined || apart) {
+          unawaited(deps.outbox.post(to, cardMessage(mentioned), { durable: true }));
+          said = true;
+        }
       });
     } catch (error) {
       log('error', 'bridge: the end of a choice could not be written', { ...fields, error: nameOf(error) });

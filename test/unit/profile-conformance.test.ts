@@ -86,7 +86,9 @@ function toyWith(sizes: Partial<CardLimits>): ChatProfile {
 /**
  * The toy at the smallest sizes under which every card of the renderer fits. A Markdown message
  * holds exactly its own help text at its longest: every agent, every command, and a machine
- * name of 60 characters that the neutraliser of the toy lengthens as much as it can.
+ * name of 60 characters that the neutraliser of the toy lengthens as much as it can. A piece of
+ * an answer is as long as the card that shows one as plain text holds whole at these sizes,
+ * where the two lines of that card are cut to make room for it.
  */
 const SMALLEST: ChatProfile = (() => {
   const sized: ChatProfile = {
@@ -99,18 +101,32 @@ const SMALLEST: ChatProfile = (() => {
     },
     mention: { ...toyProfile.mention, room: toyProfile.mention.longest + 2 },
   };
-  const longestHelp = createRenderer(sized).helpText({ machine: ']('.repeat(30) }).length;
-  return { ...sized, limits: { ...sized.limits, markdownLength: longestHelp } };
+  const renderer = createRenderer(sized);
+  const longestHelp = renderer.helpText({ machine: ']('.repeat(30) }).length;
+  let piece = sized.limits.card.codeLength;
+  while (piece > 0 && renderer.plainTextCard('x'.repeat(piece)).code !== 'x'.repeat(piece)) piece -= 1;
+  return {
+    ...sized,
+    limits: { ...sized.limits, markdownLength: longestHelp },
+    answer: { ...sized.answer, chunkLength: piece },
+  };
 })();
 
 /**
  * Slack's writers at small sizes: a card of 1,900 characters whose lines hold up to 1,000 each
- * and whose code holds up to 1,500, no dialog, no fence in preformatted text, and a message of
- * 2,000. Every sentence of the renderer still fits, but one line of untrusted text can fill
- * more than half the card, and a writer that lengthens text fills it sooner.
+ * and whose code holds up to 1,500, no dialog, no fence in preformatted text, a message of
+ * 2,000, and an answer in pieces as long as the code of a card. Every sentence of the renderer
+ * still fits, but one line of untrusted text can fill more than half the card, and a writer
+ * that lengthens text fills it sooner. Slack's chat profile has no writer for a run of three
+ * backticks in preformatted text, which Slack shows as written: here such a run is written as
+ * Slack's inline code shows its backticks.
  */
 const SMALL: ChatProfile = {
   ...slackProfile,
+  card: {
+    ...slackProfile.card,
+    unfenced: (text) => text.replace(/`{3,}/g, (run) => slackProfile.card.code(run).slice(1, -1)),
+  },
   limits: {
     markdownLength: 2000,
     card: {
@@ -130,7 +146,7 @@ const SMALL: ChatProfile = {
     fenceInCode: false,
     fileNameLength: 255,
   },
-  answer: { chunkLength: 1900, maxChunks: 6 },
+  answer: { chunkLength: 1500, maxChunks: 6 },
 };
 
 type Subject = {
@@ -1528,21 +1544,53 @@ describe('a run of three backticks in what a card shows preformatted', () => {
       assert.ok(!long.code?.includes(FENCE));
     });
 
-    it(`under ${subject.name} it ${how} in an answer that is shown as plain text`, () => {
+    it(`under ${subject.name} it ${how} in an answer that is shown as plain text${fenceInCode ? '' : ': the chat profile writes it so that it ends nothing, and the answer stands there whole'}`, () => {
       const cut = /\n… \[뒷부분 생략: 전체 [\d,]+자 가운데 앞 [\d,]+자만 표시\]$/;
-      const rows: readonly (readonly [string, string, boolean, string])[] = [
-        ['a short answer', SHORT, true, SHORT],
-        ['an answer with a fence behind a few words', BEHIND_WORDS, fenceInCode, 'npm test\n…'],
-        ['an answer that begins with a fence', AT_THE_START, fenceInCode, '\n…'],
+      // The answer as preformatted text shows it: as it was written, or with its runs as the chat profile writes them.
+      const shown = (text: string): string =>
+        fenceInCode ? text : (subject.profile.card.unfenced?.(text) ?? text);
+      const rows: readonly (readonly [string, string])[] = [
+        ['a short answer', SHORT],
+        ['an answer with a fence behind a few words', BEHIND_WORDS],
+        ['an answer that begins with a fence', AT_THE_START],
+        [
+          'an answer with a run of five backticks beside two shorter ones',
+          `\`one\` \`\`two\`\` ${'`'.repeat(5)}`,
+        ],
       ];
-      for (const [label, text, whole, begins] of rows) {
+      for (const [label, text] of rows) {
         const card = renderer.plainTextCard(text);
         assert.equal(cardProblem(card, subject.profile.limits), undefined, label);
-        if (whole) {
-          assert.equal(card.code, text, `${label}: shown whole`);
-          assert.equal(card.lines.length, 1, `${label}: one line above it`);
-          continue;
-        }
+        assert.equal(card.code, shown(text), `${label}: shown whole`);
+        assert.equal(card.code?.length, text.length, `${label}: as long as it is`);
+        assert.equal(card.lines.length, 1, `${label}: one line above it`);
+        if (!fenceInCode) assert.ok(!card.code?.includes(FENCE), `${label}: a fence in the code`);
+      }
+      // Only its length cuts an answer, and what is shown of one that is too long holds no fence either.
+      const long = renderer.plainTextCard(`${BEHIND_WORDS}\n`.repeat(2000));
+      assert.equal(cardProblem(long, subject.profile.limits), undefined);
+      assert.match(long.code ?? '', cut, 'the mark of a cut');
+      assert.equal(long.lines.length, 2, 'a second line says that the end is missing');
+      if (!fenceInCode) assert.ok(!long.code?.includes(FENCE), 'a fence in the code of a long answer');
+      assert.ok(long.code?.startsWith(shown(BEHIND_WORDS)), 'a long answer begins as it was written');
+    });
+  }
+
+  for (const [what, unfenced] of [
+    ['has no writer for such a run', undefined],
+    ['writes such a run as it is', (text: string): string => text],
+  ] as const) {
+    it(`in an answer that is shown as plain text under a chat profile that ${what}, it never reaches the code of the card: the answer is cut in front of it`, () => {
+      const careless: ChatProfile = { ...toyProfile, card: { ...toyProfile.card, unfenced } };
+      const renderer = createRenderer(careless);
+      const cut = /\n… \[뒷부분 생략: 전체 [\d,]+자 가운데 앞 [\d,]+자만 표시\]$/;
+      const rows: readonly (readonly [string, string, string])[] = [
+        ['an answer with a fence behind a few words', BEHIND_WORDS, 'npm test\n…'],
+        ['an answer that begins with a fence', AT_THE_START, '\n…'],
+      ];
+      for (const [label, text, begins] of rows) {
+        const card = renderer.plainTextCard(text);
+        assert.equal(cardProblem(card, careless.limits), undefined, label);
         assert.ok(
           card.code?.startsWith(begins),
           `${label}: the code begins with ${JSON.stringify(card.code)}`,
@@ -1551,6 +1599,7 @@ describe('a run of three backticks in what a card shows preformatted', () => {
         assert.equal(card.lines.length, 2, `${label}: a second line says that the end is missing`);
         assert.ok(!card.code?.includes(FENCE), `${label}: a fence in the code`);
       }
+      assert.equal(renderer.plainTextCard(SHORT).code, SHORT);
     });
   }
 });
@@ -2076,6 +2125,25 @@ describe('the smallest sizes of a chat profile', () => {
     const plain = renderer.plainTextCard(answer);
     assert.equal(plain.code, answer);
     assert.equal(cardProblem(renderer.withMention(plain, TOY_OWNER), SMALLEST.limits), undefined);
+  });
+
+  it('leave a piece of an answer 34 characters: what the card that shows one as plain text holds whole, beside its lines, the mark of a cut and the line of a mention', () => {
+    assert.equal(SMALLEST.answer.chunkLength, 34);
+    const renderer = createRenderer(SMALLEST);
+    const piece = 'x'.repeat(34);
+    const shown = renderer.plainTextCard(piece);
+    assert.equal(shown.code, piece);
+    assert.equal(cardProblem(renderer.withMention(shown, TOY_OWNER), SMALLEST.limits), undefined);
+    // One character more is cut, so a chat profile whose pieces are that long breaks the contract.
+    assert.equal(
+      renderer.plainTextCard(`${piece}x`).code,
+      'x\n… [뒷부분 생략: 전체 35자 가운데 앞 1자만 표시]',
+    );
+    const longer: ChatProfile = { ...SMALLEST, answer: { ...SMALLEST.answer, chunkLength: 35 } };
+    assert.throws(
+      () => assertProfileContract(longer, { ids: [TOY_OWNER], notIds: [] }),
+      /answer\.chunkLength is 35: of a piece of 35 characters, the card that shows it as plain text holds the first 1\b/,
+    );
   });
 
   it('hold together: every card fits where some sizes of fallback, header, lines and code are the smallest and the others are roomy', () => {

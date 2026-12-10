@@ -5,11 +5,14 @@
  * One value of the type `ChatProfile` holds it: the sizes of a message, a card and a file name,
  * the functions that write markup, the rule that makes text of an agent harmless, the shape and
  * the writing of a mention, the pace of the outbox, what an agent is told about how chat shows
- * its answers, and whether the id of a message is the time it was sent. The renderer
- * (`renderer.ts`), the judges of `cards.ts`, `safeAnswer` (`answer.ts`), the outbox, the
- * instructions of an agent and the rule of the bridge about late messages (`bridge.ts`) work
- * with the chat profile they are handed, or with the member of it they are handed, so a second
- * chat service is added by writing a second chat profile and an adapter.
+ * its answers, the sentences that name the place where a task is started, and three things the
+ * bridge is told of the chat service: whether the id of a message is the time it was sent,
+ * whether a deletion names the author of the message, and whether a mention that an edit adds
+ * notifies. The renderer (`renderer.ts`), the judges of `cards.ts`, `safeAnswer` (`answer.ts`),
+ * the outbox, the instructions of an agent and the rules of the bridge about late messages,
+ * deletions and the one mention it adds by an edit (`bridge.ts`) work with the chat profile
+ * they are handed, or with the member of it they are handed, so a second chat service is added
+ * by writing a second chat profile and an adapter.
  *
  * `slackProfile` is Slack's, and this module is the one place of the core where a size, a sign
  * or a sentence of Slack is written. `types.ts`, `cards.ts`, `chunk.ts`, `answer.ts`,
@@ -78,14 +81,18 @@ export type ChatLimits = {
    * Whether preformatted text (`Card.code`) shows a run of three backticks as written. Where it
    * does not, the run ends the preformatted text and what stands behind it is read as markup, so
    * no such run may reach `code`: the renderer keeps it out, and `cardProblem` refuses a card
-   * whose code holds one. Slack true.
+   * whose code holds one. Such a chat profile says how a run is written that is to be shown
+   * there all the same (`card.unfenced`). Slack true.
    */
   readonly fenceInCode: boolean;
   /** Longest name of a file that is shared as text. Slack 255. */
   readonly fileNameLength: number;
 };
 
-/** How a card line, a fallback and a header are written. */
+/**
+ * How a card line, a fallback and a header are written, and how the code of a card shows what
+ * preformatted text cannot hold as it is.
+ */
 export type LineMarkup = {
   /** `inner` in bold; `inner` is a piece of a line that is written already. Slack: one asterisk on each side. */
   bold(inner: string): string;
@@ -116,6 +123,17 @@ export type LineMarkup = {
    * backtick are removed, because the adapter sets the header in bold inside one section.
    */
   plain(text: string): string;
+  /**
+   * Text of several lines for the code of a card, where preformatted text ends at a run of
+   * three backticks (`limits.fenceInCode` is false): `text` with every backtick of a run of
+   * three or more written as one character that is no backtick and is there to see, and nothing
+   * else changed. What it writes is as long as `text`, holds no run of three backticks, and is
+   * left as it is when it is written again. The card that shows an answer as plain text is
+   * written with it (`plainTextCard` of the renderer), so that a piece of an answer that holds a
+   * block of code stands on that card whole. A chat profile whose preformatted text shows such
+   * a run as written has no use for it. Slack: none.
+   */
+  unfenced?(text: string): string;
 };
 
 /**
@@ -137,13 +155,39 @@ export type MarkdownMarkup = {
   code(text: string): string;
 };
 
+/**
+ * The sentences that name the place where a task is started on a chat service, as the help and
+ * the list of projects say them (`helpText` and `projectsText` of the renderer). Each is the
+ * bridge's own words for the owner, in Korean, on one line and without the mark of a list item.
+ * None names a place where no task is started on that chat service.
+ */
+export type TaskPlace = {
+  /** How a task is started. Slack: by a direct message to the bot. */
+  readonly starts: string;
+  /**
+   * What becomes of a message that starts a task and names no project, whatever the machine
+   * holds: with one project the task runs there, and with several the owner is asked with
+   * buttons, the default project first. The help says it.
+   */
+  readonly withoutProject: string;
+  /** The same on a machine with several projects: the owner is asked with buttons. The list of projects says it. */
+  readonly asksForProject: string;
+  /** The same on a machine with one project: the task runs in the default project. The list of projects says it. */
+  readonly runsInDefault: string;
+};
+
 /** Everything the core needs to know of one chat service to write for it. See the top of this file. */
 export type ChatProfile = {
   readonly limits: ChatLimits;
 
   /**
    * An answer as messages: the longest piece, and the number of pieces above which the answer
-   * goes out as a file. Slack 11,500 and 3.
+   * goes out as a file. A piece is no longer than the code of the card that shows it as plain
+   * text can hold beside the two lines of that card and the line of a mention (`plainTextCard`
+   * of the renderer): where the chat service refuses a piece as Markdown, that card takes its
+   * place, and no end of the piece is cut off for its length. None is cut off for a block of
+   * code in the piece either: where preformatted text ends at a run of three backticks, the
+   * card shows the fences of the block as `card.unfenced` writes them. Slack 11,500 and 3.
    */
   readonly answer: { readonly chunkLength: number; readonly maxChunks: number };
 
@@ -186,6 +230,9 @@ export type ChatProfile = {
    */
   readonly formattingRule: string;
 
+  /** The sentences that name the place where a task is started. Slack: a direct message to the bot. */
+  readonly taskPlace: TaskPlace;
+
   /**
    * Whether the id of a message (`MessageRef.ts`) is the time the message was sent, written as a
    * decimal number of seconds since the epoch. Where it is, a new message that does not say when
@@ -194,6 +241,26 @@ export type ChatProfile = {
    * that does not say counts as late (`bridge.ts`, "The time a message was sent"). Slack true.
    */
   readonly messageIdIsTime: boolean;
+
+  /**
+   * Whether the chat service says who wrote a message when it reports that the message was
+   * deleted. Where it does, a deletion counts only when it names the owner. Where it does not,
+   * the adapter hands a deletion on without a user (`InboundMessage.userId`) where it does not
+   * remember the author itself, and the bridge lets such a deletion do one thing: take back the
+   * message of that id while it still waits (`bridge.ts`, "A deletion that names no user").
+   * Slack true.
+   */
+  readonly deletionNamesAuthor: boolean;
+
+  /**
+   * Whether a mention that an edit adds to a message notifies the user it names, as a mention in
+   * a new message does. The bridge adds a mention by an edit in one place: the line that says
+   * that nobody chose the project of a task in time takes the place of the card that asked.
+   * Where such an edit does not notify, that line takes the place of the card without the
+   * mention, and the line with the mention is a new message (`bridge.ts`, "Where the line
+   * goes"). Slack true: whether such an edit notifies there was not measured, and it is taken to.
+   */
+  readonly editNotifies: boolean;
 };
 
 /** How Slack's mrkdwn wants the three characters it reads as markup control written. */
@@ -264,8 +331,23 @@ export const slackProfile = {
   formattingRule:
     'Use standard Markdown: headings, lists, tables and fenced code blocks. Mentions of people and channels do not work from your text, and a link is shown with its address.',
 
+  // A task is started by a direct message to the bot.
+  taskPlace: {
+    starts: '봇에게 DM을 보내면 새 작업이 시작됩니다.',
+    withoutProject:
+      '프로젝트를 고르지 않은 DM은 등록된 프로젝트가 하나면 그 프로젝트에서 실행하고, 여러 개면 어느 프로젝트에서 실행할지 버튼으로 묻습니다(기본 프로젝트가 첫 버튼).',
+    asksForProject: '프로젝트를 고르지 않은 DM에는 어느 프로젝트에서 실행할지 버튼으로 묻습니다.',
+    runsInDefault: '프로젝트를 고르지 않은 DM은 기본 프로젝트에서 실행합니다.',
+  },
+
   // The timestamp of a Slack message is its id and the time it was sent, in seconds.
   messageIdIsTime: true,
+
+  // The event of a deleted message carries the message as it was, with its author.
+  deletionNamesAuthor: true,
+
+  // Not measured: an edit that adds a mention is taken to notify, as a new message does.
+  editNotifies: true,
 } as const satisfies ChatProfile;
 
 /**

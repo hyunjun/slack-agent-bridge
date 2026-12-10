@@ -19,12 +19,16 @@
  *   line harmful here, where Slack forgives it. Two underscores on each side set text in bold.
  * - In a Markdown message nothing protects an at sign, code or not, and a closing square bracket
  *   directly in front of an opening parenthesis makes a link with a hidden target.
- * - Preformatted text ends at a run of three backticks. No button asks a question before its
- *   click is delivered.
+ * - Preformatted text ends at a run of three backticks, so the toy writes such a run with the
+ *   full-width form of the backtick. No button asks a question before its click is delivered.
  * - A message, a card, a line, a file name and an answer hold far less than on Slack, and the
  *   outbox may send faster.
  * - The id of a message is no time, whatever it looks like: a message says when it was sent
  *   (`InboundMessage.sentAt`), and one that does not say counts as late.
+ * - A task is started by a line in the lobby of the service, and the sentences that say so are
+ *   the toy's own.
+ * - A deletion does not say who wrote the message, and a mention that an edit adds notifies
+ *   nobody.
  *
  * ## The writers
  *
@@ -78,6 +82,14 @@ function disguise(text: string, signs: string): string {
   let written = '';
   for (const char of text) written += signs.includes(char) ? (LOOK_ALIKE[char] ?? char) : char;
   return written;
+}
+
+/** A run of three or more backticks, which ends preformatted text on the toy service. */
+const FENCE_RUN = /`{3,}/g;
+
+/** `text` with every backtick of a run of three or more as its look-alike: the run ends no preformatted text. */
+function unfenced(text: string): string {
+  return text.replace(FENCE_RUN, (run) => disguise(run, '`'));
 }
 
 /** What a user id of the toy looks like: a 1, then 17 digits. */
@@ -136,6 +148,7 @@ export const toyProfile: ChatProfile = {
       `${TOY_SPAN_OPEN}${disguise(text, `&<>*${TOY_SPAN_OPEN}${TOY_SPAN_CLOSE}`)}${TOY_SPAN_CLOSE}`,
     afterCut,
     plain: (text) => text.replace(NOT_PLAIN, ''),
+    unfenced,
   },
 
   markdown: {
@@ -157,7 +170,19 @@ export const toyProfile: ChatProfile = {
   formattingRule:
     'Write short paragraphs and plain lists. Tables are not drawn, and a name with an at sign in front of it reaches nobody.',
 
+  taskPlace: {
+    starts: '장난감 서비스의 로비에 글을 쓰면 새 작업이 시작됩니다.',
+    withoutProject:
+      '프로젝트를 고르지 않은 로비 글은 프로젝트가 하나면 거기서 실행하고, 여러 개면 버튼으로 묻습니다.',
+    asksForProject: '프로젝트를 고르지 않은 로비 글에는 버튼으로 프로젝트를 묻습니다.',
+    runsInDefault: '프로젝트를 고르지 않은 로비 글은 기본 프로젝트에서 실행합니다.',
+  },
+
   messageIdIsTime: false,
+
+  deletionNamesAuthor: false,
+
+  editNotifies: false,
 };
 
 /** The ids `text` mentions, read as the toy service reads all of it. */

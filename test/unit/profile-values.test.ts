@@ -413,7 +413,7 @@ describe("the same functions under Discord's chat profile", () => {
     });
   });
 
-  it("splits an answer at 1,900 characters that Slack's chat profile posts whole, and attaches one that needs more than six messages", () => {
+  it("splits an answer at 1,800 characters that Slack's chat profile posts whole, and attaches one that needs more than six messages", () => {
     const two = `${paragraph(300)}\n\n${paragraph(300)}`;
     assert.ok(two.length > limit && two.length <= 2 * limit);
     assert.deepEqual(safeAnswer(two, {}, discordProfile), {
@@ -452,7 +452,7 @@ describe("the same functions under Discord's chat profile", () => {
   it('holds a card to the sizes of Discord, where the judges of Slack take it', () => {
     const over: readonly (readonly [Card, string])[] = [
       [card({ lines: [long(1001)] }), 'card line 1 has 1001 characters (limit 1000)'],
-      [card({ code: long(1501) }), 'card code has 1501 characters (limit 1500)'],
+      [card({ code: long(1801) }), 'card code has 1801 characters (limit 1800)'],
       [
         card({ lines: [long(500)], code: long(1401) }),
         'card header, lines and code have 1901 characters together (limit 1900)',

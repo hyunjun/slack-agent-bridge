@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 
 import { APPROVAL_CHOICES, checkClick } from '../../src/core/approvals.ts';
 import type { DenyReason } from '../../src/core/authz.ts';
@@ -3102,6 +3103,446 @@ describe('bridge: an edit or a deletion', () => {
   });
 });
 
+// ----------------------------------------------------------------------------- a deletion that names no user
+
+describe('bridge: a deletion that names no user, by what it is about and by what the chat profile says of deletions', () => {
+  /** What a bridge is told under a chat profile whose deletions name no author. */
+  const NAMES_NO_AUTHOR: Partial<BridgeDeps> = { deletionNamesAuthor: false };
+
+  /** The first message of a task that waits for a slot. */
+  const FIRST_TS = sentAgo(120_000);
+  /** A task at rest, and the reply that is kept in it on a day whose tokens are used up. */
+  const KEPT_ROOT_TS = sentAgo(100_000);
+  const KEPT_TS = sentAgo(90_000);
+  /** A task whose agent has taken everything it was sent, and a reply of it. */
+  const TAKEN_ROOT_TS = sentAgo(130_000);
+  const TAKEN_TS = sentAgo(125_000);
+  /** The message of a task that waits for its project, its thread and its card. */
+  const ASKED_TS = sentAgo(70_000);
+  const ASKED_THREAD: ThreadRef = { channel: DM, threadTs: ASKED_TS };
+  const ASKED_CARD: MessageRef = { channel: DM, ts: sentAgo(69_000) };
+
+  /**
+   * A machine that holds a message waiting in each of the ways one can wait: queued behind a
+   * turn that runs, as the first message of a task that waits for a slot, kept on a day whose
+   * tokens are used up, and as the message of a task that waits for its project. One more task
+   * works on everything it was sent.
+   */
+  function machine(deps: Partial<BridgeDeps> = {}): World {
+    return world({
+      deps,
+      sessions: [
+        session('s-dm', DM_THREAD, { phase: 'running', waiting: [{ id: TS, text: 'one more thing' }] }),
+        session(
+          's-first',
+          { channel: DM, threadTs: FIRST_TS },
+          { phase: 'queued', waiting: [{ id: FIRST_TS, text: 'fix the tests', directives: DEFAULTS }] },
+        ),
+        session(
+          's-kept',
+          { channel: DM, threadTs: KEPT_ROOT_TS },
+          { phase: 'idle', waiting: [{ id: KEPT_TS, text: 'and the docs' }] },
+        ),
+        session('s-taken', { channel: DM, threadTs: TAKEN_ROOT_TS }, { phase: 'running' }),
+      ],
+      choices: [
+        waitingTask({
+          id: 'choice-9',
+          thread: ASKED_THREAD,
+          message: { id: ASKED_TS, text: 'tidy the notes' },
+          card: ASKED_CARD,
+          createdAt: NOW - 70_000,
+        }),
+      ],
+    });
+  }
+
+  /**
+   * A deletion as the adapter of such a chat service hands it on where it does not remember who
+   * wrote the message: the place of the message, and no user.
+   */
+  function nameless(ref: MessageRef, over: Partial<InboundMessage> = {}): InboundMessage {
+    const { userId: _nobody, ...event } = dm('', { ref, subtype: 'message_deleted', ...over });
+    return event;
+  }
+
+  const WAITING_REPLY = nameless({ channel: DM, ts: TS }, { threadTs: ROOT_TS });
+  const retracted = (sessionId: string, messageId: string): Entry[] => [
+    delivered(sessionId, { type: 'retract', messageId }),
+  ];
+
+  type Row = {
+    name: string;
+    event: Inbound;
+    /** What comes of it where a deletion names no author. Where it names one, nothing comes of any of them. */
+    does: Entry[];
+    /** What the store writes for it, write by write, by the kind of each change. */
+    stores?: string[][];
+  };
+
+  const rows: Row[] = [
+    // ---- what it can do: take back the message of its id that still waits
+    {
+      name: 'a deletion of a reply that is queued behind a turn that runs',
+      event: WAITING_REPLY,
+      does: retracted('s-dm', TS),
+    },
+    {
+      name: 'a deletion of the first message of a task that waits for a slot',
+      event: nameless({ channel: DM, ts: FIRST_TS }),
+      does: retracted('s-first', FIRST_TS),
+    },
+    {
+      name: 'a deletion of a reply that is kept on a day whose tokens are used up',
+      event: nameless({ channel: DM, ts: KEPT_TS }, { threadTs: KEPT_ROOT_TS }),
+      does: retracted('s-kept', KEPT_TS),
+    },
+    {
+      name: 'a deletion of the message of a task that waits for its project',
+      event: nameless({ channel: DM, ts: ASKED_TS }),
+      does: [dropped('choice-9'), replacedForGood(ASKED_CARD, LINE.retracted, ASKED_THREAD)],
+      stores: [['removeChoice', 'putPendingPost']],
+    },
+    {
+      name: 'a deletion of such a message that names itself as its thread, and still carries a text',
+      event: nameless({ channel: DM, ts: ASKED_TS }, { threadTs: ASKED_TS, text: 'tidy the notes' }),
+      does: [dropped('choice-9'), replacedForGood(ASKED_CARD, LINE.retracted, ASKED_THREAD)],
+      stores: [['removeChoice', 'putPendingPost']],
+    },
+    {
+      name: 'a deletion that holds `undefined` in the place of its user',
+      event: { ...WAITING_REPLY, userId: undefined },
+      does: retracted('s-dm', TS),
+    },
+
+    // ---- what it cannot do: anything about a message that does not wait
+    {
+      name: 'a deletion of the message a task began with, which its agent has taken: the turn goes on',
+      event: nameless({ channel: DM, ts: TAKEN_ROOT_TS }),
+      does: [],
+    },
+    {
+      name: 'a deletion of a reply an agent has taken',
+      event: nameless({ channel: DM, ts: TAKEN_TS }, { threadTs: TAKEN_ROOT_TS }),
+      does: [],
+    },
+    {
+      name: 'a deletion of the first message of a thread in which a reply waits: the reply waits on, and the turn goes on',
+      event: nameless({ channel: DM, ts: ROOT_TS }),
+      does: [],
+    },
+    {
+      name: 'a deletion of the card that asks for the project of a task',
+      event: nameless(ASKED_CARD, { threadTs: ASKED_TS }),
+      does: [],
+    },
+    {
+      name: 'a deletion of a reply in the thread of a task that waits for its project',
+      event: nameless({ channel: DM, ts: sentAgo(600) }, { threadTs: ASKED_TS }),
+      does: [],
+    },
+    {
+      name: 'a deletion of a message the bridge never saw, at top level',
+      event: nameless({ channel: DM, ts: sentAgo(500) }),
+      does: [],
+    },
+    {
+      name: 'a deletion of a message the bridge never saw, in a thread that holds nothing',
+      event: nameless({ channel: DM, ts: sentAgo(400) }, { threadTs: EMPTY_ROOT_TS }),
+      does: [],
+    },
+    {
+      name: 'a deletion of a message with the id of a waiting one, in another conversation',
+      event: nameless({ channel: CHANNEL, ts: TS }, { threadTs: ROOT_TS, surface: 'channel' }),
+      does: [],
+    },
+    {
+      name: 'a deletion with the id of a waiting reply that names another thread',
+      event: nameless({ channel: DM, ts: TS }, { threadTs: TAKEN_ROOT_TS }),
+      does: [],
+    },
+
+    // ---- whom it must not come from
+    {
+      name: 'a deletion of a waiting message that names a bot as its author',
+      event: { ...WAITING_REPLY, botId: OTHER_BOT_ID },
+      does: [],
+    },
+    {
+      name: 'a deletion of a waiting message in another workspace',
+      event: { ...WAITING_REPLY, teamId: OTHER_TEAM },
+      does: [],
+    },
+    {
+      name: 'a deletion of a waiting message that names no workspace',
+      event: { ...WAITING_REPLY, teamId: untyped<string>(undefined) },
+      does: [],
+    },
+    {
+      name: 'a deletion of a waiting message that names a user who is not the owner',
+      event: { ...WAITING_REPLY, userId: STRANGER },
+      does: [],
+    },
+    {
+      name: 'a deletion of a waiting message whose user is an empty text',
+      event: { ...WAITING_REPLY, userId: '' },
+      does: [],
+    },
+    {
+      name: 'a deletion of a waiting message whose user is `null`',
+      event: { ...WAITING_REPLY, userId: untyped<string>(null) },
+      does: [],
+    },
+    {
+      name: 'a deletion of a waiting message whose user is no text',
+      event: { ...WAITING_REPLY, userId: untyped<string>(0) },
+      does: [],
+    },
+
+    // ---- what is no deletion
+    {
+      name: 'an edit of a waiting message that names no user, and changes its text',
+      event: { ...WAITING_REPLY, subtype: 'message_changed', text: 'something else' },
+      does: [],
+    },
+    {
+      name: 'an edit of the message of a task that waits for its project that names no user',
+      event: nameless({ channel: DM, ts: ASKED_TS }, { subtype: 'message_changed', text: 'tidy the desk' }),
+      does: [],
+    },
+    {
+      name: 'a new message that names no user',
+      event: nameless({ channel: DM, ts: sentAgo(300) }, { subtype: undefined, text: 'fix the tests' }),
+      does: [],
+    },
+    {
+      name: 'a command in the thread of a task at work that names no user',
+      event: nameless(
+        { channel: DM, ts: sentAgo(200) },
+        { subtype: undefined, text: '!stop', threadTs: ROOT_TS },
+      ),
+      does: [],
+    },
+    {
+      name: 'a change of another kind that names no user',
+      event: { ...WAITING_REPLY, subtype: 'message_replied' },
+      does: [],
+    },
+    {
+      name: 'a deletion in other letters that names no user',
+      event: { ...WAITING_REPLY, subtype: 'MESSAGE_DELETED' },
+      does: [],
+    },
+    {
+      name: 'a click on the stop button of a task at work that names no user',
+      event: click({ userId: undefined }),
+      does: [],
+    },
+  ];
+
+  /** What the sessions and the tasks that wait hold, as far as an event could change it. */
+  function held(on: World): unknown {
+    return {
+      sessions: on.sessions.list().map(({ id, phase, waiting }) => ({ id, phase, waiting })),
+      choices: on.memory.listChoices(),
+    };
+  }
+
+  for (const { name, event, does, stores = [] } of rows) {
+    it(
+      `${does.length === 0 ? 'does nothing with' : 'takes the waiting message back on'} ${name}, where a deletion names no author`,
+      QUICK,
+      async () => {
+        const on = machine(NAMES_NO_AUTHOR);
+        const before = held(on);
+        assert.deepEqual(await handled(on, event), does);
+        // It is not claimed, and nothing is stored for it but the end of a choice.
+        assert.deepEqual(writesOf(on), stores);
+        if (does.length === 0) assert.deepEqual(held(on), before);
+        // No turn is stopped and no session changes its phase, whatever was taken back.
+        assert.deepEqual(
+          on.sessions.list().map(({ id, phase }) => [id, phase]),
+          [
+            ['s-dm', 'running'],
+            ['s-first', 'queued'],
+            ['s-kept', 'idle'],
+            ['s-taken', 'running'],
+          ],
+        );
+        // Delivered again, it finds nothing waiting.
+        assert.deepEqual(await next(on, event, event), []);
+      },
+    );
+
+    it(`does not even look at ${name}, where a deletion names its author`, QUICK, async () => {
+      for (const deps of [{}, { deletionNamesAuthor: true }] as Partial<BridgeDeps>[]) {
+        const on = machine(deps);
+        const before = held(on);
+        const asked = on.journal.length;
+        await on.bridge.handle(event);
+        await settle();
+        assert.equal(on.journal.length, asked, JSON.stringify(deps));
+        assert.deepEqual(on.memory.writes, [], JSON.stringify(deps));
+        assert.deepEqual(held(on), before, JSON.stringify(deps));
+      }
+    });
+  }
+
+  it('has a row for every way a message waits, for every message that does not, for everybody it must not come from, and for what is no deletion', () => {
+    const can = rows.filter((row) => row.does.length > 0);
+    assert.equal(can.length, 6);
+    assert.ok(can.some((row) => row.does.some((entry) => entry.op === 'removeChoice')));
+    assert.ok(rows.length - can.length >= 22);
+    // What it can do is one of two things: hand a session the word to take a message back, or end the choice of a task.
+    for (const row of can) {
+      for (const entry of row.does) {
+        assert.ok(
+          (entry.op === 'deliver' && entry.input.type === 'retract') ||
+            entry.op === 'removeChoice' ||
+            (entry.op === 'update' && isDeepStrictEqual(entry.message, cardMessage(LINE.retracted))),
+          row.name,
+        );
+      }
+    }
+  });
+
+  it(
+    'does what the deletion of the owner does, under either chat profile: the same word to the session, the same line on the card',
+    QUICK,
+    async () => {
+      for (const row of rows.filter((each) => each.does.length > 0)) {
+        for (const deps of [{}, NAMES_NO_AUTHOR]) {
+          const on = machine(deps);
+          const named = { ...(row.event as InboundMessage), userId: OWNER };
+          assert.deepEqual(await handled(on, named), row.does, row.name);
+          assert.deepEqual(writesOf(on), row.stores ?? [], row.name);
+        }
+      }
+    },
+  );
+
+  it(
+    'ends a choice whose time is over as the deletion of the owner does: with the line of a time that ran out',
+    QUICK,
+    async () => {
+      const event = nameless({ channel: DM, ts: ASKED_TS });
+      const expired = [dropped('choice-9'), replacedForGood(ASKED_CARD, LINE.expired, ASKED_THREAD)];
+      for (const [deps, deleted] of [
+        [NAMES_NO_AUTHOR, event],
+        [{}, { ...event, userId: OWNER }],
+      ] as const) {
+        const on = machine(deps);
+        on.clock.sleep(TTL, 'hold');
+        assert.deepEqual(await handled(on, deleted), expired);
+      }
+    },
+  );
+
+  it(
+    'ends such a choice as its time ends it under a chat profile that says both, that a deletion names no author and that a mention an edit adds notifies nobody: the card is closed without the mention, and one new message tells the owner',
+    QUICK,
+    async () => {
+      const on = machine({ deletionNamesAuthor: false, editNotifies: false });
+      on.clock.sleep(TTL, 'hold');
+      assert.deepEqual(await handled(on, nameless({ channel: DM, ts: ASKED_TS })), [
+        dropped('choice-9'),
+        replacedForGood(ASKED_CARD, projectChoiceEnded('expired'), ASKED_THREAD),
+        postedForGood(ASKED_THREAD, LINE.expired),
+      ]);
+      assert.deepEqual(writesOf(on), [['removeChoice', 'putPendingPost', 'putPendingPost']]);
+      // While its time is not over, the deletion takes the message back with one line and no mention.
+      const open = machine({ deletionNamesAuthor: false, editNotifies: false });
+      assert.deepEqual(await handled(open, nameless({ channel: DM, ts: ASKED_TS })), [
+        dropped('choice-9'),
+        replacedForGood(ASKED_CARD, LINE.retracted, ASKED_THREAD),
+      ]);
+    },
+  );
+
+  it(
+    'starts nothing, stops nothing, answers nothing and gives no receipt, whatever it is about',
+    QUICK,
+    async () => {
+      const on = machine(NAMES_NO_AUTHOR);
+      const deletions = rows.map((row) => row.event).filter((event) => event.kind === 'message');
+      const acts = await handled(on, ...deletions);
+      for (const entry of acts) {
+        assert.ok(entry.op === 'deliver' || entry.op === 'removeChoice' || entry.op === 'update', entry.op);
+        if (entry.op === 'deliver') assert.equal(entry.input.type, 'retract');
+        if (entry.op === 'update') assert.deepEqual(entry.message, cardMessage(LINE.retracted));
+      }
+      assert.deepEqual(
+        on.memory.writes.flatMap((write) => write.changes.map((change) => change.op)),
+        ['removeChoice', 'putPendingPost'],
+        'no event is claimed',
+      );
+      assert.equal(on.clock.pending(), 0, 'the timer of the choice that ended is stopped, and none is set');
+    },
+  );
+
+  it(
+    'names the session and the kind of the change in the log when it takes a message back, and says nothing of a deletion it drops',
+    QUICK,
+    async () => {
+      const on = machine(NAMES_NO_AUTHOR);
+      await handled(on, WAITING_REPLY, nameless({ channel: DM, ts: TAKEN_ROOT_TS }));
+      assert.deepEqual(on.logger.lines, [
+        {
+          level: 'info',
+          message: 'bridge: a waiting message was taken back',
+          fields: { channel: DM, ts: TS, session: 's-dm', change: 'message_deleted' },
+        },
+      ]);
+    },
+  );
+
+  it(
+    'takes only `false` for a chat profile whose deletions name no author: told anything else, the bridge drops a deletion that names no user',
+    QUICK,
+    async () => {
+      const told: unknown[] = [true, undefined, null, 0, '', 'false', 'no', {}, []];
+      for (const value of told) {
+        const on = machine({ deletionNamesAuthor: untyped<boolean>(value) });
+        await on.bridge.handle(WAITING_REPLY);
+        await settle();
+        assert.deepEqual(on.journal, [], JSON.stringify(value));
+      }
+      const on = machine({ deletionNamesAuthor: false });
+      assert.deepEqual(await handled(on, WAITING_REPLY), retracted('s-dm', TS));
+    },
+  );
+
+  it(
+    'drops a deletion that names no user on a bridge that does not know its app yet, as it drops every event there',
+    QUICK,
+    async () => {
+      const on = machine({ ...NAMES_NO_AUTHOR, owner: { teamId: TEAM, ownerUserId: OWNER, appId: '' } });
+      await on.bridge.handle(WAITING_REPLY);
+      await settle();
+      assert.deepEqual(on.acts(), []);
+      assert.deepEqual(on.memory.writes, []);
+    },
+  );
+
+  it(
+    'never throws over a deletion that names no user and holds a field that cannot be read',
+    QUICK,
+    async () => {
+      for (const field of ['ref', 'threadTs', 'teamId', 'botId', 'subtype', 'userId', 'text', 'mentions']) {
+        const on = machine(NAMES_NO_AUTHOR);
+        await on.bridge.handle(withUnreadable(WAITING_REPLY, field));
+        await settle();
+        assert.deepEqual(
+          on.acts().filter((entry) => entry.op !== 'deliver' || entry.input.type !== 'retract'),
+          [],
+          field,
+        );
+        assert.deepEqual(on.memory.writes, [], field);
+      }
+    },
+  );
+});
+
 // ----------------------------------------------------------------------------- the owner's conversation
 
 describe('bridge: the conversation of the owner’s direct messages', () => {
@@ -5430,6 +5871,193 @@ describe('bridge: a task that waits for its project', () => {
         replacedForGood(CARD, projectChoiceEnded('expired'), DM_TOP),
       ]);
     });
+  });
+
+  // --------------------------------------------------------------------------- a mention that an edit adds
+
+  describe('whose time runs out under a chat profile where a mention that an edit adds notifies nobody', () => {
+    /** What a bridge is told under such a chat profile. */
+    const QUIET: Seed = { deps: { editNotifies: false } };
+    /** The line of a time that ran out as it takes the place of the card there: without the mention. */
+    const BARE = projectChoiceEnded('expired');
+    /** The card is closed by the edit, and the line with the mention is a new message in the thread. */
+    const TOLD = [
+      dropped('choice-1'),
+      replacedForGood(CARD, BARE, DM_TOP),
+      postedForGood(DM_TOP, LINE.expired),
+    ];
+    /** What a bridge does that takes such an edit to notify: the line with the mention takes the place of the card. */
+    const EDITED = [dropped('choice-1'), replacedForGood(CARD, LINE.expired, DM_TOP)];
+
+    it(
+      'closes the card by an edit without the mention and posts the line with the mention into the thread, both kept with the removal of the record in one write',
+      QUICK,
+      async () => {
+        const on = await waiting(QUIET);
+        const before = on.acts().length;
+        const written = on.memory.writes.length;
+        on.clock.advance(TTL - 1);
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [], 'a millisecond before its time is over');
+        on.clock.advance(1);
+        await settle();
+        assert.deepEqual(on.acts().slice(before), TOLD);
+        assert.deepEqual(writesOf(on).slice(written), [['removeChoice', 'putPendingPost', 'putPendingPost']]);
+        assert.deepEqual(on.memory.listChoices(), []);
+        assert.deepEqual(BARE.lines, [
+          '프로젝트를 고르지 않아 작업을 시작하지 않았습니다. 메시지를 다시 보내 주세요.',
+        ]);
+        assert.deepEqual(LINE.expired.lines, [`<@${OWNER}>`, ...BARE.lines]);
+        on.outbox.assertClean();
+        assert.equal(on.clock.pending(), 0, 'no timer is left');
+      },
+    );
+
+    it(
+      'does the same for whoever looks at the record after its time, when its timer has not',
+      QUICK,
+      async () => {
+        const late = (text: string): InboundMessage =>
+          dm(text, { ref: { channel: DM, ts: sentAgo(-(TTL + 1_000)) }, threadTs: TS });
+        const lookers: { name: string; event: Inbound; claims: boolean }[] = [
+          { name: 'a click on a project button', event: choose(1), claims: true },
+          { name: 'a click on the cancel button', event: choose('cancel'), claims: true },
+          { name: 'a reply', event: late('one more thing'), claims: true },
+          { name: '!stop', event: late('!stop'), claims: true },
+          {
+            name: 'an edit of its message',
+            event: dm('fix the docs', { subtype: 'message_changed' }),
+            claims: false,
+          },
+          { name: 'a deletion of its message', event: dm('', { subtype: 'message_deleted' }), claims: false },
+        ];
+        for (const { name, event, claims } of lookers) {
+          const on = await waiting(QUIET);
+          on.clock.sleep(TTL + 2_000, 'hold');
+          const acts = await next(on, event);
+          assert.deepEqual(claims ? acts.slice(1) : acts, TOLD, name);
+          assert.equal(
+            acts.filter((entry) => entry.op === 'post').length,
+            1,
+            `${name}: the owner is told once`,
+          );
+        }
+      },
+    );
+
+    it('does the same when the bridge starts and finds a record whose time is over', QUICK, async () => {
+      const on = await waiting(QUIET);
+      on.bridge.close();
+      on.clock.sleep(TTL, 'hold');
+      const after = world({ memory: on.memory.reopened(), clock: on.clock, ...QUIET });
+      assert.deepEqual(
+        after.created.filter((entry) => entry.op !== 'read'),
+        TOLD,
+      );
+    });
+
+    it(
+      'posts the line with the mention once, and edits nothing, where the place of the card is not known',
+      QUICK,
+      async () => {
+        const on = world(QUIET);
+        on.outbox.held = true;
+        await handled(on, dm('fix the tests'));
+        const before = on.acts().length;
+        on.clock.advance(TTL);
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [dropped('choice-1'), postedForGood(DM_TOP, LINE.expired)]);
+      },
+    );
+
+    it(
+      'posts nothing more where the owner is nobody a mention could name: the line takes the place of the card',
+      QUICK,
+      async () => {
+        const on = await waiting(QUIET);
+        on.deps.owner = { teamId: TEAM, ownerUserId: 'not a user id', appId: APP };
+        const before = on.acts().length;
+        on.clock.advance(TTL);
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [dropped('choice-1'), replacedForGood(CARD, BARE, DM_TOP)]);
+      },
+    );
+
+    it(
+      'leaves every other end of a choice as it is: one line takes the place of the card, and nothing is posted',
+      QUICK,
+      async () => {
+        const ends: { name: string; event: Inbound; line: Card; claims: boolean }[] = [
+          { name: 'cancelled', event: choose('cancel'), line: LINE.cancelled, claims: true },
+          {
+            name: 'retracted',
+            event: dm('', { subtype: 'message_deleted' }),
+            line: LINE.retracted,
+            claims: false,
+          },
+        ];
+        for (const { name, event, line, claims } of ends) {
+          const on = await waiting(QUIET);
+          const acts = await next(on, event);
+          assert.deepEqual(
+            claims ? acts.slice(1) : acts,
+            [dropped('choice-1'), replacedForGood(CARD, line, DM_TOP)],
+            name,
+          );
+        }
+        // The click that starts the task leaves the line that names the project, and the session begins.
+        const on = await waiting(QUIET);
+        const acts = await next(on, choose(1));
+        assert.deepEqual(
+          acts.filter((entry) => entry.op === 'update' || entry.op === 'post'),
+          [replacedForGood(CARD, LINE.chosen('bookmarks'), DM_TOP)],
+        );
+      },
+    );
+
+    it(
+      'is what a bridge does that is told anything but `true`; told nothing, or `true`, it adds the mention by the edit',
+      QUICK,
+      async () => {
+        const ended = async (told: unknown): Promise<Entry[]> => {
+          const on = await waiting(
+            told === 'nothing' ? {} : { deps: { editNotifies: untyped<boolean>(told) } },
+          );
+          const before = on.acts().length;
+          on.clock.advance(TTL);
+          await settle();
+          return on.acts().slice(before);
+        };
+        for (const told of ['nothing', true]) assert.deepEqual(await ended(told), EDITED, String(told));
+        for (const told of [false, null, 0, 1, 'true', 'yes', {}]) {
+          assert.deepEqual(await ended(told), TOLD, JSON.stringify(told));
+        }
+      },
+    );
+
+    it(
+      'removes the record once more when the write of the end fails behind the two messages, and says nothing twice',
+      QUICK,
+      async () => {
+        const on = await waiting(QUIET);
+        const before = on.acts().length;
+        // The write at the end of the batch fails: the outbox has both messages by then.
+        on.memory.failNext('batch', new RangeError('the state file cannot be written'));
+        on.clock.advance(TTL);
+        await settle();
+        assert.deepEqual(on.acts().slice(before), [...TOLD, dropped('choice-1')]);
+        assert.deepEqual(on.memory.listChoices(), []);
+        assert.deepEqual(
+          on.logger.lines.filter((line) => line.level === 'error').map((line) => line.message),
+          ['bridge: the end of a choice could not be written'],
+        );
+        // Its time comes again for nobody: the record is gone, and nothing more is said.
+        const after = on.acts().length;
+        on.clock.advance(TTL);
+        await settle();
+        assert.deepEqual(on.acts().slice(after), []);
+      },
+    );
   });
 
   // --------------------------------------------------------------------------- restarts

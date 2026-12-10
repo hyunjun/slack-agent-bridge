@@ -138,6 +138,8 @@ const LINES = {
   codeGrantOff: 'Requires OAuth2 Code Grant를 끈 뒤 Enter를 누르세요:',
   ownServerAlone: '봇은 소유자 혼자 쓰는 서버 한 곳에만 들어가 있어야 합니다.',
   whichServer: '이 머신이 쓸 서버의 번호:',
+  serverTypedAhead: '서버 목록이 화면에 나온 뒤에 입력한 줄만 받습니다.',
+  chosenServer: '이 머신이 쓸 서버: machines',
   pairing: '이 머신의 소유자와 채널을 정합니다.',
   connecting: 'Discord에 연결합니다.',
   waiting: '지금부터 5분 동안 페어링 코드를 기다립니다.',
@@ -315,6 +317,12 @@ type Options = {
    * pairing has started, before `answers` go on, and each at once: no time passes before it.
    */
   typedAhead?: readonly string[];
+  /**
+   * The lines the person typed while Discord was asked which servers the bot is in. They answer
+   * the question for the number of the server, before `answers` go on, and each at once: no time
+   * passes before it.
+   */
+  typedAheadOfServers?: readonly string[];
   force?: boolean;
   hostname?: string;
   /** What Discord says of the bot, call by call. Then it names the bot. */
@@ -363,8 +371,8 @@ type Machine = {
   timers: Timer[];
   /**
    * Lets the time pass that a person takes to read a question: every timer that counts how
-   * long the number that confirms the owner has been on the screen fires, in the order they
-   * were set.
+   * long the list of servers or the number that confirms the owner has been on the screen
+   * fires, in the order they were set.
    */
   read(): void;
 };
@@ -393,15 +401,17 @@ const theOwner: Paired = {
  * A machine with a scripted person at the terminal and stand-ins for Discord: by default Discord
  * confirms the token, the bot is in one server, the pairing listens at once and the owner writes
  * the code as soon as it is shown, the number that confirms the owner is `NUMBER`, and the proof
- * passes. The person reads a question before they answer it, so the number that confirms the
- * owner has been on the screen for its time when their answer comes; a line of `typedAhead`
- * comes before any of that time has passed.
+ * passes. The person reads a question before they answer it, so the list of servers and the
+ * number that confirms the owner have been on the screen for their time when their answer
+ * comes; a line of `typedAhead` or of `typedAheadOfServers` comes before any of that time has
+ * passed.
  */
 function machine(options: Options): Machine {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-init-discord-')));
   homes.push(home);
   const queue = [...options.answers];
   const ahead = [...(options.typedAhead ?? [])];
+  const aheadOfServers = [...(options.typedAheadOfServers ?? [])];
   const shown: string[] = [];
   const asked: Asked[] = [];
   const calls: string[] = [];
@@ -431,9 +441,11 @@ function machine(options: Options): Machine {
     async ask(question, settings = {}) {
       asked.push({ question, secret: settings.secret === true, fallback: settings.default });
       shown.push(settings.default === undefined ? question : `${question} [${settings.default}]`);
-      // A line that was typed while the pairing waited is there at once; any other is typed by
-      // a person who has read the question.
-      const waiting = pairCalls.length > 0 ? ahead.shift() : undefined;
+      // A line that was typed while Discord was asked for the servers is there at once when the
+      // number of the server is asked for, and so is one that was typed while the pairing waited
+      // once the pairing has started; any other is typed by a person who has read the question.
+      const early = question === LINES.whichServer ? aheadOfServers.shift() : undefined;
+      const waiting = early ?? (pairCalls.length > 0 ? ahead.shift() : undefined);
       if (waiting === undefined) read();
       const typed = waiting ?? queue.shift();
       if (typed === undefined) throw new Error('the input ended');
@@ -504,7 +516,7 @@ function machine(options: Options): Machine {
     deps,
     shown,
     asked,
-    unasked: () => queue.length + ahead.length,
+    unasked: () => queue.length + ahead.length + aheadOfServers.length,
     calls,
     tokens,
     pairCalls,
@@ -1753,6 +1765,501 @@ describe('runDiscordInit: step D4, the server', () => {
       assert.deepEqual(between(unnamed.shown, LINES.confirmed, LINES.pairing), [
         '봇이 서버 한 곳에 들어가 있습니다.',
       ]);
+    },
+  );
+
+  /** A bot that is in three servers: the second is the server of these tests, and the third has no name to show. */
+  const SEVERAL: GuildsAnswer = {
+    ok: true,
+    guilds: [
+      { id: OTHER_GUILD, name: 'friends' },
+      { id: GUILD, name: 'machines' },
+      { id: STRANGER, name: '' },
+    ],
+  };
+  /** The last line of the list of those servers: the question for the number follows it. */
+  const LAST_LISTED = '3번: (이름 없음)';
+  /** What a person types on a fresh machine whose bot is in those servers, behind the number of the server. */
+  const BEHIND_THE_SERVER: readonly string[] = FRESH.slice(2);
+
+  it(
+    'names the server the person chose on a line of its own before the pairing begins: by its name, and by its number where it has no name to show',
+    LIMIT,
+    async () => {
+      const chosen = machine({ answers: ['', TOKEN, '2', ...BEHIND_THE_SERVER], guilds: [SEVERAL] });
+      assert.equal((await runDiscordInit(chosen.deps)).outcome, 'configured');
+      assert.deepEqual(between(chosen.shown, LAST_LISTED, LINES.pairing), [
+        LINES.whichServer,
+        LINES.chosenServer,
+      ]);
+      assert.equal(chosen.pairCalls[0]?.expected.guildId, GUILD);
+
+      const first = machine({ answers: ['', TOKEN, '1', ...BEHIND_THE_SERVER], guilds: [SEVERAL] });
+      assert.equal((await runDiscordInit(first.deps)).outcome, 'configured');
+      assert.deepEqual(between(first.shown, LAST_LISTED, LINES.pairing), [
+        LINES.whichServer,
+        '이 머신이 쓸 서버: friends',
+      ]);
+      assert.equal(first.pairCalls[0]?.expected.guildId, OTHER_GUILD);
+
+      const unnamed = machine({ answers: ['', TOKEN, '3', ...BEHIND_THE_SERVER], guilds: [SEVERAL] });
+      assert.equal((await runDiscordInit(unnamed.deps)).outcome, 'configured');
+      assert.deepEqual(between(unnamed.shown, LAST_LISTED, LINES.pairing), [
+        LINES.whichServer,
+        '이 머신이 쓸 서버: 3번 (이름 없음)',
+      ]);
+      assert.equal(unnamed.pairCalls[0]?.expected.guildId, STRANGER);
+
+      // The line follows the answer that named a server, and no other: one that named none is
+      // asked for again first, and where no server was chosen the line is never said.
+      const again = machine({ answers: ['', TOKEN, '7', '2', ...BEHIND_THE_SERVER], guilds: [SEVERAL] });
+      assert.equal((await runDiscordInit(again.deps)).outcome, 'configured');
+      assert.deepEqual(between(again.shown, LAST_LISTED, LINES.pairing), [
+        LINES.whichServer,
+        '1부터 3까지의 번호로 답해 주세요.',
+        LINES.whichServer,
+        LINES.chosenServer,
+      ]);
+      const never = machine({ answers: ['', TOKEN, '7', '8', '9'], guilds: [SEVERAL] });
+      assert.deepEqual(await runDiscordInit(never.deps), { outcome: 'failed' });
+      assert.deepEqual(
+        never.shown.filter((line) => line.startsWith('이 머신이 쓸 서버:')),
+        [],
+      );
+      // A bot that is in one server has that server named by the line of its own, as before.
+      const one = machine({ answers: FRESH });
+      assert.equal((await runDiscordInit(one.deps)).outcome, 'configured');
+      assert.deepEqual(between(one.shown, LINES.confirmed, LINES.pairing), [LINES.server]);
+    },
+  );
+
+  it(
+    'takes no line that was typed before the list of servers was shown, whatever it says: the number of a server is not looked at, a line says which lines are taken, and the question is asked again',
+    LIMIT,
+    async () => {
+      for (const typed of ['1', '2', '3', ' 1 ', '', 'machines', 'y']) {
+        const m = machine({
+          answers: ['', TOKEN, '2', ...BEHIND_THE_SERVER],
+          guilds: [SEVERAL],
+          typedAheadOfServers: [typed],
+        });
+
+        const result = await runDiscordInit(m.deps);
+
+        assert.equal(result.outcome, 'configured', JSON.stringify(typed));
+        assert.deepEqual(
+          between(m.shown, LAST_LISTED, LINES.pairing),
+          [LINES.whichServer, LINES.serverTypedAhead, LINES.whichServer, LINES.chosenServer],
+          JSON.stringify(typed),
+        );
+        assert.equal(count(m.asked, 'server'), 2, JSON.stringify(typed));
+        // The server is the one whose number was typed once the list could be read.
+        assert.equal(m.pairCalls[0]?.expected.guildId, GUILD, JSON.stringify(typed));
+        assert.equal(m.unasked(), 0, JSON.stringify(typed));
+      }
+      assert.match(LINES.serverTypedAhead, /[가-힣]/);
+      assert.doesNotMatch(LINES.serverTypedAhead, /\n|[0-9]/);
+    },
+  );
+
+  it(
+    'counts a line that was typed ahead of the list as an asking: a number typed ahead ASK_LIMIT times chooses no server, no pairing begins, and nothing is written',
+    LIMIT,
+    async () => {
+      const m = machine({
+        answers: ['', TOKEN, '2', ...BEHIND_THE_SERVER],
+        guilds: [SEVERAL],
+        typedAheadOfServers: ['1', '1', '1'],
+      });
+      const before = snapshot(m.home);
+
+      const result = await runDiscordInit(m.deps);
+
+      assert.deepEqual(result, { outcome: 'failed' });
+      assert.deepEqual(m.shown.slice(-8), [
+        LINES.whichServer,
+        LINES.serverTypedAhead,
+        LINES.whichServer,
+        LINES.serverTypedAhead,
+        LINES.whichServer,
+        LINES.serverTypedAhead,
+        LINES.askedTooOften,
+        LINES.nothingWritten,
+      ]);
+      assert.equal(count(m.asked, 'server'), ASK_LIMIT);
+      assert.equal(
+        m.unasked(),
+        1 + BEHIND_THE_SERVER.length,
+        'the number that was typed once the list could be read was still asked for',
+      );
+      assert.equal(m.calls.includes('pair'), false);
+      assert.deepEqual(snapshot(m.home), withConfigDir(before));
+      // No timer is left behind: each has fired or was cancelled.
+      assert.deepEqual(
+        m.timers.filter(({ fired, cancelled }) => !fired && !cancelled),
+        [],
+      );
+
+      // Two lines typed ahead leave one asking: the number that is typed then is taken.
+      const two = machine({
+        answers: ['', TOKEN, '2', ...BEHIND_THE_SERVER],
+        guilds: [SEVERAL],
+        typedAheadOfServers: ['1', '3'],
+      });
+      assert.equal((await runDiscordInit(two.deps)).outcome, 'configured');
+      assert.deepEqual(between(two.shown, LAST_LISTED, LINES.pairing), [
+        LINES.whichServer,
+        LINES.serverTypedAhead,
+        LINES.whichServer,
+        LINES.serverTypedAhead,
+        LINES.whichServer,
+        LINES.chosenServer,
+      ]);
+      assert.equal(two.pairCalls[0]?.expected.guildId, GUILD);
+    },
+  );
+
+  /**
+   * A machine whose bot is in several servers and whose person answers the question for the
+   * number of the server when the test says so, and no sooner: `asked(n)` resolves with what
+   * types the answer to its n-th asking.
+   */
+  function serverAnsweredByHand(options: Options): {
+    m: Machine;
+    asked(times: number): Promise<(line: string) => void>;
+    /** The timers that count how long something has been shown and have neither fired nor been cancelled. */
+    counting(): Timer[];
+  } {
+    const m = machine(options);
+    const typing: ((line: string) => void)[] = [];
+    const ask = m.deps.prompter.ask.bind(m.deps.prompter);
+    m.deps.prompter.ask = (question, settings) => {
+      if (question !== LINES.whichServer) return ask(question, settings);
+      m.shown.push(question);
+      return new Promise((resolve) => {
+        typing.push(resolve);
+      });
+    };
+    return {
+      m,
+      asked: async (times) => {
+        for (let turns = 0; typing.length < times; turns += 1) {
+          assert.ok(turns < 1000, `the number of the server was not asked for ${times} times`);
+          await turn();
+        }
+        return typing[times - 1] as (line: string) => void;
+      },
+      counting: () =>
+        m.timers.filter(({ ms, fired, cancelled }) => ms <= CONFIRMATION_READ_MS && !fired && !cancelled),
+    };
+  }
+
+  it(
+    'takes a line for the number of the server once the list has been on the screen for CONFIRMATION_READ_MS, counted from the first asking in two halves, one timer after the other: a timer that is found due opens nothing by itself, and the count ends with the question',
+    LIMIT,
+    async () => {
+      const half = CONFIRMATION_READ_MS / 2;
+      const { m, asked, counting } = serverAnsweredByHand({
+        answers: ['', TOKEN, ...BEHIND_THE_SERVER],
+        guilds: [SEVERAL],
+      });
+      const result = runDiscordInit(m.deps);
+
+      // No time has passed: the line was there before the list was.
+      const first = await asked(1);
+      const atFirst = counting().map(({ ms }) => ms);
+      first('1');
+
+      // Half the time has passed, as for a program that stood still and finds its timer due.
+      const second = await asked(2);
+      const askedAgain = counting().map(({ ms }) => ms);
+      counting()[0]?.fire();
+      const afterTheFirstHalf = counting().map(({ ms }) => ms);
+      second('1');
+
+      // The whole time has passed.
+      const third = await asked(3);
+      counting()[0]?.fire();
+      const afterBothHalves = counting();
+      const before = [...m.calls];
+      third('2');
+
+      assert.equal((await result).outcome, 'configured');
+      // One timer counts at a time, and the second half is set when the first is over.
+      assert.deepEqual(
+        [atFirst, askedAgain, afterTheFirstHalf, afterBothHalves],
+        [[half], [half], [half], []],
+      );
+      assert.deepEqual(between(m.shown, LAST_LISTED, LINES.pairing), [
+        LINES.whichServer,
+        LINES.serverTypedAhead,
+        LINES.whichServer,
+        LINES.serverTypedAhead,
+        LINES.whichServer,
+        LINES.chosenServer,
+      ]);
+      // Neither line that came too early chose the first server: the pairing waits in the second.
+      assert.equal(before.includes('pair'), false);
+      assert.equal(m.pairCalls[0]?.expected.guildId, GUILD);
+      // The list had its two halves, and so had the number that confirms the owner behind it.
+      assert.deepEqual(
+        m.timers.map(({ ms }) => ms).filter((ms) => ms <= CONFIRMATION_READ_MS),
+        [half, half, half, half],
+      );
+      assert.deepEqual(
+        m.timers.filter(({ fired, cancelled }) => !fired && !cancelled),
+        [],
+      );
+    },
+  );
+
+  it(
+    'takes the line that follows a number it refused as soon as it comes, and stops the count when the input ends at the question: no pairing begins, nothing is written, and no timer is left behind',
+    LIMIT,
+    async () => {
+      // The person reads the list, mistypes the number and types it again at once.
+      const { m, asked, counting } = serverAnsweredByHand({
+        answers: ['', TOKEN, ...BEHIND_THE_SERVER],
+        guilds: [SEVERAL],
+      });
+      const result = runDiscordInit(m.deps);
+      const first = await asked(1);
+      m.read();
+      first('22');
+      const second = await asked(2);
+      const whileAskedAgain = counting();
+      second('2');
+      assert.equal((await result).outcome, 'configured');
+      assert.deepEqual(whileAskedAgain, []);
+      assert.deepEqual(between(m.shown, LAST_LISTED, LINES.pairing), [
+        LINES.whichServer,
+        '1부터 3까지의 번호로 답해 주세요.',
+        LINES.whichServer,
+        LINES.chosenServer,
+      ]);
+
+      const ended = machine({ answers: ['', TOKEN], guilds: [SEVERAL] });
+      const ask = ended.deps.prompter.ask.bind(ended.deps.prompter);
+      ended.deps.prompter.ask = (question, settings) =>
+        question === LINES.whichServer
+          ? Promise.reject(new Error('the input ended'))
+          : ask(question, settings);
+      assert.deepEqual(await runDiscordInit(ended.deps), { outcome: 'cancelled' });
+      assert.deepEqual(ended.shown.slice(-2), ['입력이 끝나 설정을 중단합니다.', LINES.nothingWritten]);
+      assert.equal(ended.calls.includes('pair'), false);
+      assert.deepEqual(readdirSync(ended.files.dir), []);
+      assert.deepEqual(
+        ended.timers.map(({ ms, fired, cancelled }) => [ms, fired, cancelled]),
+        [[CONFIRMATION_READ_MS / 2, false, true]],
+      );
+    },
+  );
+
+  it(
+    'begins to count when the list of servers is on the screen, and not while Discord is still asked for it: however long Discord takes, a line that was typed meanwhile is not looked at',
+    LIMIT,
+    async () => {
+      const m = machine({
+        answers: ['', TOKEN, '2', ...BEHIND_THE_SERVER],
+        typedAheadOfServers: ['1'],
+      });
+      // Discord takes its time over the servers: it answers when the test says so.
+      let listed: (servers: GuildsAnswer) => void = () => {};
+      m.deps.discord.askGuilds = () => {
+        m.calls.push('askGuilds');
+        return new Promise((resolve) => {
+          listed = resolve;
+        });
+      };
+      // What was on the screen each time a count began.
+      const onScreen: (string | undefined)[] = [];
+      const after = m.deps.after;
+      m.deps.after = (ms, fn) => {
+        if (ms <= CONFIRMATION_READ_MS) onScreen.push(m.shown.at(-1));
+        return after(ms, fn);
+      };
+      const result = runDiscordInit(m.deps);
+      for (let turns = 0; !m.calls.includes('askGuilds'); turns += 1) {
+        assert.ok(turns < 1000, 'Discord was not asked for the servers');
+        await turn();
+      }
+
+      // The time a line has to wait passes while Discord is asked: nothing counts it yet.
+      const counted = m.timers.filter(({ ms }) => ms <= CONFIRMATION_READ_MS).length;
+      m.read();
+      listed(SEVERAL);
+
+      assert.equal((await result).outcome, 'configured');
+      assert.equal(counted, 0, 'a count began before the list was shown');
+      // The count for the list began behind its last line, before the question was asked, and
+      // the count for the number that confirms the owner behind the lines about the account.
+      assert.equal(onScreen[0], LAST_LISTED);
+      assert.equal(onScreen.length, 4);
+      assert.deepEqual(between(m.shown, LAST_LISTED, LINES.pairing), [
+        LINES.whichServer,
+        LINES.serverTypedAhead,
+        LINES.whichServer,
+        LINES.chosenServer,
+      ]);
+      assert.equal(m.pairCalls[0]?.expected.guildId, GUILD);
+      assert.equal(m.unasked(), 0);
+    },
+  );
+
+  /**
+   * Puts the conversation of a machine on a terminal of its own, with the real prompter: what
+   * is written to `input` is typed there, whenever it is written.
+   */
+  function serversOnTerminal(m: Machine): {
+    input: PassThrough;
+    /** Everything the terminal has shown. */
+    printed(): string;
+    /** How often the question for the number of the server stands on the terminal. */
+    asked(): number;
+    /** Resolves once the terminal shows `text`. */
+    shows(text: string): Promise<void>;
+    /** The next line of the input that no question has taken. */
+    nextLine(): Promise<string>;
+    close(): void;
+  } {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let printed = '';
+    output.on('data', (chunk: Buffer) => {
+      printed += chunk.toString('utf8');
+    });
+    const terminal = createTerminalPrompter(input, output);
+    m.deps.prompter = terminal;
+    return {
+      input,
+      printed: () => printed,
+      asked: () => printed.split(LINES.whichServer).length - 1,
+      shows: async (text) => {
+        for (let turns = 0; !printed.includes(text); turns += 1) {
+          assert.ok(turns < 1000, `the terminal never showed: ${text}`);
+          await turn();
+        }
+      },
+      nextLine: () => terminal.ask('the next line'),
+      close: () => terminal.close(),
+    };
+  }
+
+  it(
+    'chooses no server over the number that was typed at the terminal while Discord was still asked whose token it is: the terminal hands the line to the question at once, and the question takes the number that is typed once the list could be read',
+    LIMIT,
+    async () => {
+      const m = machine({ answers: [], guilds: [SEVERAL] });
+      // Discord takes its time over the first question about the token.
+      let confirm: (bot: BotAnswer) => void = () => {};
+      m.deps.discord.askBot = () => {
+        m.calls.push('askBot');
+        return new Promise((resolve) => {
+          confirm = resolve;
+        });
+      };
+      const terminal = serversOnTerminal(m);
+      try {
+        const result = runDiscordInit(m.deps);
+        terminal.input.write(`\n${TOKEN}\n`);
+        for (let turns = 0; !m.calls.includes('askBot'); turns += 1) {
+          assert.ok(turns < 1000, 'Discord was not asked whose token it is');
+          await turn();
+        }
+        // Typed while the token is checked: no server has been listed yet.
+        terminal.input.write('1\n');
+        await turn();
+        const whileItWaits = terminal.printed();
+        confirm(namedBot);
+        await terminal.shows(`${LINES.whichServer} ${LINES.serverTypedAhead}\n${LINES.whichServer} `);
+        const afterTheLine = [...m.calls];
+        // The person reads the list, and types the number of the second server with a space on either side.
+        m.read();
+        terminal.input.write(' 2 \n');
+        // And then, once they have read who wrote the code, the number that confirms the owner and the rest.
+        await terminal.shows(LINES.isOwner);
+        m.read();
+        terminal.input.write(`${NUMBER}\n${KEY}\n\n${MODEL}\n\n\n`);
+
+        assert.equal((await result).outcome, 'configured');
+        assert.equal(whileItWaits.includes('서버'), false, 'a server was named while the token was checked');
+        // The line answered the question, and chose no server: no pairing began over it.
+        assert.equal(afterTheLine.includes('pair'), false);
+        assert.equal(terminal.asked(), 2);
+        assert.ok(
+          terminal.printed().includes(`${LINES.whichServer} ${LINES.chosenServer}\n${LINES.pairing}\n`),
+          'the server that was chosen was not named before the pairing began',
+        );
+        assert.equal(m.pairCalls.length, 1);
+        assert.equal(m.pairCalls[0]?.expected.guildId, GUILD);
+      } finally {
+        terminal.close();
+      }
+    },
+  );
+
+  it(
+    'takes none of a thousand numbers that were typed at the terminal before the list of servers was shown: ASK_LIMIT of them are used up, no server is chosen, no pairing begins, and the rest is left unread',
+    LIMIT,
+    async () => {
+      // Every number from 1 to 1000: the first three name the three servers.
+      const flood = Array.from({ length: 1000 }, (_, at) => String(at + 1));
+      const m = machine({ answers: [], guilds: [SEVERAL] });
+      const terminal = serversOnTerminal(m);
+      const before = snapshot(m.home);
+      try {
+        const result = runDiscordInit(m.deps);
+        // Enter for the name of the machine, the token and the numbers, pasted in one piece.
+        terminal.input.write(`\n${TOKEN}\n${flood.map((line) => `${line}\n`).join('')}`);
+
+        assert.deepEqual(await result, { outcome: 'failed' });
+        assert.equal(m.calls.includes('pair'), false);
+        assert.deepEqual(snapshot(m.home), withConfigDir(before));
+        assert.equal(terminal.asked(), ASK_LIMIT);
+        assert.ok(
+          terminal
+            .printed()
+            .endsWith(
+              `${`${LINES.whichServer} ${LINES.serverTypedAhead}\n`.repeat(ASK_LIMIT)}${LINES.askedTooOften}\n${LINES.nothingWritten}\n`,
+            ),
+          'the conversation did not end over the lines that were typed ahead',
+        );
+        assert.equal(terminal.printed().includes('이 머신이 쓸 서버:'), false, 'a server was chosen');
+        // The line behind those three was taken by no question.
+        assert.equal(await terminal.nextLine(), flood[ASK_LIMIT]);
+      } finally {
+        terminal.close();
+      }
+    },
+  );
+
+  it(
+    'chooses no server over prepared input that ends: the number among the lines that were there before the list was shown is not taken, and the end of the input cancels with nothing written',
+    LIMIT,
+    async () => {
+      const m = machine({ answers: [], guilds: [SEVERAL] });
+      const terminal = serversOnTerminal(m);
+      const before = snapshot(m.home);
+      try {
+        const result = runDiscordInit(m.deps);
+        // Everything is there from the start, as from a file or a pipe, and then the input ends.
+        terminal.input.end(`\n${TOKEN}\n2\n`);
+
+        assert.deepEqual(await result, { outcome: 'cancelled' });
+        assert.ok(
+          terminal.printed().includes(`${LINES.whichServer} ${LINES.serverTypedAhead}\n`),
+          'the number that was there before the list was shown was not refused',
+        );
+        assert.ok(
+          terminal.printed().endsWith(`입력이 끝나 설정을 중단합니다.\n${LINES.nothingWritten}\n`),
+          'the conversation did not end with the input',
+        );
+        assert.equal(terminal.printed().includes('이 머신이 쓸 서버:'), false, 'a server was chosen');
+        assert.equal(m.calls.includes('pair'), false);
+        assert.deepEqual(snapshot(m.home), withConfigDir(before));
+      } finally {
+        terminal.close();
+      }
     },
   );
 

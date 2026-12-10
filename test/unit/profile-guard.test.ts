@@ -11,7 +11,9 @@
  *    Slack: an entity, a mention, the shape of an id, bold between single asterisks. And none
  *    holds one of the numbers that say how much text fits into a message of Slack: a Markdown
  *    message and the code of a card, a card, a line, a piece of an answer. A line that names a
- *    time may hold such a number.
+ *    time may hold such a number. And none names a direct message in a sentence for the owner:
+ *    the place where a task is started is named by the chat profile, in sentences that stand in
+ *    that chat profile and in no other module under `src/`.
  * C. The first link. The daemon names its chat profiles in one module, `src/chat.ts`: Slack's
  *    and Discord's, each once, as the chat profile of its chat service. `createRuntime` takes
  *    the chat profile of the chat service its configuration names from there, in one place,
@@ -26,9 +28,9 @@
  *    Discord adapter may import the judges of `cards.ts` as the Slack adapter does, and names
  *    the limits of Discord's chat profile in every call of one: a judge that is handed none
  *    judges by Slack's. No line of code of the core and its wiring writes a sign of Discord (a
- *    word that notifies everyone, the shape of an id, what tells a token) or the one size of a
- *    Discord message the core has no other use for, and no other module under `src/` holds a
- *    sentence of what an agent is told about Discord.
+ *    word that notifies everyone, the shape of an id, what tells a token) or one of the two
+ *    sizes of a Discord message the core has no other use for, and no other module under `src/`
+ *    holds a sentence of what an agent is told about Discord.
  *
  * What it cannot see: a dependency that a wiring forgets to hand on, which then means Slack
  * without any import. `test/unit/profile-wiring.test.ts` holds that, link by link. A sign that
@@ -498,6 +500,37 @@ describe('what the code of the core and its wiring writes', () => {
     const found = scanned().flatMap(sizesIn);
     assert.deepEqual(found, [], 'how much fits into a message is read from the chat profile');
   });
+
+  /** The word for a direct message as a sentence for the owner holds it: no part of a name of the code. */
+  const DIRECT_MESSAGE = /(?<!\w)DM(?!\w)/;
+
+  it('finds no line of code that names a direct message in a sentence for the owner', () => {
+    const naming = (file: string): string[] =>
+      codeLines(file).flatMap(([number, line]) => (DIRECT_MESSAGE.test(line) ? [`${file}:${number}`] : []));
+    assert.deepEqual(
+      scanned().flatMap(naming),
+      [],
+      'the place where a task is started is named by the chat profile',
+    );
+    // The scan finds the word where it is known to be, and takes no name of the code for it.
+    assert.equal(naming('src/core/profile.ts').length, 4);
+    assert.doesNotMatch("export const OWNER_DM_KEY = 'owner.dm';", DIRECT_MESSAGE);
+    assert.match("'프로젝트를 고르지 않은 DM은 기본 프로젝트에서 실행합니다.'", DIRECT_MESSAGE);
+  });
+
+  for (const [service, profile, holder] of [
+    ["Slack's", slackProfile, 'src/core/profile.ts'],
+    ["Discord's", discordProfile, DISCORD_PROFILE],
+  ] as const) {
+    it(`finds each sentence in which ${service} chat profile names the place where a task is started in that chat profile, and in no other module under src/`, () => {
+      const sentences = Object.values(profile.taskPlace);
+      assert.equal(sentences.length, 4);
+      for (const sentence of sentences) {
+        const holders = sourceFiles().filter((file) => read(file).includes(sentence));
+        assert.deepEqual(holders, [holder], sentence);
+      }
+    });
+  }
 });
 
 /** The signs of Discord that no code of the core writes itself. */
@@ -514,12 +547,16 @@ const DISCORD_SIGNS: Readonly<Record<string, RegExp>> = {
 
 /**
  * The sizes of Discord that say how much text fits and that the core has no other use for, read
- * from its chat profile: a card and a piece of an answer (1,900). A message (2,000), the code of
- * a card (1,500) and a line (1,000) are numbers the core also counts other things in, so they are
- * not scanned.
+ * from its chat profile: a card (1,900), and a piece of an answer and the code of a card
+ * (1,800). A message (2,000) and a line (1,000) are numbers the core also counts other things
+ * in, so they are not scanned.
  */
 const DISCORD_SIZES: readonly number[] = [
-  ...new Set([discordProfile.limits.card.totalLength, discordProfile.answer.chunkLength]),
+  ...new Set([
+    discordProfile.limits.card.totalLength,
+    discordProfile.answer.chunkLength,
+    discordProfile.limits.card.codeLength,
+  ]),
 ];
 
 /** The signs and sizes of Discord the code of a module holds, each with the number of its line. */
@@ -675,8 +712,8 @@ describe('what the code of the core and its wiring writes of Discord', () => {
     for (const code of ordinary) assert.doesNotMatch(code, token, code);
   });
 
-  it("finds the size of a Discord card where it is known to be: in Discord's chat profile", () => {
-    assert.deepEqual([...DISCORD_SIZES], [1900]);
+  it("finds the size of a Discord card, and of a piece of an answer and the code of a card, where they are known to be: in Discord's chat profile", () => {
+    assert.deepEqual([...DISCORD_SIZES], [1900, 1800]);
     const found = discordIn(DISCORD_PROFILE).join('\n');
     for (const size of DISCORD_SIZES) assert.ok(found.includes(`holds ${size}`), `${size} is not found`);
   });

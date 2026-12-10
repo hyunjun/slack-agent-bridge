@@ -108,12 +108,34 @@ type Difference = {
    */
   saysItIsUpAtFirstStart: boolean;
   /**
-   * Whether a line at the top whose first mention is somebody else is a task. A direct message of
+   * Whether a line at the top that calls somebody else first is a task. A direct message of
    * Slack reaches one bot only and needs no addressee. The machine's channel of Discord is read
-   * by everybody in the server: such a line is for whoever it mentions first, wherever in the
-   * line that mention stands, and the adapter does not hand it on.
+   * by every bot of the server: such a line is for the one it calls first, wherever in the line
+   * that mention stands, and the adapter does not hand it on.
    */
   aLineThatMentionsSomebodyElseFirstIsATask: boolean;
+  /**
+   * Whether the mention of a person calls that person. On Slack a line is for whoever it
+   * mentions first, a colleague as much as a bot: a reply in the thread of a task that begins
+   * with the mention of a colleague is none of the business of the bridge. In the machine's
+   * channel of Discord people are mentioned in passing, so only another bot is called there: a
+   * mention of a person, of a role that is no bot's own, of everyone or of here addresses
+   * nobody, and the line is this machine's as it was written.
+   */
+  aMentionCallsAPerson: boolean;
+  /**
+   * The ways the owner can call somebody else in front of a line. On Slack the mention of a
+   * colleague does. On Discord it is the mention of another bot's user, which older clients
+   * wrote with an exclamation mark, and the mention of the role Discord manages for that bot.
+   */
+  namesOfSomebodyElse(world: World): string[];
+  /**
+   * Whether a mention that an edit adds to a message notifies. On Slack it is taken to: the line
+   * that takes the place of a card carries the mention that tells the owner. On Discord it is
+   * taken not to: such a line stands without the mention, and a new message below it tells the
+   * owner.
+   */
+  anEditNotifies: boolean;
   /**
    * Whether the bridge is handed what is written where it does not act. The adapter of Slack
    * hands every event on, and the bridge drops what is not its owner's in its workspace. The
@@ -153,8 +175,9 @@ type Difference = {
   placeOfATask: { named: RegExp; notNamed?: RegExp };
   /**
    * Whether preformatted text shows a run of three backticks as it is written. Where it does not,
-   * the run would end the block: no such run reaches the code of a card, and a detail that holds
-   * one goes into a file whole.
+   * the run would end the block: no such run reaches the code of a card, a detail that holds
+   * one goes into a file whole, and an answer that is shown as plain text has each of its runs
+   * written with as many signs that look like backticks and end nothing.
    */
   showsAFenceInCode: boolean;
   /**
@@ -194,6 +217,9 @@ const DIFFERS: Readonly<Record<Chat, Difference>> = {
     pieces: 3,
     saysItIsUpAtFirstStart: false,
     aLineThatMentionsSomebodyElseFirstIsATask: true,
+    aMentionCallsAPerson: true,
+    namesOfSomebodyElse: (world) => [`<@${world.stranger.userId}>`],
+    anEditNotifies: true,
     hearsWhatIsWrittenElsewhere: true,
     anIdIsATime: true,
     namesOfTheBot: (world) => [world.botMention],
@@ -222,6 +248,18 @@ const DIFFERS: Readonly<Record<Chat, Difference>> = {
     pieces: 6,
     saysItIsUpAtFirstStart: true,
     aLineThatMentionsSomebodyElseFirstIsATask: false,
+    aMentionCallsAPerson: false,
+    namesOfSomebodyElse: (world) => {
+      const model = world.discord?.model;
+      assert.ok(model, 'the world has no server of Discord');
+      const other = world.bot.userId;
+      // Discord manages a role for every bot of a server: the other bot's is there from now on.
+      const theirs =
+        [...model.roles.values()].find((role) => role.botId === other) ??
+        model.addRole({ name: 'other-bot', mentionable: false, botId: other });
+      return [`<@${other}>`, `<@!${other}>`, `<@&${theirs.id}>`];
+    },
+    anEditNotifies: false,
     hearsWhatIsWrittenElsewhere: false,
     anIdIsATime: false,
     namesOfTheBot: (world) => {
@@ -1658,10 +1696,6 @@ describe('Commands', SUITE, () => {
       }
       assertSound(world);
     },
-    {
-      discord:
-        'the help and the list of projects tell the owner to send the bot a DM, which starts a task on Slack and is not handed on by the adapter of Discord',
-    },
   );
 });
 
@@ -1886,24 +1920,40 @@ describe('A task that names no project, on a machine with several', SUITE, () =>
     return { world, task, card };
   }
 
+  /**
+   * What the thread of a task says once nobody chose in time: the line that takes the place of
+   * the card, and what tells the owner so with a mention. Where a mention that an edit adds
+   * notifies, the line carries the mention; where it does not, the line stands without it, and a
+   * new message below it carries it.
+   */
+  function nobodyChose(world: World, chat: Chat): { line: Card; said: Card[]; toldAt: number } {
+    const say = world.renderer;
+    const ended = say.projectChoiceEnded('expired');
+    const told = say.withMention(ended, world.owner.userId);
+    return DIFFERS[chat].anEditNotifies
+      ? { line: told, said: [told], toldAt: 1 }
+      : { line: ended, said: [ended, told], toldAt: 2 };
+  }
+
   both(
-    'When nobody chooses in time the card says that the task was not started and to send it again, with the mention of the owner in front, and nothing starts.',
+    'When nobody chooses in time the card says that the task was not started and to send it again, the owner is told so with a mention, and nothing starts.',
     async (chat) => {
       const { world, task, card } = await nobodyChooses(chat);
-      const say = world.renderer;
+      const expected = nobodyChose(world, chat);
 
       await world.advance(1_000);
       await world.catchUp();
       const line = at(world, task, 1);
-      assert.deepEqual(
-        line.card,
-        say.withMention(say.projectChoiceEnded('expired'), world.owner.userId),
-        world.transcript(task),
-      );
+      assert.deepEqual(line.card, expected.line, world.transcript(task));
       assert.equal(line.ref?.ts, card.ref?.ts, 'the line took the place of the card');
       assert.deepEqual(line.buttons, []);
-      assert.equal(line.mentionsOwner, true);
+      assert.equal(line.mentionsOwner, DIFFERS[chat].anEditNotifies);
       assert.deepEqual(onDiscord(world, line)?.labels ?? [], [], 'Discord still shows a button of the card');
+      // Nothing else is said: the line alone, or the line and the message that tells the owner.
+      assert.deepEqual(said(world, task), expected.said, world.transcript(task));
+      const told = at(world, task, expected.toldAt);
+      assert.equal(told.mentionsOwner, true);
+      assert.deepEqual(told.buttons, []);
       assert.deepEqual(world.store.listChoices(), []);
       assert.deepEqual(openedIn(world), []);
       assert.equal(world.sessions.find(task.thread), undefined);
@@ -1911,20 +1961,154 @@ describe('A task that names no project, on a machine with several', SUITE, () =>
     },
   );
 
+  both('The owner is notified that nobody chose in time: once, by what says so.', async (chat) => {
+    const { world, task } = await nobodyChooses(chat);
+    const say = world.renderer;
+
+    await world.advance(1_000);
+    await world.catchUp();
+    const told = at(world, task, nobodyChose(world, chat).toldAt);
+    assert.equal(told.mentionsOwner, true, world.transcript(task));
+    assert.deepEqual(told.card, say.withMention(say.projectChoiceEnded('expired'), world.owner.userId));
+    assert.equal(world.mentions(task), 1, 'the owner was not notified of the line that says so');
+    assertSound(world);
+  });
+
   both(
-    'The owner is notified that nobody chose in time: once, by what says so.',
+    'When the time of a choice runs out while the bridge is down, the next start says in the place of the card that nobody chose in time and tells the owner: once, and the start after that has nothing to add.',
     async (chat) => {
-      const { world, task } = await nobodyChooses(chat);
+      const world = await createWorld({ chat, projects: THREE, limits: { approvalTtlSec: 120 } });
+      world.driver.script(plainAnswer(ANSWER));
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const card = asking(world, task);
+      const expected = nobodyChose(world, chat);
+
+      await world.crash();
+      await world.advance(world.limits.approvalTtlMs);
+      await world.start();
+      await world.catchUp();
+
+      assert.deepEqual(said(world, task), expected.said, world.transcript(task));
+      assert.equal(at(world, task, 1).ref?.ts, card.ref?.ts, 'the line took the place of the card');
+      assert.deepEqual(at(world, task, 1).buttons, []);
+      assert.equal(at(world, task, expected.toldAt).mentionsOwner, true);
+      assert.equal(world.mentions(task), 1);
+      assert.deepEqual(world.store.listChoices(), []);
+
+      await world.stop();
+      await world.start();
+      await world.catchUp();
+      assert.deepEqual(said(world, task), expected.said, world.transcript(task));
+      assert.equal(world.mentions(task), 1);
+      assert.deepEqual(openedIn(world), []);
+      assertSound(world);
+    },
+  );
+
+  both(
+    'When the process dies right after it wrote down that nobody chose in time, with what says so still on its way, the next start says it in the place of the card and tells the owner: once.',
+    async (chat) => {
+      const { world, task, card } = await nobodyChooses(chat);
+      const expected = nobodyChose(world, chat);
+      const written = world.store.writes.length;
+
+      // The time runs out: the end of the choice is one write, and the process is gone behind it.
+      await world.advance(1_000);
+      assert.deepEqual(
+        world.store.writes[written]?.changes.map((change) => change.op),
+        ['removeChoice', ...expected.said.map(() => 'putPendingPost')],
+        'the record goes, and what is to be said is kept, in one write',
+      );
+      await world.crash({ afterWrites: written + 1 });
+      assert.deepEqual(world.store.listChoices(), []);
+      assert.equal(world.store.listPendingPosts().length, expected.said.length);
+
+      await world.start();
+      await world.catchUp();
+      assert.deepEqual(said(world, task), expected.said, world.transcript(task));
+      assert.equal(at(world, task, 1).ref?.ts, card.ref?.ts, 'the line took the place of the card');
+      assert.deepEqual(at(world, task, 1).buttons, []);
+      assert.equal(at(world, task, expected.toldAt).mentionsOwner, true);
+      assert.equal(world.mentions(task), 1, world.transcript(task));
+      assert.deepEqual(world.store.listPendingPosts(), []);
+
+      // The start after that has nothing to add.
+      await world.stop();
+      await world.start();
+      await world.catchUp();
+      assert.deepEqual(said(world, task), expected.said, world.transcript(task));
+      assert.equal(world.mentions(task), 1);
+      assert.deepEqual(openedIn(world), []);
+      assertSound(world);
+    },
+  );
+
+  both(
+    'When the card that asked is gone by the time nobody chose, nothing takes its place: where the mention goes with the edit the owner hears nothing more, and where it is a message of its own the owner is told all the same, once.',
+    async (chat) => {
+      const { world, task, card } = await nobodyChooses(chat);
+      const say = world.renderer;
+      assert.ok(card.ref);
+      world.chat.deleteMessage(card.ref);
 
       await world.advance(1_000);
       await world.catchUp();
-      assert.equal(at(world, task, 1).mentionsOwner, true, world.transcript(task));
-      assert.equal(world.mentions(task), 1, 'the owner was not notified of the line that says so');
-      assertSound(world);
+      const told = say.withMention(say.projectChoiceEnded('expired'), world.owner.userId);
+      assert.deepEqual(said(world, task), DIFFERS[chat].anEditNotifies ? [] : [told], world.transcript(task));
+      assert.equal(world.mentions(task), DIFFERS[chat].anEditNotifies ? 0 : 1);
+      // The choice is over either way, nothing is kept for later, and nothing is tried again.
+      assert.deepEqual(world.store.listChoices(), []);
+      assert.deepEqual(world.store.listPendingPosts(), []);
+      const calls = world.chat.calls().length;
+      await world.advance(world.limits.approvalTtlMs);
+      await world.catchUp();
+      assert.equal(world.chat.calls().length, calls);
+      assert.deepEqual(openedIn(world), []);
+      assertSound(world, ['update']);
     },
-    {
-      discord:
-        'the line that says so takes the place of the card by an edit, and a mention that an edit adds is taken to notify nobody on Discord: the owner reads the line when they next look, and is not told',
+  );
+
+  both(
+    'The line of a task that waits for its project is taken back when the owner deletes it, also after the bridge was started again meanwhile: the card says so in its place, and the task never starts.',
+    async (chat) => {
+      const world = await createWorld({ chat, projects: THREE });
+      const say = world.renderer;
+      world.driver.script(plainAnswer(ANSWER));
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const card = asking(world, task);
+      assert.ok(card.ref);
+
+      await world.crash();
+      await world.start();
+      await world.catchUp();
+      assert.deepEqual(asking(world, task).card, card.card, 'the card that asks outlives the process');
+      assert.equal(world.store.listChoices().length, 1);
+
+      await world.owner.delete(task);
+      await world.catchUp();
+      // The line stands where the card stood, whether or not the thread is still shown.
+      assert.deepEqual(world.chat.message(card.ref).content, {
+        kind: 'card',
+        card: say.projectChoiceEnded('retracted'),
+      });
+      assert.deepEqual(world.store.listChoices(), []);
+      assert.equal(world.sessions.find(task.thread), undefined);
+
+      // The time the choice had is over, and another start has passed: nothing came of the line.
+      await world.advance(world.limits.approvalTtlMs);
+      await world.crash();
+      await world.start();
+      await world.catchUp();
+      assert.deepEqual(world.chat.message(card.ref).content, {
+        kind: 'card',
+        card: say.projectChoiceEnded('retracted'),
+      });
+      assert.deepEqual(openedIn(world), []);
+      assert.equal(world.sessions.find(task.thread), undefined);
+      assert.equal(world.mentions(task), 0);
+      assertSound(world);
     },
   );
 
@@ -2288,6 +2472,59 @@ describe('A message is carried out once, and in time', SUITE, () => {
       assertSound(world);
     },
   );
+
+  both(
+    'A message that still waits is taken back when the owner deletes it after the bridge was started again, and the thread says so; the way on hands over what is left, and the deletion of a message an agent has taken changes nothing.',
+    async (chat) => {
+      const world = await createWorld({ chat, limits: { maxRunningTurns: 1 } });
+      const say = world.renderer;
+      world.driver.scriptNext(answersWhenReleased(ANSWER).script);
+      world.driver.script(plainAnswer((message) => answerTo(message.text)));
+
+      await world.owner.dm('please tidy the drawer on the left');
+      await world.catchUp();
+      const task = await world.owner.dm(PROMPT);
+      const second = await world.owner.reply(task, 'and please water the plants as well');
+      const third = await world.owner.reply(task, 'and please air the room as well');
+      await world.catchUp();
+      assert.deepEqual(world.session(task).waiting.map(textOf), [PROMPT, second.text, third.text]);
+
+      // The process that took the three is gone. The next one holds them, and offers the way on.
+      await world.crash();
+      await world.start();
+      await world.catchUp();
+      assert.deepEqual(
+        world.session(task).waiting.map(textOf),
+        [PROMPT, second.text, third.text],
+        'what waits outlives the process',
+      );
+      const notice = at(world, task, -1);
+      assert.deepEqual(actionIds(notice), [ACTIONS.resume], world.transcript(task));
+
+      // The owner thinks better of the second: it is gone from the chat and from the task.
+      const heard = said(world, task).length;
+      const deletion = await world.owner.delete(second);
+      await world.catchUp();
+      assert.deepEqual(said(world, task).slice(heard), [say.notices.retracted()], world.transcript(task));
+      assert.deepEqual(world.session(task).waiting.map(textOf), [PROMPT, third.text]);
+      await world.redeliver(deletion);
+      await world.catchUp();
+      assert.equal(said(world, task).length, heard + 1, world.transcript(task));
+
+      // The way on hands over what is left, and nothing of what was taken back.
+      await world.owner.click(notice, ACTIONS.resume);
+      await world.catchUp();
+      assert.deepEqual(sentTo(world, task), [PROMPT, third.text]);
+      assert.equal(at(world, task, -1).text.includes('plants'), false, world.transcript(task));
+
+      // What an agent has taken waits no more: its deletion takes nothing back and stops nothing.
+      const before = traces(world);
+      await world.owner.delete(third);
+      await arrived(world);
+      assert.deepEqual(traces(world), before, 'the deletion of a message that was carried out was acted on');
+      assertSound(world);
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- the answer of a turn
@@ -2557,9 +2794,76 @@ describe('The answer of a turn', SUITE, () => {
       assert.equal(world.mentions(task), 1);
       assertSound(world, ['post']);
     },
-    {
-      discord:
-        'a piece of an answer holds up to 1,900 characters and the code of a card 1,500: the plain text that takes the place of a refused piece is cut, and the end of the answer is posted nowhere',
+  );
+
+  both(
+    'An answer with a block of code that the chat refuses as Markdown is shown as plain text in its place as well: whole, every line of its code and what stands behind the block, and as one block of plain text.',
+    async (chat) => {
+      const world = await createWorld({ chat, limits: { mentionAfterSec: 0 } });
+      const say = world.renderer;
+      // An answer that fills one message: words, a block of code, and words behind it.
+      const { chunkLength } = world.chat.profile.answer;
+      const LAST = 'Every row above was computed from the numbers of this morning.';
+      const answer = (code: readonly string[]): string =>
+        [
+          'The table of rows that the report asked for follows as code.',
+          '',
+          `${FENCE}ts`,
+          ...code,
+          FENCE,
+          '',
+          LAST,
+        ].join('\n');
+      // As many rows as one piece of an answer holds.
+      let count = 1;
+      while (answer(rows(count + 1)).length <= chunkLength) count += 1;
+      const code = rows(count);
+      const WHOLE = answer(code);
+      assert.ok(WHOLE.length > chunkLength - 100 && WHOLE.length <= chunkLength);
+      const agent = answersWhenReleased(WHOLE);
+      world.driver.script(agent.script);
+      const task = await world.owner.dm('please print the table of rows of the report as code');
+      await world.catchUp();
+
+      // The next message the bridge posts is the answer, and the chat will not have it.
+      world.chat.failNext('post', new ChatError('rejected', 'the chat service refused the message'));
+      agent.release();
+      await world.catchUp();
+
+      assert.deepEqual(
+        outline(world.thread(task)),
+        ['owner text', 'bridge card', 'bridge card', 'bridge card'],
+        world.transcript(task),
+      );
+      const shown = at(world, task, 3);
+      assert.deepEqual(shown.card, say.withMention(say.plainTextCard(WHOLE), world.owner.userId));
+      const held = shown.card?.code ?? '';
+      // Nothing of the answer is missing: as many characters, every row, and the sentence behind the block.
+      assert.equal(held.length, WHOLE.length, 'the card does not hold the answer whole');
+      assert.deepEqual(held.split('\n').slice(3, 3 + code.length), code);
+      assert.equal(held.split('\n').at(-1), LAST);
+      assert.equal(shown.card?.lines.length, 2, 'the mention, and the line that says it is plain text');
+      if (DIFFERS[chat].showsAFenceInCode) {
+        assert.equal(held, WHOLE);
+      } else {
+        // The two fences of the answer are written so that they end nothing, and nothing else is changed.
+        const unfenced = world.chat.profile.card.unfenced;
+        assert.ok(unfenced, 'the chat profile has no writer for a run of three backticks');
+        assert.equal(held, unfenced(WHOLE));
+        assert.equal(held.includes(FENCE), false);
+        const [opened, closed] = [held.split('\n')[2] ?? '', held.split('\n')[3 + code.length] ?? ''];
+        assert.ok(opened.length === 5 && opened.endsWith('ts') && !opened.includes('`'), opened);
+        assert.ok(closed.length === 3 && !closed.includes('`'), closed);
+      }
+      // Discord holds it as one block: the fence the adapter opens it with, and the one it closes it with.
+      const onServer = onDiscord(world, shown);
+      if (onServer !== undefined) {
+        assert.equal(onServer.content.split(FENCE).length, 3, onServer.content);
+        assert.ok(onServer.content.endsWith(`${LAST}\n${FENCE}`));
+        assert.ok(onServer.content.length <= DIFFERS[chat].messageLength);
+      }
+      assert.equal(world.mentions(task), 1);
+      assertSound(world, ['post']);
     },
   );
 });
@@ -3306,10 +3610,6 @@ describe('The tokens of a day', SUITE, () => {
       assert.deepEqual(sentTo(world, task), [stays.text, 'and that is all for today, thank you']);
       assertSound(world);
     },
-    {
-      discord:
-        'a deletion names no author on Discord, and the adapter remembers the authors of one process only: after a restart the deletion of a message that waits is not handed on, and the message is carried out',
-    },
   );
 });
 
@@ -3370,12 +3670,11 @@ describe('Who is obeyed', SUITE, () => {
   );
 
   both(
-    'What the owner writes to somebody else is none of the business of the bridge: a reply in the thread of its task that addresses a colleague is passed over, and one that addresses the bot is taken.',
+    'What the owner writes to somebody else is none of the business of the bridge: a reply in the thread of its task that calls somebody else first is passed over, however that one is called, and one that addresses the bot is taken.',
     async (chat) => {
       const world = await createWorld({ chat });
       world.driver.script(plainAnswer((message) => answerTo(message.text)));
       const bot = world.botMention;
-      const colleague = `<@${world.stranger.userId}>`;
       const task = await world.owner.dm(PROMPT);
       await world.catchUp();
       /** What the owner writes here is not for this bot: no receipt, no answer, nothing stored, nothing for an agent. */
@@ -3387,8 +3686,10 @@ describe('Who is obeyed', SUITE, () => {
         assert.deepEqual(reactions(world, sent), [], sent.text);
       };
 
-      await passedOver(() => world.owner.reply(task, `${colleague} what do you make of these notes`));
-      await passedOver(() => world.owner.reply(task, `${colleague} ${bot} !stop`));
+      for (const other of DIFFERS[chat].namesOfSomebodyElse(world)) {
+        await passedOver(() => world.owner.reply(task, `${other} what do you make of these notes`));
+        await passedOver(() => world.owner.reply(task, `${other} ${bot} !stop`));
+      }
 
       // A reply to nobody and a reply to the bot go to the agent, the second without the mention.
       const plain = await world.owner.reply(task, FOLLOW_UP);
@@ -3404,7 +3705,44 @@ describe('Who is obeyed', SUITE, () => {
   );
 
   both(
-    'A line at the top whose first mention is somebody else: a direct message of Slack is a task all the same, and in the channel of a machine of Discord it is for somebody else, wherever in the line the mention stands and whether it names a colleague or everybody who is here.',
+    'A reply in the thread of a task that mentions a colleague in front: on Slack it is for the colleague and is passed over, and on Discord, where the mention of a person addresses nobody, it goes to the agent as it was written. One that mentions everybody who is here goes to the agent under both.',
+    async (chat) => {
+      const world = await createWorld({ chat });
+      world.driver.script(plainAnswer((message) => answerTo(message.text)));
+      const colleague = `<@${world.stranger.userId}>`;
+      const here = DIFFERS[chat]
+        .tokens(world.stranger.userId)
+        .find((token) => token.what === 'everybody who is here');
+      assert.ok(here);
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+
+      const toColleague = `${colleague} what do you make of these notes`;
+      const before = traces(world);
+      const reply = await world.owner.reply(task, toColleague);
+      await world.catchUp();
+      if (DIFFERS[chat].aMentionCallsAPerson) {
+        assert.deepEqual(traces(world), before, `"${toColleague}" was acted on`);
+        assert.deepEqual(reactions(world, reply), []);
+        assert.deepEqual(sentTo(world, task), [PROMPT]);
+      } else {
+        assert.deepEqual(reactions(world, reply), [RECEIPT_EMOJI]);
+        assert.deepEqual(sentTo(world, task), [PROMPT, toColleague]);
+        assert.equal(at(world, task, -1).by, 'bridge', world.transcript(task));
+      }
+
+      const toAll = `${here.written} the notes of this week are up to date`;
+      const told = await world.owner.reply(task, toAll);
+      await world.catchUp();
+      assert.deepEqual(reactions(world, told), [RECEIPT_EMOJI]);
+      assert.equal(sentTo(world, task).at(-1), toAll);
+      // Whoever the owner mentioned, what the bridge posts for the answer notifies nobody else.
+      assertSound(world);
+    },
+  );
+
+  both(
+    'A line at the top that mentions a colleague, or everybody who is here, is a task wherever in the line the mention stands, and its agent reads the line as it was written.',
     async (chat) => {
       const world = await createWorld({ chat, limits: { maxRunningTurns: 4 } });
       world.driver.script(plainAnswer((message) => answerTo(message.text)));
@@ -3421,22 +3759,10 @@ describe('Who is obeyed', SUITE, () => {
       ];
 
       for (const line of lines) {
-        if (DIFFERS[chat].aLineThatMentionsSomebodyElseFirstIsATask) {
-          const task = await world.owner.dm(line);
-          await world.catchUp();
-          assert.deepEqual(reactions(world, task), [RECEIPT_EMOJI], line);
-          assert.deepEqual(sentTo(world, task), [line]);
-        } else {
-          const before = traces(world);
-          const kept = await world.unheard(world.owner.dm(line));
-          await arrived(world);
-          assert.equal(kept.reason, 'addressed_to_other', line);
-          assert.deepEqual(traces(world), before, `"${line}" was acted on`);
-          assert.deepEqual(
-            world.thread(kept.ref).map((seen) => [seen.by, seen.reactions]),
-            [['owner', []]],
-          );
-        }
+        const task = await world.owner.dm(line);
+        await world.catchUp();
+        assert.deepEqual(reactions(world, task), [RECEIPT_EMOJI], line);
+        assert.deepEqual(sentTo(world, task), [line]);
       }
 
       // A line whose first mention is the bot is a task under both, and its agent does not read
@@ -3446,6 +3772,56 @@ describe('Who is obeyed', SUITE, () => {
       await world.catchUp();
       assert.deepEqual(sentTo(world, mine), [PROMPT]);
       assert.deepEqual(sentTo(world, shared), [`please tell ${colleague} about the notes`]);
+      assertSound(world);
+    },
+  );
+
+  both(
+    'A line at the top that calls somebody else first: a direct message of Slack is a task all the same, and in the channel of a machine of Discord it is for the one it calls, however that one is called, wherever in the line the mention stands, and also after the bridge was started again.',
+    async (chat) => {
+      const world = await createWorld({ chat, limits: { maxRunningTurns: 4 } });
+      world.driver.script(plainAnswer((message) => answerTo(message.text)));
+      const others = DIFFERS[chat].namesOfSomebodyElse(world);
+      const linesFor = (other: string, week: string): string[] => [
+        `${other} can you look at the notes of ${week}`,
+        `please ask ${other} what the notes of ${week} are for`,
+        `${other} ${world.botMention} please tidy the notes of ${week}`,
+      ];
+      /** The owner writes each line at the top: it is a task, or it is for the one it calls. */
+      const written = async (lines: readonly string[]): Promise<void> => {
+        for (const line of lines) {
+          if (DIFFERS[chat].aLineThatMentionsSomebodyElseFirstIsATask) {
+            const task = await world.owner.dm(line);
+            await world.catchUp();
+            assert.deepEqual(reactions(world, task), [RECEIPT_EMOJI], line);
+            assert.deepEqual(sentTo(world, task), [line]);
+          } else {
+            const before = traces(world);
+            const kept = await world.unheard(world.owner.dm(line));
+            await arrived(world);
+            assert.equal(kept.reason, 'addressed_to_other', line);
+            assert.deepEqual(traces(world), before, `"${line}" was acted on`);
+            assert.deepEqual(
+              world.thread(kept.ref).map((seen) => [seen.by, seen.reactions]),
+              [['owner', []]],
+            );
+          }
+        }
+      };
+
+      for (const other of others) await written(linesFor(other, 'this week'));
+
+      // A new process knows nothing of the one before it, and is told once more who is who.
+      await world.crash();
+      await world.start();
+      await world.catchUp();
+      for (const other of others) await written(linesFor(other, 'last week'));
+
+      // A line whose first mention is the bot is a task under both, whoever it calls behind the bot.
+      const [other] = others;
+      const shared = await world.owner.dm(`${world.botMention} please tell ${other} about the notes`);
+      await world.catchUp();
+      assert.deepEqual(sentTo(world, shared), [`please tell ${other} about the notes`]);
       assertSound(world);
     },
   );
@@ -3524,7 +3900,8 @@ describe('Who is obeyed', SUITE, () => {
       const blocker = answersWhenReleased(ANSWER);
       world.driver.scriptNext(blocker.script);
       world.driver.script(plainAnswer((message) => answerTo(message.text)));
-      const colleague = `<@${world.stranger.userId}>`;
+      const [somebodyElse] = DIFFERS[chat].namesOfSomebodyElse(world);
+      assert.ok(somebodyElse);
 
       // The one place of the machine is taken, so the next task waits with everything it is sent.
       await world.owner.dm('please tidy the drawer on the left');
@@ -3534,16 +3911,16 @@ describe('Who is obeyed', SUITE, () => {
       await world.catchUp();
       assert.deepEqual(world.session(task).waiting.map(textOf), [PROMPT, second.text]);
 
-      // The reply now asks a colleague: it is no longer for the agent.
+      // The reply now asks somebody else: it is no longer for the agent.
       let heard = said(world, task).length;
-      await world.owner.edit(second, `${colleague} and please sort the receipts as well`);
+      await world.owner.edit(second, `${somebodyElse} and please sort the receipts as well`);
       await world.catchUp();
       assert.deepEqual(said(world, task).slice(heard), [say.notices.retracted()], world.transcript(task));
       assert.deepEqual(world.session(task).waiting.map(textOf), [PROMPT]);
 
-      // The line the task was to begin with now asks the colleague as well: the task is taken back.
+      // The line the task was to begin with now asks that one as well: the task is taken back.
       heard = said(world, task).length;
-      await world.owner.edit(task, `${colleague} ${PROMPT}`);
+      await world.owner.edit(task, `${somebodyElse} ${PROMPT}`);
       await world.catchUp();
       assert.deepEqual(said(world, task).slice(heard), [say.notices.retracted()], world.transcript(task));
       assert.deepEqual(world.session(task).waiting, []);

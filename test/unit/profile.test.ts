@@ -12,6 +12,7 @@ import { DEFAULT_CHUNK_LIMIT, DEFAULT_MAX_CHUNKS } from '../../src/core/chunk.ts
 import { neutralizeMarkdown } from '../../src/core/markdown-safety.ts';
 import { DEFAULT_OUTBOX_OPTIONS } from '../../src/core/outbox.ts';
 import { type ChatProfile, profileOr, slackProfile } from '../../src/core/profile.ts';
+import { plainTextCard } from '../../src/core/render.ts';
 import { CARD_LIMITS, MARKDOWN_LIMIT } from '../../src/core/types.ts';
 import { assertProfileContract } from '../fakes/profile-contract.ts';
 import { TOY_OWNER, toyProfile } from '../fakes/toy-profile.ts';
@@ -76,6 +77,42 @@ describe("Slack's chat profile: the sizes", () => {
 
   it('says that the id of a message is the time it was sent', () => {
     assert.equal(slackProfile.messageIdIsTime, true);
+  });
+
+  it('says that a deletion names the author of the message, and that a mention an edit adds notifies', () => {
+    assert.equal(slackProfile.deletionNamesAuthor, true);
+    assert.equal(slackProfile.editNotifies, true);
+  });
+
+  it('names a direct message to the bot as the place where a task is started, in the four sentences the help and the list of projects have for it', () => {
+    assert.deepEqual(slackProfile.taskPlace, {
+      starts: '봇에게 DM을 보내면 새 작업이 시작됩니다.',
+      withoutProject:
+        '프로젝트를 고르지 않은 DM은 등록된 프로젝트가 하나면 그 프로젝트에서 실행하고, 여러 개면 어느 프로젝트에서 실행할지 버튼으로 묻습니다(기본 프로젝트가 첫 버튼).',
+      asksForProject: '프로젝트를 고르지 않은 DM에는 어느 프로젝트에서 실행할지 버튼으로 묻습니다.',
+      runsInDefault: '프로젝트를 고르지 않은 DM은 기본 프로젝트에서 실행합니다.',
+    });
+    for (const sentence of Object.values(slackProfile.taskPlace)) {
+      assert.equal(slackProfile.neutralize(sentence), sentence);
+    }
+  });
+
+  it('has no writer for a run of three backticks in preformatted text, which Slack shows as written: an answer shown as plain text keeps its fences', () => {
+    assert.equal(slackProfile.limits.fenceInCode, true);
+    assert.equal('unfenced' in slackProfile.card, false);
+    const fence = '`'.repeat(3);
+    const answer = `first line\n\n${fence}ts\nconst a = 1;\n${fence}\n\nlast line`;
+    assert.equal(plainTextCard(answer).code, answer);
+  });
+
+  it('shows a piece of an answer as long as a piece gets whole on the card that takes its place when Slack refuses it as Markdown', () => {
+    const { answer, limits, mention } = slackProfile;
+    assert.ok(answer.chunkLength <= limits.card.codeLength);
+    // What a card leaves beside the longest mention and a space and the two lines of that card.
+    const lines =
+      '서식을 적용하지 못해 일반 텍스트로 표시합니다.'.length +
+      '⚠️ 길이 제한으로 뒷부분을 생략했습니다.'.length;
+    assert.ok(answer.chunkLength <= limits.card.totalLength - (mention.longest + 1) - lines);
   });
 });
 

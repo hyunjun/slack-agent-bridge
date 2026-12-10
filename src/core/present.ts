@@ -521,7 +521,10 @@ function markdownPost(
  * split is made on the text that was made inert, and what the agent wrote cannot be told from it
  * again. Undoing the rewriting would also change what the agent wrote that way itself, in code
  * too, where chat shows it as written. The same holds for the summary of a file, which is cut
- * from the text that was made inert.
+ * from the text that was made inert. The card holds a chunk whole: a chat profile keeps a chunk
+ * within what the card has room for, and where preformatted text cannot hold a run of three
+ * backticks, the fences of a block of code stand on the card as the chat profile writes them
+ * there (`card.unfenced`).
  *
  * The post that goes with a file stands in front of the file: it is posted before it is known
  * whether the file can be shared, and nothing takes it back when the file cannot. It therefore

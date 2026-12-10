@@ -17,10 +17,11 @@
  * read by `readDispatch` of `discord-text.ts` with what an adapter knows: the server, the
  * machine's channel, the bot and its application, and what the adapter's own memory holds
  * (`discord-known.ts`): which channels are threads below the machine's channel, who wrote the
- * messages it handed on, the first line of a message at the top, and the bot's own role. What
- * the conversion answers with is done as the adapter does it: a message and a click are handed
- * to the bridge, what is to be remembered, learned or forgotten is, and a channel that is not
- * known is looked up in the model, which is what Discord would answer.
+ * messages it handed on, the first line of a message at the top, the bot's own role and the
+ * roles of other bots. What the conversion answers with is done as the adapter does it: a
+ * message and a click are handed to the bridge, what is to be remembered, learned or forgotten
+ * is, and a channel that is not known is looked up in the model, which is what Discord would
+ * answer.
  *
  * - `dm` writes at the top of the machine's channel, where a task is started. A reply is written
  *   in the thread of the message it answers, which is a channel of its own on Discord: the
@@ -29,7 +30,8 @@
  *   the word of the conversion for why.
  * - The memory is that of one process. A new process of the bridge starts with an empty one and
  *   is sent the server once more (GUILD_CREATE), which lists the open threads and the roles. So
- *   a deletion of a message that an earlier process handed on is kept (`not_remembered`).
+ *   a deletion of a message that an earlier process handed on names no user: the bridge is
+ *   handed it all the same, and lets it take back the message while it still waits.
  * - A click is made on the button as the model holds it, by the `custom_id` the outbound
  *   conversion wrote, and comes back through the inbound conversion. A click that comes back
  *   with another action id or value than its button has is a mishap of the scenario.
@@ -251,6 +253,7 @@ export function discordDialect(options: WorldOptions): Dialect {
         get botRoleId() {
           return memory.botRole();
         },
+        isOtherBotRole: (id) => memory.isOtherBotRole(id),
         standingOf: (id) => memory.standingOf(id),
         authorOf: (ref) => memory.authorOf(ref),
       };
@@ -299,6 +302,9 @@ export function discordDialect(options: WorldOptions): Dialect {
               break;
             case 'bot_role':
               memory.setBotRole(outcome.roleId);
+              break;
+            case 'other_bot_role':
+              memory.learnOtherBotRole(outcome.roleId, outcome.is);
               break;
             case 'nothing':
               taken.reason = outcome.reason;

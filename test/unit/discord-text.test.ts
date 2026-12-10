@@ -63,6 +63,8 @@ type Bench = {
   channels: Map<string, ChannelStanding>;
   /** The authors of the messages it handed on, by the name of the message. */
   authors: Map<string, string>;
+  /** The roles it has learned to be other bots' own. */
+  otherBotRoles: Set<string>;
   /** Convert one dispatch and do what its requests ask, as the adapter will. */
   take(name: string, data: unknown): Outcome[];
   /** Do something in the model and convert every dispatch Discord sends for it, in order. */
@@ -75,11 +77,13 @@ function bench(): Bench {
   const world = new DiscordWorld({ now: () => NOW });
   const channels = new Map<string, ChannelStanding>();
   const authors = new Map<string, string>();
+  const otherBotRoles = new Set<string>();
   const known: Known = {
     guildId: IDS.guild,
     channelId: IDS.channel,
     botUserId: IDS.bot,
     applicationId: IDS.application,
+    isOtherBotRole: (roleId) => otherBotRoles.has(roleId),
     standingOf: (channelId) => channels.get(channelId),
     authorOf: (ref) => authors.get(ref.ts),
   };
@@ -88,6 +92,8 @@ function bench(): Bench {
     else if (outcome.kind === 'forget') channels.delete(outcome.channelId);
     else if (outcome.kind === 'remember') authors.set(outcome.ref.ts, outcome.userId);
     else if (outcome.kind === 'bot_role') known.botRoleId = outcome.roleId;
+    else if (outcome.kind === 'other_bot_role' && outcome.is) otherBotRoles.add(outcome.roleId);
+    else if (outcome.kind === 'other_bot_role') otherBotRoles.delete(outcome.roleId);
   };
   const take = (name: string, data: unknown): Outcome[] => {
     const outcomes = readDispatch(name, data, known);
@@ -104,7 +110,21 @@ function bench(): Bench {
     act();
     return world.emitted.slice(from).flatMap((event) => take(event.t, event.d));
   };
-  return { world, known, channels, authors, take, during, lookUp };
+  return { world, known, channels, authors, otherBotRoles, take, during, lookUp };
+}
+
+/**
+ * The role Discord manages for the other bot of the server, which the adapter learns as that
+ * bot's own when Discord tells of it.
+ * @returns The id of the role.
+ */
+function otherBotsRole(b: Bench): string {
+  let roleId = '';
+  b.during(() => {
+    roleId = b.world.addRole({ name: 'other-bot', mentionable: false, botId: IDS.otherBot }).id;
+  });
+  assert.ok(b.otherBotRoles.has(roleId), 'the adapter did not learn the role of the other bot');
+  return roleId;
 }
 
 /** The bot posts a message, and Discord sends it back: the MESSAGE_CREATE of that message. */
@@ -169,9 +189,14 @@ function isChange(inbound: Inbound): boolean {
   );
 }
 
+/** What is said of a deletion that names no user: the one thing the bridge lets it do. */
+const TAKES_BACK = 'allowed to take back what waits';
+
 /**
  * What the bridge does with an event that was handed on: it is allowed, it is allowed as the edit
- * or the deletion of a message the owner wrote (`bridge.ts`, step 5), or it is refused.
+ * or the deletion of a message the owner wrote (`bridge.ts`, step 5), it is a deletion that names
+ * no user, which under the chat profile of Discord may take back a message that waits and do
+ * nothing else ("A deletion that names no user"), or it is refused.
  */
 function judged(inbound: Inbound): string {
   const verdict = authorize(inbound, OWNER);
@@ -179,6 +204,9 @@ function judged(inbound: Inbound): string {
   if (verdict.reason === 'subtype' && inbound.kind === 'message' && isChange(inbound)) {
     const { subtype, ...asWritten } = inbound;
     if (authorize(asWritten, OWNER).ok) return `allowed as ${subtype}`;
+    const namesNoUser = subtype === 'message_deleted' && inbound.userId === undefined;
+    const counts = namesNoUser && !discordProfile.deletionNamesAuthor;
+    if (counts && authorize({ ...asWritten, userId: OWNER.ownerUserId }, OWNER).ok) return TAKES_BACK;
   }
   return `refused: ${verdict.reason}`;
 }
@@ -198,6 +226,8 @@ function verdictOf(outcome: Outcome): string {
       return outcome.standing;
     case 'bot_role':
       return outcome.roleId === undefined ? 'no bot role' : 'bot role';
+    case 'other_bot_role':
+      return outcome.is ? "another bot's role" : "no bot's role any more";
     default:
       return outcome.kind;
   }
@@ -863,18 +893,32 @@ describe('what a message holds', () => {
 
 describe('the text and the mentions of a message', () => {
   const BOT = IDS.bot;
+  /** A person: another member of the server. */
   const OTHER = IDS.stranger;
+  /** Another bot of the server. */
+  const OTHER_BOT = IDS.otherBot;
+  /** A role that is no bot's own. */
   const ROLE = IDS.role;
+  /** The roles of two other bots, as the adapter has learned them. */
+  const OTHERS_ROLE = far(7);
+  const THIRDS_ROLE = far(8);
 
-  /** What Discord lists for a message: the users, the roles, and whether it mentions everyone. */
-  const lists = (users: string[] = [], roles: string[] = [], everyone = false): Listed => ({
+  /**
+   * What Discord lists for a message: the users, of whom it marks the two bots as bots, and
+   * the roles.
+   */
+  const lists = (users: string[] = [], roles: string[] = []): Listed => ({
     users,
+    bots: users.filter((user) => user === BOT || user === OTHER_BOT),
     roles,
-    everyone,
   });
 
-  /** Whom a text mentions for this bot, by what Discord lists for it. */
-  const mentioned = (typed: string, listed: Listed): string[] => mentionsOf(typed, listed, BOT);
+  /** Whether the adapter has learned that a role is another bot's own. */
+  const isOtherBotRole = (role: string): boolean => role === OTHERS_ROLE || role === THIRDS_ROLE;
+
+  /** Whom a text calls for this bot, by what Discord lists for it and by the roles of other bots the adapter knows. */
+  const mentioned = (typed: string, listed: Listed): string[] =>
+    mentionsOf(typed, listed, BOT, undefined, isOtherBotRole);
 
   it('rewrites the old form of a user mention, and nothing else', () => {
     const cases: [typed: string, text: string][] = [
@@ -896,16 +940,16 @@ describe('the text and the mentions of a message', () => {
     );
   });
 
-  it('lists the users whose tokens stand in the text and whom Discord lists, each once, in the order their tokens first stand in the text', () => {
+  it('lists the bots whose tokens stand in the text and whom Discord lists, each once, in the order their tokens first stand in the text', () => {
     const cases: [typed: string, users: string[], mentions: string[]][] = [
       ['run the tests', [], []],
       [`<@${BOT}> status`, [BOT], [BOT]],
       [`<@!${BOT}> status`, [BOT], [BOT]],
-      [`<@${OTHER}> and <@${BOT}>`, [OTHER, BOT], [OTHER, BOT]],
+      [`<@${OTHER_BOT}> and <@${BOT}>`, [OTHER_BOT, BOT], [OTHER_BOT, BOT]],
       // The order is that of the text, whatever the order of the list of Discord.
-      [`<@${OTHER}> and <@${BOT}>`, [BOT, OTHER], [OTHER, BOT]],
-      [`<@${BOT}> and <@${OTHER}>`, [OTHER, BOT], [BOT, OTHER]],
-      [`<@${BOT}> and <@${OTHER}>, <@${BOT}> again`, [BOT, OTHER], [BOT, OTHER]],
+      [`<@${OTHER_BOT}> and <@${BOT}>`, [BOT, OTHER_BOT], [OTHER_BOT, BOT]],
+      [`<@${BOT}> and <@${OTHER_BOT}>`, [OTHER_BOT, BOT], [BOT, OTHER_BOT]],
+      [`<@${BOT}> and <@!${OTHER_BOT}>, <@${BOT}> again`, [BOT, OTHER_BOT], [BOT, OTHER_BOT]],
       [`<@${BOT}><@!${BOT}>`, [BOT], [BOT]],
       [`no space<@${BOT}>around`, [BOT], [BOT]],
       // A user that Discord lists twice stands in the list once.
@@ -917,22 +961,46 @@ describe('the text and the mentions of a message', () => {
     );
   });
 
-  it('lists everyone, here and a role as one mark that is no user id, where the first token of the kind stands, when Discord lists them', () => {
+  it('lists no person, wherever the token stands and however Discord lists it: a mention of a person calls nobody', () => {
+    const cases: [typed: string, users: string[], mentions: string[]][] = [
+      [`<@${OTHER}> what do you think?`, [OTHER], []],
+      [`<@!${OTHER}> what do you think?`, [OTHER], []],
+      [`please ask <@${OTHER}> and <@${IDS.owner}>`, [OTHER, IDS.owner], []],
+      // In front of this bot, behind it and between two bots: the bots stand as they stand without it.
+      [`<@${OTHER}> and <@${BOT}> status?`, [OTHER, BOT], [BOT]],
+      [`<@${BOT}> ask <@${OTHER}> about the build`, [BOT, OTHER], [BOT]],
+      [`<@${OTHER_BOT}> <@${OTHER}> <@${BOT}>`, [OTHER_BOT, OTHER, BOT], [OTHER_BOT, BOT]],
+      [`<@${OTHER}> <@${OTHER_BOT}> take this`, [OTHER, OTHER_BOT], [OTHER_BOT]],
+    ];
+    assert.deepEqual(
+      cases.map(([typed, users]) => mentioned(typed, lists(users))),
+      cases.map(([, , mentions]) => mentions),
+    );
+    // What makes a user another bot is the mark of Discord: without it, the same id is a person.
+    const unmarked: Listed = { users: [OTHER_BOT, BOT], bots: [], roles: [] };
+    assert.deepEqual(mentioned(`<@${OTHER_BOT}> and <@${BOT}>`, unmarked), [BOT]);
+    // This bot is this bot by its id, marked or not, and a person that is marked as a bot is one.
+    assert.deepEqual(mentioned(`<@${BOT}> status`, { users: [BOT], bots: [], roles: [] }), [BOT]);
+    assert.deepEqual(mentioned(`<@${OTHER}> look`, { users: [OTHER], bots: [OTHER], roles: [] }), [OTHER]);
+    // A mark for a user that Discord does not list marks nobody.
+    assert.deepEqual(mentioned(`<@${OTHER_BOT}> look`, { users: [], bots: [OTHER_BOT], roles: [] }), []);
+  });
+
+  it('lists the role of another bot as one mark that is no user id, where its first token stands, when Discord lists it', () => {
     const cases: [typed: string, listed: Listed, mentions: string[]][] = [
-      ['@everyone look', lists([], [], true), [NOT_A_USER]],
-      ['@here look', lists([], [], true), [NOT_A_USER]],
-      [`<@&${ROLE}> look`, lists([], [ROLE]), [NOT_A_USER]],
-      [`@here <@${BOT}> status`, lists([BOT], [], true), [NOT_A_USER, BOT]],
-      [`<@${BOT}> tell @everyone`, lists([BOT], [], true), [BOT, NOT_A_USER]],
-      [`<@${BOT}> tell <@&${ROLE}>`, lists([BOT], [ROLE]), [BOT, NOT_A_USER]],
+      [`<@&${OTHERS_ROLE}> look`, lists([], [OTHERS_ROLE]), [NOT_A_USER]],
+      [`<@&${OTHERS_ROLE}> <@${BOT}> status`, lists([BOT], [OTHERS_ROLE]), [NOT_A_USER, BOT]],
+      [`<@${BOT}> tell <@&${OTHERS_ROLE}>`, lists([BOT], [OTHERS_ROLE]), [BOT, NOT_A_USER]],
       [
-        `<@&${ROLE}> <@${OTHER}> @here <@${BOT}> @everyone`,
-        lists([OTHER, BOT], [ROLE], true),
-        [NOT_A_USER, OTHER, BOT],
+        `<@&${OTHERS_ROLE}> <@${OTHER_BOT}> <@${BOT}> <@&${THIRDS_ROLE}>`,
+        lists([OTHER_BOT, BOT], [OTHERS_ROLE, THIRDS_ROLE]),
+        [NOT_A_USER, OTHER_BOT, BOT],
       ],
-      [`<@${BOT}> <@&${ROLE}> @here`, lists([BOT], [ROLE], true), [BOT, NOT_A_USER]],
-      // Discord says where the two words count: inside a longer word too, when it lists them.
-      ['all@everyone', lists([], [], true), [NOT_A_USER]],
+      [
+        `<@${BOT}> <@&${THIRDS_ROLE}> <@&${OTHERS_ROLE}>`,
+        lists([BOT], [OTHERS_ROLE, THIRDS_ROLE]),
+        [BOT, NOT_A_USER],
+      ],
     ];
     assert.deepEqual(
       cases.map(([typed, listed]) => mentioned(typed, listed)),
@@ -941,6 +1009,44 @@ describe('the text and the mentions of a message', () => {
     assert.equal(NOT_A_USER, '(not-a-user)');
     assert.doesNotMatch(NOT_A_USER, /^\d+$/, 'the mark is shaped like an id');
     assert.equal(isDiscordId(NOT_A_USER), false);
+  });
+
+  it('lists nobody for a role that is no bot’s own, for everyone and for here: they call nobody, with a token or without', () => {
+    const cases: [typed: string, listed: Listed, mentions: string[]][] = [
+      ['@everyone look', lists(), []],
+      ['@here look', lists(), []],
+      ['all@everyone', lists(), []],
+      [`<@&${ROLE}> look`, lists([], [ROLE]), []],
+      ['run the tests', lists([], [ROLE]), []],
+      [`@here <@${BOT}> status`, lists([BOT]), [BOT]],
+      [`<@${BOT}> tell @everyone`, lists([BOT]), [BOT]],
+      [`<@&${ROLE}> <@${BOT}> the build is red`, lists([BOT], [ROLE]), [BOT]],
+      [`<@${BOT}> tell <@&${ROLE}>`, lists([BOT], [ROLE]), [BOT]],
+      [`<@&${ROLE}> <@${OTHER}> @here <@${BOT}> @everyone`, lists([OTHER, BOT], [ROLE]), [BOT]],
+      // Beside the role of another bot, which is the only one that counts.
+      [`<@&${ROLE}> <@&${OTHERS_ROLE}> <@${BOT}>`, lists([BOT], [ROLE, OTHERS_ROLE]), [NOT_A_USER, BOT]],
+    ];
+    assert.deepEqual(
+      cases.map(([typed, listed]) => mentioned(typed, listed)),
+      cases.map(([, , mentions]) => mentions),
+    );
+    // A role is another bot's own only where the adapter has learned that: asked of nobody, and
+    // told anything but `true`, the same role calls nobody.
+    const calls = lists([BOT], [OTHERS_ROLE]);
+    const typed = `<@&${OTHERS_ROLE}> <@${BOT}> status`;
+    assert.deepEqual(mentionsOf(typed, calls, BOT), [BOT]);
+    assert.deepEqual(
+      mentionsOf(typed, calls, BOT, undefined, () => false),
+      [BOT],
+    );
+    assert.deepEqual(
+      mentionsOf(typed, calls, BOT, undefined, () => 'yes' as unknown as boolean),
+      [BOT],
+    );
+    assert.deepEqual(
+      mentionsOf(typed, calls, BOT, undefined, () => true),
+      [NOT_A_USER, BOT],
+    );
   });
 
   it('takes a token that Discord does not list for text, which addresses nobody: one in code, inside a word, or that names nobody', () => {
@@ -986,61 +1092,80 @@ describe('the text and the mentions of a message', () => {
       typed.map(() => []),
     );
     // What Discord lists of one kind makes no token of another kind count.
-    const every = `<@${OTHER}> <@&${ROLE}> @here <@${BOT}>`;
+    const every = `<@${OTHER_BOT}> <@&${OTHERS_ROLE}> @here <@${BOT}>`;
     assert.deepEqual(mentioned(every, lists([BOT])), [BOT]);
-    assert.deepEqual(mentioned(every, lists([], [ROLE])), [NOT_A_USER]);
-    assert.deepEqual(mentioned(every, lists([], [], true)), [NOT_A_USER]);
+    assert.deepEqual(mentioned(every, lists([OTHER_BOT])), [OTHER_BOT]);
+    assert.deepEqual(mentioned(every, lists([], [OTHERS_ROLE])), [NOT_A_USER]);
     // A token that names nobody in front of one that counts does not take its place.
-    assert.deepEqual(mentioned(`<@abc> <@1234> <@&${ROLE}> @here <@${BOT}> status`, lists([BOT])), [BOT]);
-  });
-
-  it('takes the token of a role for no token of a user with that id, and the token of a user for none of a role', () => {
-    // The user stands in the list without a token of its own, so it comes first: see below.
-    assert.deepEqual(mentioned(`<@${BOT}> <@&${OTHER}>`, lists([BOT, OTHER])), [OTHER, BOT]);
-    assert.deepEqual(mentioned(`<@${BOT}> <@${OTHER}>`, lists([BOT, OTHER])), [BOT, OTHER]);
-    assert.deepEqual(mentioned(`<@${BOT}> <@${ROLE}>`, lists([BOT], [ROLE])), [NOT_A_USER, BOT]);
-    assert.deepEqual(mentioned(`<@${BOT}> <@&${ROLE}>`, lists([BOT], [ROLE])), [BOT, NOT_A_USER]);
-    assert.deepEqual(mentioned(`<@${BOT}> <@!&${ROLE}> <@&!${ROLE}>`, lists([BOT], [ROLE])), [
-      NOT_A_USER,
+    assert.deepEqual(mentioned(`<@abc> <@1234> <@&${OTHERS_ROLE}> @here <@${BOT}> status`, lists([BOT])), [
       BOT,
     ]);
   });
 
-  it('lists a user that Discord lists without a token in the text: in front when it is somebody else, at the end when it is this bot', () => {
+  it('takes the token of a role for no token of a user with that id, and the token of a user for none of a role', () => {
+    // The other bot stands in the list without a token of its own, so it comes first: see below.
+    assert.deepEqual(mentioned(`<@${BOT}> <@&${OTHER_BOT}>`, lists([BOT, OTHER_BOT])), [OTHER_BOT, BOT]);
+    assert.deepEqual(mentioned(`<@${BOT}> <@${OTHER_BOT}>`, lists([BOT, OTHER_BOT])), [BOT, OTHER_BOT]);
+    assert.deepEqual(mentioned(`<@${BOT}> <@${OTHERS_ROLE}>`, lists([BOT], [OTHERS_ROLE])), [
+      NOT_A_USER,
+      BOT,
+    ]);
+    assert.deepEqual(mentioned(`<@${BOT}> <@&${OTHERS_ROLE}>`, lists([BOT], [OTHERS_ROLE])), [
+      BOT,
+      NOT_A_USER,
+    ]);
+    assert.deepEqual(
+      mentioned(`<@${BOT}> <@!&${OTHERS_ROLE}> <@&!${OTHERS_ROLE}>`, lists([BOT], [OTHERS_ROLE])),
+      [NOT_A_USER, BOT],
+    );
+  });
+
+  it('lists a bot that Discord lists without a token in the text: in front when it is another bot, at the end when it is this bot, and a person nowhere', () => {
     // recalled, to be measured: a reply that mentions the author it answers lists that author,
     // and its text holds no token for the author.
     const cases: [what: string, typed: string, users: string[], mentions: string[]][] = [
       ['the owner answers this bot', 'now run the linter', [BOT], [BOT]],
-      ['the owner answers somebody else', 'what do you think?', [OTHER], [OTHER]],
-      ['somebody else, and names this bot in the text', `<@${BOT}> take over`, [BOT, OTHER], [OTHER, BOT]],
-      ['the same, listed the other way round', `<@${BOT}> take over`, [OTHER, BOT], [OTHER, BOT]],
-      ['this bot, and names somebody else in the text', `<@${OTHER}> look`, [OTHER, BOT], [OTHER, BOT]],
-      ['the same, listed the other way round', `<@${OTHER}> look`, [BOT, OTHER], [OTHER, BOT]],
-      // Several whom no token names keep the order of the list, in front of whom the text names.
-      ['two others and this bot', `<@${BOT}> hi`, [IDS.owner, BOT, OTHER], [IDS.owner, OTHER, BOT]],
-      ['two others, without this bot', 'hi', [OTHER, IDS.owner], [OTHER, IDS.owner]],
+      ['the owner answers another bot', 'what do you think?', [OTHER_BOT], [OTHER_BOT]],
+      [
+        'another bot, and names this bot in the text',
+        `<@${BOT}> take over`,
+        [BOT, OTHER_BOT],
+        [OTHER_BOT, BOT],
+      ],
+      ['the same, listed the other way round', `<@${BOT}> take over`, [OTHER_BOT, BOT], [OTHER_BOT, BOT]],
+      [
+        'this bot, and names another bot in the text',
+        `<@${OTHER_BOT}> look`,
+        [OTHER_BOT, BOT],
+        [OTHER_BOT, BOT],
+      ],
+      ['the same, listed the other way round', `<@${OTHER_BOT}> look`, [BOT, OTHER_BOT], [OTHER_BOT, BOT]],
+      // A person whom no token names is nobody a line calls, like one a token names.
+      ['the owner answers a person', 'what do you think?', [OTHER], []],
+      ['a person, and names this bot in the text', `<@${BOT}> take over`, [BOT, OTHER], [BOT]],
+      ['this bot, and names a person in the text', `<@${OTHER}> look`, [OTHER, BOT], [BOT]],
+      ['two persons and this bot', `<@${BOT}> hi`, [IDS.owner, BOT, OTHER], [BOT]],
+      ['a person and another bot, without this bot', 'hi', [OTHER, OTHER_BOT], [OTHER_BOT]],
     ];
     assert.deepEqual(
       cases.map(([what, typed, users]) => [what, mentioned(typed, lists(users))]),
       cases.map(([what, , , mentions]) => [what, mentions]),
     );
-    assert.deepEqual(mentioned('@everyone look', lists([BOT], [], true)), [NOT_A_USER, BOT]);
     // Which bot comes last is the bot the list is made for.
-    assert.deepEqual(mentionsOf('hi', lists([BOT, OTHER]), OTHER), [BOT, OTHER]);
+    assert.deepEqual(mentionsOf('hi', lists([BOT, OTHER_BOT]), OTHER_BOT), [BOT, OTHER_BOT]);
   });
 
-  it('lists a role and everyone that Discord lists without a token for them in front, as somebody else', () => {
+  it('lists the role of another bot that Discord lists without a token for it in front, as somebody else', () => {
     const cases: [typed: string, listed: Listed, mentions: string[]][] = [
-      ['run the tests', lists([], [], true), [NOT_A_USER]],
-      ['run the tests', lists([], [ROLE]), [NOT_A_USER]],
-      [`<@${BOT}> run the tests`, lists([BOT], [], true), [NOT_A_USER, BOT]],
-      [`<@${BOT}> run the tests`, lists([BOT], [ROLE]), [NOT_A_USER, BOT]],
-      // One of two roles has its token, the other has none.
-      [`<@${BOT}> <@&${ROLE}> run`, lists([BOT], [ROLE, far(5)]), [NOT_A_USER, BOT]],
-      [`<@${BOT}> @everyone run`, lists([BOT], [ROLE], true), [NOT_A_USER, BOT]],
-      [`<@${BOT}> <@&${ROLE}> run`, lists([BOT], [ROLE], true), [NOT_A_USER, BOT]],
-      // Behind the users that no token names.
-      ['run the tests', lists([OTHER, BOT], [ROLE]), [OTHER, NOT_A_USER, BOT]],
+      ['run the tests', lists([], [OTHERS_ROLE]), [NOT_A_USER]],
+      [`<@${BOT}> run the tests`, lists([BOT], [OTHERS_ROLE]), [NOT_A_USER, BOT]],
+      // One of the two roles has its token, the other has none.
+      [`<@${BOT}> <@&${OTHERS_ROLE}> run`, lists([BOT], [OTHERS_ROLE, THIRDS_ROLE]), [NOT_A_USER, BOT]],
+      // Behind the other bots that no token names.
+      ['run the tests', lists([OTHER_BOT, BOT], [OTHERS_ROLE]), [OTHER_BOT, NOT_A_USER, BOT]],
+      // A role that is no bot's own stands nowhere, with its token or without.
+      [`<@${BOT}> <@&${OTHERS_ROLE}> run`, lists([BOT], [OTHERS_ROLE, ROLE]), [BOT, NOT_A_USER]],
+      [`<@${BOT}> run the tests`, lists([BOT], [ROLE, far(5)]), [BOT]],
     ];
     assert.deepEqual(
       cases.map(([typed, listed]) => mentioned(typed, listed)),
@@ -1048,12 +1173,13 @@ describe('the text and the mentions of a message', () => {
     );
   });
 
-  it('never lists whom Discord does not list and never misses whom it lists, whatever the text holds', () => {
+  it('never lists whom Discord does not list, never lists a person, a role of nobody or everyone, and never misses a bot that Discord lists, whatever the text holds', () => {
     const next = random(20_261_213);
     const pick = <Value>(values: readonly Value[]): Value =>
       values[Math.floor(next() * values.length)] as Value;
-    const USERS: string[] = [BOT, OTHER, IDS.owner, IDS.otherBot];
-    const ROLES: string[] = [ROLE, far(5)];
+    const USERS: string[] = [BOT, OTHER, IDS.owner, OTHER_BOT];
+    const BOTS: string[] = [BOT, OTHER_BOT];
+    const ROLES: string[] = [ROLE, far(5), OTHERS_ROLE, THIRDS_ROLE];
     const pieces = [
       ...USERS.flatMap((user) => [`<@${user}>`, `<@!${user}>`, `<@${user}`, `\`<@${user}>\``]),
       ...ROLES.flatMap((role) => [`<@&${role}>`, `<@&${role}`]),
@@ -1066,78 +1192,93 @@ describe('the text and the mentions of a message', () => {
       Math.min(...tokens.map((token) => text.indexOf(token)).map((at) => (at === -1 ? Infinity : at)));
     let addressed = 0;
     let unplaced = 0;
+    let toOthers = 0;
     for (let round = 0; round < 20_000; round += 1) {
       const text = Array.from({ length: Math.floor(next() * 8) }, () => pick(pieces)).join('');
       const users = some(USERS).sort(() => next() - 0.5);
       const roles = some(ROLES);
-      const everyone = next() < 0.3;
-      const listed = mentioned(text, lists(users, roles, everyone));
-      const where = JSON.stringify([text, users, roles, everyone]);
+      const listed = mentioned(text, lists(users, roles));
+      const where = JSON.stringify([text, users, roles]);
 
       assert.equal(new Set(listed).size, listed.length, where);
-      // Nobody that Discord does not list, and everybody it lists.
-      assert.deepEqual(
-        listed.filter((who) => who !== NOT_A_USER && !users.includes(who)),
-        [],
-        where,
-      );
-      assert.deepEqual(
-        users.filter((user) => !listed.includes(user)),
-        [],
-        where,
-      );
-      assert.equal(listed.includes(NOT_A_USER), everyone || roles.length > 0, where);
+      // Of the users that Discord lists, the bots and nobody else; and the mark exactly when it lists a role of another bot.
+      const bots = users.filter((user) => BOTS.includes(user));
+      assert.deepEqual(listed.filter((who) => who !== NOT_A_USER).sort(), [...bots].sort(), where);
+      const botRoles = roles.filter(isOtherBotRole);
+      assert.equal(listed.includes(NOT_A_USER), botRoles.length > 0, where);
 
       // By a reading of its own: where the tokens of each stand, looked for one by one.
       const at = new Map<string, number>(
-        users.map((user) => [user, firstOf(text, [`<@${user}>`, `<@!${user}>`])]),
+        bots.map((user) => [user, firstOf(text, [`<@${user}>`, `<@!${user}>`])]),
       );
-      const marks = [
-        ...roles.map((role) => firstOf(text, [`<@&${role}>`])),
-        ...(everyone ? [firstOf(text, ['@everyone', '@here'])] : []),
-      ];
-      const others = users.filter((user) => user !== BOT && at.get(user) === Infinity);
+      const marks = botRoles.map((role) => firstOf(text, [`<@&${role}>`]));
+      const others = bots.filter((user) => user !== BOT && at.get(user) === Infinity);
       const inFront = marks.includes(Infinity) ? [...others, NOT_A_USER] : others;
       const placed: [who: string, at: number][] = [
-        ...users.map((user): [string, number] => [user, at.get(user) ?? Infinity]),
+        ...bots.map((user): [string, number] => [user, at.get(user) ?? Infinity]),
         ...marks.map((mark): [string, number] => [NOT_A_USER, mark]),
       ];
       const inText = placed
         .filter(([, where]) => where !== Infinity)
         .sort(([, one], [, other]) => one - other)
         .map(([who]) => who);
-      const behind = users.includes(BOT) && at.get(BOT) === Infinity ? [BOT] : [];
+      const behind = bots.includes(BOT) && at.get(BOT) === Infinity ? [BOT] : [];
       assert.deepEqual(listed, [...new Set([...inFront, ...inText, ...behind])], where);
 
       if (listed[0] === BOT) addressed += 1;
+      if (listed[0] !== undefined && listed[0] !== BOT) toOthers += 1;
       if (inFront.length > 0) unplaced += 1;
     }
     // Each happens often enough for the run to say something.
     assert.ok(addressed > 300, `this bot came first only ${addressed} times`);
-    assert.ok(unplaced > 5_000, `only ${unplaced} lists held somebody without a token`);
+    assert.ok(toOthers > 5_000, `another bot came first only ${toOthers} times`);
+    assert.ok(unplaced > 5_000, `only ${unplaced} lists held another bot without a token`);
   });
 
   it('takes every combination of two tokens and a reply by the lists of Discord: in prose, in a code span, in a fence and inside a word', () => {
-    type Kind = 'this bot' | 'a stranger' | 'a role' | 'everyone' | 'here';
+    type Kind =
+      | 'this bot'
+      | 'another bot'
+      | 'the role of another bot'
+      | 'a stranger'
+      | 'a role'
+      | 'everyone'
+      | 'here';
     type Where = 'in prose' | 'in a code span' | 'in a fence' | 'inside a word';
     type Piece = { kind: Kind; where: Where };
-    const KINDS: Kind[] = ['this bot', 'a stranger', 'a role', 'everyone', 'here'];
+    const b = bench();
+    const othersRole = otherBotsRole(b);
+    const KINDS: Kind[] = [
+      'this bot',
+      'another bot',
+      'the role of another bot',
+      'a stranger',
+      'a role',
+      'everyone',
+      'here',
+    ];
     const WHERES: Where[] = ['in prose', 'in a code span', 'in a fence', 'inside a word'];
     const fence = '`'.repeat(3);
     const TOKEN: Record<Kind, string> = {
       'this bot': `<@${BOT}>`,
+      'another bot': `<@${OTHER_BOT}>`,
+      'the role of another bot': `<@&${othersRole}>`,
       'a stranger': `<@${OTHER}>`,
       'a role': `<@&${ROLE}>`,
       everyone: '@everyone',
       here: '@here',
     };
-    /** Whom a token names for the bridge: the user, or the mark for what is no user. */
-    const NAMED: Record<Kind, string> = {
+    /** The user a token names, for a token of a user. */
+    const USER: Partial<Record<Kind, string>> = {
       'this bot': BOT,
+      'another bot': OTHER_BOT,
       'a stranger': OTHER,
-      'a role': NOT_A_USER,
-      everyone: NOT_A_USER,
-      here: NOT_A_USER,
+    };
+    /** Whom a token calls for the bridge: a bot by its id, the mark for the role of another bot, and nobody otherwise. */
+    const CALLED: Partial<Record<Kind, string>> = {
+      'this bot': BOT,
+      'another bot': OTHER_BOT,
+      'the role of another bot': NOT_A_USER,
     };
     const written = ({ kind, where }: Piece): string => {
       if (where === 'in prose') return `ask ${TOKEN[kind]} now`;
@@ -1146,25 +1287,30 @@ describe('the text and the mentions of a message', () => {
     };
     /** recalled, to be measured, and what the stand-in plays: Discord lists a token wherever it stands but in code. */
     const counts = ({ where }: Piece): boolean => where === 'in prose' || where === 'inside a word';
-    const isUser = ({ kind }: Piece): boolean => kind === 'this bot' || kind === 'a stranger';
 
-    const b = bench();
     const { thread } = task(b);
-    const ofBot = {
-      top: botPost(b, IDS.channel, { content: '끝났습니다' }),
-      thread: botPost(b, thread, { content: '작업 중' }),
-    };
-    const ofOther = {
-      top: b.world.stranger.post(IDS.channel, 'what?'),
-      thread: b.world.stranger.post(thread, 'what?'),
+    type Answered = 'this bot' | 'another bot' | 'a stranger';
+    const answerable: Record<Answered, { top: MessagePayload; thread: MessagePayload }> = {
+      'this bot': {
+        top: botPost(b, IDS.channel, { content: '끝났습니다' }),
+        thread: botPost(b, thread, { content: '작업 중' }),
+      },
+      'another bot': {
+        top: b.world.otherBot.post(IDS.channel, 'deployed'),
+        thread: b.world.otherBot.post(thread, 'deployed'),
+      },
+      'a stranger': {
+        top: b.world.stranger.post(IDS.channel, 'what?'),
+        thread: b.world.stranger.post(thread, 'what?'),
+      },
     };
     const pieces = KINDS.flatMap((kind) => WHERES.map((where): Piece => ({ kind, where })));
     const lines = [
       ...pieces.map((piece) => [piece]),
       ...pieces.flatMap((one) => pieces.map((other) => [one, other])),
     ];
-    const answers: (undefined | 'this bot' | 'a stranger')[] = [undefined, 'this bot', 'a stranger'];
-    const seen = { handedOn: 0, dropped: 0, ordered: 0 };
+    const answers: (undefined | Answered)[] = [undefined, 'this bot', 'another bot', 'a stranger'];
+    const seen = { handedOn: 0, dropped: 0, ordered: 0, ofPeopleOnly: 0 };
 
     for (const line of lines) {
       for (const answered of answers) {
@@ -1172,34 +1318,43 @@ describe('the text and the mentions of a message', () => {
           const text = line.map(written).join('\n');
           const where = JSON.stringify([text, answered, place]);
           const channel = place === 'top' ? IDS.channel : thread;
-          const target = answered === 'this bot' ? ofBot[place] : ofOther[place];
           const sent =
-            answered === undefined ? b.world.owner.post(channel, text) : b.world.owner.reply(target, text);
+            answered === undefined
+              ? b.world.owner.post(channel, text)
+              : b.world.owner.reply(answerable[answered][place], text);
 
           // What Discord lists: whom a token outside code names, and the author a reply answers.
-          const users = [
-            ...new Set(line.filter((piece) => counts(piece) && isUser(piece)).map(({ kind }) => NAMED[kind])),
+          const users = [...new Set(line.filter(counts).flatMap(({ kind }) => USER[kind] ?? []))];
+          const replied = answered === undefined ? undefined : USER[answered];
+          if (replied !== undefined && !users.includes(replied)) users.push(replied);
+          const roles = [
+            ...new Set(
+              line.filter(counts).flatMap(({ kind }) => {
+                if (kind === 'the role of another bot') return [othersRole];
+                return kind === 'a role' ? [ROLE] : [];
+              }),
+            ),
           ];
-          if (answered !== undefined && !users.includes(NAMED[answered])) users.push(NAMED[answered]);
-          const role = line.some((piece) => counts(piece) && piece.kind === 'a role');
-          const everyone = line.some((piece) => counts(piece) && !isUser(piece) && piece.kind !== 'a role');
+          const everyone = line.some(
+            (piece) => counts(piece) && (piece.kind === 'everyone' || piece.kind === 'here'),
+          );
           assert.deepEqual(
             [sent.mentions.map((user) => user.id), sent.mention_roles, sent.mention_everyone],
-            [users, role ? [ROLE] : [], everyone],
+            [users, roles, everyone],
             where,
           );
 
-          // Whom the line mentions for the bridge: who is listed, in the order the text names them.
+          // Whom the line calls for the bridge: the bots that are listed, in the order the text
+          // names them. A token places whom it names wherever it stands, when Discord lists that
+          // one for the message at all.
           const named: string[] = [];
           for (const piece of line) {
-            const listed = isUser(piece)
-              ? users.includes(NAMED[piece.kind])
-              : piece.kind === 'a role'
-                ? role
-                : everyone;
-            if (listed && !named.includes(NAMED[piece.kind])) named.push(NAMED[piece.kind]);
+            const called = CALLED[piece.kind];
+            const user = USER[piece.kind];
+            const listed = user === undefined ? roles.includes(othersRole) : users.includes(user);
+            if (called !== undefined && listed && !named.includes(called)) named.push(called);
           }
-          const others = users.filter((user) => user !== BOT && !named.includes(user));
+          const others = users.filter((user) => user === OTHER_BOT && !named.includes(user));
           const last = users.includes(BOT) && !named.includes(BOT) ? [BOT] : [];
           const mentions = [...others, ...named, ...last];
 
@@ -1214,15 +1369,29 @@ describe('the text and the mentions of a message', () => {
           assert.deepEqual(messageIn(outcomes)?.mentions, mentions, where);
           seen.handedOn += 1;
           if (mentions.length > 1) seen.ordered += 1;
+          // A line that mentions people, a role of nobody or everybody, and no bot, is the machine's own.
+          if (mentions.length === 0 && (users.length > 0 || roles.length > 0 || everyone))
+            seen.ofPeopleOnly += 1;
         }
       }
     }
 
-    assert.equal(lines.length, 20 + 20 * 20);
-    assert.ok(seen.dropped > 400 && seen.handedOn > 1000 && seen.ordered > 300, JSON.stringify(seen));
+    assert.equal(lines.length, 28 + 28 * 28);
+    assert.ok(
+      seen.dropped > 800 && seen.handedOn > 3000 && seen.ordered > 500 && seen.ofPeopleOnly > 500,
+      JSON.stringify(seen),
+    );
   });
 
-  type Addressed = { first: string; typed: string; becomes: string[]; text?: string; mentions?: string[] };
+  type Addressed = {
+    first: string;
+    /** What the owner types: a text, or one that names a role the bench makes first. */
+    typed: string | ((b: Bench) => string);
+    becomes: string[];
+    /** The text that is handed on, where the line is: as it is, or as what was typed says. */
+    text?: string | ((typed: string) => string);
+    mentions?: string[];
+  };
 
   const addressed: Addressed[] = [
     {
@@ -1240,30 +1409,93 @@ describe('the text and the mentions of a message', () => {
       mentions: [BOT],
     },
     {
-      first: 'this bot, with another user behind it',
+      first: 'this bot, with a person behind it',
       typed: `<@${BOT}> ask <@${OTHER}> about the build`,
       becomes: ['allowed', 'remember'],
       text: `<@${BOT}> ask <@${OTHER}> about the build`,
-      mentions: [BOT, OTHER],
+      mentions: [BOT],
     },
     {
-      first: 'another user',
+      first: 'this bot, with another bot behind it',
+      typed: `<@${BOT}> ask <@${OTHER_BOT}> about the build`,
+      becomes: ['allowed', 'remember'],
+      text: `<@${BOT}> ask <@${OTHER_BOT}> about the build`,
+      mentions: [BOT, OTHER_BOT],
+    },
+    // ---- a person, a role that is no bot's own, everyone and here call nobody: the line is this machine's
+    {
+      first: 'a person',
       typed: `<@${OTHER}> what do you think?`,
-      becomes: ['nothing: addressed_to_other'],
+      becomes: ['allowed', 'remember'],
+      text: `<@${OTHER}> what do you think?`,
+      mentions: [],
     },
     {
-      first: 'another user, in the old form of a mention',
+      first: 'a person, in the old form of a mention',
       typed: `<@!${OTHER}> what do you think?`,
+      becomes: ['allowed', 'remember'],
+      text: `<@${OTHER}> what do you think?`,
+      mentions: [],
+    },
+    {
+      first: 'a person, with this bot behind it',
+      typed: `<@${OTHER}> and <@${BOT}> status?`,
+      becomes: ['allowed', 'remember'],
+      text: `<@${OTHER}> and <@${BOT}> status?`,
+      mentions: [BOT],
+    },
+    {
+      first: 'everyone',
+      typed: '@everyone the build is red',
+      becomes: ['allowed', 'remember'],
+      text: '@everyone the build is red',
+      mentions: [],
+    },
+    {
+      first: 'here',
+      typed: `@here <@${BOT}> the build is red`,
+      becomes: ['allowed', 'remember'],
+      text: `@here <@${BOT}> the build is red`,
+      mentions: [BOT],
+    },
+    {
+      first: 'a role that is no bot’s own',
+      typed: `<@&${ROLE}> the build is red`,
+      becomes: ['allowed', 'remember'],
+      text: `<@&${ROLE}> the build is red`,
+      mentions: [],
+    },
+    // ---- another bot is somebody else
+    {
+      first: 'another bot',
+      typed: `<@${OTHER_BOT}> what do you think?`,
       becomes: ['nothing: addressed_to_other'],
     },
     {
-      first: 'another user, with this bot behind it',
-      typed: `<@${OTHER}> and <@${BOT}> status?`,
+      first: 'another bot, in the old form of a mention',
+      typed: `<@!${OTHER_BOT}> what do you think?`,
       becomes: ['nothing: addressed_to_other'],
     },
-    { first: 'everyone', typed: '@everyone the build is red', becomes: ['nothing: addressed_to_other'] },
-    { first: 'here', typed: `@here <@${BOT}> the build is red`, becomes: ['nothing: addressed_to_other'] },
-    { first: 'a role', typed: `<@&${ROLE}> the build is red`, becomes: ['nothing: addressed_to_other'] },
+    {
+      first: 'another bot, with this bot behind it',
+      typed: `<@${OTHER_BOT}> and <@${BOT}> status?`,
+      becomes: ['nothing: addressed_to_other'],
+    },
+    {
+      first: 'another bot, behind a person and everybody who is here',
+      typed: `<@${OTHER}> @here <@${OTHER_BOT}> and <@${BOT}> status?`,
+      becomes: ['nothing: addressed_to_other'],
+    },
+    {
+      first: 'the role of another bot',
+      typed: (b) => `<@&${otherBotsRole(b)}> the build is red`,
+      becomes: ['nothing: addressed_to_other'],
+    },
+    {
+      first: 'the role of another bot, with this bot behind it',
+      typed: (b) => `<@&${otherBotsRole(b)}> <@${BOT}> the build is red`,
+      becomes: ['nothing: addressed_to_other'],
+    },
     {
       first: 'this bot, behind a token that names no user',
       typed: `<@1234> <@${BOT}> status`,
@@ -1279,15 +1511,30 @@ describe('the text and the mentions of a message', () => {
       mentions: [BOT],
     },
     {
-      first: 'this bot, behind another user in inline code',
-      typed: `\`<@${OTHER}>\` <@${BOT}> who is that?`,
+      first: 'this bot, behind another bot in inline code',
+      typed: `\`<@${OTHER_BOT}>\` <@${BOT}> who is that?`,
       becomes: ['allowed', 'remember'],
-      text: `\`<@${OTHER}>\` <@${BOT}> who is that?`,
+      text: `\`<@${OTHER_BOT}>\` <@${BOT}> who is that?`,
       mentions: [BOT],
     },
     {
-      first: 'another user, behind this bot in a block of code',
+      first: 'this bot, behind the role of a bot that the adapter has not learned to be one',
+      typed: (b) =>
+        `<@&${b.world.addRole({ name: 'other-bot', mentionable: false, botId: OTHER_BOT }).id}> <@${BOT}> status`,
+      becomes: ['allowed', 'remember'],
+      text: (typed) => typed,
+      mentions: [BOT],
+    },
+    {
+      first: 'a person, behind this bot in a block of code',
       typed: `\`\`\`\n<@${BOT}>\n\`\`\`\n<@${OTHER}> is this yours?`,
+      becomes: ['allowed', 'remember'],
+      text: `\`\`\`\n<@${BOT}>\n\`\`\`\n<@${OTHER}> is this yours?`,
+      mentions: [],
+    },
+    {
+      first: 'another bot, behind this bot in a block of code',
+      typed: `\`\`\`\n<@${BOT}>\n\`\`\`\n<@${OTHER_BOT}> is this yours?`,
       becomes: ['nothing: addressed_to_other'],
     },
   ];
@@ -1297,12 +1544,27 @@ describe('the text and the mentions of a message', () => {
       text === undefined ? 'not handed on' : 'handed on'
     }`, () => {
       const b = bench();
-      const outcomes = b.take('MESSAGE_CREATE', b.world.owner.post(IDS.channel, typed));
+      const content = typeof typed === 'string' ? typed : typed(b);
+      const outcomes = b.take('MESSAGE_CREATE', b.world.owner.post(IDS.channel, content));
       assert.deepEqual(verdicts(outcomes), becomes);
-      assert.equal(messageIn(outcomes)?.text, text);
+      assert.equal(messageIn(outcomes)?.text, typeof text === 'function' ? text(content) : text);
       assert.deepEqual(messageIn(outcomes)?.mentions, mentions);
     });
   }
+
+  it('has a row at the top for each kind of mention a line can begin with: this bot, a person, a role, everybody, another bot and its role', () => {
+    const handedOn = addressed.filter((row) => row.text !== undefined);
+    const kept = addressed.filter((row) => row.text === undefined);
+    assert.equal(handedOn.length, 15);
+    assert.equal(kept.length, 7);
+    // A line is kept for one reason alone: it calls another bot first.
+    for (const row of kept) {
+      assert.deepEqual(row.becomes, ['nothing: addressed_to_other'], row.first);
+      assert.match(row.first, /another bot/, row.first);
+    }
+    // And no line that is handed on names another bot in front of this one.
+    for (const row of handedOn) assert.notEqual(row.mentions?.[0], OTHER_BOT, row.first);
+  });
 
   it('at the top, a prompt that holds a word that notifies or a token in code, inside a word or in an address starts a task when Discord lists no mention for it', () => {
     const b = bench();
@@ -1321,44 +1583,76 @@ describe('the text and the mentions of a message', () => {
       const intent = message === undefined ? undefined : routed(message);
       assert.equal(intent?.kind === 'new_task' && intent.task.prompt, prompt);
     }
-    // Where Discord counts the two words is for Discord to say. Whatever the text holds, the
-    // prompt is taken when it lists nothing, and dropped when it says that everyone is mentioned.
+    // Where Discord counts the two words is for Discord to say, and nothing rests on it: the
+    // prompt is taken whether or not Discord says that the message mentions everyone.
     const address = ['send it to dev', 'everyone.example and all', 'hereford.example'].join('@');
     const sent = b.world.owner.post(IDS.channel, 'x');
-    const quiet = { ...sent, content: address, mention_everyone: false };
-    const loud = { ...sent, content: address, mention_everyone: true };
-    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', quiet)), ['allowed', 'remember']);
-    assert.deepEqual(messageIn(b.take('MESSAGE_CREATE', quiet))?.mentions, []);
-    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', loud)), ['nothing: addressed_to_other']);
+    for (const everyone of [false, true]) {
+      const outcomes = b.take('MESSAGE_CREATE', { ...sent, content: address, mention_everyone: everyone });
+      assert.deepEqual(verdicts(outcomes), ['allowed', 'remember']);
+      assert.deepEqual(messageIn(outcomes)?.mentions, []);
+      assert.equal(messageIn(outcomes)?.text, address);
+    }
   });
 
-  it('counts a mention that Discord lists and the text does not hold, and none that the text holds and Discord does not list', () => {
+  it('counts a bot that Discord lists and the text does not hold, and none that the text holds and Discord does not list', () => {
     const b = bench();
+    const othersRole = otherBotsRole(b);
     const { thread } = task(b);
-    const typed = `<@${OTHER}> and <@${BOT}>, <@&${ROLE}> @everyone`;
+    const typed = `<@${OTHER_BOT}> and <@${BOT}>, <@&${othersRole}> @everyone`;
     const sent = b.world.owner.post(thread, typed);
     assert.deepEqual(
-      [sent.mentions.map((user) => user.id), sent.mention_roles, sent.mention_everyone],
-      [[OTHER, BOT], [ROLE], true],
+      [sent.mentions.map((user) => [user.id, user.bot]), sent.mention_roles, sent.mention_everyone],
+      [
+        [
+          [OTHER_BOT, true],
+          [BOT, true],
+        ],
+        [othersRole],
+        true,
+      ],
     );
     const withLists = (fields: Json): string[] | undefined =>
       messageIn(b.take('MESSAGE_CREATE', { ...sent, ...fields }))?.mentions;
-    assert.deepEqual(withLists({}), [OTHER, BOT, NOT_A_USER]);
+    const otherBot = { id: OTHER_BOT, bot: true };
+    assert.deepEqual(withLists({}), [OTHER_BOT, BOT, NOT_A_USER]);
     // The lists say less than the text: what is not listed is text.
     assert.deepEqual(withLists({ mentions: [] }), [NOT_A_USER]);
     assert.deepEqual(withLists({ mentions: [{ id: BOT }] }), [BOT, NOT_A_USER]);
-    assert.deepEqual(withLists({ mention_roles: [], mention_everyone: false }), [OTHER, BOT]);
-    assert.deepEqual(withLists({ mention_roles: [] }), [OTHER, BOT, NOT_A_USER]);
-    assert.deepEqual(withLists({ mentions: [], mention_roles: [], mention_everyone: false }), []);
-    // The lists say more than the text: what is listed counts, in front when it is somebody else.
-    assert.deepEqual(withLists({ mentions: [{ id: BOT }, { id: IDS.owner }, { id: OTHER }] }), [
-      IDS.owner,
-      OTHER,
+    assert.deepEqual(withLists({ mention_roles: [] }), [OTHER_BOT, BOT]);
+    assert.deepEqual(withLists({ mentions: [], mention_roles: [] }), []);
+    // Whether the message mentions everyone changes nothing.
+    assert.deepEqual(withLists({ mention_everyone: false }), [OTHER_BOT, BOT, NOT_A_USER]);
+    // A user that Discord lists without the mark of a bot is a person, whatever its id.
+    assert.deepEqual(withLists({ mentions: [{ id: OTHER_BOT }, { id: BOT }] }), [BOT, NOT_A_USER]);
+    assert.deepEqual(withLists({ mentions: [{ id: OTHER_BOT, bot: false }, { id: BOT }] }), [
       BOT,
       NOT_A_USER,
     ]);
-    assert.deepEqual(withLists({ content: 'no token at all' }), [OTHER, NOT_A_USER, BOT]);
-    assert.deepEqual(withLists({ mention_roles: [ROLE, far(5)] }), [NOT_A_USER, OTHER, BOT]);
+    assert.deepEqual(withLists({ mentions: [{ id: OTHER_BOT, bot: null }, { id: BOT }] }), [BOT, NOT_A_USER]);
+    // The lists say more than the text: a bot that is listed counts, in front when it is another one.
+    assert.deepEqual(withLists({ mentions: [{ id: BOT }, { id: IDS.owner }, otherBot] }), [
+      OTHER_BOT,
+      BOT,
+      NOT_A_USER,
+    ]);
+    assert.deepEqual(withLists({ content: 'no token at all' }), [OTHER_BOT, NOT_A_USER, BOT]);
+    assert.deepEqual(
+      withLists({ content: 'no token at all', mentions: [{ id: IDS.owner }, { id: OTHER }] }),
+      [NOT_A_USER],
+    );
+    // A role that Discord lists and that is no bot's own stands nowhere, with a token or without.
+    assert.deepEqual(withLists({ mention_roles: [othersRole, ROLE, far(5)] }), [OTHER_BOT, BOT, NOT_A_USER]);
+    assert.deepEqual(withLists({ mention_roles: [ROLE] }), [OTHER_BOT, BOT]);
+  });
+
+  it('cannot read a message whose list of mentions marks a user as a bot in a way that is no mark', () => {
+    const b = bench();
+    const sent = b.world.owner.post(IDS.channel, `<@${OTHER_BOT}> run the tests`);
+    for (const mark of ['true', 1, 0, {}, []]) {
+      const outcomes = b.take('MESSAGE_CREATE', { ...sent, mentions: [{ id: OTHER_BOT, bot: mark }] });
+      assert.deepEqual(verdicts(outcomes), ['nothing: unreadable mentions.bot'], JSON.stringify(mark));
+    }
   });
 
   describe('a reply that mentions the author it answers', () => {
@@ -1383,13 +1677,41 @@ describe('the text and the mentions of a message', () => {
       }
     });
 
-    it('at the top is not handed on when it answers somebody else: the author it answers is whom it addresses', () => {
+    it('at the top is this machine’s when it answers a person: the author it answers is nobody a line calls', () => {
       const b = bench();
       const theirs = b.world.stranger.post(IDS.channel, 'what is going on here?');
+      const texts: [typed: string, mentions: string[], becomes: string][] = [
+        ['nothing much', [], 'a task: nothing much'],
+        [`<@${BOT}> tell them`, [BOT], 'a task: tell them'],
+        [`<@!${BOT}>, run the tests`, [BOT], 'a task: run the tests'],
+        ['!status', [], 'the command status'],
+      ];
+      for (const [typed, mentions, becomes] of texts) {
+        const reply = b.world.owner.reply(theirs, typed);
+        assert.equal(reply.mentions.at(-1)?.id, OTHER, typed);
+        const outcomes = b.take('MESSAGE_CREATE', reply);
+        assert.deepEqual(verdicts(outcomes), ['allowed', 'remember'], typed);
+        const message = messageIn(outcomes);
+        assert.ok(message !== undefined);
+        assert.deepEqual(message.mentions, mentions, typed);
+        const intent = routed(message);
+        const routedAs =
+          intent.kind === 'new_task'
+            ? `a task: ${intent.task.prompt}`
+            : intent.kind === 'command' && 'name' in intent.command
+              ? `the command ${intent.command.name}`
+              : intent.kind;
+        assert.equal(routedAs, becomes, typed);
+      }
+    });
+
+    it('at the top is not handed on when it answers another bot: the author it answers is whom it calls', () => {
+      const b = bench();
+      const theirs = b.world.otherBot.post(IDS.channel, 'the build was deployed');
       const texts = ['nothing much', `<@${BOT}> tell them`, `<@!${BOT}>, run the tests`, '!status'];
       for (const text of texts) {
         const reply = b.world.owner.reply(theirs, text);
-        assert.equal(reply.mentions.at(-1)?.id, OTHER, text);
+        assert.deepEqual([reply.mentions.at(-1)?.id, reply.mentions.at(-1)?.bot], [OTHER_BOT, true], text);
         assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', reply)), ['nothing: addressed_to_other'], text);
       }
       assert.equal(b.authors.size, 0);
@@ -1404,69 +1726,101 @@ describe('the text and the mentions of a message', () => {
       }
     });
 
-    it('at the top is not handed on when it answers this bot and its text names somebody else first', () => {
+    it('at the top is not handed on when it answers this bot and its text calls another bot first, and is a task when the text names a person first', () => {
       const b = bench();
       const answer = botPost(b, IDS.channel, { content: '끝났습니다' });
-      const reply = b.world.owner.reply(answer, `<@${OTHER}> what do you think of this?`);
+      const reply = b.world.owner.reply(answer, `<@${OTHER_BOT}> what do you think of this?`);
       assert.deepEqual(
         reply.mentions.map((user) => user.id),
-        [OTHER, BOT],
+        [OTHER_BOT, BOT],
       );
       assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', reply)), ['nothing: addressed_to_other']);
       // The other way round the text addresses this bot, and the task is this bot's.
-      const mine = b.world.owner.reply(answer, `<@${BOT}> ask <@${OTHER}> about this`);
+      const mine = b.world.owner.reply(answer, `<@${BOT}> ask <@${OTHER_BOT}> about this`);
       const message = messageIn(b.take('MESSAGE_CREATE', mine));
-      assert.deepEqual(message?.mentions, [BOT, OTHER]);
+      assert.deepEqual(message?.mentions, [BOT, OTHER_BOT]);
       const intent = message === undefined ? undefined : routed(message);
-      assert.equal(intent?.kind === 'new_task' && intent.task.prompt, `ask <@${OTHER}> about this`);
+      assert.equal(intent?.kind === 'new_task' && intent.task.prompt, `ask <@${OTHER_BOT}> about this`);
+      // A person in front of the text calls nobody: the answer to this bot is this bot's task, as it was typed.
+      const aside = b.world.owner.reply(answer, `<@${OTHER}> what do you think of this?`);
+      assert.deepEqual(
+        aside.mentions.map((user) => user.id),
+        [OTHER, BOT],
+      );
+      const handedOn = messageIn(b.take('MESSAGE_CREATE', aside));
+      assert.deepEqual(handedOn?.mentions, [BOT]);
+      const started = handedOn === undefined ? undefined : routed(handedOn);
+      assert.equal(
+        started?.kind === 'new_task' && started.task.prompt,
+        `<@${OTHER}> what do you think of this?`,
+      );
     });
 
-    it('in the thread of a task goes on with the task when it answers this bot, and is left alone when it answers somebody else', () => {
+    it('in the thread of a task goes on with the task when it answers this bot or a person, and is left alone when it answers another bot', () => {
       const b = bench();
       const { thread } = task(b);
       const progress = botPost(b, thread, { content: '작업 중' });
       const theirs = b.world.stranger.post(thread, 'what is going on here?');
-      const toBot = messageIn(b.take('MESSAGE_CREATE', b.world.owner.reply(progress, 'and the linter')));
-      const toOther = messageIn(b.take('MESSAGE_CREATE', b.world.owner.reply(theirs, 'nothing much')));
-      const toOtherForBot = messageIn(
-        b.take('MESSAGE_CREATE', b.world.owner.reply(theirs, `<@${BOT}> and the linter`)),
-      );
-      assert.ok(toBot !== undefined && toOther !== undefined && toOtherForBot !== undefined);
-      assert.deepEqual(
-        [toBot.mentions, toOther.mentions, toOtherForBot.mentions],
-        [[BOT], [OTHER], [OTHER, BOT]],
-      );
-      assert.deepEqual(routed(toBot, ownsEvery), {
+      const ofOtherBot = b.world.otherBot.post(thread, 'the build was deployed');
+      const handedOn = (to: MessagePayload, text: string): InboundMessage => {
+        const message = messageIn(b.take('MESSAGE_CREATE', b.world.owner.reply(to, text)));
+        assert.ok(message !== undefined, text);
+        return message;
+      };
+      const followUp = (text: string): Intent => ({
         kind: 'follow_up',
         thread: { channel: IDS.channel, threadTs: thread },
-        text: 'and the linter',
+        text,
         attachmentsIgnored: false,
       });
-      assert.deepEqual(routed(toOther, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
-      assert.deepEqual(routed(toOtherForBot, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
+      const toBot = handedOn(progress, 'and the linter');
+      const toPerson = handedOn(theirs, 'nothing much');
+      const toPersonForBot = handedOn(theirs, `<@${BOT}> and the linter`);
+      const toOtherBot = handedOn(ofOtherBot, 'thank you');
+      const toOtherBotForBot = handedOn(ofOtherBot, `<@${BOT}> and the linter`);
+      assert.deepEqual(
+        [
+          toBot.mentions,
+          toPerson.mentions,
+          toPersonForBot.mentions,
+          toOtherBot.mentions,
+          toOtherBotForBot.mentions,
+        ],
+        [[BOT], [], [BOT], [OTHER_BOT], [OTHER_BOT, BOT]],
+      );
+      assert.deepEqual(routed(toBot, ownsEvery), followUp('and the linter'));
+      assert.deepEqual(routed(toPerson, ownsEvery), followUp('nothing much'));
+      assert.deepEqual(routed(toPersonForBot, ownsEvery), followUp('and the linter'));
+      assert.deepEqual(routed(toOtherBot, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
+      assert.deepEqual(routed(toOtherBotForBot, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
     });
 
-    it('to a line of the owner is somebody else as well where Discord lists the owner for it: nobody acts on it', () => {
+    it('to a line of the owner is the next line of the owner, whether or not Discord lists the owner for it', () => {
       // Not known: whether Discord lists the author of a message that the same author answers.
-      // The stand-in does, which is the harder reading: the answer then addresses the owner.
+      // The stand-in does. The owner is a person, and a person is nobody a line calls.
       const b = bench();
       const { first, thread } = task(b);
-      const atTop = b.world.owner.reply(first, 'and the linter');
-      assert.deepEqual(
-        atTop.mentions.map((user) => user.id),
-        [IDS.owner],
-      );
-      assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', atTop)), ['nothing: addressed_to_other']);
+      for (const ping of [true, false]) {
+        const atTop = b.world.owner.reply(first, 'and the linter', { ping });
+        assert.deepEqual(
+          atTop.mentions.map((user) => user.id),
+          ping ? [IDS.owner] : [],
+        );
+        const outcomes = b.take('MESSAGE_CREATE', atTop);
+        assert.deepEqual(verdicts(outcomes), ['allowed', 'remember']);
+        const started = messageIn(outcomes);
+        assert.deepEqual(started?.mentions, []);
+        assert.equal(started === undefined ? undefined : routed(started).kind, 'new_task');
+      }
       const inThread = b.world.owner.reply(b.world.owner.post(thread, 'and the linter'), 'and the types');
       const message = messageIn(b.take('MESSAGE_CREATE', inThread));
-      assert.deepEqual(message?.mentions, [IDS.owner]);
+      assert.deepEqual(message?.mentions, []);
       assert.deepEqual(message === undefined ? undefined : routed(message, ownsEvery), {
-        kind: 'ignore',
-        reason: 'addressed_to_other',
+        kind: 'follow_up',
+        thread: { channel: IDS.channel, threadTs: thread },
+        text: 'and the types',
+        attachmentsIgnored: false,
       });
-      // With the switch off Discord lists nobody, and the answer is the next line of the owner.
-      const quiet = b.world.owner.reply(first, 'and the linter', { ping: false });
-      assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', quiet)), ['allowed', 'remember']);
     });
   });
 
@@ -1480,13 +1834,16 @@ describe('the text and the mentions of a message', () => {
     }
   });
 
-  it('in a thread, hands on a message for somebody else with its mentions, and the core leaves it alone', () => {
+  it('in a thread, hands on a line that calls another bot first with whom it calls, and the core leaves it alone', () => {
     const b = bench();
+    const othersRole = otherBotsRole(b);
     const { thread } = task(b);
     for (const [typed, mentions] of [
-      [`<@${OTHER}> what do you think?`, [OTHER]],
-      ['@here the build is red', [NOT_A_USER]],
-      [`<@&${ROLE}> <@${BOT}> the build is red`, [NOT_A_USER, BOT]],
+      [`<@${OTHER_BOT}> what do you think?`, [OTHER_BOT]],
+      [`<@${OTHER_BOT}> <@${BOT}> !stop`, [OTHER_BOT, BOT]],
+      [`<@${OTHER}> ask <@!${OTHER_BOT}> and then <@${BOT}>`, [OTHER_BOT, BOT]],
+      [`<@&${othersRole}> the build is red`, [NOT_A_USER]],
+      [`<@&${othersRole}> <@${BOT}> the build is red`, [NOT_A_USER, BOT]],
     ] as const) {
       const outcomes = b.take('MESSAGE_CREATE', b.world.owner.post(thread, typed));
       assert.deepEqual(verdicts(outcomes), ['allowed', 'remember']);
@@ -1494,6 +1851,37 @@ describe('the text and the mentions of a message', () => {
       assert.ok(message !== undefined);
       assert.deepEqual(message.mentions, mentions);
       assert.deepEqual(routed(message, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
+    }
+  });
+
+  it('in a thread, a line that mentions a person, a role that is no bot’s own or everybody is the task’s: its text is handed on as it was typed', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const lines: [typed: string, mentions: string[], routedAs: string][] = [
+      [`<@${OTHER}> what do you think?`, [], `a reply: <@${OTHER}> what do you think?`],
+      [`<@!${OTHER}> what do you think?`, [], `a reply: <@${OTHER}> what do you think?`],
+      ['@here the build is red', [], 'a reply: @here the build is red'],
+      ['@everyone look at this', [], 'a reply: @everyone look at this'],
+      [`<@&${ROLE}> the build is red`, [], `a reply: <@&${ROLE}> the build is red`],
+      [`<@&${ROLE}> <@${BOT}> the build is red`, [BOT], `a reply: <@&${ROLE}> <@${BOT}> the build is red`],
+      [`<@${OTHER}> <@${BOT}> please go on`, [BOT], `a reply: <@${OTHER}> <@${BOT}> please go on`],
+      // A command behind a name is a command, whoever the name is: the task of the thread is stopped.
+      [`<@${OTHER}> !stop`, [], 'the command stop'],
+    ];
+    for (const [typed, mentions, routedAs] of lines) {
+      const outcomes = b.take('MESSAGE_CREATE', b.world.owner.post(thread, typed));
+      assert.deepEqual(verdicts(outcomes), ['allowed', 'remember'], typed);
+      const message = messageIn(outcomes);
+      assert.ok(message !== undefined);
+      assert.deepEqual(message.mentions, mentions, typed);
+      const intent = routed(message, ownsEvery);
+      const became =
+        intent.kind === 'follow_up'
+          ? `a reply: ${intent.text}`
+          : intent.kind === 'command' && 'name' in intent.command
+            ? `the command ${intent.command.name}`
+            : intent.kind;
+      assert.equal(became, routedAs, typed);
     }
   });
 });
@@ -1582,19 +1970,25 @@ describe('an update of a message', () => {
     assert.equal(message?.text, 'see https://example.com/builds');
   });
 
-  it('is handed on when the edit makes a message at the top address somebody else, so that the core takes the message back', () => {
+  it('is handed on when the edit makes a message at the top call another bot, so that the core takes the message back', () => {
     const b = bench();
     const sent = b.world.owner.post(IDS.channel, 'run the tests');
     b.take('MESSAGE_CREATE', sent);
-    const edited = b.world.owner.edit(sent, `<@${IDS.stranger}> run the tests`);
-    const outcomes = b.take('MESSAGE_UPDATE', edited);
-    assert.deepEqual(verdicts(outcomes), ['allowed as message_changed', 'remember']);
-    const message = messageIn(outcomes);
-    assert.ok(message !== undefined);
-    assert.deepEqual(message.mentions, [IDS.stranger]);
-    // As the core routes it, the message no longer asks for what it asked before.
-    const intent = routed({ ...message, subtype: undefined });
-    assert.notEqual(intent.kind === 'new_task' && intent.task.prompt, 'run the tests');
+    // The other bot is called, and then a person is named: neither edit is kept from the core.
+    for (const [somebody, mentions] of [
+      [IDS.otherBot, [IDS.otherBot]],
+      [IDS.stranger, []],
+    ] as const) {
+      const edited = b.world.owner.edit(sent, `<@${somebody}> run the tests`);
+      const outcomes = b.take('MESSAGE_UPDATE', edited);
+      assert.deepEqual(verdicts(outcomes), ['allowed as message_changed', 'remember']);
+      const message = messageIn(outcomes);
+      assert.ok(message !== undefined);
+      assert.deepEqual(message.mentions, mentions);
+      // As the core routes it, the message no longer asks for what it asked before.
+      const intent = routed({ ...message, subtype: undefined });
+      assert.notEqual(intent.kind === 'new_task' && intent.task.prompt, 'run the tests');
+    }
   });
 
   it("is handed on as written by a bot when it is the bot's own edit, which authorization refuses without a word", () => {
@@ -1697,23 +2091,66 @@ describe('a deletion of a message', () => {
     ]);
   });
 
-  it('is not handed on for a message the adapter does not remember having handed on', () => {
+  it('is handed on without a user for a message the adapter does not remember having handed on', () => {
+    assert.equal(
+      discordProfile.deletionNamesAuthor,
+      false,
+      'the chat profile says that a deletion names none',
+    );
     const b = bench();
     const sent = b.world.owner.post(IDS.channel, 'run the tests');
-    // The adapter never saw the message, or has forgotten it.
-    assert.deepEqual(verdicts(b.take('MESSAGE_DELETE', b.world.owner.remove(sent))), [
-      'nothing: not_remembered',
+    // The adapter never saw the message, or has forgotten it: an earlier process handed it on.
+    const outcomes = b.take('MESSAGE_DELETE', b.world.owner.remove(sent));
+    assert.deepEqual(outcomes, [
+      {
+        kind: 'message',
+        message: {
+          kind: 'message',
+          ref: { channel: IDS.channel, ts: sent.id },
+          surface: 'dm',
+          teamId: IDS.guild,
+          subtype: 'message_deleted',
+          text: '',
+          mentions: [],
+          hasFiles: false,
+        },
+      },
     ]);
-    // A message of the bot is never remembered, so its deletion is never handed on.
+    assert.equal(Object.hasOwn(messageIn(outcomes) ?? {}, 'userId'), false, 'the event names no user');
+    assert.deepEqual(verdicts(outcomes), [TAKES_BACK]);
+    // A message of the bot is never remembered, so its deletion names no user either.
     const own = botPost(b, IDS.channel, { content: '끝났습니다' });
     b.take('MESSAGE_CREATE', own);
     const removed = b.world.deleteMessage(IDS.channel, own.id, b.world.bot).d;
-    assert.deepEqual(verdicts(b.take('MESSAGE_DELETE', removed)), ['nothing: not_remembered']);
-    // Neither is a message that was not handed on because it addressed somebody else.
-    const forOther = b.world.owner.post(IDS.channel, `<@${IDS.stranger}> hello`);
-    b.take('MESSAGE_CREATE', forOther);
-    assert.deepEqual(verdicts(b.take('MESSAGE_DELETE', b.world.owner.remove(forOther))), [
-      'nothing: not_remembered',
+    assert.deepEqual(verdicts(b.take('MESSAGE_DELETE', removed)), [TAKES_BACK]);
+    // Neither does that of a message that was not handed on because it called another bot.
+    const forOther = b.world.owner.post(IDS.channel, `<@${IDS.otherBot}> hello`);
+    assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', forOther)), ['nothing: addressed_to_other']);
+    const unheard = b.take('MESSAGE_DELETE', b.world.owner.remove(forOther));
+    assert.deepEqual(verdicts(unheard), [TAKES_BACK]);
+    assert.equal(messageIn(unheard)?.userId, undefined);
+  });
+
+  it('of a message in a thread that the adapter does not remember is handed on without a user, under the name of the message', () => {
+    const b = bench();
+    const { thread } = task(b);
+    const reply = b.world.owner.post(thread, 'and the linter');
+    const outcomes = b.take('MESSAGE_DELETE', b.world.owner.remove(reply));
+    assert.deepEqual(outcomes, [
+      {
+        kind: 'message',
+        message: {
+          kind: 'message',
+          ref: { channel: IDS.channel, ts: `${thread}:${reply.id}` },
+          threadTs: thread,
+          surface: 'dm',
+          teamId: IDS.guild,
+          subtype: 'message_deleted',
+          text: '',
+          mentions: [],
+          hasFiles: false,
+        },
+      },
     ]);
   });
 
@@ -1726,14 +2163,14 @@ describe('a deletion of a message', () => {
     assert.deepEqual(verdicts(outcomes), ['refused: subtype']);
   });
 
-  it('is not handed on when what the adapter remembers is no id of a user', () => {
+  it('is handed on without a user when what the adapter remembers is no id of a user', () => {
     const b = bench();
     const deleted = b.world.owner.remove(b.world.owner.post(IDS.channel, 'run the tests'));
-    for (const author of ['', 'owner', 7, null, {}, [IDS.owner], Number(IDS.owner)]) {
+    for (const author of [undefined, '', 'owner', 7, null, {}, [IDS.owner], Number(IDS.owner)]) {
       const remembers: Known = { ...b.known, authorOf: () => author as string };
-      assert.deepEqual(verdicts(readDispatch('MESSAGE_DELETE', deleted, remembers)), [
-        'nothing: not_remembered',
-      ]);
+      const outcomes = readDispatch('MESSAGE_DELETE', deleted, remembers);
+      assert.deepEqual(verdicts(outcomes), [TAKES_BACK], String(author));
+      assert.equal(Object.hasOwn(messageIn(outcomes) ?? {}, 'userId'), false, String(author));
     }
   });
 
@@ -1776,13 +2213,18 @@ describe('a deletion of a message', () => {
       );
       assert.deepEqual(verdicts(outcomes), [
         'allowed as message_deleted',
-        'nothing: not_remembered',
+        TAKES_BACK,
         'nothing: unreadable ids',
         'refused: subtype',
         'nothing: unreadable ids',
       ]);
       assert.deepEqual(messageIn(outcomes)?.ref, { channel: IDS.channel, ts: `${thread}:${remembered.id}` });
       assert.equal(messageIn(outcomes)?.threadTs, thread);
+      // Each names the author the adapter remembers for it, and the one it never saw names none.
+      assert.deepEqual(
+        outcomes.flatMap((outcome) => (outcome.kind === 'message' ? [outcome.message.userId] : [])),
+        [IDS.owner, undefined, IDS.stranger],
+      );
     });
 
     it('is nothing when it lists no message, and is not handed on when its list is none', () => {
@@ -2605,15 +3047,65 @@ describe("the bot's own role", () => {
         [theirs.id, { bot_id: IDS.otherBot }],
       ]);
       const none = [{ kind: 'nothing', reason: 'nothing_listed' }, { kind: 'bot_role' }];
-      assert.deepEqual(b.take('GUILD_CREATE', guild), none);
+      // The role of another bot is that bot's own, which the server says as well.
+      const ofAnother = (roleId: string): Outcome => ({ kind: 'other_bot_role', roleId, is: true });
+      assert.deepEqual(b.take('GUILD_CREATE', guild), [...none, ofAnother(theirs.id)]);
       assert.deepEqual(readDispatch('GUILD_CREATE', { ...guild, roles: [] }, b.known), none);
-      // The bot is told apart from its application, also where the two would be the same number.
+      // The bot is told apart from its application, also where the two would be the same number:
+      // a role whose tags name another id than the bot's user is another bot's.
       const ofTheApplication = [{ id: far(7), name: 'bridge', tags: { bot_id: IDS.application } }];
-      assert.deepEqual(readDispatch('GUILD_CREATE', { ...guild, roles: ofTheApplication }, b.known), none);
-      // A tag of another kind makes no role the bot's.
+      assert.deepEqual(readDispatch('GUILD_CREATE', { ...guild, roles: ofTheApplication }, b.known), [
+        ...none,
+        ofAnother(far(7)),
+      ]);
+      // A tag of another kind makes no role the bot's, and none another bot's.
       const linked = [{ id: far(7), name: 'bridge', tags: { integration_id: BOT, guild_connections: null } }];
       assert.deepEqual(readDispatch('GUILD_CREATE', { ...guild, roles: linked }, b.known), none);
       assert.equal(b.known.botRoleId, undefined);
+    });
+
+    it('takes no role for a bot’s own whose tags name no bot, whatever else they name and whether or not Discord manages the role: a line that names such a role first is this machine’s', () => {
+      // documented: topics/permissions (Role Tags Structure): beside `bot_id` the tags of a role
+      // may name an integration and a subscription, and say by a key that holds `null` that the
+      // role is the one of the boosters, is for purchase, or is a linked role; (Role Structure):
+      // `managed`, "whether this role is managed by an integration".
+      const b = connected();
+      const tagged: Json[] = [
+        {},
+        { bot_id: null },
+        { integration_id: far(31) },
+        { premium_subscriber: null },
+        { subscription_listing_id: far(32), available_for_purchase: null },
+        { guild_connections: null },
+        { integration_id: IDS.otherBot, premium_subscriber: null, guild_connections: null },
+      ];
+      const roles = tagged.map((tags, index) => ({
+        id: far(40 + index),
+        name: `role ${index}`,
+        managed: true,
+        tags,
+      }));
+      const guild = b.world.guildCreateJson();
+      // As the server lists them when the bot connects: the bot's own role is said, and nothing of these.
+      assert.deepEqual(b.take('GUILD_CREATE', { ...guild, roles: [...(guild.roles as Json[]), ...roles] }), [
+        { kind: 'nothing', reason: 'nothing_listed' },
+        { kind: 'bot_role', roleId: OWN },
+      ]);
+      const sent = b.world.owner.post(IDS.channel, 'run the tests');
+      for (const role of roles) {
+        const where = JSON.stringify(role.tags);
+        // As they are made or changed while it is connected.
+        for (const name of ['GUILD_ROLE_CREATE', 'GUILD_ROLE_UPDATE']) {
+          assert.deepEqual(b.take(name, { guild_id: IDS.guild, role }), [NOTHING_OF_IT], where);
+        }
+        const typed = `<@&${role.id}> run the tests`;
+        const outcomes = b.take('MESSAGE_CREATE', { ...sent, content: typed, mention_roles: [role.id] });
+        assert.deepEqual(verdicts(outcomes), ['allowed', 'remember'], where);
+        assert.deepEqual(messageIn(outcomes)?.mentions, [], where);
+        assert.equal(messageIn(outcomes)?.text, typed, where);
+      }
+      assert.equal(b.otherBotRoles.size, 0);
+      assert.equal(b.known.botRoleId, OWN);
     });
 
     it('is the first of the roles the server lists for this bot when it lists two', () => {
@@ -2708,19 +3200,24 @@ describe("the bot's own role", () => {
       ]);
     });
 
-    it('is not learned from a role of another bot or of nobody: such an event is nothing', () => {
+    it('is not learned from a role of another bot or of nobody: such an event says nothing of the bot’s own role', () => {
       const b = connected();
+      let theirs = '';
       const outcomes = b.during(() => {
         const auditors = b.world.addRole({ name: 'auditors' });
         b.world.changeRole(auditors.id, { mentionable: false });
         b.world.changeRole(ROLE, { name: 'ops' });
-        b.world.addRole({ name: 'other-bot', mentionable: false, botId: IDS.otherBot });
+        theirs = b.world.addRole({ name: 'other-bot', mentionable: false, botId: IDS.otherBot }).id;
         b.world.removeRole(auditors.id);
       });
-      assert.deepEqual(
-        outcomes,
-        ['made', 'changed', 'changed', 'made', 'deleted'].map(() => NOTHING_OF_IT),
-      );
+      // The role of another bot is learned as that, and nothing else is said of any of them.
+      assert.deepEqual(outcomes, [
+        NOTHING_OF_IT,
+        NOTHING_OF_IT,
+        NOTHING_OF_IT,
+        { kind: 'other_bot_role', roleId: theirs, is: true },
+        NOTHING_OF_IT,
+      ]);
       assert.equal(b.known.botRoleId, OWN);
     });
 
@@ -2749,13 +3246,18 @@ describe("the bot's own role", () => {
         { ...untagged, tags: null },
         { ...untagged, tags: {} },
         { ...untagged, tags: { bot_id: null } },
-        { ...untagged, tags: { bot_id: IDS.otherBot } },
       ];
       for (const role of noLonger) {
         assert.deepEqual(readDispatch('GUILD_ROLE_UPDATE', { ...update.data, role }, b.known), [
           { kind: 'bot_role' },
         ]);
       }
+      // Tags that name another bot say both: the bot has no role of its own, and the role is that bot's.
+      const ofAnother = { ...untagged, tags: { bot_id: IDS.otherBot } };
+      assert.deepEqual(readDispatch('GUILD_ROLE_UPDATE', { ...update.data, role: ofAnother }, b.known), [
+        { kind: 'bot_role' },
+        { kind: 'other_bot_role', roleId: OWN, is: true },
+      ]);
       // The same update of a role the adapter did not take for the bot's own is nothing.
       assert.deepEqual(readDispatch('GUILD_ROLE_UPDATE', { ...update.data, role: untagged }, bench().known), [
         NOTHING_OF_IT,
@@ -2804,33 +3306,43 @@ describe("the bot's own role", () => {
   });
 
   describe('in the mentions of a message', () => {
-    /** What Discord lists for a message: the users, the roles, and whether it mentions everyone. */
-    const lists = (users: string[] = [], roles: string[] = [], everyone = false): Listed => ({
+    /** Another bot of the server, and the role the adapter has learned to be its own. */
+    const OTHER_BOT = IDS.otherBot;
+    const OTHERS_ROLE = far(7);
+    const isOtherBotRole = (role: string): boolean => role === OTHERS_ROLE;
+
+    /** What Discord lists for a message: the users, of whom it marks the two bots as bots, and the roles. */
+    const lists = (users: string[] = [], roles: string[] = []): Listed => ({
       users,
+      bots: users.filter((user) => user === BOT || user === OTHER_BOT),
       roles,
-      everyone,
     });
 
-    /** Whom a text mentions for this bot, whose own role is known. */
-    const mentioned = (typed: string, listed: Listed): string[] => mentionsOf(typed, listed, BOT, OWN);
+    /** Whom a text calls for this bot, whose own role is known. */
+    const mentioned = (typed: string, listed: Listed): string[] =>
+      mentionsOf(typed, listed, BOT, OWN, isOtherBotRole);
 
     it('counts as a mention of this bot when Discord lists the role, in the place its token has in the text', () => {
       const cases: [typed: string, listed: Listed, mentions: string[]][] = [
         [`<@&${OWN}> fix the build`, lists([], [OWN]), [BOT]],
-        [`<@&${OWN}> ask <@${OTHER}>`, lists([OTHER], [OWN]), [BOT, OTHER]],
-        [`<@${OTHER}> and <@&${OWN}>`, lists([OTHER], [OWN]), [OTHER, BOT]],
-        [`<@&${OWN}> and <@&${ROLE}>`, lists([], [OWN, ROLE]), [BOT, NOT_A_USER]],
-        [`<@&${ROLE}> and <@&${OWN}>`, lists([], [ROLE, OWN]), [NOT_A_USER, BOT]],
-        [`@everyone <@&${OWN}> the build is red`, lists([], [OWN], true), [NOT_A_USER, BOT]],
-        [`<@&${OWN}> tell @here`, lists([], [OWN], true), [BOT, NOT_A_USER]],
+        [`<@&${OWN}> ask <@${OTHER_BOT}>`, lists([OTHER_BOT], [OWN]), [BOT, OTHER_BOT]],
+        [`<@${OTHER_BOT}> and <@&${OWN}>`, lists([OTHER_BOT], [OWN]), [OTHER_BOT, BOT]],
+        [`<@&${OWN}> and <@&${OTHERS_ROLE}>`, lists([], [OWN, OTHERS_ROLE]), [BOT, NOT_A_USER]],
+        [`<@&${OTHERS_ROLE}> and <@&${OWN}>`, lists([], [OTHERS_ROLE, OWN]), [NOT_A_USER, BOT]],
         [`no space<@&${OWN}>around`, lists([], [OWN]), [BOT]],
+        // A person, a role of nobody and everybody stand nowhere, in front of the role or behind it.
+        [`<@&${OWN}> ask <@${OTHER}>`, lists([OTHER], [OWN]), [BOT]],
+        [`<@${OTHER}> and <@&${OWN}>`, lists([OTHER], [OWN]), [BOT]],
+        [`<@&${ROLE}> and <@&${OWN}>`, lists([], [ROLE, OWN]), [BOT]],
+        [`@everyone <@&${OWN}> the build is red`, lists([], [OWN]), [BOT]],
+        [`<@&${OWN}> tell @here`, lists([], [OWN]), [BOT]],
         // The role and the user are one bot: it stands in the list once, where the first of its tokens stands.
         [`<@&${OWN}> <@${BOT}> status`, lists([BOT], [OWN]), [BOT]],
-        [`<@${OTHER}> <@${BOT}> <@&${OWN}>`, lists([OTHER, BOT], [OWN]), [OTHER, BOT]],
-        [`<@&${OWN}> <@${OTHER}> <@${BOT}>`, lists([OTHER, BOT], [OWN]), [BOT, OTHER]],
+        [`<@${OTHER_BOT}> <@${BOT}> <@&${OWN}>`, lists([OTHER_BOT, BOT], [OWN]), [OTHER_BOT, BOT]],
+        [`<@&${OWN}> <@${OTHER_BOT}> <@${BOT}>`, lists([OTHER_BOT, BOT], [OWN]), [BOT, OTHER_BOT]],
         [`<@&${OWN}> <@&${OWN}>`, lists([], [OWN, OWN]), [BOT]],
         // The user of the bot stands in the text, and Discord lists the role alone: the role counts.
-        [`<@${OTHER}> <@${BOT}> <@&${OWN}>`, lists([OTHER], [OWN]), [OTHER, BOT]],
+        [`<@${OTHER_BOT}> <@${BOT}> <@&${OWN}>`, lists([OTHER_BOT], [OWN]), [OTHER_BOT, BOT]],
       ];
       assert.deepEqual(
         cases.map(([typed, listed]) => mentioned(typed, listed)),
@@ -2851,19 +3363,21 @@ describe("the bot's own role", () => {
         typed.map((text) => mentioned(text, lists())),
         typed.map(() => []),
       );
-      assert.deepEqual(mentioned(`<@&${OWN}> <@${OTHER}> look`, lists([OTHER])), [OTHER]);
+      assert.deepEqual(mentioned(`<@&${OWN}> <@${OTHER_BOT}> look`, lists([OTHER_BOT])), [OTHER_BOT]);
       // The token of a user with the id of the role names no role, and nobody Discord lists.
-      assert.deepEqual(mentioned(`<@${OWN}> <@${OTHER}> look`, lists([OTHER])), [OTHER]);
+      assert.deepEqual(mentioned(`<@${OWN}> <@${OTHER_BOT}> look`, lists([OTHER_BOT])), [OTHER_BOT]);
     });
 
     it('comes last, as this bot does, when Discord lists the role and no token names it', () => {
       const cases: [typed: string, listed: Listed, mentions: string[]][] = [
         ['run the tests', lists([], [OWN]), [BOT]],
-        [`<@${OTHER}> look`, lists([OTHER], [OWN]), [OTHER, BOT]],
-        ['run the tests', lists([OTHER], [OWN]), [OTHER, BOT]],
-        // Another role without a token stands in front as somebody else; the bot's own does not.
-        ['run the tests', lists([], [ROLE, OWN]), [NOT_A_USER, BOT]],
+        [`<@${OTHER_BOT}> look`, lists([OTHER_BOT], [OWN]), [OTHER_BOT, BOT]],
+        ['run the tests', lists([OTHER_BOT], [OWN]), [OTHER_BOT, BOT]],
+        // The role of another bot without a token stands in front as somebody else; the bot's own does not.
+        ['run the tests', lists([], [OTHERS_ROLE, OWN]), [NOT_A_USER, BOT]],
         ['run the tests', lists([BOT], [OWN]), [BOT]],
+        // A person and a role of nobody without a token stand nowhere.
+        ['run the tests', lists([OTHER], [ROLE, OWN]), [BOT]],
         // A token of a user with the id of the role is no token of the role.
         [`<@${OWN}> run the tests`, lists([], [OWN]), [BOT]],
       ];
@@ -2873,36 +3387,45 @@ describe("the bot's own role", () => {
       );
     });
 
-    it('leaves every other role somebody else', () => {
+    it('leaves the role of another bot somebody else, and every other role nobody', () => {
       const cases: [typed: string, listed: Listed, mentions: string[]][] = [
-        [`<@&${ROLE}> look`, lists([], [ROLE]), [NOT_A_USER]],
-        [`<@&${ROLE}> <@${BOT}> look`, lists([BOT], [ROLE]), [NOT_A_USER, BOT]],
-        [`<@&${far(5)}> <@&${OWN}> look`, lists([], [far(5), OWN]), [NOT_A_USER, BOT]],
-        ['run the tests', lists([], [ROLE]), [NOT_A_USER]],
-        ['run the tests', lists([BOT], [ROLE]), [NOT_A_USER, BOT]],
+        [`<@&${OTHERS_ROLE}> look`, lists([], [OTHERS_ROLE]), [NOT_A_USER]],
+        [`<@&${OTHERS_ROLE}> <@${BOT}> look`, lists([BOT], [OTHERS_ROLE]), [NOT_A_USER, BOT]],
+        [`<@&${OTHERS_ROLE}> <@&${OWN}> look`, lists([], [OTHERS_ROLE, OWN]), [NOT_A_USER, BOT]],
+        ['run the tests', lists([], [OTHERS_ROLE]), [NOT_A_USER]],
+        ['run the tests', lists([BOT], [OTHERS_ROLE]), [NOT_A_USER, BOT]],
+        [`<@&${ROLE}> look`, lists([], [ROLE]), []],
+        [`<@&${ROLE}> <@${BOT}> look`, lists([BOT], [ROLE]), [BOT]],
+        [`<@&${far(5)}> <@&${OWN}> look`, lists([], [far(5), OWN]), [BOT]],
+        ['run the tests', lists([BOT], [ROLE]), [BOT]],
       ];
       assert.deepEqual(
         cases.map(([typed, listed]) => mentioned(typed, listed)),
         cases.map(([, , mentions]) => mentions),
       );
+      // The bot's own role is never another bot's, whatever the adapter was told of it.
+      assert.deepEqual(
+        mentionsOf(`<@&${OWN}> look`, lists([], [OWN]), BOT, OWN, () => true),
+        [BOT],
+      );
     });
 
-    it('is somebody else like any role while it is not known, or is known as what is no id of Discord', () => {
+    it('calls nobody, like any role that is no bot’s own, while it is not known, or is known as what is no id of Discord', () => {
       const text = `<@&${OWN}> fix the build`;
       const unknown: unknown[] = [
         ...[undefined, null, '', 'the role', 7, Number(OWN), {}, [OWN]],
         ...[` ${OWN}`, `0${OWN}`, `<@&${OWN}>`, '1'.padEnd(16, '0'), '1'.padEnd(21, '0')],
       ];
-      assert.deepEqual(mentionsOf(text, lists([], [OWN]), BOT), [NOT_A_USER]);
+      assert.deepEqual(mentionsOf(text, lists([], [OWN]), BOT), []);
       assert.deepEqual(
         unknown.map((role) => mentionsOf(text, lists([], [OWN]), BOT, role as string)),
-        unknown.map(() => [NOT_A_USER]),
+        unknown.map(() => []),
       );
       // A role that is known and is not this one changes nothing either.
-      assert.deepEqual(mentionsOf(text, lists([], [OWN]), BOT, ROLE), [NOT_A_USER]);
+      assert.deepEqual(mentionsOf(text, lists([], [OWN]), BOT, ROLE), []);
       // What is no id is no role of the bot, also where the very same value stands in the list.
       for (const role of ['', 'the role', `0${OWN}`]) {
-        assert.deepEqual(mentionsOf('run the tests', lists([], [role]), BOT, role), [NOT_A_USER], role);
+        assert.deepEqual(mentionsOf('run the tests', lists([], [role]), BOT, role), [], role);
       }
     });
 
@@ -2912,8 +3435,8 @@ describe("the bot's own role", () => {
       const next = random(20_261_209);
       const pick = <Value>(values: readonly Value[]): Value =>
         values[Math.floor(next() * values.length)] as Value;
-      const USERS: string[] = [OTHER, IDS.owner, IDS.otherBot];
-      const ROLES: string[] = [ROLE, far(5)];
+      const USERS: string[] = [OTHER, IDS.owner, OTHER_BOT];
+      const ROLES: string[] = [ROLE, far(5), OTHERS_ROLE];
       const pieces = [
         ...USERS.flatMap((user) => [`<@${user}>`, `<@!${user}>`, `\`<@${user}>\``]),
         ...ROLES.flatMap((role) => [`<@&${role}>`, `<@&${role}`]),
@@ -2923,29 +3446,34 @@ describe("the bot's own role", () => {
       const some = <Value>(values: readonly Value[]): Value[] => values.filter(() => next() < 0.4);
       let first = 0;
       let unplaced = 0;
+      let behindAnother = 0;
       for (let round = 0; round < 20_000; round += 1) {
         const text = Array.from({ length: 1 + Math.floor(next() * 8) }, () => pick(pieces)).join('');
         const users = some(USERS);
         const roles = some(ROLES);
-        const everyone = next() < 0.3;
         const listsTheRole = next() < 0.7;
         const withRole = mentionsOf(
           text,
-          lists(users, listsTheRole ? [...roles, OWN] : roles, everyone),
+          lists(users, listsTheRole ? [...roles, OWN] : roles),
           BOT,
           OWN,
+          isOtherBotRole,
         );
         const withUser = mentionsOf(
           text.replaceAll(`<@&${OWN}>`, `<@${BOT}>`),
-          lists(listsTheRole ? [...users, BOT] : users, roles, everyone),
+          lists(listsTheRole ? [...users, BOT] : users, roles),
           BOT,
+          undefined,
+          isOtherBotRole,
         );
-        assert.deepEqual(withRole, withUser, JSON.stringify([text, users, roles, everyone, listsTheRole]));
+        assert.deepEqual(withRole, withUser, JSON.stringify([text, users, roles, listsTheRole]));
         if (withRole[0] === BOT) first += 1;
+        if (withRole.includes(BOT) && withRole[0] !== BOT) behindAnother += 1;
         if (listsTheRole && !text.includes(`<@&${OWN}>`)) unplaced += 1;
       }
       // Each happens often enough for the run to say something.
       assert.ok(first > 300, `the role came first only ${first} times`);
+      assert.ok(behindAnother > 300, `the role came behind another bot only ${behindAnother} times`);
       assert.ok(unplaced > 1_000, `only ${unplaced} lists held the role without its token`);
     });
   });
@@ -3039,7 +3567,14 @@ describe("the bot's own role", () => {
   });
 
   describe('in a message of the owner', () => {
-    type Line = { first: string; typed: string; becomes: string[]; text?: string; mentions?: string[] };
+    type Line = {
+      first: string;
+      /** What the owner types: a text, or one that names the role of the other bot, which the bench makes first. */
+      typed: string | ((othersRole: string) => string);
+      becomes: string[];
+      text?: string | ((othersRole: string) => string);
+      mentions?: string[];
+    };
     const HANDED_ON = ['allowed', 'remember'];
     const lines: Line[] = [
       {
@@ -3057,11 +3592,18 @@ describe("the bot's own role", () => {
         mentions: [BOT],
       },
       {
-        first: 'the role of this bot, with another user behind it',
+        first: 'the role of this bot, with a person behind it',
         typed: `<@&${OWN}> ask <@${OTHER}> about the build`,
         becomes: HANDED_ON,
         text: `ask <@${OTHER}> about the build`,
-        mentions: [BOT, OTHER],
+        mentions: [BOT],
+      },
+      {
+        first: 'the role of this bot, with another bot behind it',
+        typed: `<@&${OWN}> ask <@${IDS.otherBot}> about the build`,
+        becomes: HANDED_ON,
+        text: `ask <@${IDS.otherBot}> about the build`,
+        mentions: [BOT, IDS.otherBot],
       },
       {
         first: 'the role of this bot, with its user behind it',
@@ -3092,24 +3634,49 @@ describe("the bot's own role", () => {
         mentions: [],
       },
       {
-        first: 'another user, with the role of this bot behind it',
+        first: 'a person, with the role of this bot behind it',
         typed: `<@${OTHER}> and <@&${OWN}> status?`,
-        becomes: ['nothing: addressed_to_other'],
+        becomes: HANDED_ON,
+        text: `<@${OTHER}> and <@&${OWN}> status?`,
+        mentions: [BOT],
       },
       {
-        first: 'another role, with the role of this bot behind it',
+        first: 'a role that is no bot’s own, with the role of this bot behind it',
         typed: `<@&${ROLE}> <@&${OWN}> the build is red`,
-        becomes: ['nothing: addressed_to_other'],
+        becomes: HANDED_ON,
+        text: `<@&${ROLE}> <@&${OWN}> the build is red`,
+        mentions: [BOT],
       },
       {
         first: 'everyone, with the role of this bot behind it',
         typed: `@everyone <@&${OWN}> the build is red`,
+        becomes: HANDED_ON,
+        text: `@everyone <@&${OWN}> the build is red`,
+        mentions: [BOT],
+      },
+      {
+        first: 'a role that is no bot’s own',
+        typed: `<@&${ROLE}> the build is red`,
+        becomes: HANDED_ON,
+        text: `<@&${ROLE}> the build is red`,
+        mentions: [],
+      },
+      {
+        first: 'another bot, with the role of this bot behind it',
+        typed: `<@${IDS.otherBot}> and <@&${OWN}> status?`,
         becomes: ['nothing: addressed_to_other'],
       },
       {
-        first: 'another role',
-        typed: `<@&${ROLE}> the build is red`,
+        first: 'the role of another bot, with the role of this bot behind it',
+        typed: (othersRole) => `<@&${othersRole}> <@&${OWN}> the build is red`,
         becomes: ['nothing: addressed_to_other'],
+      },
+      {
+        first: 'the role of this bot, with the role of another bot behind it',
+        typed: (othersRole) => `<@&${OWN}> tell <@&${othersRole}> that the build is red`,
+        becomes: HANDED_ON,
+        text: (othersRole) => `tell <@&${othersRole}> that the build is red`,
+        mentions: [BOT, NOT_A_USER],
       },
     ];
 
@@ -3118,10 +3685,11 @@ describe("the bot's own role", () => {
         text === undefined ? 'not handed on' : 'handed on'
       }`, () => {
         const b = connected();
-        const sent = b.world.owner.post(IDS.channel, typed);
+        const othersRole = otherBotsRole(b);
+        const sent = b.world.owner.post(IDS.channel, typeof typed === 'string' ? typed : typed(othersRole));
         const outcomes = b.take('MESSAGE_CREATE', sent);
         assert.deepEqual(verdicts(outcomes), becomes);
-        assert.equal(messageIn(outcomes)?.text, text);
+        assert.equal(messageIn(outcomes)?.text, typeof text === 'function' ? text(othersRole) : text);
         assert.deepEqual(messageIn(outcomes)?.mentions, mentions);
       });
     }
@@ -3164,13 +3732,25 @@ describe("the bot's own role", () => {
         text: 'and the linter',
         attachmentsIgnored: false,
       });
-      // Behind somebody else the role of the bot does not make the line the bot's.
+      // Behind another bot the role of the bot does not make the line the bot's.
       const theirs = messageIn(
-        b.take('MESSAGE_CREATE', b.world.owner.post(thread, `<@${OTHER}> ask <@&${OWN}> about it`)),
+        b.take('MESSAGE_CREATE', b.world.owner.post(thread, `<@${IDS.otherBot}> ask <@&${OWN}> about it`)),
       );
       assert.ok(theirs !== undefined);
-      assert.deepEqual(theirs.mentions, [OTHER, BOT]);
+      assert.deepEqual(theirs.mentions, [IDS.otherBot, BOT]);
       assert.deepEqual(routed(theirs, ownsEvery), { kind: 'ignore', reason: 'addressed_to_other' });
+      // Behind a person it does: the line goes on with the task, as it was typed.
+      const aside = messageIn(
+        b.take('MESSAGE_CREATE', b.world.owner.post(thread, `<@${OTHER}> ask <@&${OWN}> about it`)),
+      );
+      assert.ok(aside !== undefined);
+      assert.deepEqual(aside.mentions, [BOT]);
+      assert.deepEqual(routed(aside, ownsEvery), {
+        kind: 'follow_up',
+        thread: { channel: IDS.channel, threadTs: thread },
+        text: `<@${OTHER}> ask <@&${OWN}> about it`,
+        attachmentsIgnored: false,
+      });
     });
 
     it('counts in an edit as in a new message', () => {
@@ -3198,32 +3778,38 @@ describe("the bot's own role", () => {
       );
       // Discord lists another role, and not the one whose token stands in front: nothing is taken off.
       const other = b.take('MESSAGE_CREATE', { ...sent, id: far(31), mention_roles: [ROLE] });
-      assert.deepEqual(verdicts(other), ['nothing: addressed_to_other']);
+      assert.deepEqual(verdicts(other), HANDED_ON);
+      assert.deepEqual(
+        [messageIn(other)?.text, messageIn(other)?.mentions],
+        [`<@&${OWN}> fix the build`, []],
+      );
     });
 
-    it('is somebody else, as every role is, while the roles of the server have shown no role of the bot', () => {
+    it('calls nobody, as every role does that is no bot’s own, while the roles of the server have shown no role of the bot: the line is the machine’s, as it was typed', () => {
       const typed = `<@&${OWN}> fix the build`;
       const untold = bench();
       const inThread = task(untold).thread;
-      assert.deepEqual(verdicts(untold.take('MESSAGE_CREATE', untold.world.owner.post(IDS.channel, typed))), [
-        'nothing: addressed_to_other',
-      ]);
+      const atTop = untold.take('MESSAGE_CREATE', untold.world.owner.post(IDS.channel, typed));
+      assert.deepEqual(verdicts(atTop), HANDED_ON);
+      assert.deepEqual([messageIn(atTop)?.text, messageIn(atTop)?.mentions], [typed, []]);
       const reply = messageIn(untold.take('MESSAGE_CREATE', untold.world.owner.post(inThread, typed)));
-      assert.deepEqual([reply?.text, reply?.mentions], [typed, [NOT_A_USER]]);
+      assert.deepEqual([reply?.text, reply?.mentions], [typed, []]);
 
       // The same once the role is deleted, whatever a message still lists.
       const b = connected();
       const sent = b.world.owner.post(IDS.channel, typed);
       b.during(() => b.world.removeRole(OWN));
       assert.equal(b.known.botRoleId, undefined);
-      assert.deepEqual(verdicts(b.take('MESSAGE_CREATE', sent)), ['nothing: addressed_to_other']);
+      const afterwards = b.take('MESSAGE_CREATE', sent);
+      assert.deepEqual(verdicts(afterwards), HANDED_ON);
+      assert.deepEqual([messageIn(afterwards)?.text, messageIn(afterwards)?.mentions], [typed, []]);
 
       // And what is known as the role and is no id of Discord is no role.
       for (const role of ['', 'the role', `0${OWN}`, 7, {}, [OWN]]) {
         const known: Known = { ...untold.known, botRoleId: role as string };
-        assert.deepEqual(verdicts(readDispatch('MESSAGE_CREATE', sent, known)), [
-          'nothing: addressed_to_other',
-        ]);
+        const outcomes = readDispatch('MESSAGE_CREATE', sent, known);
+        assert.deepEqual(verdicts(outcomes), HANDED_ON);
+        assert.deepEqual([messageIn(outcomes)?.text, messageIn(outcomes)?.mentions], [typed, []]);
       }
     });
   });
@@ -3359,7 +3945,14 @@ describe('who drives the bridge through Discord', () => {
   // The bridge acts on nothing but what the owner types or presses in the machine channel or in
   // a thread below it, in the one server. An edit or a deletion is never acted on as something
   // new: when it is of a message the owner wrote, the core takes it for the edit or the deletion
-  // it is (`bridge.ts`, step 5), which can only take a waiting message back.
+  // it is (`bridge.ts`, step 5), which can only take a waiting message back. A deletion names no
+  // author on Discord: where the adapter does not remember who wrote the message, the deletion
+  // is handed on without a user, and the core lets it do that one thing and nothing else
+  // (`bridge.ts`, "A deletion that names no user"; its decision table is in `bridge.test.ts`).
+  //
+  // In the machine channel and the threads below it a line of the owner is somebody else's only
+  // when it calls another bot first: a mention of a person, of a role that is no bot's own, of
+  // everyone or of here calls nobody.
 
   /** A server in which a task of the owner runs, and what stands in it besides. */
   type Scene = Bench & {
@@ -3462,6 +4055,74 @@ describe('who drives the bridge through Discord', () => {
     row(
       'the owner types a line at the top whose first mention is this bot',
       (s) => created(s.world.owner.post(IDS.channel, `<@${IDS.bot}> ask <@${IDS.stranger}> later`)),
+      'acted on: new_task',
+    ),
+    // A mention of a person, of a role that is no bot's own, of everyone or of here calls nobody.
+    row(
+      'the owner types a line at the top whose first mention is a person',
+      (s) => created(s.world.owner.post(IDS.channel, `<@${IDS.stranger}> and <@${IDS.bot}>, run the tests`)),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner types a line at the top that mentions a person and no bot',
+      (s) => created(s.world.owner.post(IDS.channel, `<@${IDS.stranger}> can you look at the tests`)),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner types a line at the top that mentions everyone',
+      (s) => created(s.world.owner.post(IDS.channel, '@everyone run the tests')),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner types a line at the top that mentions a role that is no bot’s own',
+      (s) => created(s.world.owner.post(IDS.channel, `<@&${IDS.role}> run the tests`)),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner types a line in the thread of a task whose first mention is a person',
+      (s) => created(s.world.owner.post(s.thread, `<@${IDS.stranger}> what do you think?`)),
+      'acted on: follow_up',
+    ),
+    row(
+      'the owner types a line in the thread of a task that mentions everybody who is here',
+      (s) => created(s.world.owner.post(s.thread, '@here the build is red')),
+      'acted on: follow_up',
+    ),
+    row(
+      'the owner answers a message of a stranger at the top with a reply, which mentions the stranger',
+      (s) =>
+        created(s.world.owner.reply(s.world.stranger.post(IDS.channel, 'what is this?'), 'run the tests')),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner answers a message of a stranger at the top with a reply that names this bot in its text',
+      (s) =>
+        created(
+          s.world.owner.reply(
+            s.world.stranger.post(IDS.channel, 'what is this?'),
+            `<@${IDS.bot}> run the tests`,
+          ),
+        ),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner answers a message of a stranger in the thread of a task with a reply, which mentions the stranger',
+      (s) => created(s.world.owner.reply(s.world.stranger.post(s.thread, 'what is this?'), '!stop')),
+      'acted on: command',
+    ),
+    row(
+      'the owner types a line at the top for which Discord lists a person that the text does not name',
+      (s) => ownerPost(s, { mentions: [{ id: IDS.stranger }] }),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner answers a line of the owner at the top with a reply, for which Discord lists the owner',
+      (s) => ownerPost(s, { type: MESSAGE_TYPE.REPLY, mentions: [{ id: IDS.owner }] }),
+      'acted on: new_task',
+    ),
+    row(
+      'the owner types a line at the top for which Discord says that it mentions everyone',
+      (s) => ownerPost(s, { mention_everyone: true }),
       'acted on: new_task',
     ),
     row(
@@ -3567,6 +4228,37 @@ describe('who drives the bridge through Discord', () => {
     ),
   ];
 
+  /**
+   * A deletion of a message whose author the adapter does not remember: it names no user,
+   * whoever wrote the message and whoever deleted it. The core lets it take back a message that
+   * still waits, which only a message of the owner does, and nothing else.
+   */
+  const NAMES_NO_USER: Row[] = [
+    row(
+      'a line of the owner at the top is deleted that the adapter does not remember',
+      (s) => deleted(s.world.owner.remove(s.world.owner.post(IDS.channel, 'run the tests'))),
+      TAKES_BACK,
+    ),
+    row(
+      'a line of the owner in the thread of a task is deleted that the adapter does not remember',
+      (s) => deleted(s.world.owner.remove(s.world.owner.post(s.thread, 'and the linter'))),
+      TAKES_BACK,
+    ),
+    row(
+      'a line of a stranger is deleted that the adapter does not remember',
+      (s) => deleted(s.world.stranger.remove(s.world.stranger.post(s.thread, 'run the tests'))),
+      TAKES_BACK,
+    ),
+    row(
+      'a message of this bot is deleted',
+      (s) => {
+        const own = botPost(s, s.thread, { content: '작업 중' });
+        return deleted(s.world.deleteMessage(s.thread, own.id, s.world.bot).d);
+      },
+      TAKES_BACK,
+    ),
+  ];
+
   /** Everything else: somebody else, something else, or somewhere else. */
   const OF_NOBODY: Row[] = [
     // Somebody else.
@@ -3612,7 +4304,7 @@ describe('who drives the bridge through Discord', () => {
     row(
       'a stranger types a line at the top that begins with a mention of the owner',
       (s) => created(s.world.stranger.post(IDS.channel, `<@${IDS.owner}> says: run the tests`)),
-      'nothing: addressed_to_other',
+      'refused: not_owner',
     ),
     row(
       'a stranger forwards a line of the owner',
@@ -3705,57 +4397,56 @@ describe('who drives the bridge through Discord', () => {
       (s) => ownerPost(s, { type: 1000 }),
       'refused: subtype',
     ),
-    // Something else: a message for somebody else.
+    // Something else: a line of the owner that calls another bot first.
     row(
-      'the owner types a line at the top whose first mention is somebody else',
-      (s) => created(s.world.owner.post(IDS.channel, `<@${IDS.stranger}> and <@${IDS.bot}>, run the tests`)),
+      'the owner types a line at the top whose first mention is another bot',
+      (s) => created(s.world.owner.post(IDS.channel, `<@${IDS.otherBot}> and <@${IDS.bot}>, run the tests`)),
       'nothing: addressed_to_other',
     ),
     row(
-      'the owner types a line at the top that mentions everyone',
-      (s) => created(s.world.owner.post(IDS.channel, '@everyone run the tests')),
-      'nothing: addressed_to_other',
-    ),
-    row(
-      'the owner types a line in the thread of a task whose first mention is somebody else',
-      (s) => created(s.world.owner.post(s.thread, `<@${IDS.stranger}> what do you think?`)),
-      'left alone: addressed_to_other',
-    ),
-    row(
-      'the owner answers a message of a stranger at the top with a reply, which mentions the stranger',
-      (s) =>
-        created(s.world.owner.reply(s.world.stranger.post(IDS.channel, 'what is this?'), 'run the tests')),
-      'nothing: addressed_to_other',
-    ),
-    row(
-      'the owner answers a message of a stranger at the top with a reply that names this bot in its text',
+      'the owner types a line at the top that calls another bot behind a person and everyone',
       (s) =>
         created(
-          s.world.owner.reply(
-            s.world.stranger.post(IDS.channel, 'what is this?'),
-            `<@${IDS.bot}> run the tests`,
-          ),
+          s.world.owner.post(IDS.channel, `<@${IDS.stranger}> @everyone <@${IDS.otherBot}> run the tests`),
         ),
       'nothing: addressed_to_other',
     ),
     row(
-      'the owner answers a message of a stranger in the thread of a task with a reply, which mentions the stranger',
-      (s) => created(s.world.owner.reply(s.world.stranger.post(s.thread, 'what is this?'), '!stop')),
+      'the owner types a line at the top whose first mention is the role of another bot',
+      (s) => created(s.world.owner.post(IDS.channel, `<@&${otherBotsRole(s)}> <@${IDS.bot}> run the tests`)),
+      'nothing: addressed_to_other',
+    ),
+    row(
+      'the owner types a line in the thread of a task whose first mention is another bot',
+      (s) => created(s.world.owner.post(s.thread, `<@${IDS.otherBot}> what do you think?`)),
       'left alone: addressed_to_other',
     ),
     row(
-      'the owner types a line at the top for which Discord lists a user that the text does not name',
-      (s) => ownerPost(s, { mentions: [{ id: IDS.stranger }] }),
+      'the owner types a command in the thread of a task behind the role of another bot',
+      (s) => created(s.world.owner.post(s.thread, `<@&${otherBotsRole(s)}> !stop`)),
+      'left alone: addressed_to_other',
+    ),
+    row(
+      'the owner answers a message of another bot at the top with a reply, which mentions that bot',
+      (s) => created(s.world.owner.reply(s.world.otherBot.post(IDS.channel, 'deployed'), 'run the tests')),
       'nothing: addressed_to_other',
     ),
     row(
-      'the owner answers a line of the owner at the top with a reply, for which Discord lists the owner',
-      (s) => ownerPost(s, { type: MESSAGE_TYPE.REPLY, mentions: [{ id: IDS.owner }] }),
+      'the owner answers a message of another bot at the top with a reply that names this bot in its text',
+      (s) =>
+        created(
+          s.world.owner.reply(s.world.otherBot.post(IDS.channel, 'deployed'), `<@${IDS.bot}> run the tests`),
+        ),
       'nothing: addressed_to_other',
     ),
     row(
-      'the owner types a line at the top for which Discord says that it mentions everyone',
-      (s) => ownerPost(s, { mention_everyone: true }),
+      'the owner answers a message of another bot in the thread of a task with a reply, which mentions that bot',
+      (s) => created(s.world.owner.reply(s.world.otherBot.post(s.thread, 'deployed'), '!stop')),
+      'left alone: addressed_to_other',
+    ),
+    row(
+      'the owner types a line at the top for which Discord lists another bot that the text does not name',
+      (s) => ownerPost(s, { mentions: [{ id: IDS.otherBot, bot: true }] }),
       'nothing: addressed_to_other',
     ),
     // Something else: an event the conversion cannot read.
@@ -3811,11 +4502,6 @@ describe('who drives the bridge through Discord', () => {
       'Discord adds the preview of a link to a line of the owner',
       (s) => updated(s.world.amend(handedOn(s), { embeds: [{ type: 'link', url: 'https://example.com' }] })),
       'nothing: not_an_edit',
-    ),
-    row(
-      'a line of the owner is deleted that the adapter does not remember',
-      (s) => deleted(s.world.owner.remove(s.world.owner.post(IDS.channel, 'run the tests'))),
-      'nothing: not_remembered',
     ),
     // Somewhere else.
     row(
@@ -3968,14 +4654,14 @@ describe('who drives the bridge through Discord', () => {
     return fates.length > 0 ? fates.join(', ') : verdicts(outcomes).join(', ');
   }
 
-  for (const { what, event, becomes } of [...OF_THE_OWNER, ...TAKEN_BACK, ...OF_NOBODY]) {
+  for (const { what, event, becomes } of [...OF_THE_OWNER, ...TAKEN_BACK, ...NAMES_NO_USER, ...OF_NOBODY]) {
     it(`${what}: ${becomes}`, () => {
       const s = scene();
       assert.equal(fateOf(s, event(s)), becomes);
     });
   }
 
-  it('acts on every row of the owner, takes every row the owner takes back for the change it is, and acts on no other row', () => {
+  it('acts on every row of the owner, takes every row the owner takes back for the change it is, lets a deletion that names no user take back what waits and no more, and acts on no other row', () => {
     const fates = (rows: readonly Row[]): string[] =>
       rows.map(({ event }) => {
         const s = scene();
@@ -3990,9 +4676,17 @@ describe('who drives the bridge through Discord', () => {
       [],
     );
     assert.deepEqual(
+      fates(NAMES_NO_USER).filter((fate) => fate !== TAKES_BACK),
+      [],
+    );
+    assert.deepEqual(
       fates(OF_NOBODY).filter((fate) => fate.startsWith('acted on') || fate.startsWith('allowed')),
       [],
     );
+    // A line of the owner is kept from the bridge, or left alone by it, for one reason: it calls another bot first.
+    const forAnotherBot = OF_NOBODY.filter((each) => each.becomes.endsWith(': addressed_to_other'));
+    assert.equal(forAnotherBot.length, 9);
+    for (const { what } of forAnotherBot) assert.match(what, /another bot/, what);
   });
 
   it('acts on a click of the owner with the server, the owner and the application the adapter is given, and with no other of the three', () => {
@@ -4027,7 +4721,7 @@ describe('who drives the bridge through Discord', () => {
     const ownRole = s.world.guildJson().roles as Json[];
     /** The dispatches the search starts from: every row of the table, a deletion of several messages, the threads and the roles of the server, and a role that is changed. */
     const starts: Sent[] = [
-      ...[...OF_THE_OWNER, ...TAKEN_BACK, ...OF_NOBODY].map(({ event }) => event(s)),
+      ...[...OF_THE_OWNER, ...TAKEN_BACK, ...NAMES_NO_USER, ...OF_NOBODY].map(({ event }) => event(s)),
       ['MESSAGE_DELETE_BULK', { ids: [remembered.id, far(51)], channel_id: s.thread, guild_id: IDS.guild }],
       ['GUILD_CREATE', s.world.guildCreateJson()],
       ['GUILD_ROLE_UPDATE', { guild_id: IDS.guild, role: ownRole.at(-1) }],
@@ -4072,17 +4766,43 @@ describe('who drives the bridge through Discord', () => {
       return (data.type === 0 || data.type === 19) && typeof data.content === 'string';
     }
 
-    /**
-     * Whether Discord lists somebody for a message and does not list this bot, or does not say
-     * whom it lists: such a message is somebody else's, wherever its tokens stand. documented:
-     * resources/message (Message Structure): `mentions`, `mention_roles`, `mention_everyone`.
-     */
-    function listsOnlyOthers(data: Json): boolean {
+    /** The users Discord lists for a message, when it says whom it lists; undefined when it does not. */
+    function usersListedBy(data: Json): unknown[] | undefined {
       const { mentions, mention_roles: roles, mention_everyone: everyone } = data;
-      if (!Array.isArray(mentions) || !Array.isArray(roles) || typeof everyone !== 'boolean') return true;
-      const users = Array.from({ length: mentions.length }, (_, at) => mentions[at] as unknown);
+      if (!Array.isArray(mentions) || !Array.isArray(roles) || typeof everyone !== 'boolean')
+        return undefined;
+      return Array.from({ length: mentions.length }, (_, at) => mentions[at] as unknown);
+    }
+
+    /**
+     * Whether Discord lists another bot for a message and does not list this bot, or does not say
+     * whom it lists: such a message is another bot's, wherever its tokens stand. documented:
+     * resources/message (Message Structure): `mentions`; resources/user (User Structure): `bot`.
+     */
+    function listsOnlyOtherBots(data: Json): boolean {
+      const users = usersListedBy(data);
+      if (users === undefined) return true;
       const listsThisBot = users.some((user) => isObject(user) && user.id === IDS.bot);
-      return !listsThisBot && (users.length > 0 || roles.length > 0 || everyone);
+      const roles = data.mention_roles as unknown[];
+      const listsTheirRole = Array.from({ length: roles.length }, (_, at) => roles[at]).some(
+        (role) => typeof role === 'string' && s.otherBotRoles.has(role),
+      );
+      return !listsThisBot && (listsTheirRole || users.some((user) => isObject(user) && user.bot === true));
+    }
+
+    /**
+     * Whether Discord lists no bot at all for a message: no user it marks as a bot, not this bot,
+     * and no role the adapter knows as a bot's own. Such a message calls nobody, whomever else
+     * it mentions.
+     */
+    function listsNoBot(data: Json): boolean {
+      const users = usersListedBy(data);
+      if (users === undefined) return false;
+      const roles = data.mention_roles as unknown[];
+      const ofABot = (role: unknown): boolean =>
+        role === known.botRoleId || (typeof role === 'string' && s.otherBotRoles.has(role));
+      if (Array.from({ length: roles.length }, (_, at) => roles[at]).some(ofABot)) return false;
+      return !users.some((user) => isObject(user) && (user.id === IDS.bot || user.bot === true));
     }
 
     /**
@@ -4199,6 +4919,9 @@ describe('who drives the bridge through Discord', () => {
       (pick) => [pick()],
       (pick) => ({ id: pick() }),
       (pick) => ({ id: pick(), bot: false }),
+      (pick) => ({ id: pick(), bot: true }),
+      (pick) => [{ id: pick(), bot: true }],
+      (pick) => [{ id: pick() }, { id: pick(), bot: true }],
       (pick) => ({ user: { id: pick() } }),
       (pick) => ({ bot_id: pick() }),
       (pick) => ({ id: pick(), tags: { bot_id: pick() } }),
@@ -4252,15 +4975,18 @@ describe('who drives the bridge through Discord', () => {
       }
     }
 
-    it('hands nothing on from somewhere else, acts on nothing but what the owner typed or pressed in place, takes nothing for a change of a message of the owner that is none, and writes text of an event into nothing but a message', () => {
+    it('hands nothing on from somewhere else, acts on nothing but what the owner typed or pressed in place, takes nothing for a change of a message of the owner that is none, lets a deletion that names no user carry nothing but the place of its message, and writes text of an event into nothing but a message', () => {
       const next = random(20_261_209);
       const pick = <Value>(values: readonly Value[]): Value =>
         values[Math.floor(next() * values.length)] as Value;
       const failures: string[] = [];
       let acted = 0;
       let changed = 0;
+      let nameless = 0;
       let others = 0;
+      let ofPeople = 0;
       let roles = 0;
+      let otherRoles = 0;
       for (let round = 0; round < 40_000; round += 1) {
         const [name, start] = pick(starts);
         const data: unknown = structuredClone(start);
@@ -4314,12 +5040,24 @@ describe('who drives the bridge through Discord', () => {
               if (!typedByOwner) failures.push(`${where}: a message is acted on`);
               if (!Number.isFinite(outcome.message.sentAt))
                 failures.push(`${where}: a new message has no time`);
-              // Somebody else's message is this bot's nowhere: not at the top, and in no thread.
-              const forOthers = !holds(() => !listsOnlyOthers(data as Json));
+              // Another bot's message is this bot's nowhere: not at the top, and in no thread.
+              const forOthers = !holds(() => !listsOnlyOtherBots(data as Json));
               if (forOthers) {
                 others += 1;
                 if (routed(outcome.message, ownsEvery).kind !== 'ignore') {
-                  failures.push(`${where}: a message for somebody else is handled`);
+                  failures.push(`${where}: a message for another bot is handled`);
+                }
+              }
+              // A message that calls no bot is this machine's, whomever else it mentions.
+              if (holds(() => listsNoBot(data as Json))) {
+                const mentionsSomebody = holds(
+                  () =>
+                    (usersListedBy(data as Json) ?? []).length > 0 ||
+                    (data as Json).mention_everyone === true,
+                );
+                if (mentionsSomebody) ofPeople += 1;
+                if (routed(outcome.message, ownsEvery).kind === 'ignore') {
+                  failures.push(`${where}: a message that calls no bot is left alone`);
                 }
               }
             } else if (verdict.startsWith('allowed as ')) {
@@ -4327,6 +5065,20 @@ describe('who drives the bridge through Discord', () => {
               const { subtype } = outcome.message;
               if (!holds(() => isChangedByOwner(name, subtype, data))) failures.push(`${where}: ${verdict}`);
               if ('sentAt' in outcome.message) failures.push(`${where}: a change has a time`);
+            } else if (verdict === TAKES_BACK) {
+              // A deletion that names no user is one of a message in place, and carries nothing
+              // but where that message stood: no user, no text, nobody it mentions, no time.
+              nameless += 1;
+              const { subtype, text, mentions, hasFiles } = outcome.message;
+              if (subtype !== 'message_deleted' || !holds(() => isChangedByOwner(name, subtype, data))) {
+                failures.push(`${where}: ${verdict}`);
+              }
+              const bare = text === '' && mentions.length === 0 && hasFiles === false;
+              if (!bare || 'userId' in outcome.message || 'sentAt' in outcome.message) {
+                failures.push(
+                  `${where}: a deletion that names no user carries more than the place of its message`,
+                );
+              }
             }
           } else if (outcome.kind === 'channel' && outcome.standing === 'thread') {
             // A thread of the machine is learned only from a thread whose parent is the machine channel.
@@ -4369,6 +5121,30 @@ describe('who drives the bridge through Discord', () => {
                 : holds(() => (data as Json).guild_id === IDS.guild && isOfTheBot((data as Json).role));
             if (ofTheBot) roles += 1;
             else failures.push(`${where}: a role is taken for the bot's own`);
+          } else if (outcome.kind === 'other_bot_role' && outcome.is) {
+            // A role is taken for another bot's own only when the server lists it with a bot in its tags that is not this one.
+            const { roleId } = outcome;
+            const isOfAnotherBot = (role: unknown): boolean =>
+              holds(
+                () =>
+                  isObject(role) &&
+                  role.id === roleId &&
+                  isObject(role.tags) &&
+                  isId(role.tags.bot_id) &&
+                  role.tags.bot_id !== IDS.bot,
+              );
+            const listed = holds(() => Array.isArray((data as Json).roles))
+              ? ((data as Json).roles as unknown[])
+              : [];
+            const ofAnotherBot =
+              name === 'GUILD_CREATE'
+                ? holds(() => (data as Json).id === IDS.guild) &&
+                  Array.from({ length: listed.length }, (_, at) => at).some((at) =>
+                    holds(() => isOfAnotherBot(listed[at])),
+                  )
+                : holds(() => (data as Json).guild_id === IDS.guild && isOfAnotherBot((data as Json).role));
+            if (ofAnotherBot) otherRoles += 1;
+            else failures.push(`${where}: a role is taken for another bot's own`);
           }
         }
       }
@@ -4376,8 +5152,11 @@ describe('who drives the bridge through Discord', () => {
       // Each happens often enough for the search to say something.
       assert.ok(acted > 2_000, `only ${acted} events were acted on`);
       assert.ok(changed > 200, `only ${changed} changes were taken`);
-      assert.ok(others > 500, `only ${others} messages for somebody else were handed on`);
+      assert.ok(nameless > 200, `only ${nameless} deletions that name no user were handed on`);
+      assert.ok(others > 300, `only ${others} messages for another bot were handed on`);
+      assert.ok(ofPeople > 300, `only ${ofPeople} messages that mention people and no bot were acted on`);
       assert.ok(roles > 500, `the role of the bot was learned only ${roles} times`);
+      assert.ok(otherRoles > 200, `the role of another bot was learned only ${otherRoles} times`);
     });
   });
 });
@@ -4537,6 +5316,10 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   b.take('MESSAGE_CREATE', typedInThread);
   const typedToBot = b.world.owner.post(IDS.channel, `<@${IDS.bot}> status`);
   const typedToRole = b.world.owner.post(THREAD, `<@&${IDS.role}> look`);
+  const typedToOtherBot = b.world.owner.post(IDS.channel, `<@${IDS.otherBot}> status`);
+  /** A role the adapter has learned to be another bot's own. The server of the rows does not list it. */
+  const THEIR_ROLE = far(62);
+  b.otherBotRoles.add(THEIR_ROLE);
   const editedInThread = b.world.owner.edit(typedInThread, 'and the formatter');
   const editedToBot = b.world.owner.edit(
     b.world.owner.post(THREAD, 'and the types'),
@@ -4567,6 +5350,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
   /** A message at the top that names this bot, and one in a thread that names a role. */
   const aMention: Dispatch = { name: 'MESSAGE_CREATE', data: typedToBot };
   const aRoleMention: Dispatch = { name: 'MESSAGE_CREATE', data: typedToRole };
+  /** A message at the top that calls another bot: Discord lists that bot, and marks it as one. */
+  const aCallToAnotherBot: Dispatch = { name: 'MESSAGE_CREATE', data: typedToOtherBot };
   const anEdit: Dispatch = { name: 'MESSAGE_UPDATE', data: editedInThread };
   /** An edit that names this bot. */
   const anEditToBot: Dispatch = { name: 'MESSAGE_UPDATE', data: editedToBot };
@@ -4606,6 +5391,20 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     name: 'GUILD_ROLE_DELETE',
     data: { guild_id: IDS.guild, role_id: IDS.botRole },
   };
+  /** The role the adapter knows as another bot's own is changed, and is deleted. */
+  const theirRole: Dispatch = {
+    name: 'GUILD_ROLE_UPDATE',
+    data: {
+      guild_id: IDS.guild,
+      role: { ...roleOf(IDS.role), id: THEIR_ROLE, managed: true, tags: { bot_id: IDS.otherBot } },
+    },
+  };
+  const theirRoleDeletion: Dispatch = {
+    name: 'GUILD_ROLE_DELETE',
+    data: { guild_id: IDS.guild, role_id: THEIR_ROLE },
+  };
+  const ANOTHERS = "another bot's role";
+  const NOBODYS = "no bot's role any more";
 
   it('starts from events that are handed on, or learned from, as they stand', () => {
     assert.deepEqual(verdicts(convert(aMessage)), ['allowed', 'remember']);
@@ -4613,7 +5412,12 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     assert.deepEqual(verdicts(convert(aMention)), ['allowed', 'remember']);
     assert.deepEqual(verdicts(convert(aRoleMention)), ['allowed', 'remember']);
     assert.deepEqual(messageIn(convert(aMention))?.mentions, [IDS.bot]);
-    assert.deepEqual(messageIn(convert(aRoleMention))?.mentions, [NOT_A_USER]);
+    // A role that is no bot's own calls nobody.
+    assert.deepEqual(messageIn(convert(aRoleMention))?.mentions, []);
+    // The one start that is not handed on: a line at the top that calls another bot.
+    assert.deepEqual(verdicts(convert(aCallToAnotherBot)), ['nothing: addressed_to_other']);
+    assert.deepEqual(verdicts(convert(theirRole)), [ANOTHERS]);
+    assert.deepEqual(verdicts(convert(theirRoleDeletion)), [NOBODYS]);
     assert.deepEqual(verdicts(convert(anEdit)), ['allowed as message_changed', 'remember']);
     assert.deepEqual(verdicts(convert(anEditToBot)), ['allowed as message_changed', 'remember']);
     assert.deepEqual(verdicts(convert(aDeletion)), ['allowed as message_deleted']);
@@ -4852,8 +5656,16 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     row('mentions', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable mentions'),
     row(
       'mentions',
-      'a user that the text does not name',
+      'a person that the text does not name',
       [['a stranger', [{ id: IDS.stranger }]]],
+      aMessage,
+      'allowed',
+      'remember',
+    ),
+    row(
+      'mentions',
+      'another bot that the text does not name',
+      [['another bot', [{ id: IDS.otherBot, bot: true }]]],
       aMessage,
       'nothing: addressed_to_other',
     ),
@@ -4868,10 +5680,28 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     row('mentions.0.id', NO_ID, noId(IDS.bot), aMention, 'nothing: unreadable mentions.id'),
     row(
       'mentions.0.id',
-      'the id of somebody else, whom the text does not name',
-      [['a stranger', IDS.stranger]],
+      'the id of another user, whom Discord marks as a bot and the text does not name',
+      [['another bot', IDS.stranger]],
       aMention,
       'nothing: addressed_to_other',
+    ),
+    // Whether the one it lists is a bot: only a line that calls another bot is somebody else's.
+    row('mentions.0.bot', NO_KEY_OR_NULL, NOTHING, aCallToAnotherBot, 'allowed', 'remember'),
+    row('mentions.0.bot', 'false', [['false', false]], aCallToAnotherBot, 'allowed', 'remember'),
+    row('mentions.0.bot', 'true', [['true', true]], aCallToAnotherBot, 'nothing: addressed_to_other'),
+    row(
+      'mentions.0.bot',
+      'what is neither true nor false',
+      [
+        ['an empty string', ''],
+        ['the word true', 'true'],
+        ['zero', 0],
+        ['one', 1],
+        ['an object', {}],
+        ['a list', []],
+      ],
+      aCallToAnotherBot,
+      'nothing: unreadable mentions.bot',
     ),
     row('mention_everyone', NO_KEY, ABSENT, aMessage, 'nothing: unreadable mention_everyone'),
     row(
@@ -4889,13 +5719,22 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aMessage,
       'nothing: unreadable mention_everyone',
     ),
-    row('mention_everyone', 'true', [['true', true]], aMessage, 'nothing: addressed_to_other'),
+    // Everyone and here address nobody.
+    row('mention_everyone', 'true', [['true', true]], aMessage, 'allowed', 'remember'),
     row('mention_roles', NO_KEY, ABSENT, aMessage, 'nothing: unreadable mention_roles'),
     row('mention_roles', 'what is no list', NO_LIST, aMessage, 'nothing: unreadable mention_roles'),
     row(
       'mention_roles',
-      'a role that the text does not name',
+      "a role that is no bot's own, which the text does not name",
       [['a role', [IDS.role]]],
+      aMessage,
+      'allowed',
+      'remember',
+    ),
+    row(
+      'mention_roles',
+      "a role that is another bot's own, which the text does not name",
+      [["another bot's role", [THEIR_ROLE]]],
       aMessage,
       'nothing: addressed_to_other',
     ),
@@ -4938,6 +5777,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'application_id',
       'sticker_items',
       'message_snapshots',
+      'mentions.0.bot',
     ]);
   });
 
@@ -5023,6 +5863,28 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'allowed as message_changed',
       'remember',
     ),
+    row('mentions.0.bot', NO_KEY_OR_NULL, NOTHING, anEditToBot, 'allowed as message_changed', 'remember'),
+    row(
+      'mentions.0.bot',
+      'true or false',
+      [
+        ['true', true],
+        ['false', false],
+      ],
+      anEditToBot,
+      'allowed as message_changed',
+      'remember',
+    ),
+    row(
+      'mentions.0.bot',
+      'what is neither true nor false',
+      [
+        ['one', 1],
+        ['the word true', 'true'],
+      ],
+      anEditToBot,
+      'nothing: unreadable mentions.bot',
+    ),
     row('mention_everyone', NO_KEY, ABSENT, anEdit, 'nothing: unreadable mention_everyone'),
     row(
       'mention_everyone',
@@ -5056,6 +5918,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'application_id',
       'sticker_items',
       'message_snapshots',
+      'mentions.0.bot',
     ]);
 
     it('is not asked when it was sent: an edit is handed on whatever its timestamp holds', () => {
@@ -5083,22 +5946,17 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       aDeletion,
       'lookup',
     ),
+    // A message whose author is not remembered: the deletion is handed on, and names no user.
     row(
       'channel_id',
       'the machine channel, where the message did not stand',
       [['the machine channel', IDS.channel]],
       aDeletion,
-      'nothing: not_remembered',
+      TAKES_BACK,
     ),
     row('id', NO_KEY, ABSENT, aDeletion, 'nothing: unreadable id'),
     row('id', NO_ID, noId(removed.id), aDeletion, 'nothing: unreadable id'),
-    row(
-      'id',
-      'a message that was not handed on',
-      [['another message', far(31)]],
-      aDeletion,
-      'nothing: not_remembered',
-    ),
+    row('id', 'a message that was not handed on', [['another message', far(31)]], aDeletion, TAKES_BACK),
   ];
 
   const bulkRows: Row[] = [
@@ -5418,6 +6276,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'elsewhere',
       'nothing: unreadable roles.tags.bot_id',
     ),
+    // A role whose tags name any other id is the role of another bot.
     row(
       'roles.2.tags.bot_id',
       'another bot, or the application of this one',
@@ -5429,6 +6288,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'thread',
       'elsewhere',
       'no bot role',
+      ANOTHERS,
     ),
   ];
 
@@ -5524,6 +6384,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       ],
       aRole,
       'no bot role',
+      ANOTHERS,
     ),
     // A role the adapter does not take for the bot's own.
     row('role.tags', NO_KEY_OR_NULL, NOTHING, aRoleOfNobody, 'nothing: other_event'),
@@ -5535,14 +6396,14 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'nothing: unreadable role.tags',
     ),
     row('role.tags', 'no bot', [['no bot', {}]], aRoleOfNobody, 'nothing: other_event'),
-    row(
-      'role.tags',
-      'another bot',
-      [['another bot', { bot_id: IDS.otherBot }]],
-      aRoleOfNobody,
-      'nothing: other_event',
-    ),
+    row('role.tags', 'another bot', [['another bot', { bot_id: IDS.otherBot }]], aRoleOfNobody, ANOTHERS),
     row('role.tags', 'this bot', [['this bot', { bot_id: IDS.bot }]], aRoleOfNobody, 'bot role'),
+    // A role the adapter knows as another bot's own.
+    row('role.tags', NO_KEY_OR_NULL, NOTHING, theirRole, NOBODYS),
+    row('role.tags', 'no bot', [['no bot', {}]], theirRole, NOBODYS),
+    row('role.tags.bot_id', NO_KEY_OR_NULL, NOTHING, theirRole, NOBODYS),
+    row('role.tags.bot_id', 'this bot', [['this bot', IDS.bot]], theirRole, 'bot role', NOBODYS),
+    row('role.id', 'a role that is not known', [['another id', far(61)]], theirRole, ANOTHERS),
   ];
 
   const roleDeletionRows: Row[] = [
@@ -5558,6 +6419,13 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
     row('role_id', NO_KEY, ABSENT, aRoleDeletion, 'nothing: unreadable role_id'),
     row('role_id', NO_ID, noId(IDS.botRole), aRoleDeletion, 'nothing: unreadable role_id'),
     row('role_id', 'another role', [['another role', IDS.role]], aRoleDeletion, 'nothing: other_event'),
+    row(
+      'role_id',
+      "a role that is another bot's own",
+      [["another bot's role", THEIR_ROLE]],
+      aRoleDeletion,
+      NOBODYS,
+    ),
   ];
 
   describe("which role is the bot's own", () => {
@@ -5677,7 +6545,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
    * What an event leads to, each as one line: a message or a click the bridge acts on, with the
    * message, the thread, the addressee and the button it names; a message that is remembered with
    * its author; a channel that is taken for a thread of the machine; a lookup; a role that is
-   * taken for the bot's own.
+   * taken for the bot's own; a role that is taken for another bot's own, or for one no more.
    */
   function effectsOf(outcomes: readonly Outcome[]): string[] {
     return outcomes.flatMap((outcome): string[] => {
@@ -5700,6 +6568,8 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
           return [`lookup ${outcome.channelId}`];
         case 'bot_role':
           return outcome.roleId === undefined ? [] : [`bot role ${outcome.roleId}`];
+        case 'other_bot_role':
+          return [`role of another bot ${outcome.roleId}: ${outcome.is}`];
         default:
           return [];
       }
@@ -5739,9 +6609,20 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'a system message of the owner': message(
         b.world.owner.system(THREAD, MESSAGE_TYPE.CHANNEL_NAME_CHANGE),
       ),
-      'a message for somebody else at the top': message(
+      'a message at the top that mentions a person': message(
         b.world.owner.post(IDS.channel, `<@${IDS.stranger}> hi`),
       ),
+      'a message at the top that calls another bot': aCallToAnotherBot,
+      'a message in a thread that calls another bot': message(
+        b.world.owner.post(THREAD, `<@${IDS.otherBot}> and the linter`),
+      ),
+      'a reply at the top to a message of another bot': message(
+        b.world.owner.reply(b.world.otherBot.post(IDS.channel, 'deployed'), 'run the tests'),
+      ),
+      'a message that names the role of another bot': message({
+        ...b.world.owner.post(THREAD, `<@&${THEIR_ROLE}> look`),
+        mention_roles: [THEIR_ROLE],
+      }),
       'a direct message': message(inDm),
       'a message in another channel': message(elsewhere),
       'a message in a channel the adapter has not learned about': message({
@@ -5801,6 +6682,16 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'the role of the bot, changed': aRole,
       'a role of nobody, made': aRoleOfNobody,
       'the role of the bot, deleted': aRoleDeletion,
+      'the roles of a server that holds the role of another bot': {
+        name: 'GUILD_CREATE',
+        data: {
+          id: IDS.guild,
+          unavailable: false,
+          roles: [...(aGuild.data.roles as Json[]), theirRole.data.role],
+        },
+      },
+      'the role of another bot, changed': theirRole,
+      'the role of another bot, deleted': theirRoleDeletion,
     };
   })();
 
@@ -5870,7 +6761,7 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       assert.ok(tried > 1_000, `only ${tried} places were tried`);
     });
 
-    it('never lets a value that cannot be read make this bot act on a message that names somebody else first', () => {
+    it('never lets a value that cannot be read make this bot act on a message that calls another bot first', () => {
       // At the top the conversion does not hand such a message on, and in a thread the core
       // leaves it alone. It must go on like that whatever becomes unreadable: a mention that is
       // lost would hand the message to this bot.
@@ -5879,50 +6770,69 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
         if (message === undefined || !authorize(message, OWNER).ok) return false;
         return routed(message, ownsEvery).kind !== 'ignore';
       };
-      const other = IDS.stranger;
+      const other = IDS.otherBot;
       const post = (channelId: string, text: string): Dispatch => ({
         name: 'MESSAGE_CREATE',
         data: b.world.owner.post(channelId, text),
       });
+      /** A message that names the role the adapter knows as another bot's own, as Discord lists it. */
+      const toTheirRole = (channelId: string, text: string): Dispatch => ({
+        name: 'MESSAGE_CREATE',
+        data: { ...b.world.owner.post(channelId, text), mention_roles: [THEIR_ROLE] },
+      });
+      const theirs = (channelId: string): MessagePayload => b.world.otherBot.post(channelId, 'deployed');
       const addressed: Readonly<Record<string, Dispatch>> = {
-        'a message at the top that names another user and then this bot': post(
+        'a message at the top that calls another bot and then this bot': post(
           IDS.channel,
           `<@${other}> and <@${IDS.bot}> status?`,
         ),
-        'a message at the top that names a role': post(IDS.channel, `<@&${IDS.role}> <@${IDS.bot}> status?`),
-        'a message at the top that names everyone': post(IDS.channel, `@everyone <@${IDS.bot}> status?`),
-        'a reply in a thread of the bot that names another user': post(
+        'a message at the top that calls the role of another bot': toTheirRole(
+          IDS.channel,
+          `<@&${THEIR_ROLE}> <@${IDS.bot}> status?`,
+        ),
+        'a reply in a thread of the bot that calls another bot': post(
           THREAD,
           `<@${other}> what do you think?`,
         ),
-        'a reply in a thread of the bot that names another user in the old form': post(
+        'a reply in a thread of the bot that calls another bot in the old form': post(
           THREAD,
           `<@!${other}> <@${IDS.bot}> what do you think?`,
         ),
-        'a reply in a thread of the bot that names here': post(THREAD, `@here <@${IDS.bot}> look`),
-        'an answer at the top to a message of somebody else, which mentions its author': {
+        'a reply in a thread of the bot that calls the role of another bot': toTheirRole(
+          THREAD,
+          `<@&${THEIR_ROLE}> <@${IDS.bot}> look`,
+        ),
+        'an answer at the top to a message of another bot, which mentions its author': {
           name: 'MESSAGE_CREATE',
-          data: b.world.owner.reply(b.world.stranger.post(IDS.channel, 'what is this?'), 'run the tests'),
+          data: b.world.owner.reply(theirs(IDS.channel), 'run the tests'),
         },
-        'an answer at the top to a message of somebody else that names this bot in its text': {
+        'an answer at the top to a message of another bot that names this bot in its text': {
           name: 'MESSAGE_CREATE',
-          data: b.world.owner.reply(
-            b.world.stranger.post(IDS.channel, 'what is this?'),
-            `<@${IDS.bot}> run the tests`,
-          ),
+          data: b.world.owner.reply(theirs(IDS.channel), `<@${IDS.bot}> run the tests`),
         },
-        'an answer in a thread of the bot to a message of somebody else': {
+        'an answer in a thread of the bot to a message of another bot': {
           name: 'MESSAGE_CREATE',
-          data: b.world.owner.reply(b.world.stranger.post(THREAD, 'what is this?'), 'and the linter'),
+          data: b.world.owner.reply(theirs(THREAD), 'and the linter'),
         },
-        'a message at the top for which Discord lists everyone, without the word in its text': {
+        'a message at the top for which Discord lists another bot, without a token in its text': {
           name: 'MESSAGE_CREATE',
-          data: { ...b.world.owner.post(IDS.channel, 'run the tests'), mention_everyone: true },
+          data: {
+            ...b.world.owner.post(IDS.channel, 'run the tests'),
+            mentions: [b.world.userJson(b.world.otherBotUser)],
+          },
+        },
+        'a message at the top for which Discord lists the role of another bot, without a token in its text': {
+          name: 'MESSAGE_CREATE',
+          data: { ...b.world.owner.post(IDS.channel, 'run the tests'), mention_roles: [THEIR_ROLE] },
         },
       };
+      /** The mark of a bot on a user a message lists: the one place whose absence says whom a line calls. */
+      const isBotMark = (path: Path): boolean =>
+        path.length === 3 && path[0] === 'mentions' && path[2] === 'bot';
       const keys = [...new Set(Object.values(addressed).flatMap(({ data }) => keysIn(data)))];
       const handled: string[] = [];
       let tried = 0;
+      let unmarked = 0;
       for (const [name, dispatch] of Object.entries(addressed)) {
         assert.equal(isHandled(dispatch), false, `${name} is handled as it stands`);
         for (const path of placesIn(dispatch.data, keys)) {
@@ -5930,15 +6840,23 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
           for (const [what, value] of unreadableFor(was)) {
             const isEmptyText = value === '' && path.at(-1) === 'content';
             if (isEmptyText || isDeepStrictEqual(was, value)) continue;
-            tried += 1;
-            if (isHandled({ name: dispatch.name, data: putAt(dispatch.data, path, value) })) {
-              handled.push(`${name}: ${path.join('.')} holds ${what}`);
+            const changed = isHandled({ name: dispatch.name, data: putAt(dispatch.data, path, value) });
+            // Null in the place of the mark is no value that cannot be read: it makes the event
+            // the one in which Discord does not mark that user as a bot, which is another event.
+            if (value === null && isBotMark(path)) {
+              unmarked += 1;
+              const without = { name: dispatch.name, data: putAt(dispatch.data, path, undefined) };
+              assert.equal(changed, isHandled(without), `${name}: ${path.join('.')}`);
+              continue;
             }
+            tried += 1;
+            if (changed) handled.push(`${name}: ${path.join('.')} holds ${what}`);
           }
         }
       }
       assert.deepEqual(handled, []);
       assert.ok(tried > 5_000, `only ${tried} substitutions were tried`);
+      assert.ok(unmarked > 0, 'null stood in the place of no mark of a bot');
     });
   });
 
@@ -5955,7 +6873,6 @@ describe('a field that is missing, of the wrong kind, or cannot be read', () => 
       'other_channel',
       'addressed_to_other',
       'not_an_edit',
-      'not_remembered',
       'not_a_button',
       'other_application',
       'unknown_button',
@@ -6171,18 +7088,25 @@ describe('events that cannot be converted', () => {
     const listed = { mentions: [{ id: IDS.bot }], mention_everyone: true };
     const message = messageIn(readDispatch('MESSAGE_CREATE', { ...sent, content: long, ...listed }, b.known));
     assert.equal(message?.text.length, long.length);
-    assert.deepEqual(message?.mentions, [IDS.bot, NOT_A_USER]);
-    // As many users and roles as a text of that length could name, each listed and each named.
+    assert.deepEqual(message?.mentions, [IDS.bot]);
+    // As many users and roles as a text of that length could name, each listed and each named:
+    // every user a bot, and every role another bot's own.
     const users = Array.from({ length: 50_000 }, (_, index) => far(1000 + index));
     const roles = Array.from({ length: 50_000 }, (_, index) => far(100_000 + index));
+    const content = `<@${IDS.bot}> ${[...users.map((user) => `<@${user}>`), ...roles.map((role) => `<@&${role}>`)].join(' ')}`;
     const crowded = {
       ...sent,
-      content: `<@${IDS.bot}> ${[...users.map((user) => `<@${user}>`), ...roles.map((role) => `<@&${role}>`)].join(' ')}`,
-      mentions: [...users, IDS.bot].map((id) => ({ id })),
+      content,
+      mentions: [...users, IDS.bot].map((id) => ({ id, bot: true })),
       mention_roles: roles,
     };
-    const crowd = messageIn(readDispatch('MESSAGE_CREATE', crowded, b.known));
+    const theirs = new Set(roles);
+    const known: Known = { ...b.known, isOtherBotRole: (roleId) => theirs.has(roleId) };
+    const crowd = messageIn(readDispatch('MESSAGE_CREATE', crowded, known));
     assert.deepEqual(crowd?.mentions, [IDS.bot, ...users, NOT_A_USER]);
+    // The same crowd of persons and of roles that are no bot's own calls nobody but this bot.
+    const persons = { ...crowded, mentions: [...users, IDS.bot].map((id) => ({ id })) };
+    assert.deepEqual(messageIn(readDispatch('MESSAGE_CREATE', persons, b.known))?.mentions, [IDS.bot]);
   });
 
   it('change nothing of what they are handed', () => {

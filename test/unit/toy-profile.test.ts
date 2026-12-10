@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { type CardLimits, type ChatProfile, slackProfile } from '../../src/core/profile.ts';
+import { type CardLimits, type ChatProfile, slackProfile, type TaskPlace } from '../../src/core/profile.ts';
 import type { Card, Outgoing } from '../../src/core/types.ts';
 import { assertProfileContract } from '../fakes/profile-contract.ts';
 import {
@@ -66,7 +66,10 @@ describe('the toy chat profile', () => {
       longest: profile.mention.longest,
       room: profile.mention.room,
       formattingRule: profile.formattingRule,
+      ...profile.taskPlace,
       messageIdIsTime: profile.messageIdIsTime,
+      deletionNamesAuthor: profile.deletionNamesAuthor,
+      editNotifies: profile.editNotifies,
     });
     const slack = sizes(slackProfile);
     for (const [name, value] of Object.entries(sizes(toyProfile))) {
@@ -128,6 +131,19 @@ describe('the toy chat profile', () => {
     assert.equal(afterCut('no span…'), 'no span…');
   });
 
+  it('writes a run of three backticks or more for preformatted text with full-width backticks, one for each, and nothing else: Slack has no such writer', () => {
+    const { unfenced } = toyProfile.card;
+    assert.ok(unfenced);
+    const fence = '`'.repeat(3);
+    assert.equal(unfenced(`${fence}sh\nnpm test\n${fence}`), '｀｀｀sh\nnpm test\n｀｀｀');
+    assert.equal(unfenced(`a ${'`'.repeat(5)} b`), 'a ｀｀｀｀｀ b');
+    assert.equal(unfenced(`\`one\` \`\`two\`\` ${HOSTILE}`), `\`one\` \`\`two\`\` ${HOSTILE}`);
+    assert.equal(unfenced(''), '');
+    assert.equal(toyProfile.limits.fenceInCode, false);
+    assert.equal(slackProfile.limits.fenceInCode, true);
+    assert.equal('unfenced' in slackProfile.card, false);
+  });
+
   it('makes Markdown harmless by writing every at sign as (at), code or not, and parting a bracket from a parenthesis', () => {
     assert.equal(toyProfile.neutralize('@here `@code` a@b'), '(at)here `(at)code` a(at)b');
     assert.equal(toyProfile.neutralize('[label](target) ]@x'), '[label] (target) ] (at)x');
@@ -145,7 +161,7 @@ describe('the toy chat profile', () => {
 
 describe('the contract check of a chat profile', () => {
   const examples = { ids: [TOY_OWNER, TOY_STRANGER], notIds: ['', 'U0000000001', 42, undefined] };
-  const { card, mention, pace, limits } = toyProfile;
+  const { card, mention, pace, limits, answer, taskPlace: place } = toyProfile;
 
   /** The toy with other writers of a card line, another mention, or other sizes of a card. */
   const withCard = (writers: Partial<ChatProfile['card']>): ChatProfile => ({
@@ -216,6 +232,38 @@ describe('the contract check of a chat profile', () => {
       'a writer that breaks a line',
       withCard({ bold: (inner) => `\n${inner}` }),
       /card\.bold: .* is written on more than one line/,
+    ],
+    [
+      'preformatted text that ends at a run of three backticks, and no writer for such a run',
+      withCard({ unfenced: undefined }),
+      /card\.unfenced: a chat profile whose preformatted text ends at a run of three backticks writes such a run so that it ends nothing/,
+    ],
+    [
+      'a writer for such a run that leaves it as it is',
+      withCard({ unfenced: (text) => text }),
+      /card\.unfenced: .* is written with a run of three backticks/,
+    ],
+    [
+      'a writer for such a run that writes it shorter',
+      withCard({ unfenced: (text) => text.replace(/`{3,}/g, '｀') }),
+      /card\.unfenced: .* is written longer or shorter than it is/,
+    ],
+    [
+      'a writer for such a run that changes what stands outside it',
+      withCard({ unfenced: (text) => (card.unfenced?.(text) ?? text).toUpperCase() }),
+      /card\.unfenced: .* is changed outside a run of three backticks/,
+    ],
+    [
+      'a writer for such a run that shows nothing in the place of its backticks',
+      withCard({ unfenced: (text) => text.replace(/`{3,}/g, (run) => ' '.repeat(run.length)) }),
+      /card\.unfenced: .* shows a backtick of a run as what is a backtick, white space or nothing to see/,
+    ],
+    [
+      'a writer for such a run that goes on writing',
+      withCard({
+        unfenced: (text) => (card.unfenced?.(text) ?? text).replace('｀｀', '＇＇'),
+      }),
+      /card\.unfenced: .*, applied twice/,
     ],
     [
       'a shape of a user id that any value has',
@@ -302,6 +350,70 @@ describe('the contract check of a chat profile', () => {
       'a word in the place of the flag about the id of a message',
       { ...toyProfile, messageIdIsTime: 'no' as unknown as boolean },
       /messageIdIsTime is a flag/,
+    ],
+    [
+      'a chat profile that does not say whether a deletion names the author of the message',
+      { ...toyProfile, deletionNamesAuthor: undefined as unknown as boolean },
+      /deletionNamesAuthor is a flag/,
+    ],
+    [
+      'a word in the place of the flag about a deletion',
+      { ...toyProfile, deletionNamesAuthor: 'no' as unknown as boolean },
+      /deletionNamesAuthor is a flag/,
+    ],
+    [
+      'a chat profile that does not say whether a mention that an edit adds notifies',
+      { ...toyProfile, editNotifies: undefined as unknown as boolean },
+      /editNotifies is a flag/,
+    ],
+    [
+      'a number in the place of the flag about an edit',
+      { ...toyProfile, editNotifies: 0 as unknown as boolean },
+      /editNotifies is a flag/,
+    ],
+    [
+      'a chat profile that does not name the place where a task is started',
+      { ...toyProfile, taskPlace: undefined as unknown as TaskPlace },
+      /taskPlace\.starts is a sentence/,
+    ],
+    [
+      'a blank sentence about how a task is started',
+      { ...toyProfile, taskPlace: { ...place, starts: ' ' } },
+      /taskPlace\.starts is a sentence/,
+    ],
+    [
+      'a sentence about a message without a project on two lines',
+      {
+        ...toyProfile,
+        taskPlace: { ...place, withoutProject: '하나면 거기서 실행합니다.\n여러 개면 묻습니다.' },
+      },
+      /taskPlace\.withoutProject is one line/,
+    ],
+    [
+      'a sentence about the buttons with a space behind it',
+      { ...toyProfile, taskPlace: { ...place, asksForProject: `${place.asksForProject} ` } },
+      /taskPlace\.asksForProject has no white space around it/,
+    ],
+    [
+      'a sentence about the default project with the mark of a list item',
+      { ...toyProfile, taskPlace: { ...place, runsInDefault: `- ${place.runsInDefault}` } },
+      /taskPlace\.runsInDefault comes without the mark of a list item/,
+    ],
+    [
+      'a piece of an answer that is longer than the code of a card',
+      { ...toyProfile, answer: { ...answer, chunkLength: limits.card.codeLength + 1 } },
+      /answer\.chunkLength is 501: of a piece of 501 characters, the card that shows it as plain text holds the first 4\d\d\b/,
+    ],
+    [
+      'a piece of an answer that the card has no room for beside its two lines and the line of a mention',
+      {
+        ...toyProfile,
+        limits: {
+          ...limits,
+          card: { ...limits.card, totalLength: answer.chunkLength + mention.longest + 49 },
+        },
+      },
+      /answer\.chunkLength is 500: of a piece of 500 characters, the card that shows it as plain text holds the first 4\d\d\b/,
     ],
   ];
 

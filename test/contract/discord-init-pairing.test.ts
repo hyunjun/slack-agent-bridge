@@ -2218,9 +2218,11 @@ describe('runDiscordInit: against Discord', () => {
     type(text: string): void;
     /**
      * Resolves once the number of a conversation with a terminal has been on the screen for
-     * its whole time: both timers of the real program that count it have fired.
+     * its whole time: both timers of the real program that count it have fired. Where the list
+     * of servers was counted before the number, the list has had its time when two of those
+     * timers have fired, and the number when four have (`fired`).
      */
-    stood(): Promise<void>;
+    stood(fired?: number): Promise<void>;
     result: Promise<InitResult>;
   };
 
@@ -2410,10 +2412,10 @@ describe('runDiscordInit: against Discord', () => {
         assert.ok(terminal !== undefined, 'this conversation has no terminal to type at');
         input.write(text);
       },
-      stood: () =>
+      stood: (fired = 2) =>
         new Promise((resolve) => {
           const told = (): void => {
-            if (halves < 2) return;
+            if (halves < fired) return;
             waitingForHalves.delete(told);
             resolve();
           };
@@ -2895,6 +2897,201 @@ describe('runDiscordInit: against Discord', () => {
       assert.deepEqual(writtenTo(fake), PROOF);
       const config = readConfigFile(join(dir, 'config.json'), { home }, ['discord']);
       assert.deepEqual([config.discord.ownerUserId, config.discord.channelId], [IDS.owner, IDS.channel]);
+    },
+  );
+
+  const WHICH_SERVER = '이 머신이 쓸 서버의 번호:';
+  const SERVER_TYPED_AHEAD = '서버 목록이 화면에 나온 뒤에 입력한 줄만 받습니다.';
+
+  /** Resolves once a conversation has asked `times` times for the number of the server. */
+  async function serverAsked(c: Conversation, times: number): Promise<void> {
+    for (let waited = 0; c.shown.filter((line) => line === WHICH_SERVER).length < times; waited += 1) {
+      assert.ok(waited < 2000, `the number of the server was not asked for ${times} times`);
+      await sleep(5);
+    }
+  }
+
+  it(
+    'chooses no server over a number that was typed before the list of servers was shown: the terminal hands that line over at once and it is not looked at, the number that is typed once the list has been on the screen for its time is taken, a line names the server it chose, and the pairing waits in that server',
+    LIMIT,
+    async (t) => {
+      let listed: number | undefined;
+      const c: Conversation = await conversation(t, {
+        terminal: true,
+        // Of the two servers the bot is in, the second is the one of the machine.
+        prepare: (discord) =>
+          discord.script(ROUTES.currentUserGuilds, () =>
+            answers.json(200, [
+              { id: IN_ANOTHER_SERVER.guild_id, name: 'friends' },
+              { id: IDS.guild, name: 'machines' },
+            ]),
+          ),
+        asked: (question) => {
+          if (question === WHICH_SERVER) listed ??= performance.now();
+        },
+      });
+      const { fake, dir, home, shown } = c;
+      // Enter for the name of the machine, the token, and behind it the number of the first
+      // server: Discord has not been asked anything yet, and no list is on the screen.
+      c.type(`\n${BOT_TOKEN}\n1\n`);
+
+      // The line that was typed ahead is used up, and the question is asked again: the owner reads the list.
+      await serverAsked(c, 2);
+      const connectedByThen = fake.connections.length;
+      await c.stood();
+      const shownFor = performance.now() - (listed ?? Number.NaN);
+      c.type('2\n');
+
+      // The pairing waits in the second server. The owner writes the code there and confirms the account.
+      await ownerAsked(c, 1);
+      await c.stood(4);
+      c.type(`${NUMBER}\n${KEY}\n\ntest-model\n\n\n`);
+
+      assert.equal((await c.result).outcome, 'configured');
+      assert.equal(connectedByThen, 0, 'a pairing began before a server was chosen');
+      // The timers of the real program: the list had been on the screen for about a second by then.
+      assert.ok(shownFor > 900, `the list had been shown for ${Math.round(shownFor)}ms`);
+      const from = shown.indexOf('봇이 서버 2곳에 들어가 있습니다.');
+      assert.deepEqual(shown.slice(from, from + 9), [
+        '봇이 서버 2곳에 들어가 있습니다.',
+        '봇은 소유자 혼자 쓰는 서버 한 곳에만 들어가 있어야 합니다.',
+        '1번: friends',
+        '2번: machines',
+        WHICH_SERVER,
+        SERVER_TYPED_AHEAD,
+        WHICH_SERVER,
+        '이 머신이 쓸 서버: machines',
+        '이 머신의 소유자와 채널을 정합니다.',
+      ]);
+      const config = readConfigFile(join(dir, 'config.json'), { home }, ['discord']);
+      assert.deepEqual([config.discord.guildId, config.discord.channelId], [IDS.guild, IDS.channel]);
+    },
+  );
+
+  /** A bot that is in two servers: the second of them is the server of these tests. */
+  const inTwoServers = (discord: FakeDiscord): void =>
+    discord.script(ROUTES.currentUserGuilds, () =>
+      answers.json(200, [
+        { id: IN_ANOTHER_SERVER.guild_id, name: 'friends' },
+        { id: IDS.guild, name: 'machines' },
+      ]),
+    );
+
+  it(
+    'chooses no server over a number that is typed while Discord is still asked whose token it is: the line waits at the terminal, is handed to the question for the server the moment the list is shown and is not looked at, and the number that is typed once the list has been on the screen for its time is taken',
+    LIMIT,
+    async (t) => {
+      let answerNow: () => void = () => {};
+      const c: Conversation = await conversation(t, {
+        terminal: true,
+        prepare: (discord) => {
+          inTwoServers(discord);
+          // Discord takes its time over the first question about the token.
+          answerNow = discord.hold(ROUTES.currentUser);
+        },
+      });
+      const { fake, dir, home, shown } = c;
+      // Enter for the name of the machine, and the token.
+      c.type(`\n${BOT_TOKEN}\n`);
+      assert.ok(await fake.waitForCalls(ROUTES.currentUser), 'Discord was not asked whose token it is');
+      // No list is on the screen, and no question is open: the number of the first server is typed all the same.
+      const shownByThen = [...shown];
+      c.type('1\n');
+      answerNow();
+
+      await serverAsked(c, 2);
+      const connectedByThen = fake.connections.length;
+      await c.stood();
+      c.type('2\n');
+      await ownerAsked(c, 1);
+      await c.stood(4);
+      c.type(`${NUMBER}\n${KEY}\n\ntest-model\n\n\n`);
+
+      assert.equal((await c.result).outcome, 'configured');
+      assert.equal(
+        shownByThen.some((line) => line.includes('서버')),
+        false,
+        'a server was named before the line was typed',
+      );
+      assert.equal(connectedByThen, 0, 'a pairing began before a server was chosen');
+      const from = shown.indexOf(WHICH_SERVER);
+      assert.deepEqual(shown.slice(from, from + 5), [
+        WHICH_SERVER,
+        SERVER_TYPED_AHEAD,
+        WHICH_SERVER,
+        '이 머신이 쓸 서버: machines',
+        '이 머신의 소유자와 채널을 정합니다.',
+      ]);
+      const config = readConfigFile(join(dir, 'config.json'), { home }, ['discord']);
+      assert.deepEqual([config.discord.guildId, config.discord.channelId], [IDS.guild, IDS.channel]);
+    },
+  );
+
+  it(
+    'chooses no server over numbers that were typed before the list of servers was shown, however many they are: the terminal hands them over at once and none is looked at, no server is named, and init connects to nothing, shows no code and writes neither a file nor anything to Discord',
+    LIMIT,
+    async (t) => {
+      assert.equal(ASK_LIMIT, 3);
+      const c: Conversation = await conversation(t, { terminal: true, prepare: inTwoServers });
+      const { fake, dir, shown } = c;
+      // Enter for the name of the machine, the token, and behind it the numbers of the servers,
+      // over and over, pasted in one piece: more lines than the question is asked for.
+      c.type(`\n${BOT_TOKEN}\n1\n2\n1\n2\n2\n`);
+
+      assert.deepEqual(await c.result, { outcome: 'failed' });
+      assert.deepEqual(shown.slice(-8), [
+        WHICH_SERVER,
+        SERVER_TYPED_AHEAD,
+        WHICH_SERVER,
+        SERVER_TYPED_AHEAD,
+        WHICH_SERVER,
+        SERVER_TYPED_AHEAD,
+        '같은 질문을 3번 넘게 물을 수 없어 설정을 중단합니다.',
+        NOTHING_WRITTEN,
+      ]);
+      assert.deepEqual(
+        shown.filter((line) => line.startsWith('이 머신이 쓸 서버:') || line.includes(CODE)),
+        [],
+        'a server was chosen, or a pairing code was shown',
+      );
+      assert.equal(fake.connections.length, 0, 'a pairing began');
+      assert.deepEqual(writtenTo(fake), [], 'init wrote to Discord');
+      assert.deepEqual(readdirSync(dir), []);
+    },
+  );
+
+  it(
+    'names the server that was chosen by its number where Discord names it by the token, as the list does: the line holds nothing of the token, and neither does anything else init shows, offers, returns, writes or sends',
+    LIMIT,
+    async (t) => {
+      const c = await conversation(t, {
+        // Enter for the name of the machine, the token, the number of the second server, and what a fresh machine is asked behind it.
+        typed: ['', BOT_TOKEN, '2', ...FRESH.slice(2)],
+        prepare: (discord) =>
+          discord.script(ROUTES.currentUserGuilds, () =>
+            answers.json(200, [
+              { id: IN_ANOTHER_SERVER.guild_id, name: BOT_TOKEN },
+              { id: IDS.guild, name: `machines ${BOT_TOKEN}` },
+            ]),
+          ),
+      });
+      const { fake, dir, home, shown } = c;
+
+      const result = await c.result;
+
+      assert.equal(result.outcome, 'configured');
+      const from = shown.indexOf('봇이 서버 2곳에 들어가 있습니다.');
+      assert.deepEqual(shown.slice(from + 2, from + 7), [
+        '1번: (이름 없음)',
+        '2번: (이름 없음)',
+        WHICH_SERVER,
+        '이 머신이 쓸 서버: 2번 (이름 없음)',
+        '이 머신의 소유자와 채널을 정합니다.',
+      ]);
+      // The stand-in sent the token itself here: what was sent to it is searched.
+      assertTokenKept(c, result, sentTo(fake));
+      const config = readConfigFile(join(dir, 'config.json'), { home }, ['discord']);
+      assert.deepEqual([config.discord.guildId, config.discord.channelId], [IDS.guild, IDS.channel]);
     },
   );
 

@@ -7,6 +7,7 @@ import type { Memory, MemoryLimits } from '../../src/adapters/discord-known.ts';
 import {
   createMemory,
   MEMORY_LIMITS,
+  OTHER_BOT_ROLES,
   THREAD_NAME_LENGTH,
   threadNameOf,
   UNNAMED_THREAD,
@@ -409,6 +410,133 @@ describe("the memory of the Discord adapter: the bot's own role", () => {
       assert.equal(after.botRole(), undefined);
     }
     assert.equal(before.botRole(), made(1));
+  });
+});
+
+describe('the memory of the Discord adapter: the roles of other bots', () => {
+  it("takes no role for another bot's own until it is told so", () => {
+    const memory = createMemory();
+
+    assert.equal(memory.isOtherBotRole(made(1)), false);
+    assert.equal(memory.isOtherBotRole(IDS.botRole), false);
+  });
+
+  it("holds a role as another bot's own from when it is told so until it is told that the role is none any more", () => {
+    const memory = createMemory();
+
+    memory.learnOtherBotRole(made(1), true);
+    memory.learnOtherBotRole(made(2), true);
+    const both = [
+      memory.isOtherBotRole(made(1)),
+      memory.isOtherBotRole(made(2)),
+      memory.isOtherBotRole(made(3)),
+    ];
+    memory.learnOtherBotRole(made(1), false);
+    // Of a role it never held it is told the same without harm.
+    memory.learnOtherBotRole(made(3), false);
+
+    assert.deepEqual(both, [true, true, false]);
+    assert.deepEqual(
+      [memory.isOtherBotRole(made(1)), memory.isOtherBotRole(made(2)), memory.isOtherBotRole(made(3))],
+      [false, true, false],
+    );
+  });
+
+  it('learns that a role is one only from the value true: anything else says that it is none', () => {
+    for (const value of [undefined, null, false, 1, 'true', {}, []]) {
+      const memory = createMemory();
+      memory.learnOtherBotRole(made(1), value as boolean);
+      assert.equal(memory.isOtherBotRole(made(1)), false, `told ${String(value)} of a role it did not hold`);
+
+      memory.learnOtherBotRole(made(1), true);
+      memory.learnOtherBotRole(made(1), value as boolean);
+      assert.equal(memory.isOtherBotRole(made(1)), false, `told ${String(value)} of a role it held`);
+    }
+  });
+
+  it('learns nothing of what is no id of Discord, and takes none of it for a role of another bot', () => {
+    for (const [what, value] of NO_ID) {
+      const memory = createMemory();
+      memory.learnOtherBotRole(made(1), true);
+
+      memory.learnOtherBotRole(value as string, true);
+      memory.learnOtherBotRole(value as string, false);
+
+      assert.equal(memory.isOtherBotRole(value as string), false, what);
+      assert.equal(memory.isOtherBotRole(made(1)), true, what);
+    }
+  });
+
+  it('holds as many roles as a server has, and of one more forgets the one it learned the longest ago', () => {
+    // documented: topics/opcodes-and-status-codes (JSON Error Codes): 30005, "Maximum number of guild roles reached (250)".
+    assert.equal(OTHER_BOT_ROLES, 250);
+    const memory = createMemory();
+    const held = (): number[] =>
+      Array.from({ length: OTHER_BOT_ROLES + 2 }, (_, index) => index + 1).filter((n) =>
+        memory.isOtherBotRole(made(n)),
+      );
+    const all = Array.from({ length: OTHER_BOT_ROLES }, (_, index) => index + 1);
+
+    for (const n of all) memory.learnOtherBotRole(made(n), true);
+    const full = held();
+    memory.learnOtherBotRole(made(OTHER_BOT_ROLES + 1), true);
+    const withOneMore = held();
+    // What is learned again counts as learned now: the second role is the newest, and the third goes next.
+    memory.learnOtherBotRole(made(2), true);
+    memory.learnOtherBotRole(made(OTHER_BOT_ROLES + 2), true);
+
+    assert.deepEqual(full, all);
+    assert.deepEqual(withOneMore, [...all.slice(1), OTHER_BOT_ROLES + 1]);
+    assert.deepEqual(held(), [2, ...all.slice(3), OTHER_BOT_ROLES + 1, OTHER_BOT_ROLES + 2]);
+  });
+
+  it("holds them beside the four kinds and beside the bot's own role: they take no place of theirs, and nothing that is learned or forgotten of those pushes one out", () => {
+    const memory = createMemory(SMALL);
+    memory.learnOtherBotRole(made(900), true);
+    memory.learnOtherBotRole(made(901), true);
+
+    for (let n = 1; n <= 10; n += 1) {
+      memory.learn(made(n), 'thread');
+      memory.learn(made(100 + n), 'elsewhere');
+      memory.rememberAuthor(top(n), IDS.owner);
+      memory.rememberFirstLine(made(n), `task ${n}`);
+    }
+    const full = memory.held();
+    // A channel is not a role, and the bot's own role is not another bot's, also when one number names both.
+    memory.learn(made(900), 'thread');
+    memory.forget(made(900));
+    memory.setBotRole(made(901));
+    memory.setBotRole(undefined);
+
+    assert.deepEqual(full, SMALL);
+    assert.deepEqual([memory.isOtherBotRole(made(900)), memory.isOtherBotRole(made(901))], [true, true]);
+    assert.equal(memory.standingOf(made(900)), undefined);
+    assert.equal(memory.botRole(), undefined);
+    // The other way round: a role of another bot says nothing of a channel or of the bot's own role.
+    memory.learn(made(5), 'thread');
+    memory.setBotRole(made(6));
+    memory.learnOtherBotRole(made(5), true);
+    memory.learnOtherBotRole(made(5), false);
+    memory.learnOtherBotRole(made(6), false);
+    assert.equal(memory.standingOf(made(5)), 'thread');
+    assert.equal(memory.botRole(), made(6));
+  });
+
+  it('starts without any each time, and never throws for what it is handed as a role', () => {
+    const before = createMemory();
+    before.learnOtherBotRole(made(1), true);
+    const after = createMemory();
+
+    assert.equal(after.isOtherBotRole(made(1)), false);
+    for (const value of [undefined, null, 7, '', {}, [], hostile(), Symbol('id'), () => made(1)]) {
+      assert.doesNotThrow(() => {
+        after.learnOtherBotRole(value as never, true);
+        after.learnOtherBotRole(made(2), value as never);
+        assert.equal(after.isOtherBotRole(value as never), false);
+      });
+      assert.equal(after.isOtherBotRole(made(2)), false);
+    }
+    assert.equal(before.isOtherBotRole(made(1)), true);
   });
 });
 

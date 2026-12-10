@@ -612,6 +612,178 @@ describe('a runtime that is handed the toy chat profile', QUICK, () => {
       world.warnings.length = 0;
     }
   });
+
+  /**
+   * What the run before left: a task at rest that holds a message of the owner which was never
+   * carried out, in the thread of a message of the owner.
+   */
+  function leftWaiting(kept: { thread: ThreadRef; message: string }): WorldOptions['left'] {
+    return (store, chat, home) => {
+      kept.thread = {
+        channel: DM,
+        threadTs: chat.userMessage({ channel: DM }, 'a task of the run before').ts,
+      };
+      kept.message = chat.userMessage(kept.thread, 'and one more thing, please').ts;
+      store.putSession({
+        id: 's-kept',
+        thread: kept.thread,
+        agent: 'claude',
+        project: 'scratch',
+        cwd: join(home, 'work', 'scratch'),
+        mode: 'ask',
+        phase: 'dormant',
+        agentSessionId: 'claude-session-7',
+        title: 'a task of the run before',
+        waiting: [{ id: kept.message, text: 'and one more thing, please' }],
+        createdAt: 0,
+        activeAt: 0,
+        processGroups: [],
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+      });
+    };
+  }
+
+  /** The deletion of a message in a thread as an adapter hands it on that does not know who wrote the message. */
+  function deletionWithoutUser(thread: ThreadRef, ts: string): InboundMessage {
+    return {
+      kind: 'message',
+      ref: { channel: thread.channel, ts },
+      threadTs: thread.threadTs,
+      surface: 'dm',
+      teamId: TEAM,
+      subtype: 'message_deleted',
+      text: '',
+      mentions: [],
+      hasFiles: false,
+    };
+  }
+
+  it('12. hands what its chat profile says of a deletion to the bridge: a deletion that names no user takes back the message that waits', async () => {
+    const kept = { thread: { channel: DM, threadTs: '' }, message: '' };
+    const world = await build({ left: leftWaiting(kept) });
+    await world.runtime.recover();
+    const bridge = world.runtime.open(IDENTITY);
+    await delivered(world);
+    const before = world.chat.thread(kept.thread).length;
+
+    await bridge.handle(deletionWithoutUser(kept.thread, kept.message));
+    await delivered(world);
+    assert.deepEqual(world.runtime.sessions.find(kept.thread)?.waiting, []);
+    assert.deepEqual(
+      world.chat
+        .thread(kept.thread)
+        .slice(before)
+        .map((each) => each.content),
+      [card(toy.notices.retracted())],
+    );
+    assert.deepEqual(world.driver.opened, [], 'no agent is started by a deletion');
+    assert.notEqual(toyProfile.deletionNamesAuthor, slackProfile.deletionNamesAuthor);
+  });
+
+  it("13. tells the bridge that a deletion names its author where its chat profile does not say whether it does: a chat profile that says nothing opens no way in for a deletion that names no user, and neither does Slack's", async () => {
+    const { deletionNamesAuthor: _left, ...withoutIt } = toyProfile;
+    const closed: readonly ChatProfile[] = [
+      withoutIt as ChatProfile,
+      { ...toyProfile, deletionNamesAuthor: undefined } as unknown as ChatProfile,
+      { ...toyProfile, deletionNamesAuthor: 'false' } as unknown as ChatProfile,
+      { ...toyProfile, deletionNamesAuthor: slackProfile.deletionNamesAuthor },
+    ];
+    for (const profile of closed) {
+      const kept = { thread: { channel: DM, threadTs: '' }, message: '' };
+      const world = await build({ profile, left: leftWaiting(kept) });
+      await world.runtime.recover();
+      const bridge = world.runtime.open(IDENTITY);
+      await delivered(world);
+      const before = world.chat.thread(kept.thread).length;
+
+      await bridge.handle(deletionWithoutUser(kept.thread, kept.message));
+      await delivered(world);
+      assert.equal(world.runtime.sessions.find(kept.thread)?.waiting.length, 1, 'the message waits on');
+      assert.equal(world.chat.thread(kept.thread).length, before, 'nothing is said');
+    }
+  });
+
+  /**
+   * What the run before left: a task that waits for its project, whose time is over when the
+   * next run starts, and the card that asks for it.
+   */
+  function leftAsking(asked: {
+    thread: ThreadRef;
+    card: { channel: string; ts: string };
+  }): WorldOptions['left'] {
+    return async (store, chat) => {
+      asked.thread = {
+        channel: DM,
+        threadTs: chat.userMessage({ channel: DM }, 'a task of the run before').ts,
+      };
+      const projects = [{ alias: 'scratch', cwd: '/srv/scratch' }];
+      const { card: asking } = toy.projectChoiceCard({
+        choiceId: 'choice-left',
+        defaultAlias: 'scratch',
+        projects,
+      });
+      asked.card = await chat.post(asked.thread, cardMessage(asking));
+      store.putChoice({
+        id: 'choice-left',
+        thread: asked.thread,
+        message: { id: asked.thread.threadTs, text: 'a task of the run before' },
+        offered: ['scratch'],
+        card: asked.card,
+        createdAt: 0,
+      });
+    };
+  }
+
+  it('14. hands what its chat profile says of a mention that an edit adds to the bridge: the card of a choice whose time ran out is closed without the mention, and the line with the mention is a new message', async () => {
+    const asked = { thread: { channel: DM, threadTs: '' }, card: { channel: DM, ts: '' } };
+    const world = await build({ left: leftAsking(asked) });
+    await world.runtime.recover();
+    world.runtime.open(IDENTITY);
+    await delivered(world);
+
+    const line = toy.projectChoiceEnded('expired');
+    assert.deepEqual(world.chat.content(asked.card), card(line), 'the card, closed by an edit');
+    assert.deepEqual(
+      world.chat.thread(asked.thread).map((each) => each.content),
+      [card(line), card(toy.withMention(line, TOY_OWNER))],
+    );
+    assert.deepEqual(world.store.listChoices(), []);
+    assert.notEqual(toyProfile.editNotifies, slackProfile.editNotifies);
+  });
+
+  it("15. tells the bridge that a mention an edit adds notifies only where its chat profile says exactly that: under one that says nothing the line with the mention is a new message, and under one that says what Slack's says the edit carries it", async () => {
+    const { editNotifies: _left, ...withoutIt } = toyProfile;
+    const line = toy.projectChoiceEnded('expired');
+    const mentioned = toy.withMention(line, TOY_OWNER);
+    const silent: readonly ChatProfile[] = [
+      withoutIt as ChatProfile,
+      { ...toyProfile, editNotifies: undefined } as unknown as ChatProfile,
+      { ...toyProfile, editNotifies: 'true' } as unknown as ChatProfile,
+    ];
+    for (const profile of silent) {
+      const asked = { thread: { channel: DM, threadTs: '' }, card: { channel: DM, ts: '' } };
+      const world = await build({ profile, left: leftAsking(asked) });
+      await world.runtime.recover();
+      world.runtime.open(IDENTITY);
+      await delivered(world);
+      assert.deepEqual(
+        world.chat.thread(asked.thread).map((each) => each.content),
+        [card(line), card(mentioned)],
+      );
+    }
+    const asked = { thread: { channel: DM, threadTs: '' }, card: { channel: DM, ts: '' } };
+    const loud: ChatProfile = { ...toyProfile, editNotifies: slackProfile.editNotifies };
+    const world = await build({ profile: loud, left: leftAsking(asked) });
+    await world.runtime.recover();
+    world.runtime.open(IDENTITY);
+    await delivered(world);
+    assert.deepEqual(
+      world.chat.thread(asked.thread).map((each) => each.content),
+      [card(mentioned)],
+    );
+  });
 });
 
 // ----------------------------------------------------------------------------- Discord's chat profile

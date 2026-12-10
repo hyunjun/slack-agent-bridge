@@ -131,7 +131,7 @@ describe("Discord's chat profile: the sizes", () => {
       headerLength: 100,
       lines: 40,
       lineLength: 1000,
-      codeLength: 1500,
+      codeLength: 1800,
       buttons: 25,
       actionIdLength: 40,
       buttonValueLength: 59,
@@ -156,8 +156,58 @@ describe("Discord's chat profile: the sizes", () => {
     ]);
   });
 
-  it('splits an answer into at most 6 messages of 1,900 characters', () => {
-    assert.deepEqual(discordProfile.answer, { chunkLength: 1900, maxChunks: 6 });
+  it('splits an answer into at most 6 messages of 1,800 characters', () => {
+    assert.deepEqual(discordProfile.answer, { chunkLength: 1800, maxChunks: 6 });
+  });
+
+  it('shows a piece of an answer as long as a piece gets whole on the card that takes its place when Discord refuses it as Markdown, with the longest mention', () => {
+    const { answer, limits } = discordProfile;
+    const renderer = createRenderer(discordProfile);
+    assert.equal(answer.chunkLength, limits.card.codeLength, 'the code of a card holds a piece');
+    const piece = 'x'.repeat(answer.chunkLength);
+    const shown = renderer.plainTextCard(piece);
+    assert.equal(shown.code, piece);
+    assert.deepEqual(shown.lines, ['서식을 적용하지 못해 일반 텍스트로 표시합니다.']);
+    const mentioned = renderer.withMention(shown, LONGEST_DISCORD_OWNER);
+    assert.equal(cardProblem(mentioned, limits), undefined);
+    assert.equal(outgoingProblem(markdown(laidOut(mentioned)), limits), undefined);
+    // A card of 1,900 characters leaves more than that beside the longest mention and a space
+    // and the two lines of a text that is cut: the code of a card is what bounds a piece.
+    const [note = ''] = shown.lines;
+    const cutNote = '⚠️ 길이 제한으로 뒷부분을 생략했습니다.';
+    const beside = limits.card.totalLength - (discordProfile.mention.longest + 1);
+    assert.equal(beside - note.length - cutNote.length, 1827);
+    // One character more than a piece holds is cut, and the card says so.
+    const cut = renderer.plainTextCard(`${piece}x`);
+    assert.deepEqual(cut.lines, [note, cutNote]);
+    assert.ok(cut.code !== undefined && cut.code.length <= limits.card.codeLength);
+    assert.match(cut.code, /^x+\n… \[뒷부분 생략: 전체 1,801자 가운데 앞 [\d,]+자만 표시\]$/);
+  });
+
+  it('shows a piece of an answer that is a block of code whole on that card as well: its fences as the chat profile writes them for preformatted text, and the code as it is', () => {
+    const { answer, limits } = discordProfile;
+    const renderer = createRenderer(discordProfile);
+    const fence = '`'.repeat(3);
+    const rows = Array.from({ length: 40 }, (_, index) => `const row${index} = compute(${index});`);
+    const filled = `${fence}ts\n${rows.join('\n')}\n`;
+    // A block that fills a piece to its last character.
+    const piece = `${filled}${'x'.repeat(answer.chunkLength - filled.length - fence.length - 1)}\n${fence}`;
+    assert.equal(piece.length, answer.chunkLength);
+    const shown = renderer.plainTextCard(piece);
+    assert.deepEqual(shown.lines, ['서식을 적용하지 못해 일반 텍스트로 표시합니다.']);
+    assert.equal(shown.code?.length, piece.length);
+    assert.equal(shown.code, piece.replaceAll(fence, 'ˋˋˋ'));
+    assert.ok(shown.code.startsWith('ˋˋˋts\nconst row0 = compute(0);\n') && shown.code.endsWith('x\nˋˋˋ'));
+    const mentioned = renderer.withMention(shown, LONGEST_DISCORD_OWNER);
+    assert.equal(cardProblem(mentioned, limits), undefined);
+    const content = laidOut(mentioned);
+    assert.equal(outgoingProblem(markdown(content), limits), undefined);
+    // The two fences of the layout are the only ones: the code between them is one block.
+    assert.equal(content.split(fence).length, 3);
+    // A short answer of prose, a block and prose again loses nothing either.
+    const short = `first line\n\n${fence}ts\nconst a = 1;\n${fence}\n\nlast line`;
+    assert.equal(renderer.plainTextCard(short).code, 'first line\n\nˋˋˋts\nconst a = 1;\nˋˋˋ\n\nlast line');
+    assert.deepEqual(renderer.plainTextCard(short).lines, shown.lines);
   });
 
   it('leaves a piece of an answer room in one message for the longest mention and a blank line in front of it', () => {
@@ -176,35 +226,30 @@ describe("Discord's chat profile: the sizes", () => {
     assert.ok(sizes.totalLength + around <= markdownLength);
   });
 
-  it('lays out the fullest card its limits take in 1,953 characters: a header and a code as long as each may be, and forty lines of which the first is the longest mention', () => {
+  it('lays out the fullest card its limits take in 1,953 characters: a code as long as it may be, forty lines of which the first is the longest mention, and a header that fills what they leave', () => {
     const { limits } = discordProfile;
     const { card: sizes } = limits;
     const mention = discordProfile.mention.write(LONGEST_DISCORD_OWNER);
     assert.equal(mention.length, discordProfile.mention.longest);
-    // What the header, the code and the line of the mention leave is shared among the other lines.
-    const others = sizes.lines - 1;
-    const left = sizes.totalLength - sizes.headerLength - sizes.codeLength - mention.length;
-    const lines = [
-      mention,
-      ...Array.from({ length: others }, (_, index) =>
-        'x'.repeat(Math.floor(left / others) + (index < left % others ? 1 : 0)),
-      ),
-    ];
+    // Every other line holds one character, and the header what the code and the lines leave.
+    const lines = [mention, ...Array.from({ length: sizes.lines - 1 }, () => 'x')];
+    const header = sizes.totalLength - sizes.codeLength - mention.length - (sizes.lines - 1);
+    assert.equal(header, 38);
+    assert.ok(header <= sizes.headerLength);
     const fullest: Card = {
       fallback: 'a card',
-      header: 'h'.repeat(sizes.headerLength),
+      header: 'h'.repeat(header),
       lines,
       code: 'c'.repeat(sizes.codeLength),
     };
     assert.equal(cardProblem(fullest, limits), undefined);
-    assert.ok(lines.every((line) => line.length > 0));
 
     const content = laidOut(fullest);
     assert.equal(content.length, 1953);
     assert.equal(content.length, sizes.totalLength + 53);
     assert.equal(outgoingProblem(markdown(content), limits), undefined);
-    assert.ok(content.startsWith(`**${'h'.repeat(100)}**\n${mention}\nx`));
-    assert.ok(content.endsWith(`x\n\`\`\`\n${'c'.repeat(1500)}\n\`\`\``));
+    assert.ok(content.startsWith(`**${'h'.repeat(38)}**\n${mention}\nx`));
+    assert.ok(content.endsWith(`x\n\`\`\`\n${'c'.repeat(1800)}\n\`\`\``));
 
     // It is the fullest: with one character more in any of its parts, or one line more, it is no card of this chat profile.
     const fuller: Card[] = [
@@ -305,6 +350,74 @@ describe("Discord's chat profile: the sizes", () => {
 
   it('says that the id of a message is no time', () => {
     assert.equal(discordProfile.messageIdIsTime, false);
+  });
+
+  it('writes a run of three backticks or more for preformatted text with the sign its inline code shows a backtick with, one for each, and changes nothing else', () => {
+    const { unfenced, code } = discordProfile.card;
+    assert.ok(unfenced);
+    const fence = '`'.repeat(3);
+    assert.equal(unfenced(`${fence}sh\nnpm test\n${fence}`), 'ˋˋˋsh\nnpm test\nˋˋˋ');
+    assert.equal(unfenced('`'.repeat(7)), 'ˋ'.repeat(7));
+    assert.equal(unfenced(`${fence}${fence} a ${fence}b`), 'ˋˋˋˋˋˋ a ˋˋˋb');
+    // A backtick alone and two in a row end no preformatted text, and stay.
+    assert.equal(unfenced(`\`one\` \`\`two\`\` ${HOSTILE}`), `\`one\` \`\`two\`\` ${HOSTILE}`);
+    assert.equal(unfenced(''), '');
+    // It is the sign of inline code, written once for each backtick.
+    assert.equal(code(fence), `\`${unfenced(fence)}\``);
+    for (const text of [HOSTILE, `${fence}${HOSTILE}${fence}`, '`'.repeat(100), `a\n${fence}\nb`]) {
+      const written = unfenced(text);
+      assert.equal(written.length, text.length);
+      assert.ok(!written.includes(fence));
+      assert.equal(unfenced(written), written);
+      assert.equal(sanitizeCode(written).text, written, 'what it writes is there to see');
+    }
+    assert.equal(discordProfile.limits.fenceInCode, false);
+  });
+
+  it('says that a deletion names no author, and that a mention an edit adds notifies nobody', () => {
+    assert.equal(discordProfile.deletionNamesAuthor, false);
+    assert.equal(discordProfile.editNotifies, false);
+    assert.notEqual(discordProfile.deletionNamesAuthor, slackProfile.deletionNamesAuthor);
+    assert.notEqual(discordProfile.editNotifies, slackProfile.editNotifies);
+  });
+
+  it("names the machine's channel as the place where a task is started, says that no mention is needed, and names no direct message", () => {
+    assert.deepEqual(discordProfile.taskPlace, {
+      starts: '이 머신의 채널에 메시지를 쓰면 새 작업이 시작됩니다. 봇을 멘션하지 않아도 됩니다.',
+      withoutProject:
+        '프로젝트를 고르지 않은 새 작업 메시지는 등록된 프로젝트가 하나면 그 프로젝트에서 실행하고, 여러 개면 어느 프로젝트에서 실행할지 버튼으로 묻습니다(기본 프로젝트가 첫 버튼).',
+      asksForProject:
+        '프로젝트를 고르지 않은 새 작업 메시지에는 어느 프로젝트에서 실행할지 버튼으로 묻습니다.',
+      runsInDefault: '프로젝트를 고르지 않은 새 작업 메시지는 기본 프로젝트에서 실행합니다.',
+    });
+    for (const sentence of Object.values(discordProfile.taskPlace)) {
+      assert.doesNotMatch(sentence, /DM|디엠|다이렉트/, sentence);
+      // The neutraliser has nothing to do with a sentence of the chat profile.
+      assert.equal(discordProfile.neutralize(sentence), sentence);
+      assert.equal(discordProfile.neutralize(`- ${sentence}`), `- ${sentence}`);
+    }
+    // The help and the list of projects say them, and neither names a direct message.
+    const renderer = createRenderer(discordProfile);
+    const help = renderer.helpText({ machine: 'studio' });
+    assert.ok(help.includes(`\n- ${discordProfile.taskPlace.starts}\n`));
+    assert.ok(help.includes(`\n- ${discordProfile.taskPlace.withoutProject}\n`));
+    const listed = (aliases: readonly string[]): string =>
+      renderer.projectsText({
+        machine: 'studio',
+        defaultAlias: 'scratch',
+        projects: aliases.map((alias) => ({ alias, cwd: `/srv/${alias}` })),
+      });
+    assert.ok(listed(['scratch']).endsWith(` ${discordProfile.taskPlace.runsInDefault}`));
+    assert.ok(
+      listed(['scratch', 'docs']).endsWith(
+        ` ${discordProfile.taskPlace.asksForProject} 기본 프로젝트가 첫 버튼입니다.`,
+      ),
+    );
+    for (const text of [help, listed(['scratch']), listed(['scratch', 'docs'])]) {
+      assert.doesNotMatch(text, /DM/);
+    }
+    assert.match(help, /채널/);
+    assert.ok(help.length <= discordProfile.limits.markdownLength);
   });
 });
 
