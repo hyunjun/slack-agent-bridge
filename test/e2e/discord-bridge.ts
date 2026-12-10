@@ -22,6 +22,11 @@
  * in the records of the stand-in (`machine.chat.fake`), and `Chat.amiss` reads them for what a
  * bridge must never send: it is asked at the end of every machine.
  *
+ * A person presses a button the message shows at that moment, and no other. Several taps can
+ * follow each other faster than the daemon changes the message (`Person.clicks`), and what
+ * Discord answers to the acknowledgement of a click can be kept back, so that the bridge is
+ * handed that click behind what happens meanwhile (`Person.clickHeardOfLate`).
+ *
  * Every wait in here is a wait for a fact (a record of a stand-in, a file, a process that is
  * gone) with a time limit, and a wait that runs out says what the machine looked like at that
  * moment. A daemon that refuses an event leaves no record at the stand-in; `Machine.caughtUp`
@@ -85,6 +90,7 @@ import {
   CALLBACK_TYPE,
   FakeDiscord,
   type FakeDiscordOptions,
+  type FakeInteraction,
   type FakeMessage,
   type FakeRequest,
   IDS,
@@ -502,6 +508,62 @@ export class Person {
    * @throws when Discord refused the answer: it came too late, or a second time.
    */
   async click(message: Shown, actionId: string): Promise<Click> {
+    const [click] = await this.clicks(message, [actionId]);
+    assert.ok(click !== undefined, 'the one tap is one click');
+    return click;
+  }
+
+  /**
+   * Press buttons of a message of the bot one after the other, faster than the daemon can change
+   * the message: every tap finds the message as it shows at this moment, as the taps of a finger
+   * that taps twice do, and Discord makes a click of each. Resolves with the clicks, in the order
+   * of the taps, once Discord has the answer to every one of them.
+   * @throws as `click` does, for each of the taps.
+   */
+  async clicks(message: Shown, actionIds: readonly string[]): Promise<Click[]> {
+    const pressed = actionIds.map((actionId) => this.#press(message, actionId));
+    const answered: Click[] = [];
+    for (const [index, interaction] of pressed.entries()) {
+      answered.push(await this.#answered(interaction, actionIds[index] ?? ''));
+    }
+    return answered;
+  }
+
+  /**
+   * Press a button of a message of the bot as `click` does, and keep back what Discord answers
+   * to the acknowledgement of that click until `release` is called. Discord has the answer of
+   * the daemon in its time all the same. The adapter hands a click on once it has heard that
+   * Discord took its acknowledgement: so the bridge is handed this click when `release` is
+   * called, behind whatever happens in the server meanwhile.
+   * @throws as `click` does.
+   */
+  async clickHeardOfLate(message: Shown, actionId: string): Promise<{ click: Click; release(): void }> {
+    const { fake } = this.#machine.chat;
+    let release: () => void = () => {};
+    const released = new Promise<void>((resolveReleased) => {
+      release = resolveReleased;
+    });
+    let kept: string | undefined;
+    const takeBack = fake.handle(ROUTES.interactionCallback, async (request, next) => {
+      const answer = await next();
+      if (request.params.interaction === kept) await released;
+      return answer;
+    });
+    // The click is named before the answer of the daemon to it can be read: that is read in a later turn.
+    const interaction = this.#press(message, actionId);
+    kept = interaction.id;
+    const click = await this.#answered(interaction, actionId);
+    return {
+      click,
+      release: () => {
+        release();
+        takeBack();
+      },
+    };
+  }
+
+  /** Press a button of a message of the bot as the message shows it at this moment: Discord makes the click. */
+  #press(message: Shown, actionId: string): FakeInteraction {
     const machine = this.#machine;
     const { world } = machine.chat.fake;
     const customId = customIdOf(world.message(message.id), actionId);
@@ -509,6 +571,12 @@ export class Person {
     const sent = this.#member.click(message.id, customId);
     const interaction = world.interactions.get(sent.id);
     assert.ok(interaction !== undefined, 'the stand-in kept the click');
+    return interaction;
+  }
+
+  /** What Discord has of a click once the daemon has answered it. */
+  async #answered(interaction: FakeInteraction, actionId: string): Promise<Click> {
+    const machine = this.#machine;
     await machine.until(
       () => interaction.answered !== undefined || interaction.refused.length > 0,
       `the daemon to answer a click on ${actionId}`,

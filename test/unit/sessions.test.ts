@@ -1799,6 +1799,7 @@ describe('sessions: begin and deliver', SUITE, () => {
       { type: 'approval_click', approvalId: 'apr-1', choice: 'approve', on: { channel: CHANNEL, ts: '1.2' } },
       true,
     ],
+    [{ type: 'question', card: 'control', asking: true, on: { channel: CHANNEL, ts: '1.2' } }, true],
     [{ type: 'resume' }, true],
     [{ type: 'fresh' }, true],
     [{ type: 'project_gone' }, true],

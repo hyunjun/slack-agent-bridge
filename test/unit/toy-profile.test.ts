@@ -67,6 +67,7 @@ describe('the toy chat profile', () => {
       room: profile.mention.room,
       formattingRule: profile.formattingRule,
       ...profile.taskPlace,
+      confirmation: profile.confirmation,
       messageIdIsTime: profile.messageIdIsTime,
       deletionNamesAuthor: profile.deletionNamesAuthor,
       editNotifies: profile.editNotifies,
@@ -176,6 +177,8 @@ describe('the contract check of a chat profile', () => {
     ...toyProfile,
     limits: { ...limits, card: { ...limits.card, ...sizes } },
   });
+  /** A chat profile that confirms by the dialog of a button, where the toy takes a second tap. */
+  const byDialog = (profile: ChatProfile): ChatProfile => ({ ...profile, confirmation: 'dialog' });
 
   /** A copy of the toy that breaks one promise of the type, and the words the check says of it. */
   const broken: readonly (readonly [what: string, profile: ChatProfile, says: RegExp])[] = [
@@ -292,8 +295,45 @@ describe('the contract check of a chat profile', () => {
     ],
     [
       'a dialog and two buttons',
-      withSizes({ confirmTitleLength: 14, confirmTextLength: 80, confirmButtonLength: 7, buttons: 2 }),
+      byDialog(
+        withSizes({ confirmTitleLength: 14, confirmTextLength: 80, confirmButtonLength: 7, buttons: 2 }),
+      ),
       /limits\.card\.buttons is 2: an approval card needs more/,
+    ],
+    [
+      'a chat profile that does not say how a click that needs confirmation is confirmed',
+      { ...toyProfile, confirmation: undefined as unknown as ChatProfile['confirmation'] },
+      /confirmation says how a click that needs confirmation is confirmed: `dialog` or `second_tap`/,
+    ],
+    [
+      'a word of its own in the place of the way a click is confirmed',
+      { ...toyProfile, confirmation: 'twice' as ChatProfile['confirmation'] },
+      /confirmation says how a click that needs confirmation is confirmed: `dialog` or `second_tap`/,
+    ],
+    [
+      'a flag in the place of the way a click is confirmed',
+      { ...toyProfile, confirmation: true as unknown as ChatProfile['confirmation'] },
+      /confirmation says how a click that needs confirmation is confirmed: `dialog` or `second_tap`/,
+    ],
+    [
+      'room for a dialog where a click is confirmed by a second tap',
+      withSizes({ confirmTitleLength: 14, confirmTextLength: 80, confirmButtonLength: 7 }),
+      /the three sizes of the dialog are 0 where a click is confirmed by a second tap/,
+    ],
+    [
+      'eight lines where a card asks by a second tap, which is one line more of an approval',
+      withSizes({ lines: 8 }),
+      /limits\.card\.lines is 8: below 9/,
+    ],
+    [
+      'two buttons where a card asks by a second tap',
+      withSizes({ buttons: 2 }),
+      /limits\.card\.buttons is 2: an approval card needs more/,
+    ],
+    [
+      'a whole card with no room for the line of a question where a card asks by a second tap',
+      withSizes({ totalLength: mention.longest + 63 }),
+      /limits\.card\.totalLength is 84: below 85/,
     ],
     [
       'more buttons than an action id can count',
@@ -431,12 +471,14 @@ describe('the contract check of a chat profile', () => {
   }
 
   it('takes the toy with a dialog that fits and a third button, and needs a user id to try', () => {
-    const asking = withSizes({
-      confirmTitleLength: 14,
-      confirmTextLength: 80,
-      confirmButtonLength: 7,
-      buttons: 3,
-    });
+    const asking = byDialog(
+      withSizes({
+        confirmTitleLength: 14,
+        confirmTextLength: 80,
+        confirmButtonLength: 7,
+        buttons: 3,
+      }),
+    );
     assertProfileContract(asking, examples);
     assert.throws(
       () => assertProfileContract(toyProfile, { ids: [], notIds: [] }),

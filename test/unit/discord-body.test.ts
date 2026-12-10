@@ -53,6 +53,7 @@ import {
   DiscordWorld,
   FIRST_MADE_ID,
   IDS,
+  interactiveComponents,
   LIMITS,
   MESSAGE_FLAG,
 } from '../fakes/fake-discord.ts';
@@ -2752,6 +2753,18 @@ const CARDS: { readonly [Name in CardBuilder]: readonly ((r: Renderer, s: Strang
         autoAvailable: s.flag,
       }),
     (r, s) => r.controlCard({ sessionId: s.id, agent: 'claude', machine: s.text, cwd: s.text, mode: 'ask' }),
+    // The card that asks whether to switch to automatic mode: the line of the question, and its two buttons.
+    (r, s) =>
+      r.controlCard({
+        sessionId: s.id,
+        agent: 'claude',
+        machine: s.text,
+        cwd: s.text,
+        project: s.text,
+        home: s.text,
+        mode: 'ask',
+        asking: true,
+      }),
   ],
   activityCard: [
     (r, s) =>
@@ -2837,6 +2850,33 @@ const CARDS: { readonly [Name in CardBuilder]: readonly ((r: Renderer, s: Strang
           machine: s.text,
           cwd: '/srv/session',
           offers: EVERY_CHOICE,
+        },
+      ),
+    // The card that asks whether to approve and switch to automatic mode: the line of the question
+    // above the code, and its two buttons.
+    (r, s) =>
+      r.approvalCard(
+        {
+          id: s.id,
+          kind: 'command',
+          tool: s.text,
+          summary: s.text,
+          detail: s.text,
+          paths: [s.text, s.text],
+          host: s.text,
+          cwd: s.text,
+          escalation: s.flag,
+        },
+        {
+          agent: 'claude',
+          sessionId: s.id,
+          approvalId: s.id,
+          mode: 'ask',
+          machine: s.text,
+          cwd: s.text,
+          home: s.text,
+          offers: EVERY_CHOICE,
+          asking: true,
         },
       ),
   ],
@@ -3211,6 +3251,96 @@ describe('every message the renderer makes under the chat profile of Discord', (
       }
     }
     assert.deepEqual([...kinds].sort(), ['chunks', 'empty', 'file'], 'every plan of an answer is tried');
+  });
+
+  it('turns a card into its question by an edit: the line of the question below the lines and above the code, and in one row the button that cancels and then the click itself, with no button of the card left behind', () => {
+    const world = freshWorld();
+    const session = {
+      sessionId: SESSION,
+      agent: 'claude',
+      machine: 'mbp',
+      cwd: '/srv/site',
+      mode: 'ask',
+    } as const;
+    const where = {
+      agent: 'claude',
+      sessionId: SESSION,
+      approvalId: 'appr_0000000001',
+      mode: 'ask',
+      machine: 'mbp',
+      cwd: '/srv/site',
+      offers: EVERY_CHOICE,
+    } as const;
+    const request = {
+      id: 'r1',
+      kind: 'command',
+      tool: 'Bash',
+      summary: 'npm test',
+      detail: 'npm test -- --watch',
+      escalation: false,
+    } as const;
+    /** What Discord shows of the buttons of a body: the label of each, and what its custom id unpacks to. */
+    const shown = (body: Body): unknown[] =>
+      buttonsOf(body).map((button) => [button.label, unpackCustomId(button.custom_id)]);
+    // The card, the card that asks, the buttons of the one and of the other, and the id they carry.
+    const rows = [
+      [
+        renderer.controlCard(session),
+        renderer.controlCard({ ...session, asking: true }),
+        [['자동 모드로', 'session.ask_auto']],
+        [
+          ['취소', 'session.cancel_auto'],
+          ['자동으로 전환', 'session.set_auto'],
+        ],
+        SESSION,
+      ],
+      [
+        renderer.withMention(renderer.approvalCard(request, where).card, OWNER),
+        renderer.withMention(renderer.approvalCard(request, { ...where, asking: true }).card, OWNER),
+        [
+          ['승인', 'approval.approve'],
+          ['거부', 'approval.deny'],
+          ['승인 + 이후 자동', 'approval.ask_auto'],
+        ],
+        [
+          ['취소', 'approval.cancel_auto'],
+          ['승인 + 자동', 'approval.approve_auto'],
+        ],
+        'appr_0000000001',
+      ],
+    ] as const;
+    for (const [card, asking, before, after, value] of rows) {
+      const fresh = created(cardMessage(card));
+      const again = edited(cardMessage(asking));
+      assert.deepEqual(
+        shown(fresh),
+        before.map(([label, actionId]) => [label, { actionId, value }]),
+      );
+      assert.deepEqual(
+        shown(again),
+        after.map(([label, actionId]) => [label, { actionId, value }]),
+      );
+      assert.equal(again.components?.length, 1, 'the two buttons stand in one row');
+      assert.deepEqual(
+        buttonsOf(again).map((button) => button.style),
+        [BUTTON_STYLE.SECONDARY, BUTTON_STYLE.PRIMARY],
+      );
+      // The content of the card that asks is that of the card with one line more, in front of the code.
+      const line = asking.lines.at(-1) ?? '';
+      const [text = '', code] = (fresh.content ?? '').split(`\n${FENCE}\n`);
+      assert.equal(
+        again.content,
+        [`${text}\n${line}`, ...(code === undefined ? [] : [code])].join(`\n${FENCE}\n`),
+      );
+      assert.deepEqual(again.allowed_mentions, fresh.allowed_mentions);
+      // Discord takes the edit, and the message then shows the two buttons of the question and no other.
+      const message = posted(world, MACHINE, fresh);
+      const replaced = world.editMessage(MACHINE, message.id, world.bot, again as Json);
+      assert.deepEqual(
+        interactiveComponents(replaced.components).map((button) => button.label),
+        after.map(([label]) => label),
+      );
+    }
   });
 
   it('carries no label of more than 80 characters, however long the alias of a project is', () => {

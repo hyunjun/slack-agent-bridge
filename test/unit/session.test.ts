@@ -6,6 +6,7 @@ import type { DenyReason } from '../../src/core/approvals.ts';
 import { approvalSubject, denyMessage } from '../../src/core/approvals.ts';
 import type { Decision, PolicyRule } from '../../src/core/policy.ts';
 import type {
+  QuestionCard,
   Saying,
   SessionContext,
   SessionEffect,
@@ -623,6 +624,11 @@ function click(approvalId: string, choice: ApprovalChoice, on: MessageRef = ref(
   return { type: 'approval_click', approvalId, choice, on };
 }
 
+/** A tap on a button of the question a card asks: the one that asks, or the one that cancels. */
+function question(card: QuestionCard, asking: boolean, on: MessageRef = ref(CARD_TS)): SessionInput {
+  return { type: 'question', card, asking, on };
+}
+
 function posted(approvalId: string, ts: string = CARD_TS): SessionInput {
   return { type: 'posted', slot: { approval: approvalId }, ref: ref(ts) };
 }
@@ -1166,6 +1172,12 @@ const INPUTS = {
   'stop thread_gone': () => stop('thread_gone'),
   set_mode: () => setMode('auto', true),
   approval_click: (play: Play) => click(play.state.approvals[0]?.record.id ?? 'apr-none', 'approve'),
+  'question control asked': () => question('control', true, ref(CONTROL_TS)),
+  'question control cancelled': () => question('control', false, ref(CONTROL_TS)),
+  'question approval asked': (play: Play) =>
+    question({ approval: play.state.approvals[0]?.record.id ?? 'apr-none' }, true),
+  'question approval cancelled': (play: Play) =>
+    question({ approval: play.state.approvals[0]?.record.id ?? 'apr-none' }, false),
   resume: () => resume,
   fresh: () => fresh,
   project_gone: () => projectGone,
@@ -1346,6 +1358,50 @@ const TABLE: Readonly<Record<Kind, Readonly<Record<Example, string>>>> = {
     opening: 'opening: -',
     running: 'running, turn open: -',
     waiting: 'running, turn open: decide:approved start:turn activity start:tick',
+    idle: 'idle: -',
+    closing: 'closing: -',
+    stopping: 'closing, turn open: -',
+    failed: 'failed: -',
+  },
+  'question control asked': {
+    dormant: 'dormant: say:control',
+    queued: 'queued: say:control',
+    opening: 'opening: say:control',
+    running: 'running, turn open: say:control',
+    waiting: 'waiting_approval, turn open: say:control',
+    idle: 'idle: say:control',
+    closing: 'closing: say:control',
+    stopping: 'closing, turn open: say:control',
+    failed: 'failed: say:control',
+  },
+  'question control cancelled': {
+    dormant: 'dormant: say:control',
+    queued: 'queued: say:control',
+    opening: 'opening: say:control',
+    running: 'running, turn open: say:control',
+    waiting: 'waiting_approval, turn open: say:control',
+    idle: 'idle: say:control',
+    closing: 'closing: say:control',
+    stopping: 'closing, turn open: say:control',
+    failed: 'failed: say:control',
+  },
+  'question approval asked': {
+    dormant: 'dormant: -',
+    queued: 'queued: -',
+    opening: 'opening: -',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: say:approval',
+    idle: 'idle: -',
+    closing: 'closing: -',
+    stopping: 'closing, turn open: -',
+    failed: 'failed: -',
+  },
+  'question approval cancelled': {
+    dormant: 'dormant: -',
+    queued: 'queued: -',
+    opening: 'opening: -',
+    running: 'running, turn open: -',
+    waiting: 'waiting_approval, turn open: say:approval',
     idle: 'idle: -',
     closing: 'closing: -',
     stopping: 'closing, turn open: -',
@@ -1692,6 +1748,7 @@ const INPUT_TYPES: Readonly<Record<SessionInput['type'], true>> = {
   stop: true,
   set_mode: true,
   approval_click: true,
+  question: true,
   resume: true,
   fresh: true,
   project_gone: true,
@@ -1812,6 +1869,10 @@ describe('a session at rest', () => {
     'stop owner',
     'set_mode',
     'approval_click',
+    'question control asked',
+    'question control cancelled',
+    'question approval asked',
+    'question approval cancelled',
     'resume',
     'fresh',
     'project_gone',
@@ -1873,6 +1934,7 @@ describe('a session at rest', () => {
       'fresh',
       'message',
       'project_gone',
+      'question',
       'resume',
       'retract',
       'set_mode',
@@ -2954,6 +3016,269 @@ describe('set_mode', () => {
     assert.deepEqual(play.send({ type: 'mode_applied', when: 'now' }), [{ type: 'redraw_control' }]);
     assert.deepEqual(play.send({ type: 'mode_applied', when: untyped<'now'>('soon') }), []);
     assert.equal(play.state.modeApplies, 'now');
+  });
+});
+
+// ----------------------------------------------------------------------------- a question by a second tap
+
+describe('question', () => {
+  /** The message that was tapped. */
+  const ON = ref(OTHER_TS);
+
+  /** Every example state, built with a mode and with or without automatic mode on the machine. */
+  const BUILD: Readonly<Record<Example, (setup: Setup) => Play>> = {
+    dormant,
+    queued,
+    opening,
+    running,
+    // A request that is asked about in both modes, so that one is open whatever the mode is.
+    waiting: (setup) => waiting(setup, 'WebFetch'),
+    idle,
+    closing,
+    stopping,
+    failed,
+  };
+
+  /** The one thing a tap on a question says: the card drawn again where it was tapped. */
+  function drawnAgain(what: Saying, mention: boolean): SessionEffect {
+    return { type: 'say', what, durable: false, mention };
+  }
+
+  it('on the control card, asked where the card offers the switch to automatic mode: the card is drawn as the question at the message that was tapped, in every example state, and nothing else changes', () => {
+    for (const example of EXAMPLE_NAMES) {
+      const play = BUILD[example]({});
+      const before = play.state;
+      assert.deepEqual(
+        play.send(question('control', true, ON)),
+        [drawnAgain({ kind: 'control', redraw: { on: ON, asking: true } }, false)],
+        example,
+      );
+      // No mode is switched, nothing is decided, no timer is touched and nothing is remembered.
+      assert.deepEqual(play.state, before, example);
+    }
+  });
+
+  it('on the control card, asked where the card offers no switch to automatic mode: it is answered as a click on the switch itself is, which switches nothing there', () => {
+    // The mode of the session, whether the machine has automatic mode, and what is said.
+    const rows: readonly (readonly [Mode, boolean, Saying['kind'] | '-'])[] = [
+      ['auto', true, '-'],
+      ['auto', false, 'auto_unavailable'],
+      ['ask', false, 'auto_unavailable'],
+    ];
+    for (const [mode, autoAvailable, saidKind] of rows) {
+      for (const example of EXAMPLE_NAMES) {
+        const label = `mode ${mode}, automatic mode ${autoAvailable}, in ${example}`;
+        const setup: Setup = { record: { mode }, autoAvailable };
+        const play = BUILD[example](setup);
+        const clicked = BUILD[example](setup);
+        const effects = play.send(question('control', true, ON));
+        assert.deepEqual(effects, clicked.send(setMode('auto', false)), label);
+        assert.deepEqual(
+          of(effects, 'say').map((effect) => effect.what),
+          saidKind === '-' ? [] : [{ kind: saidKind }],
+          label,
+        );
+        assert.equal(play.state.record.mode, mode, label);
+        assert.deepEqual(of(effects, 'agent_set_mode'), [], label);
+      }
+    }
+  });
+
+  it('on the control card, asked in a session whose record holds a mode this version does not know: nothing is switched and the card is put right, where a click on the switch itself would switch', () => {
+    // The types rule such a mode out; a record that came from somewhere else can hold one.
+    const setup: Setup = { record: { mode: untyped<Mode>('plan') } };
+    for (const example of EXAMPLE_NAMES) {
+      const play = BUILD[example](setup);
+      const placed = play.state.record.controlTs !== undefined;
+      const effects = play.send(question('control', true, ON));
+      assert.deepEqual(effects, placed ? [{ type: 'redraw_control' }] : [], example);
+      assert.equal(play.state.record.mode, 'plan', example);
+      // The click the tap stands in front of is the one that switches, and no other.
+      const clicked = BUILD[example](setup);
+      clicked.send(setMode('auto', false));
+      assert.equal(clicked.state.record.mode, 'auto', example);
+    }
+  });
+
+  it('on the control card, cancelled: the card is drawn without the question at the message that was tapped, in every example state and whatever the mode is by then', () => {
+    for (const mode of ['ask', 'auto'] as const) {
+      for (const autoAvailable of [true, false]) {
+        for (const example of EXAMPLE_NAMES) {
+          const label = `mode ${mode}, automatic mode ${autoAvailable}, in ${example}`;
+          const play = BUILD[example]({ record: { mode }, autoAvailable });
+          const before = play.state;
+          assert.deepEqual(
+            play.send(question('control', false, ON)),
+            [drawnAgain({ kind: 'control', redraw: { on: ON, asking: false } }, false)],
+            label,
+          );
+          assert.deepEqual(play.state, before, label);
+        }
+      }
+    }
+  });
+
+  it('on the card of an approval that is open and offers to approve and switch: the card is drawn again at the message that was tapped, with its mention, as the question or without it, and the approval stays as open as it was', () => {
+    for (const asking of [true, false]) {
+      const play = waiting();
+      const open = openApproval(play);
+      assert.deepEqual(open.record.offers, ['approve', 'deny', 'approve_auto']);
+      const before = play.state;
+      const timers = [...play.timers.keys()];
+      assert.deepEqual(play.send(question({ approval: open.record.id }, asking, ON)), [
+        drawnAgain({ kind: 'approval', approvalId: open.record.id, redraw: { on: ON, asking } }, true),
+      ]);
+      assert.deepEqual(play.state, before);
+      assert.deepEqual([...play.timers.keys()], timers, 'the reminder and the expiry of the approval go on');
+    }
+  });
+
+  it('names the approval that was tapped where several are open', () => {
+    const play = running();
+    play.play(ask(requestOf('Bash')), ask(requestOf('Edit')));
+    const [first, second] = play.state.approvals;
+    assert.ok(first && second);
+    assert.deepEqual(play.send(question({ approval: second.record.id }, true, ON)), [
+      drawnAgain({ kind: 'approval', approvalId: second.record.id, redraw: { on: ON, asking: true } }, true),
+    ]);
+    assert.equal(play.state.approvals.length, 2);
+  });
+
+  it('on the card of an approval, does nothing where the approval does not offer to approve and switch, is decided, or is not known', () => {
+    // A machine without automatic mode, and a request that leaves the sandbox: neither offers the third choice.
+    const without = waiting({ autoAvailable: false });
+    const escalated = running();
+    escalated.send(ask(requestOf('Bash', { escalation: true })));
+    for (const play of [without, escalated]) {
+      const open = openApproval(play);
+      assert.deepEqual(open.record.offers, ['approve', 'deny']);
+      for (const asking of [true, false]) {
+        const before = play.state;
+        assert.deepEqual(play.send(question({ approval: open.record.id }, asking, ON)), []);
+        assert.deepEqual(play.state, before);
+      }
+    }
+    const decided = waiting();
+    const id = approvalId(decided);
+    decided.send(click(id, 'deny'));
+    for (const approval of [id, 'apr-unknown', 'constructor']) {
+      for (const asking of [true, false]) {
+        assert.deepEqual(decided.send(question({ approval }, asking, ON)), [], approval);
+      }
+    }
+  });
+
+  it('decides and switches nothing, in any example state: no approval is stored, no agent is told or answered, no card is redrawn for good and no timer is set', () => {
+    for (const example of EXAMPLE_NAMES) {
+      for (const asking of [true, false]) {
+        const play = BUILD[example]({});
+        const cards: QuestionCard[] = [
+          'control',
+          { approval: play.state.approvals[0]?.record.id ?? 'apr-none' },
+        ];
+        for (const card of cards) {
+          const effects = play.send(question(card, asking, ON));
+          assert.deepEqual(
+            effects.filter((effect) => effect.type !== 'say'),
+            [],
+            `${example}: something else than a card that is drawn again`,
+          );
+          for (const effect of of(effects, 'say')) {
+            assert.deepEqual([effect.durable, 'slot' in effect], [false, false], example);
+            assert.ok(effect.what.kind === 'control' || effect.what.kind === 'approval', example);
+          }
+          assert.equal(play.state.record.mode, 'ask', example);
+        }
+      }
+    }
+  });
+
+  it('leaves the click it stands in front of what it is: asked or not, the switch to automatic mode and the approval that switches do what they do, and a question that was cancelled left nothing behind', () => {
+    // The taps that come in front of the click, on the control card and on the card of the approval.
+    const before: readonly (readonly [string, (play: Play) => SessionInput[]])[] = [
+      ['no tap', () => []],
+      [
+        'the question asked',
+        (play) => [question('control', true, ON), question({ approval: approvalId(play) }, true)],
+      ],
+      [
+        'the question asked, cancelled and asked again',
+        (play) => [
+          question('control', true, ON),
+          question('control', false, ON),
+          question('control', true, ON),
+          question({ approval: approvalId(play) }, true),
+          question({ approval: approvalId(play) }, false),
+          question({ approval: approvalId(play) }, true),
+        ],
+      ],
+    ];
+    const clicks: readonly (readonly [string, (play: Play) => SessionInput])[] = [
+      ['the switch to automatic mode', () => setMode('auto', false)],
+      ['the approval that switches', (play) => click(approvalId(play), 'approve_auto')],
+    ];
+    /** A turn that waits for the owner with the same request under the same call, every time it is built. */
+    const asked = (): Play => {
+      const play = running();
+      play.send({ type: 'permission', callId: 'call-same', request: requestOf('Bash', { id: 'req-same' }) });
+      play.send(posted(approvalId(play)));
+      return play;
+    };
+    for (const [what, make] of clicks) {
+      const plain = asked();
+      const expected = plain.send(make(plain));
+      for (const [taps, tapsOf] of before) {
+        const play = asked();
+        play.play(...tapsOf(play));
+        assert.deepEqual(play.send(make(play)), expected, `${what} after ${taps}`);
+        assert.deepEqual(play.state, plain.state, `${what} after ${taps}`);
+        assert.equal(play.state.record.mode, 'auto', what);
+      }
+    }
+  });
+
+  it('is an input of the owner: it sets the time of the last activity, and nothing else of the record', () => {
+    for (const card of ['control', { approval: 'apr-1' }] as const) {
+      const play = waiting();
+      play.pass(MINUTE);
+      const before = play.state.record;
+      play.send(question(card === 'control' ? card : { approval: approvalId(play) }, true, ON));
+      assert.deepEqual(play.state.record, { ...before, activeAt: play.now });
+    }
+  });
+
+  it('hands on the place of the message that was tapped and nothing else of what names it', () => {
+    const play = waiting();
+    const on = untyped<MessageRef>({ ...ON, text: 'a text that came with the event', threadTs: THREAD_TS });
+    const [effect] = of(play.send(question('control', true, on)), 'say');
+    assert.deepEqual(effect?.what, { kind: 'control', redraw: { on: ON, asking: true } });
+  });
+
+  it('changes nothing, and says so in the log, where it does not say which card, whether it asks, or which message was tapped', () => {
+    const malformed: unknown[] = [
+      { type: 'question', card: 'control', asking: true },
+      { type: 'question', card: 'control', asking: true, on: null },
+      { type: 'question', card: 'control', asking: true, on: { channel: CHANNEL } },
+      { type: 'question', card: 'control', asking: true, on: { channel: '', ts: OTHER_TS } },
+      { type: 'question', card: 'control', asking: 'true', on: ON },
+      { type: 'question', card: 'control', on: ON },
+      { type: 'question', card: 'activity', asking: true, on: ON },
+      { type: 'question', asking: true, on: ON },
+      { type: 'question', card: null, asking: true, on: ON },
+      { type: 'question', card: { approval: 7 }, asking: true, on: ON },
+      { type: 'question', card: { approval: '' }, asking: false, on: ON },
+    ];
+    for (const input of malformed) {
+      const play = waiting();
+      const before = play.state;
+      const effects = play.send(untyped<SessionInput>(input));
+      assert.deepEqual(
+        effects.map((effect) => (effect.type === 'log' ? [effect.level, effect.message] : effect.type)),
+        [['warn', 'an input that is not what its type says']],
+        JSON.stringify(input),
+      );
+      assert.equal(play.state, before, JSON.stringify(input));
+    }
   });
 });
 
@@ -11155,6 +11480,10 @@ describe('the time of the last activity', () => {
     'stop thread_gone': false,
     set_mode: true,
     approval_click: true,
+    'question control asked': true,
+    'question control cancelled': true,
+    'question approval asked': true,
+    'question approval cancelled': true,
     resume: true,
     fresh: true,
     project_gone: true,

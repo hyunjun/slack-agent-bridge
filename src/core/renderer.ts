@@ -32,10 +32,9 @@
  *   run reaches `code`: what holds one is cut in front of it or goes into a file, and an answer
  *   shown as plain text has it written by the chat profile (`card.unfenced`).
  * - A button carries an approval id, a session id or the id of a task that waits for its project,
- *   never text to act on. A mode button names the mode it switches TO, and the one that switches
- *   to automatic asks for confirmation. A button whose question cannot be asked is left out: the
- *   switch to automatic mode is never offered without it. A project button names its project by
- *   a number in its action id, never by the alias.
+ *   never text to act on. A mode button names the mode it switches TO, and the switch to
+ *   automatic is never offered without confirmation: see "A click that needs confirmation". A
+ *   project button names its project by a number in its action id, never by the alias.
  * - A live mention is written in two places only, `withMention` (cards) and `mentionPrefix`
  *   (Markdown), both with `mention.write` of the chat profile. Both take the owner's user id from
  *   the bridge's configuration, accept nothing that is not shaped like a user id of the chat
@@ -47,6 +46,28 @@
  *   it, which is what every Markdown message of the bridge is held to. Such a text starts with a
  *   line of its own words, so a mention of the owner in front of it, on that line or on a line
  *   before it, changes nothing about how the text is read.
+ *
+ * A click that needs confirmation. The switch of a task to automatic mode gives the agent room,
+ * so one tap must not make it. It is offered in three places: on the control card, on the
+ * activity message, and as the choice "approve, then automatic" of an approval. How the owner
+ * confirms it is the chat profile's to say (`ChatProfile.confirmation`):
+ * - `dialog`: each of the three buttons carries the dialog of the chat service
+ *   (`Button.confirm`), and its click is delivered once the owner has confirmed there. A button
+ *   whose dialog does not fit the three sizes of a dialog is left out. What is not `second_tap`
+ *   is read as `dialog`, so a chat profile that does not say offers nothing without a dialog.
+ * - `second_tap`: no button carries a dialog, and the switch takes two taps. The control card
+ *   and the card of an approval offer it by a button that only asks (`QUESTION_ACTIONS.askAuto`,
+ *   `QUESTION_ACTIONS.askApproveAndAuto`), labelled as the button with the dialog is. The card
+ *   that asks (`asking` of its view) is the same card with one line more, below its other lines:
+ *   what the switch means, in the title and the text of the dialog. In the place of its buttons
+ *   it has exactly two, labelled as the two buttons of the dialog are: the first cancels
+ *   (`QUESTION_ACTIONS.cancelAuto`, `QUESTION_ACTIONS.cancelApproveAndAuto`), and the second is
+ *   the click itself (`ACTIONS.setAuto`, `ACTIONS.approveAndAuto`). So a second tap on the
+ *   first button of a card meets the button that cancels. A view that asks where its card
+ *   offers no switch to automatic mode is built as the card without the question, and so is
+ *   one whose buttons cannot carry their id: no card shows the line of a question without the
+ *   two buttons that answer it. The activity message does not offer the switch there: it is
+ *   drawn again every few seconds and would lose the question.
  *
  * Sizes: every card built here fits into one chat message, which is to say that `cardProblem`
  * (`cards.ts`) finds nothing wrong with it under the limits of the chat profile, and still fits
@@ -60,6 +81,10 @@
  * - `buildCard` cuts the fallback at `limits.card.fallbackLength`, and leaves out a button whose
  *   id is empty or longer than `limits.card.buttonValueLength` (a cut id would name something
  *   else) and a button whose dialog does not fit the three sizes of a dialog.
+ * - A card that can ask by a second tap is fitted with the line of its question, whether or not
+ *   it shows that line. So the card and the card that asks differ in that one line and in their
+ *   buttons, whatever their sizes: no other line is cut differently, and an approval shows the
+ *   same of its detail, whole or as the same excerpt of the same file, on both.
  * - A builder that carries code asks `fit` for the room its lines leave, never more than
  *   `limits.card.codeLength`, and shows no more: the detail of a request that does not fit, or
  *   that preformatted text cannot hold, goes into a file whole and the card shows an excerpt
@@ -92,15 +117,17 @@
  * The smallest sizes. Below them a card or a text of this file no longer fits, and nothing here
  * rescues such a chat profile:
  * - a fallback of 2 characters and a header of 1;
- * - 8 lines, which an approval and an activity can have; the mention then goes in front of the
- *   first line, so a line holds at least the longest mention, a space and one character;
+ * - 8 lines, which an approval and an activity can have, and 9 where a card asks by a second
+ *   tap, which is one line more of an approval; the mention then goes in front of the first
+ *   line, so a line holds at least the longest mention, a space and one character;
  * - code of 51 characters, the longest mark of an answer that is cut;
- * - 2 buttons, and 3 where a button can ask its question; an action id of 21 characters
- *   (`approval.approve_auto`): a button whose action id is too long is not left out;
- * - a dialog of 14, 80 and 7 characters where the question is to be asked, and of 0 otherwise;
+ * - 2 buttons, and 3 where the third choice of an approval is offered: behind a dialog that
+ *   fits, or by a second tap; an action id of 21 characters (`approval.approve_auto`): a button
+ *   whose action id is too long is not left out;
+ * - a dialog of 14, 80 and 7 characters where the question is asked by one, and of 0 otherwise;
  * - header, lines and code of `mention.longest` + 63 characters together: the mention and a
  *   space, the header of an approval, eight lines of one character each, and the longest mark
- *   of an excerpt;
+ *   of an excerpt; and one character more where a card asks by a second tap, for its ninth line;
  * - a file name of 20 characters (`approval-command.txt`);
  * - a Markdown message as long as the help text with every agent, every command and a machine
  *   name of 60 characters (1,060 with Slack's writers and sentences), since the texts of this
@@ -161,6 +188,21 @@ export const ACTIONS = {
   startFresh: 'session.fresh',
   chooseProject: 'project.choose',
   cancelChoice: 'project.cancel',
+} as const;
+
+/**
+ * Action ids of the buttons of a question that a card asks by a second tap ("A click that needs
+ * confirmation" at the top of this file): the one that asks and the one that cancels, on the
+ * control card and on the card of an approval. Neither switches or decides anything. The button
+ * that confirms is the click itself, under its own id (`ACTIONS.setAuto`,
+ * `ACTIONS.approveAndAuto`). No card of a chat profile that confirms by the dialog of its chat
+ * service carries one of these four.
+ */
+export const QUESTION_ACTIONS = {
+  askAuto: 'session.ask_auto',
+  cancelAuto: 'session.cancel_auto',
+  askApproveAndAuto: 'approval.ask_auto',
+  cancelApproveAndAuto: 'approval.cancel_auto',
 } as const;
 
 /**
@@ -354,6 +396,11 @@ type CardParts = {
   fallback: string;
   header?: string;
   lines: readonly (string | undefined)[];
+  /**
+   * The line of the question a card can ask by a second tap, which stands below `lines` while
+   * the card asks (`asked`). The card is fitted with it either way.
+   */
+  question?: { line: string; asked: boolean };
   code?: string | undefined;
   buttons?: readonly Button[];
 };
@@ -396,6 +443,33 @@ function modeSentence(mode: Mode): string | undefined {
 const AUTO_EFFECT =
   '작업 디렉터리 안의 수정과 샌드박스 안 명령을 묻지 않고 실행합니다. 경계를 넘는 요청은 계속 승인을 요청합니다.';
 
+/**
+ * What is asked before a click that needs confirmation counts: the title and the text of the
+ * question, and the words of the two answers. They are the dialog of a button where the chat
+ * service has one, and the line and the two buttons of a card that asks by a second tap.
+ */
+type Question = { title: string; text: string; confirm: string; deny: string };
+
+/** The question in front of the switch of a task to automatic mode. */
+const AUTO_QUESTION: Question = {
+  title: '자동 모드로 전환',
+  text: AUTO_EFFECT,
+  confirm: '자동으로 전환',
+  deny: '취소',
+};
+
+/** The question in front of the choice of an approval that approves the request and switches to automatic mode. */
+const APPROVE_AUTO_QUESTION: Question = {
+  title: '승인하고 자동 모드로 전환',
+  text: `이 요청을 승인하고, 이후에는 ${AUTO_EFFECT}`,
+  confirm: '승인 + 자동',
+  deny: '취소',
+};
+
+/** What the button that leads to automatic mode says, with its dialog and where it only asks. */
+const TO_AUTO_LABEL = '자동 모드로';
+const APPROVE_AUTO_LABEL = '승인 + 이후 자동';
+
 function stopButton(sessionId: string): Button {
   return { actionId: ACTIONS.stop, value: sessionId, label: '중지', style: 'danger' };
 }
@@ -411,32 +485,24 @@ function offersAuto(autoAvailable: boolean | undefined): boolean {
 /**
  * The button that leaves `current`, when there is one: it names the mode it switches to and is not
  * a toggle. Only `ask` offers the switch to automatic, and only where automatic mode can be used; a
- * mode this version does not know offers the way back to `ask`.
+ * mode this version does not know offers the way back to `ask`. The switch to automatic carries
+ * the dialog of its question: it is the button of a chat profile that confirms by a dialog.
  */
 function modeButtons(current: Mode, sessionId: string, autoAvailable: boolean | undefined): Button[] {
   if (current !== 'ask') return [{ actionId: ACTIONS.setAsk, value: sessionId, label: '승인 모드로' }];
   if (!offersAuto(autoAvailable)) return [];
   return [
-    {
-      actionId: ACTIONS.setAuto,
-      value: sessionId,
-      label: '자동 모드로',
-      confirm: { title: '자동 모드로 전환', text: AUTO_EFFECT, confirm: '자동으로 전환', deny: '취소' },
-    },
+    { actionId: ACTIONS.setAuto, value: sessionId, label: TO_AUTO_LABEL, confirm: { ...AUTO_QUESTION } },
   ];
 }
 
+/** The third choice of an approval with the dialog of its question, as a chat profile that confirms by a dialog has it. */
 function approveAndAutoButton(approvalId: string): Button {
   return {
     actionId: ACTIONS.approveAndAuto,
     value: approvalId,
-    label: '승인 + 이후 자동',
-    confirm: {
-      title: '승인하고 자동 모드로 전환',
-      text: `이 요청을 승인하고, 이후에는 ${AUTO_EFFECT}`,
-      confirm: '승인 + 자동',
-      deny: '취소',
-    },
+    label: APPROVE_AUTO_LABEL,
+    confirm: { ...APPROVE_AUTO_QUESTION },
   };
 }
 
@@ -498,6 +564,12 @@ export type SessionView = {
   modeApplies?: 'now' | 'next_turn';
   /** False on a machine where automatic mode cannot be used. Absent means true. */
   autoAvailable?: boolean;
+  /**
+   * The card asks whether to switch to automatic mode: the owner tapped the button that asks,
+   * under a chat profile that confirms by a second tap. Only exactly `true` counts, and only
+   * where the card offers that switch.
+   */
+  asking?: boolean;
 };
 
 /** One tool call on the activity card. */
@@ -597,6 +669,12 @@ export type ApprovalContext = {
    * button for each of them and for nothing else: a click on any other choice would be refused.
    */
   offers: readonly ApprovalChoice[];
+  /**
+   * The card asks whether to approve the request and switch to automatic mode: the owner tapped
+   * the button that asks, under a chat profile that confirms by a second tap. Only exactly
+   * `true` counts, and only where the card offers that choice.
+   */
+  asking?: boolean;
 };
 
 /**
@@ -1142,6 +1220,12 @@ export function createRenderer(profile: ChatProfile) {
   /** The sentences that name the place where a task is started on the chat service. */
   const taskPlace = profile.taskPlace;
 
+  /**
+   * Whether a click that needs confirmation takes a second tap on the card, as the chat profile
+   * says. Anything else it says is the dialog of the chat service.
+   */
+  const twoTaps = profile.confirmation === 'second_tap';
+
   /** How many projects one card offers at most: a button each, and the last button of the card cancels. */
   const projectsOffered = Math.max(0, sizes.buttons - 1);
 
@@ -1303,18 +1387,29 @@ export function createRenderer(profile: ChatProfile) {
   /**
    * Assemble a card: drop empty lines, make the header and the lines fit beside the code
    * (`fit`), cut a fallback that is too long for the chat service, and leave out a button that
-   * cannot carry its id or cannot ask its question.
+   * cannot carry its id or cannot ask its question. A card that can ask by a second tap
+   * (`parts.question`) is fitted with the line of its question as its last line, and shows that
+   * line only while it asks: the card and the card that asks are the same in every other line.
+   * It asks with its buttons: where they cannot carry their id, none is left to answer, and the
+   * card is built without the line of the question.
    */
   function buildCard(parts: CardParts): Card {
     const code = parts.code !== undefined && parts.code.trim() !== '' ? parts.code : undefined;
-    const fitted = fit(parts.header, parts.lines, code === undefined ? 0 : code.length);
+    const asks = parts.question;
+    const fitted = fit(
+      parts.header,
+      asks === undefined ? parts.lines : [...parts.lines, asks.line],
+      code === undefined ? 0 : code.length,
+    );
+    const buttons = (parts.buttons ?? []).filter((button) => carriesItsId(button) && canAsk(button));
     const card: Card = {
       fallback: cutLine(parts.fallback.trim(), sizes.fallbackLength) || '알림',
-      lines: fitted.lines,
+      // The line of a question is never blank, so it is the last of the lines that were fitted.
+      lines:
+        asks === undefined || (asks.asked && buttons.length > 0) ? fitted.lines : fitted.lines.slice(0, -1),
     };
     if (fitted.header !== undefined) card.header = fitted.header;
     if (code !== undefined) card.code = code;
-    const buttons = (parts.buttons ?? []).filter((button) => carriesItsId(button) && canAsk(button));
     if (buttons.length > 0) card.buttons = buttons;
     return card;
   }
@@ -1346,6 +1441,59 @@ export function createRenderer(profile: ChatProfile) {
     return holds(text) || markup.unfenced === undefined ? text : markup.unfenced(text);
   }
 
+  // ----------------------------------------------------------------------------- a question by a second tap
+
+  /**
+   * The line of a card that asks by a second tap: the title of the question in bold, and its
+   * text. The words are the bridge's own and hold nothing the chat service acts on.
+   */
+  function questionLine(question: Question): string {
+    return `❓ ${markup.bold(`${question.title}:`)} ${question.text}`;
+  }
+
+  /**
+   * The two buttons of a card that asks by a second tap, which stand in the place of its
+   * buttons: the one that cancels first, then the click that is confirmed, each with the word
+   * the dialog has for it. Both carry `id`, as the buttons they stand for do.
+   *
+   * @param click The action id of the click itself, and the style of its button.
+   */
+  function questionButtons(
+    cancel: string,
+    click: { actionId: string; style: NonNullable<Button['style']> },
+    id: string,
+    question: Question,
+  ): Button[] {
+    return [
+      { actionId: cancel, value: id, label: question.deny },
+      { actionId: click.actionId, value: id, label: question.confirm, style: click.style },
+    ];
+  }
+
+  /**
+   * The buttons of an approval card that offers its third choice by a second tap. The card that
+   * asks has the two buttons of the question and no other. Otherwise it has one button for every
+   * choice that is offered, in the order of `CHOICES`, and the one of the third choice only asks.
+   */
+  function twoTapButtons(context: ApprovalContext, escalation: boolean, asked: boolean): Button[] {
+    const { approvalId } = context;
+    if (asked) {
+      return questionButtons(
+        QUESTION_ACTIONS.cancelApproveAndAuto,
+        // The click approves the request, so its button looks as the approve button does.
+        { actionId: ACTIONS.approveAndAuto, style: escalation ? 'danger' : 'primary' },
+        approvalId,
+        APPROVE_AUTO_QUESTION,
+      );
+    }
+    const offers = listOf(context.offers);
+    return CHOICES.filter((choice) => offers.includes(choice)).map((choice) =>
+      choice === 'approve_auto'
+        ? { actionId: QUESTION_ACTIONS.askApproveAndAuto, value: approvalId, label: APPROVE_AUTO_LABEL }
+        : approvalButton(choice, approvalId, escalation),
+    );
+  }
+
   // ----------------------------------------------------------------------------- session cards
 
   /**
@@ -1357,6 +1505,13 @@ export function createRenderer(profile: ChatProfile) {
    * confirmation and is offered in `ask` mode only, so a mode this version does not know shows the
    * switch to `ask`. Where automatic mode cannot be used (`autoAvailable` is anything but `true` or
    * absent) the switch to it is not offered, and a card in `ask` mode has no button.
+   *
+   * Under a chat profile that confirms by a second tap, the button that offers the switch to
+   * automatic carries no dialog and only asks (`QUESTION_ACTIONS.askAuto`). The card that asks
+   * (`asking` is exactly `true`, on a card that offers that switch) is that card with one line
+   * more, the last, which says what automatic mode means, and with two buttons in the place of
+   * the one: the first cancels (`QUESTION_ACTIONS.cancelAuto`), and the second is the switch
+   * (`ACTIONS.setAuto`). Both carry the session id.
    */
   function controlCard(view: SessionView): Card {
     const fields = fieldsOf(view);
@@ -1369,7 +1524,7 @@ export function createRenderer(profile: ChatProfile) {
       fields.project === undefined
         ? `디렉터리 ${codeSpan(directory)}`
         : `프로젝트 ${codeSpan(fields.project, 60)} · ${codeSpan(directory)}`;
-    return buildCard({
+    const parts: CardParts = {
       fallback: `${inertLine(fields.machine, 60)} · ${agent} · ${inertLine(directory, 120)} · ${mode} 모드`,
       header: `${agent} · ${plainName(fields.machine)}`,
       lines: [
@@ -1377,7 +1532,26 @@ export function createRenderer(profile: ChatProfile) {
         `모드: ${markup.bold(mode)}${applies}${hint === undefined ? '' : ` · ${hint}`}`,
         '이 스레드에 답글을 달면 작업을 이어갑니다.',
       ],
-      buttons: modeButtons(fields.mode, fields.sessionId, fields.autoAvailable),
+    };
+    // Whether the card offers the switch to automatic mode by a button that only asks.
+    if (!twoTaps || fields.mode !== 'ask' || !offersAuto(fields.autoAvailable)) {
+      return buildCard({
+        ...parts,
+        buttons: modeButtons(fields.mode, fields.sessionId, fields.autoAvailable),
+      });
+    }
+    const asked = fields.asking === true;
+    return buildCard({
+      ...parts,
+      question: { line: questionLine(AUTO_QUESTION), asked },
+      buttons: asked
+        ? questionButtons(
+            QUESTION_ACTIONS.cancelAuto,
+            { actionId: ACTIONS.setAuto, style: 'primary' },
+            fields.sessionId,
+            AUTO_QUESTION,
+          )
+        : [{ actionId: QUESTION_ACTIONS.askAuto, value: fields.sessionId, label: TO_AUTO_LABEL }],
     });
   }
 
@@ -1391,8 +1565,10 @@ export function createRenderer(profile: ChatProfile) {
    * or is being stopped shows none, because nothing would keep it true. Step labels and narration are agent text
    * and are made inert. Buttons: stop, and the switch to the other mode; both carry the session id.
    * The switch to automatic is left out where automatic mode cannot be used (`autoAvailable` is
-   * anything but `true` or absent). A phase or a step status that is none of the known ones is shown
-   * as unknown.
+   * anything but `true` or absent), and under a chat profile that confirms by a second tap: this
+   * message is drawn again every few seconds and would lose the question, so the switch is
+   * offered on the control card there. A phase or a step status that is none of the known ones
+   * is shown as unknown.
    *
    * While the task is being stopped (`stopping` is exactly `true`) the card says so in place of the
    * phase and the queue position, and has no buttons: a second stop would have nothing to do, and a
@@ -1424,7 +1600,13 @@ export function createRenderer(profile: ChatProfile) {
       ],
       buttons: stopping
         ? []
-        : [stopButton(fields.sessionId), ...modeButtons(fields.mode, fields.sessionId, fields.autoAvailable)],
+        : [
+            stopButton(fields.sessionId),
+            // The switch to automatic mode by a second tap is the control card's to offer.
+            ...(twoTaps && fields.mode === 'ask'
+              ? []
+              : modeButtons(fields.mode, fields.sessionId, fields.autoAvailable)),
+          ],
     });
   }
 
@@ -1580,8 +1762,17 @@ export function createRenderer(profile: ChatProfile) {
    *   deny, "approve, then automatic" (with a confirm dialog), and carry the approval id only.
    *   Neither the mode nor the escalation decides which buttons there are; an escalation only gives
    *   the approve button the `danger` style. What is offered and is no choice gives no button, and
-   *   offers that are not a list give none: a reply in the thread can still deny. Where the chat
-   *   service cannot ask the question of the third choice, that button is left out.
+   *   offers that are not a list give none: a reply in the thread can still deny. Where the
+   *   dialog of the third choice does not fit the sizes of the chat profile, that button is left
+   *   out.
+   * - Under a chat profile that confirms by a second tap, the button of the third choice carries
+   *   no dialog and only asks (`QUESTION_ACTIONS.askApproveAndAuto`). The card that asks
+   *   (`context.asking` is exactly `true`, on a card that offers that choice) is that card with
+   *   one line more, the last, which says what the choice means, and with exactly two buttons in
+   *   the place of its buttons: the first cancels (`QUESTION_ACTIONS.cancelApproveAndAuto`), and
+   *   the second is the choice (`ACTIONS.approveAndAuto`), in the style of the approve button.
+   *   Both carry the approval id. The card is measured with that line whether or not it asks, so
+   *   both show the same of the detail and come with the same `attachment`.
    * - The fallback is `<machine>: 승인 필요 - <summary>`.
    */
   function approvalCard(request: PermissionRequest, context: ApprovalContext): ApprovalMessage {
@@ -1593,6 +1784,14 @@ export function createRenderer(profile: ChatProfile) {
     const summary = requestSummary(asked);
     const elsewhere = runsElsewhere(asked, where);
     const header = '승인 필요';
+    // The line of the question, where the card offers its third choice by a second tap.
+    const question =
+      twoTaps && listOf(where.offers).includes('approve_auto')
+        ? questionLine(APPROVE_AUTO_QUESTION)
+        : undefined;
+    /** The lines a card is measured with: the ones it shows, and below them the line of its question where it can ask. */
+    const measured = (shown: (string | undefined)[]): (string | undefined)[] =>
+      question === undefined ? shown : [...shown, question];
     /** The lines of the card: those of a card that shows the detail whole, or an excerpt of the file named. */
     const linesWith = (attached: string | undefined): (string | undefined)[] => [
       escalation ? own(ESCALATION_WARNING, where.agent, ESCALATION_WARNING.claude) : undefined,
@@ -1609,7 +1808,7 @@ export function createRenderer(profile: ChatProfile) {
     const kept = detailShare + longestMark;
     /** How long a detail may be, written, to be shown whole: no longer than the room the lines leave it. */
     const inlineLimit = (): number =>
-      Math.min(INLINE_DETAIL_LIMIT, fit(header, linesWith(undefined), kept).room);
+      Math.min(INLINE_DETAIL_LIMIT, fit(header, measured(linesWith(undefined)), kept).room);
     const inline =
       detail.text.trim() === '' ||
       (holds(detail.text) &&
@@ -1617,13 +1816,20 @@ export function createRenderer(profile: ChatProfile) {
         detail.text.length <= INLINE_DETAIL_LIMIT &&
         writtenLength(detail.text) <= inlineLimit());
     const lines = linesWith(inline ? undefined : fileName);
-    const card = buildCard({
+    const parts: CardParts = {
       fallback: `${inertLine(where.machine, 60)}: 승인 필요 - ${summary}`,
       header,
       lines,
-      code: inline ? detail.text : excerptOf(detail.text, fit(header, lines, kept).room),
-      buttons: approvalButtons(where, escalation),
-    });
+      code: inline ? detail.text : excerptOf(detail.text, fit(header, measured(lines), kept).room),
+    };
+    const card =
+      question === undefined
+        ? buildCard({ ...parts, buttons: approvalButtons(where, escalation) })
+        : buildCard({
+            ...parts,
+            question: { line: question, asked: where.asking === true },
+            buttons: twoTapButtons(where, escalation, where.asking === true),
+          });
     return inline ? { card } : { card, attachment: { name: fileName, content: detail.text } };
   }
 

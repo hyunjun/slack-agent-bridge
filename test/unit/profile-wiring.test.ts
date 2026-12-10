@@ -33,7 +33,7 @@ import { OWNER_DM_KEY } from '../../src/core/bridge.ts';
 import { AVAILABLE_COMMANDS } from '../../src/core/directives.ts';
 import { type ChatProfile, slackProfile } from '../../src/core/profile.ts';
 import { discordProfile } from '../../src/core/profile-discord.ts';
-import { ACTIONS, cardMessage, createRenderer } from '../../src/core/renderer.ts';
+import { ACTIONS, cardMessage, createRenderer, QUESTION_ACTIONS } from '../../src/core/renderer.ts';
 import type {
   Card,
   InboundAction,
@@ -366,11 +366,13 @@ describe('a runtime that is handed the toy chat profile', QUICK, () => {
     assert.equal(asked.card.lines[0], MENTION, 'the card mentions the owner as the toy writes a mention');
     assert.ok(!asked.card.code?.includes(FENCE), 'no fence reaches the code of the card');
     assert.ok(asked.card.code?.startsWith('notes.txt\n…'));
+    // The third choice is offered by a button that only asks: no button carries a dialog.
     assert.deepEqual(
       (asked.card.buttons ?? []).map((button) => [button.actionId, button.confirm]),
       [
         [ACTIONS.approve, undefined],
         [ACTIONS.deny, undefined],
+        [QUESTION_ACTIONS.askApproveAndAuto, undefined],
       ],
     );
     assert.deepEqual(
@@ -784,6 +786,113 @@ describe('a runtime that is handed the toy chat profile', QUICK, () => {
       [card(mentioned)],
     );
   });
+
+  /** A task of the owner that has answered and is at rest, with its header and what the header shows. */
+  async function taskAtRest(world: World): Promise<{
+    bridge: ReturnType<Runtime['open']>;
+    task: InboundMessage;
+    header: { channel: string; ts: string };
+    view: Parameters<typeof toy.controlCard>[0];
+    tap(actionId: string, at: number): InboundAction;
+  }> {
+    world.driver.script(plainAnswer('The notes of this project are in order.'));
+    const bridge = world.runtime.open(IDENTITY);
+    const task = world.dm('scratch: please look at the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+    const record = world.runtime.sessions.find(threadOf(task));
+    assert.ok(record?.controlTs !== undefined, 'the task has no header');
+    const header = { channel: DM, ts: record.controlTs };
+    const view = {
+      sessionId: record.id,
+      agent: 'claude',
+      machine: MACHINE,
+      cwd: join(world.home, 'work', 'scratch'),
+      project: 'scratch',
+      home: world.home,
+      mode: 'ask',
+      autoAvailable: true,
+    } as const;
+    const tap = (actionId: string, at: number): InboundAction => ({
+      kind: 'action',
+      teamId: TEAM,
+      userId: TOY_OWNER,
+      appId: APP,
+      on: header,
+      threadTs: task.ref.ts,
+      actionId,
+      value: record.id,
+      actionTs: `1700000100.00000${at}`,
+    });
+    return { bridge, task, header, view, tap };
+  }
+
+  it('16. hands what its chat profile says of a click that needs confirmation to the presentation and to the bridge: the header of a task offers the switch to automatic mode by a button that only asks, a tap on it turns the header into the question and switches nothing, and the second tap switches', async () => {
+    const world = await build();
+    const { bridge, task, header, view, tap } = await taskAtRest(world);
+    const modeNow = (): string | undefined => world.runtime.sessions.find(threadOf(task))?.mode;
+    assert.deepEqual(world.chat.content(header), card(toy.controlCard(view)));
+    assert.deepEqual(
+      world.chat.buttons(header).map((button) => [button.actionId, button.confirm]),
+      [[QUESTION_ACTIONS.askAuto, undefined]],
+    );
+
+    const writes = world.store.writes.length;
+    await bridge.handle(tap(QUESTION_ACTIONS.askAuto, 1));
+    await delivered(world);
+    assert.deepEqual(world.chat.content(header), card(toy.controlCard({ ...view, asking: true })));
+    assert.equal(modeNow(), 'ask', 'the first tap switches nothing');
+    // Nothing is kept of the question: the tap is claimed like any click, the record of the
+    // session holds when its owner was last active, and nothing waits in the store to be sent.
+    assert.deepEqual(
+      world.store.writes.slice(writes).flatMap((write) => write.changes.map((change) => change.op)),
+      ['claim', 'putSession'],
+    );
+    assert.deepEqual(world.store.listPendingPosts(), []);
+
+    // The button that cancels puts the header back, and the question can be asked again.
+    await bridge.handle(tap(QUESTION_ACTIONS.cancelAuto, 2));
+    await delivered(world);
+    assert.deepEqual(world.chat.content(header), card(toy.controlCard(view)));
+    assert.equal(modeNow(), 'ask');
+
+    await bridge.handle(tap(QUESTION_ACTIONS.askAuto, 3));
+    await bridge.handle(tap(ACTIONS.setAuto, 4));
+    await delivered(world);
+    assert.equal(modeNow(), 'auto', 'the second tap is the switch');
+    assert.deepEqual(world.chat.content(header), card(toy.controlCard({ ...view, mode: 'auto' })));
+    assert.notEqual(toyProfile.confirmation, slackProfile.confirmation);
+  });
+
+  it("17. takes no tap of a question where its chat profile does not say that it confirms by a second tap: under a chat profile that says nothing, and under one that says what Slack's says, the header offers no such button, and a click that names one is a click on a button the bridge does not know", async () => {
+    const { confirmation: _left, ...withoutIt } = toyProfile;
+    const others: readonly ChatProfile[] = [
+      withoutIt as ChatProfile,
+      { ...toyProfile, confirmation: undefined } as unknown as ChatProfile,
+      { ...toyProfile, confirmation: 'SECOND_TAP' } as unknown as ChatProfile,
+      { ...toyProfile, confirmation: slackProfile.confirmation },
+    ];
+    for (const profile of others) {
+      const world = await build({ profile });
+      const { bridge, task, header, view, tap } = await taskAtRest(world);
+      // The sizes of the toy have no room for a dialog, so the switch is not offered at all.
+      const shown = createRenderer(profile).controlCard(view);
+      assert.deepEqual(shown.buttons, undefined);
+      assert.deepEqual(world.chat.content(header), card(shown));
+
+      for (const [at, actionId] of Object.values(QUESTION_ACTIONS).entries()) {
+        await bridge.handle(tap(actionId, at + 1));
+        await delivered(world);
+        assert.deepEqual(world.warnings, [
+          'bridge: a click on a button this version does not know was dropped',
+        ]);
+        world.warnings.length = 0;
+      }
+      assert.deepEqual(world.chat.content(header), card(shown), 'the header is as it was');
+      assert.equal(world.runtime.sessions.find(threadOf(task))?.mode, 'ask');
+      assert.equal(world.chat.calls('update').length, 0, 'nothing was replaced');
+    }
+  });
 });
 
 // ----------------------------------------------------------------------------- Discord's chat profile
@@ -851,9 +960,9 @@ describe("a runtime that is handed Discord's chat profile", QUICK, () => {
       'the header of the task',
     );
     assert.deepEqual(
-      (cards(world, task)[0]?.buttons ?? []).length,
-      0,
-      'no button asks a question on Discord',
+      (cards(world, task)[0]?.buttons ?? []).map((button) => [button.actionId, button.confirm]),
+      [[QUESTION_ACTIONS.askAuto, undefined]],
+      'no button asks a question on Discord: the switch to automatic mode is offered by one that only asks',
     );
     // The answer: a backslash in front of what Discord would read, the address of the link shown, code as it was.
     assert.deepEqual(texts(world, task), [
@@ -892,16 +1001,75 @@ describe("a runtime that is handed Discord's chat profile", QUICK, () => {
       'the summary is written with a backslash in front of every sign',
     );
     assert.ok(!asked.card.code?.includes(FENCE), 'no fence reaches the code of the card');
+    // The third choice is offered by a button that only asks: no button carries a dialog.
     assert.deepEqual(
       (asked.card.buttons ?? []).map((button) => [button.actionId, button.confirm]),
       [
         [ACTIONS.approve, undefined],
         [ACTIONS.deny, undefined],
+        [QUESTION_ACTIONS.askApproveAndAuto, undefined],
       ],
     );
     assert.deepEqual(
       world.chat.uploads().map((call) => call.file),
       [{ name: 'approval-edit.txt', content: detail }],
+    );
+    world.chat.assertClean();
+  });
+
+  it('switches a task to automatic mode by two taps on the card of an approval: the first turns the card into the question and decides nothing, and the second approves the request and switches', async () => {
+    const world = await buildForDiscord();
+    const request = permissionRequest({
+      summary: 'Write the notes of the project',
+      detail: 'notes.txt\n+one more line',
+      paths: [join(world.home, 'work', 'scratch', 'notes.txt')],
+    });
+    world.driver.script(oneApproval(request));
+    const bridge = world.runtime.open(IDENTITY);
+    const task = world.dm('scratch: please add a line to the notes of this project');
+    await bridge.handle(task);
+    await delivered(world);
+
+    const [approval] = world.store.listApprovals();
+    assert.ok(approval?.message !== undefined, 'the approval has no card');
+    const record = world.runtime.sessions.find(threadOf(task));
+    assert.ok(record !== undefined, 'the thread holds no session');
+    const where = {
+      agent: 'claude',
+      sessionId: record.id,
+      approvalId: approval.id,
+      mode: 'ask',
+      machine: MACHINE,
+      cwd: join(world.home, 'work', 'scratch'),
+      home: world.home,
+      offers: approval.offers,
+    } as const;
+    const tap = (actionId: string, at: number): InboundAction => ({
+      kind: 'action',
+      teamId: TEAM,
+      userId: TOY_OWNER,
+      appId: APP,
+      on: approval.message as { channel: string; ts: string },
+      threadTs: task.ref.ts,
+      actionId,
+      value: approval.id,
+      actionTs: `1700000100.00000${at}`,
+    });
+
+    await bridge.handle(tap(QUESTION_ACTIONS.askApproveAndAuto, 1));
+    await delivered(world);
+    const asking = discord.approvalCard(request, { ...where, asking: true }).card;
+    assert.deepEqual(world.chat.content(approval.message), card(discord.withMention(asking, TOY_OWNER)));
+    assert.equal(world.store.getApproval(approval.id)?.state, 'pending', 'the first tap decides nothing');
+    assert.equal(world.runtime.sessions.find(threadOf(task))?.mode, 'ask', 'and switches nothing');
+
+    await bridge.handle(tap(ACTIONS.approveAndAuto, 2));
+    await delivered(world);
+    assert.equal(world.store.getApproval(approval.id)?.state, 'approved');
+    assert.equal(world.runtime.sessions.find(threadOf(task))?.mode, 'auto');
+    assert.deepEqual(
+      world.chat.content(approval.message),
+      card(discord.approvalResolved('approved', 'Write the notes of the project')),
     );
     world.chat.assertClean();
   });

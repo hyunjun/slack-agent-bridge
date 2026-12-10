@@ -30,7 +30,10 @@
  * a count below one) fails here, and so does one that does not say one of the three things the
  * bridge is told of a chat service: whether the id of a message is a time, whether a deletion
  * names the author of the message, and whether a mention that an edit adds notifies. A bridge
- * that is told nothing goes by Slack's chat profile.
+ * that is told nothing goes by Slack's chat profile. A chat profile that does not say how a
+ * click that needs confirmation is confirmed fails as well: the renderer would take it for one
+ * that confirms by a dialog, and without a word leave the switch to automatic mode out where
+ * that dialog has no room.
  *
  * ## What it cannot see
  *
@@ -63,34 +66,49 @@ const PROJECT_ACTION_PREFIX = 15;
 export const SMALLEST_FILE_NAME_LENGTH = 20;
 
 /**
+ * How a card asks before a click that needs confirmation counts, as far as its sizes go:
+ * `dialog`: by the dialog of a button, which the sizes of the chat profile have room for;
+ * `second_tap`: by a second tap on the card; `never`: by a dialog that has no room, so the
+ * buttons that would ask are left out.
+ */
+export type Asking = 'dialog' | 'second_tap' | 'never';
+
+/**
  * The smallest sizes of a card under which every builder of the renderer builds a card that
  * fits, with the mention of the owner as well.
  *
  * @param mentionLongest `mention.longest` of the chat profile.
- * @param asks Whether a button can ask a question before its click is delivered. The sizes of
- *   the dialog are then those of the longest dialog the renderer writes; otherwise they are 0.
+ * @param asking How a card asks before a click that needs confirmation counts. `true` stands
+ *   for `dialog` and `false` for `never`. With `dialog` the sizes of the dialog are those of
+ *   the longest dialog the renderer writes; otherwise they are 0. With `second_tap` a card has
+ *   one line more, the question of an approval, and room for one character of it.
  */
-export function smallestCardLimits(mentionLongest: number, asks: boolean): CardLimits {
+export function smallestCardLimits(mentionLongest: number, asking: Asking | boolean): CardLimits {
+  const how: Asking = asking === true ? 'dialog' : asking === false ? 'never' : asking;
+  const dialog = how === 'dialog';
+  const question = how === 'second_tap' ? 1 : 0;
   return {
     // The fallback of a card that has nothing to say, `알림`.
     fallbackLength: 2,
     headerLength: 1,
-    // The approval card and the activity card have eight lines; the mention then goes in front of the first.
-    lines: 8,
+    // The approval card and the activity card have eight lines; the mention then goes in front of
+    // the first. An approval that asks by a second tap has one more.
+    lines: 8 + question,
     // The mention, a space and one character of the line behind them.
     lineLength: mentionLongest + 2,
     // The longest mark of an answer that is shown as plain text and cut.
     codeLength: 51,
-    // Approve and deny, and the third choice of an approval where its question can be asked.
-    buttons: asks ? 3 : 2,
+    // Approve and deny, and the third choice of an approval where it is offered: behind a dialog
+    // that fits, or by a second tap.
+    buttons: how === 'never' ? 2 : 3,
     actionIdLength: LONGEST_FIXED_ACTION_ID,
     buttonValueLength: 1,
-    confirmTitleLength: asks ? 14 : 0,
-    confirmTextLength: asks ? 80 : 0,
-    confirmButtonLength: asks ? 7 : 0,
+    confirmTitleLength: dialog ? 14 : 0,
+    confirmTextLength: dialog ? 80 : 0,
+    confirmButtonLength: dialog ? 7 : 0,
     // The mention and a space, the header of an approval, eight lines of one character each, and
-    // the longest mark of an excerpt.
-    totalLength: mentionLongest + 63,
+    // the longest mark of an excerpt; and one character of the line of a question.
+    totalLength: mentionLongest + 63 + question,
   };
 }
 
@@ -311,8 +329,14 @@ function assertSizes(profile: ChatProfile): void {
     asks || dialog.every((size) => size === 0),
     'the three sizes of the dialog are all 0 or all positive',
   );
+  // A card that asks by a second tap has a line more than any other, and needs room for it.
+  const twoTaps = profile.confirmation === 'second_tap';
+  assert.ok(
+    !twoTaps || !asks,
+    'the three sizes of the dialog are 0 where a click is confirmed by a second tap: such a chat service has no dialog',
+  );
 
-  const smallest = smallestCardLimits(mention.longest, false);
+  const smallest = smallestCardLimits(mention.longest, twoTaps ? 'second_tap' : 'never');
   for (const name of Object.keys(smallest) as (keyof CardLimits)[]) {
     if (name === 'buttons') continue;
     assert.ok(
@@ -321,7 +345,7 @@ function assertSizes(profile: ChatProfile): void {
     );
   }
   assert.ok(
-    card.buttons >= smallestCardLimits(mention.longest, asks).buttons,
+    card.buttons >= smallestCardLimits(mention.longest, twoTaps ? 'second_tap' : asks).buttons,
     `limits.card.buttons is ${card.buttons}: an approval card needs more`,
   );
   // A project button names its project by its place among the ones offered, which the id ends in.
@@ -401,6 +425,19 @@ function assertFlags(profile: ChatProfile): void {
     typeof profile.editNotifies,
     'boolean',
     'editNotifies is a flag that says whether a mention that an edit adds notifies',
+  );
+}
+
+/**
+ * How a click that needs confirmation is confirmed is said by one of two words. What says
+ * anything else, or nothing, is read as `dialog` by the renderer and by the bridge, and that
+ * must not happen by oversight.
+ */
+function assertConfirmation(profile: ChatProfile): void {
+  const how: unknown = profile.confirmation;
+  assert.ok(
+    how === 'dialog' || how === 'second_tap',
+    'confirmation says how a click that needs confirmation is confirmed: `dialog` or `second_tap`',
   );
 }
 
@@ -529,7 +566,10 @@ function assertAnswerAsPlainText(profile: ChatProfile, ids: readonly string[]): 
  * is applied again; every writer keeps one line one line; `mention.isUserId` takes every example
  * of an id and none of the others, no mention is longer than `mention.longest`, and
  * `mention.room` holds it with a blank line; the sizes are whole numbers of at least the
- * smallest (`smallestCardLimits`), and the sizes of the dialog are all 0 or all positive; the
+ * smallest (`smallestCardLimits`), which for a chat profile that confirms by a second tap are
+ * those of a card with the line of its question, and the sizes of the dialog are all 0 or all
+ * positive, and 0 where a click is confirmed by a second tap; how a click that needs
+ * confirmation is confirmed is said by one of the two words for it, `dialog` or `second_tap`; the
  * pace is one the outbox can keep; the formatting rule is one line without a list mark, and so
  * is each of the four sentences about the place where a task is started; whether the id of a
  * message is a time, whether a deletion names the author of the message and whether a mention
@@ -542,6 +582,7 @@ function assertAnswerAsPlainText(profile: ChatProfile, ids: readonly string[]): 
  */
 export function assertProfileContract(profile: ChatProfile, examples: ProfileExamples): void {
   assertMention(profile, examples);
+  assertConfirmation(profile);
   assertSizes(profile);
   assertPace(profile);
   assertFormattingRule(profile);

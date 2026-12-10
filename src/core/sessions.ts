@@ -61,7 +61,10 @@
  *   it is handed one: inside the write of the input. So the line that replaces the card of a
  *   decided approval is in the store with the decided record or not at all, and a control card
  *   that is drawn again is there with the record that holds its mode or not at all: a run that
- *   goes away before either was sent leaves it to the next (`Outbox.recover`).
+ *   goes away before either was sent leaves it to the next (`Outbox.recover`). A `say` that
+ *   names a place (`Saying.redraw`: a card the owner tapped is drawn again, as the question in
+ *   front of the switch to automatic mode or without it) is presented as a replacement that is
+ *   not durable, in place of a post, and answers nothing.
  * - `agent_open`: first kill what the record still names of an earlier run (`ProcessPort`), and
  *   answer `open_failed` when something survives; groups without a reading time are left alone,
  *   as in `recover`, and keep no agent from opening. Then build the spec from the record and
@@ -291,6 +294,7 @@ export type OwnerInput = Extract<
       | 'stop'
       | 'set_mode'
       | 'approval_click'
+      | 'question'
       | 'resume'
       | 'fresh'
       | 'project_gone';
@@ -619,6 +623,7 @@ const OWNER_INPUTS: ReadonlySet<string> = new Set<OwnerInput['type']>([
   'stop',
   'set_mode',
   'approval_click',
+  'question',
   'resume',
   'fresh',
   'project_gone',

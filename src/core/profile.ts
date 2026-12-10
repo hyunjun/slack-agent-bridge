@@ -5,14 +5,15 @@
  * One value of the type `ChatProfile` holds it: the sizes of a message, a card and a file name,
  * the functions that write markup, the rule that makes text of an agent harmless, the shape and
  * the writing of a mention, the pace of the outbox, what an agent is told about how chat shows
- * its answers, the sentences that name the place where a task is started, and three things the
- * bridge is told of the chat service: whether the id of a message is the time it was sent,
- * whether a deletion names the author of the message, and whether a mention that an edit adds
- * notifies. The renderer (`renderer.ts`), the judges of `cards.ts`, `safeAnswer` (`answer.ts`),
- * the outbox, the instructions of an agent and the rules of the bridge about late messages,
- * deletions and the one mention it adds by an edit (`bridge.ts`) work with the chat profile
- * they are handed, or with the member of it they are handed, so a second chat service is added
- * by writing a second chat profile and an adapter.
+ * its answers, the sentences that name the place where a task is started, how a click that needs
+ * confirmation is confirmed, and three things the bridge is told of the chat service: whether
+ * the id of a message is the time it was sent, whether a deletion names the author of the
+ * message, and whether a mention that an edit adds notifies. The renderer (`renderer.ts`), the
+ * judges of `cards.ts`, `safeAnswer` (`answer.ts`), the outbox, the instructions of an agent and
+ * the rules of the bridge about late messages, deletions, the one mention it adds by an edit
+ * and the taps of a question (`bridge.ts`) work with the chat profile they are handed, or with
+ * the member of it they are handed, so a second chat service is added by writing a second chat
+ * profile and an adapter.
  *
  * `slackProfile` is Slack's, and this module is the one place of the core where a size, a sign
  * or a sentence of Slack is written. `types.ts`, `cards.ts`, `chunk.ts`, `answer.ts`,
@@ -53,8 +54,9 @@ export type CardLimits = {
   /**
    * Characters of the parts of the dialog a button can ask before its click is delivered: its
    * title, its text, and each of its two buttons. A service that asks no such question has no
-   * room for one: all three are 0, and a card of that chat profile carries no dialog. Slack 100,
-   * 300 and 30.
+   * room for one: all three are 0, and a card of that chat profile carries no dialog. What needs
+   * confirmation there takes a second tap, where the chat profile says so
+   * (`ChatProfile.confirmation`). Slack 100, 300 and 30.
    */
   readonly confirmTitleLength: number;
   readonly confirmTextLength: number;
@@ -176,6 +178,19 @@ export type TaskPlace = {
   readonly runsInDefault: string;
 };
 
+/**
+ * How a click that needs confirmation is confirmed before it counts.
+ *
+ * `dialog`: the button carries the dialog of the chat service (`Button.confirm`), and its click
+ * is delivered once the owner has confirmed there. A button whose dialog does not fit the three
+ * sizes of a dialog (`CardLimits`) is left out.
+ *
+ * `second_tap`: the chat service has no such dialog, and its three sizes are 0. The click takes
+ * two taps on the card: the first turns the card into the question, and the second, on another
+ * button of that card, is the click.
+ */
+export type Confirmation = 'dialog' | 'second_tap';
+
 /** Everything the core needs to know of one chat service to write for it. See the top of this file. */
 export type ChatProfile = {
   readonly limits: ChatLimits;
@@ -232,6 +247,16 @@ export type ChatProfile = {
 
   /** The sentences that name the place where a task is started. Slack: a direct message to the bot. */
   readonly taskPlace: TaskPlace;
+
+  /**
+   * How a click that needs confirmation is confirmed. One thing needs it: the switch of a task
+   * to automatic mode, by its own button or together with the approval of a request. The
+   * renderer builds the buttons of that switch by it, and the bridge takes the taps of a
+   * question only under `second_tap` (`renderer.ts`, "A click that needs confirmation"). What
+   * is there and is not `second_tap` is taken for `dialog`: nothing that needs confirmation is
+   * offered without one. Slack `dialog`.
+   */
+  readonly confirmation: Confirmation;
 
   /**
    * Whether the id of a message (`MessageRef.ts`) is the time the message was sent, written as a
@@ -339,6 +364,9 @@ export const slackProfile = {
     asksForProject: '프로젝트를 고르지 않은 DM에는 어느 프로젝트에서 실행할지 버튼으로 묻습니다.',
     runsInDefault: '프로젝트를 고르지 않은 DM은 기본 프로젝트에서 실행합니다.',
   },
+
+  // A button of Slack carries a dialog, and its click is delivered once the owner confirmed there.
+  confirmation: 'dialog',
 
   // The timestamp of a Slack message is its id and the time it was sent, in seconds.
   messageIdIsTime: true,

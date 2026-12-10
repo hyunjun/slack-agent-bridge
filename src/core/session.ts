@@ -96,6 +96,13 @@
  * that went with the process would leave the card showing a mode the session does not have, and
  * offering the switch to the one it has.
  *
+ * A `say` of the control card or of an approval that names a place (`redraw`) posts nothing: the
+ * card that stands at that place is drawn again, as the question it asks before the switch to
+ * automatic mode or without that question (see `question`). It answers a tap of the owner, is
+ * not kept across a restart, and asks for no place. A card it leaves as it was offers the same
+ * button again, and whatever draws that card afterwards for another reason (a redraw of the
+ * control card, the outcome of the approval) decides what the card then shows.
+ *
  * A number of messages in a word counts messages of the owner. The continue message is none
  * (see `resume`): `undelivered`, `kept`, `dropped` and `count` leave it out, where it waits and
  * where it goes, and `unread` never holds it, because a hand-over that holds it begins its turn
@@ -411,6 +418,25 @@
  * approval is judged again under `auto`: `allow` decides `allowed`, `deny` decides `denied`,
  * `ask` leaves it open. With `announce` say `mode_changed`.
  *
+ * `question` (the owner tapped a button of the question a card asks before the switch to
+ * automatic mode, where the chat profile confirms by a second tap: the button that asks, or the
+ * one that cancels; `bridge.ts` has checked who tapped it and where). It switches and decides
+ * nothing, and it keeps nothing: the question is the card, whose two buttons are the one that
+ * cancels and the click itself, which arrives as `set_mode` to `auto` or as `approval_click`
+ * with `approve_auto` and is taken as ever.
+ * - The control card, asked: where the card offers the switch (the mode is `ask` and
+ *   `ctx.autoAvailable` is true), say `control` as the question, in the place of the message
+ *   that was tapped. Otherwise the tap came from a card that offers what the session no longer
+ *   offers: redraw the control card, and say `auto_unavailable` where `ctx.autoAvailable` is
+ *   false, which is what a click on the switch itself leaves behind where it switches nothing.
+ *   The tap itself never switches, whatever mode the record holds.
+ * - The control card, cancelled: say `control` without the question, in the place of the
+ *   message that was tapped, whatever the mode is by then.
+ * - The card of an approval: where that approval is open and offers `approve_auto`, say
+ *   `approval` in the place of the message that was tapped, as the question (asked) or without
+ *   it (cancelled). Otherwise nothing: a card whose approval is not open is replaced by the
+ *   outcome, by the session that decided it or by `bridge.ts`.
+ *
  * `mode_applied`: remember when the mode takes effect; redraw the control card when that changed
  * what it shows.
  *
@@ -565,6 +591,15 @@ export type StopReason =
 /** Which message of the session a post is, so that its place can be reported back. */
 export type PostSlot = 'control' | { approval: string };
 
+/** A card that can ask before the switch to automatic mode: the control card, or the card of an approval. */
+export type QuestionCard = 'control' | { approval: string };
+
+/**
+ * A card that is drawn again where it stands, in place of a new post: at the message `on`, as
+ * the question it asks before the switch to automatic mode (`asking`) or without that question.
+ */
+export type Redraw = { on: MessageRef; asking: boolean };
+
 /** Everything about one session. `record` is what the store keeps; the rest lives in memory. */
 export type SessionState = {
   record: SessionRecord;
@@ -636,6 +671,12 @@ export type SessionInput =
   | { type: 'stop'; reason: StopReason }
   | { type: 'set_mode'; mode: Mode; announce: boolean }
   | { type: 'approval_click'; approvalId: string; choice: ApprovalChoice; on: MessageRef }
+  /**
+   * A tap on a button of the question a card asks before the switch to automatic mode: the one
+   * that asks (`asking`), or the one that cancels. `card` says which card it is, and `on` is
+   * the message that was tapped.
+   */
+  | { type: 'question'; card: QuestionCard; asking: boolean; on: MessageRef }
   | { type: 'resume' }
   | { type: 'fresh' }
   /** In place of what the owner did in the thread of a session whose project is gone from the configuration. */
@@ -666,10 +707,13 @@ export type SessionInput =
  * messages of the owner: the continue message is none (see `resume` at the top of this file).
  */
 export type Saying =
-  /** The session header with the mode switch. */
-  | { kind: 'control' }
-  /** The card that asks the owner to decide an open approval. */
-  | { kind: 'approval'; approvalId: string }
+  /**
+   * The session header with the mode switch. With `redraw`, the card that stands at that place
+   * is drawn again and nothing is posted.
+   */
+  | { kind: 'control'; redraw?: Redraw }
+  /** The card that asks the owner to decide an open approval. With `redraw`, as for `control`. */
+  | { kind: 'approval'; approvalId: string; redraw?: Redraw }
   | { kind: 'approval_reminder'; approvalId: string; waitedMs: number }
   /** The card of an approval could not be posted; the request was denied. */
   | { kind: 'approval_unshowable'; summary: string }
@@ -747,7 +791,10 @@ export type Saying =
  * effect: `sessions.ts` stores `state.record` whenever it differs from the one before.
  */
 export type SessionEffect =
-  /** Post a message into the session's thread. `slot` asks for `posted` or `post_failed`. */
+  /**
+   * Post a message into the session's thread. `slot` asks for `posted` or `post_failed`. A
+   * saying that names a place (`Saying.redraw`) posts nothing and draws the card there again.
+   */
   | { type: 'say'; what: Saying; durable: boolean; mention: boolean; slot?: PostSlot }
   /**
    * Replace the control card with one drawn from the state as it is now. The replacement is
@@ -1719,6 +1766,37 @@ function onSetMode(d: Draft, mode: Mode, announce: boolean): void {
   const stays = d.state.record.mode === mode || (mode === 'auto' && d.ctx.autoAvailable !== true);
   if (stays) redrawControl(d);
   setMode(d, mode, announce);
+}
+
+// ----------------------------------------------------------------------------- a question by a second tap
+
+/**
+ * `question` on the control card. Asked: the card is drawn as the question where it offers the
+ * switch to automatic mode, which is where the mode is `ask` and automatic mode is available.
+ * Where it does not, the tap came from a card that shows what no longer holds: the card is put
+ * right, and the thread is told where automatic mode is not available, as a click on the switch
+ * itself leaves it where it switches nothing. No mode is set here: a tap that asks never
+ * switches, whatever the record holds.
+ * Cancelled: the card is drawn without the question, as the session is by now.
+ */
+function onControlQuestion(d: Draft, asking: boolean, on: MessageRef): void {
+  const offers = d.state.record.mode === 'ask' && d.ctx.autoAvailable === true;
+  if (asking && !offers) {
+    redrawControl(d);
+    if (d.ctx.autoAvailable !== true) say(d, { kind: 'auto_unavailable' });
+    return;
+  }
+  say(d, { kind: 'control', redraw: { on, asking } });
+}
+
+/**
+ * `question` on the card of an approval: the card is drawn again, as the question or without
+ * it, where that approval is open and offers the choice the question stands in front of.
+ */
+function onApprovalQuestion(d: Draft, approvalId: string, asking: boolean, on: MessageRef): void {
+  const open = d.state.approvals.find((approval) => approval.record.id === approvalId);
+  if (open === undefined || !open.record.offers.includes('approve_auto')) return;
+  say(d, { kind: 'approval', approvalId, redraw: { on, asking } });
 }
 
 // ----------------------------------------------------------------------------- the rules, input by input
@@ -2789,6 +2867,18 @@ function apply(d: Draft, input: SessionInput): void {
       touch(d);
       onApprovalClick(d, input.approvalId, input.choice, input.on);
       return;
+    case 'question': {
+      if (!isRef(input.on) || typeof input.asking !== 'boolean') break;
+      const on = { channel: input.on.channel, ts: input.on.ts };
+      if (input.card === 'control') {
+        touch(d);
+        onControlQuestion(d, input.asking, on);
+      } else if (isId(read(input.card, 'approval'))) {
+        touch(d);
+        onApprovalQuestion(d, input.card.approval, input.asking, on);
+      } else break;
+      return;
+    }
     case 'resume':
       touch(d);
       onResume(d);

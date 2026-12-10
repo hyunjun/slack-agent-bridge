@@ -22,7 +22,15 @@ import { safeAnswer } from './answer.ts';
 import type { OpenApproval } from './approvals.ts';
 import type { ActivityView, EndedReason, FinishedView, Renderer, SessionView } from './renderer.ts';
 import { cardMessage, rendererOr } from './renderer.ts';
-import type { PostSlot, Saying, SessionEffect, SessionLimits, SessionState, Stage } from './session.ts';
+import type {
+  PostSlot,
+  Redraw,
+  Saying,
+  SessionEffect,
+  SessionLimits,
+  SessionState,
+  Stage,
+} from './session.ts';
 import { elapsedMs } from './turn.ts';
 import type { Card, MessageRef, Mode, Outgoing } from './types.ts';
 
@@ -111,6 +119,12 @@ export function isChatEffect(effect: SessionEffect): effect is ChatEffect {
  *   - `approval`: `approvalCard` for that open approval. A detail too long for the card becomes
  *     the `attachment` of the post, so the buttons never stand under a text the owner cannot read
  *     whole. No alternatives: a card that cannot be posted is not replaced by less.
+ *   - `control` and `approval` with a place (`redraw`): no post. One update of the message at
+ *     `redraw.on` with the same card, built as the question it asks before the switch to
+ *     automatic mode where `redraw.asking` says so, and carrying the mention as the post of that
+ *     card carries it. It is not durable, and no file goes with it: where the detail of the
+ *     request went into a file, that file stands in the thread since the card was posted, and
+ *     the card is built with the same excerpt of it. Nothing where the place is not known.
  *   - `answer`: `safeAnswer(text)` with the chat profile of the renderer. Chunks: one post each,
  *     with the alternatives `[plainTextCard(chunk), unpostableCard(sessionId)]`. A file: first a
  *     post of the summary,
@@ -278,12 +292,34 @@ function said(effect: Say, state: SessionState, ctx: PresentContext): Outbound[]
     case 'answer':
       return answerSaid(what, effect, state, ctx);
     case 'approval':
-      return approvalAsked(what.approvalId, effect, state, ctx);
+      return approvalAsked(what, effect, state, ctx);
+    case 'control': {
+      if (what.redraw === undefined) return [cardPost(controlOf(state, ctx, false), effect, ctx)];
+      return redrawn(controlOf(state, ctx, what.redraw.asking === true), what.redraw, effect, ctx);
+    }
     default: {
       const card = cardOf(what, state, ctx);
       return card === undefined ? [] : [cardPost(card, effect, ctx)];
     }
   }
+}
+
+/**
+ * A card of a saying that names a place, as the replacement of the message that stands there:
+ * with the mention its effect asks for, as the post of that card has it, and not durable.
+ * Nothing when the place is not known.
+ */
+function redrawn(card: Card, redraw: Redraw, effect: Say, ctx: PresentContext): Outbound[] {
+  const place = placeOf(redraw.on);
+  if (place === undefined) return [];
+  const message = cardMessage(effect.mention === true ? mentioning(card, ctx) : card);
+  return [{ op: 'update', ref: place, message, durable: false }];
+}
+
+/** The control card as the state is now: as the question in front of the switch to automatic mode where `asking` says so. */
+function controlOf(state: SessionState, ctx: PresentContext, asking: boolean): Card {
+  const view = sessionView(state, ctx);
+  return rendererOf(ctx).controlCard(asking ? { ...view, asking: true } : view);
 }
 
 /** One card as the only message of a saying, with the mention and the slot its effect asks for. */
@@ -303,16 +339,13 @@ function cardPost(card: Card, effect: Say, ctx: PresentContext): Post {
  * for it: such a thread is told nothing), and a kind this version does not know.
  */
 function cardOf(
-  what: Exclude<Saying, { kind: 'answer' | 'approval' }>,
+  what: Exclude<Saying, { kind: 'answer' | 'approval' | 'control' }>,
   state: SessionState,
   ctx: PresentContext,
 ): Card | undefined {
   const sessionId = state.record.id;
-  const { cancelledBeforeStart, controlCard, diedCard, errorCard, notices, openFailedCard, stoppedCard } =
-    rendererOf(ctx);
+  const { cancelledBeforeStart, diedCard, errorCard, notices, openFailedCard, stoppedCard } = rendererOf(ctx);
   switch (what.kind) {
-    case 'control':
-      return controlCard(sessionView(state, ctx));
     case 'approval_reminder': {
       const open = openApproval(state, what.approvalId);
       return open === undefined ? undefined : notices.approvalReminder(open.record.summary, what.waitedMs);
@@ -416,16 +449,22 @@ function openApproval(state: SessionState, approvalId: string): OpenApproval | u
  * with the post as its attachment. Such a post is never durable: a stored message has no file, so
  * after a restart the buttons would stand under an excerpt, and the outbox takes no attachment
  * with a durable message.
+ *
+ * Where the saying names a place (`redraw`), the card that stands there is drawn again, as the
+ * question in front of its third choice or without it, and nothing is posted: the file of a
+ * long detail stands in the thread since the card was posted, and the card that is drawn again
+ * shows the same excerpt of it.
  */
 function approvalAsked(
-  approvalId: string,
+  what: Extract<Saying, { kind: 'approval' }>,
   effect: Say,
   state: SessionState,
   ctx: PresentContext,
 ): Outbound[] {
-  const open = openApproval(state, approvalId);
+  const open = openApproval(state, what.approvalId);
   if (open === undefined) return [];
   const { record } = state;
+  const { redraw } = what;
   const { card, attachment } = rendererOf(ctx).approvalCard(open.request, {
     agent: record.agent,
     sessionId: record.id,
@@ -435,7 +474,9 @@ function approvalAsked(
     cwd: record.cwd,
     offers: open.record.offers,
     ...(ctx.home === undefined ? {} : { home: ctx.home }),
+    ...(redraw?.asking === true ? { asking: true } : {}),
   });
+  if (redraw !== undefined) return redrawn(card, redraw, effect, ctx);
   const post = cardPost(card, effect, ctx);
   return [attachment === undefined ? post : { ...post, durable: false, attachment }];
 }

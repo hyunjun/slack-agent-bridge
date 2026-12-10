@@ -233,7 +233,8 @@ export const discordProfile = {
       actionIdLength: 40,
       buttonValueLength: 59,
       // documented: components/reference (Button): a button has no field for a question that is
-      // asked before its click is delivered. A card of this chat profile carries no dialog.
+      // asked before its click is delivered. A card of this chat profile carries no dialog, and
+      // what needs confirmation takes a second tap (`confirmation`).
       confirmTitleLength: 0,
       confirmTextLength: 0,
       confirmButtonLength: 0,
@@ -302,6 +303,13 @@ export const discordProfile = {
     asksForProject: '프로젝트를 고르지 않은 새 작업 메시지에는 어느 프로젝트에서 실행할지 버튼으로 묻습니다.',
     runsInDefault: '프로젝트를 고르지 않은 새 작업 메시지는 기본 프로젝트에서 실행합니다.',
   },
+
+  // documented: components/reference (Button): a button asks no question before its click is
+  // delivered. The switch to automatic mode takes two taps on the card: the first asks, and the
+  // second, on another button, is the click. recalled, to be measured: Discord lays the buttons
+  // of a row out from the left, each as wide as its label, so the first button of the card that
+  // asks stands where the first button of the card stood.
+  confirmation: 'second_tap',
 
   // documented: reference (Snowflakes): the id of a message holds the time it was made, in
   // milliseconds since the first second of 2015 and in its upper bits. It is no decimal number of

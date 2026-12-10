@@ -35,7 +35,7 @@ import { authorize } from '../../src/core/authz.ts';
 import { fileProblem, outgoingProblem } from '../../src/core/cards.ts';
 import { discordProfile } from '../../src/core/profile-discord.ts';
 import type { ApprovalMessage, ProjectChoice, Renderer } from '../../src/core/renderer.ts';
-import { createRenderer } from '../../src/core/renderer.ts';
+import { ACTIONS, createRenderer, QUESTION_ACTIONS } from '../../src/core/renderer.ts';
 import type { RouterContext } from '../../src/core/router.ts';
 import { route } from '../../src/core/router.ts';
 import type {
@@ -10671,6 +10671,22 @@ const CARDS_OF: { readonly [Name in CardBuilder]: (r: Renderer, text: string) =>
   projectChoiceEnded: (r, text) => r.projectChoiceEnded('chosen', text),
 };
 
+/**
+ * A renderer whose header of a task and whose card of an approval ask before the task is switched
+ * to automatic mode: what the first tap of the owner makes of each under a chat profile that
+ * confirms by a second tap. Everything else it builds as `r` does.
+ */
+function asking(r: Renderer): Renderer {
+  return {
+    ...r,
+    controlCard: (view) => r.controlCard({ ...view, asking: true }),
+    approvalCard: (request, context) => r.approvalCard(request, { ...context, asking: true }),
+  };
+}
+
+/** The two builders whose card can ask, by their rows of `CARDS_OF`. */
+const CAN_ASK = ['controlCard', 'approvalCard'] as const;
+
 /** Every notice, with `text` in every place that takes a text. A notice without a row does not compile. */
 const NOTICES_OF: { readonly [Name in keyof Renderer['notices']]: (r: Renderer, text: string) => Card } = {
   foreignThread: (r, text) => r.notices.foreignThread(text),
@@ -10805,6 +10821,11 @@ describe('Discord adapter: what leaves the machine in a body', () => {
         const built = build(renderer, text);
         sent.push(...bothWays(`${name} with ${label}`, 'card' in built ? built.card : built));
       }
+      // The two cards that can ask before a task is switched to automatic mode, as they ask.
+      for (const name of CAN_ASK) {
+        const built = CARDS_OF[name](asking(renderer), text);
+        sent.push(...bothWays(`${name} that asks with ${label}`, 'card' in built ? built.card : built));
+      }
       for (const [name, build] of Object.entries(NOTICES_OF)) {
         sent.push(...bothWays(`notices.${name} with ${label}`, build(renderer, text)));
       }
@@ -10856,6 +10877,18 @@ describe('Discord adapter: what leaves the machine in a body', () => {
     assert.ok(messages.length > 400, `only ${messages.length} messages`);
     assert.ok(messages.filter(({ led }) => led).length > 200);
     assert.ok(messages.filter(({ message }) => buttonsOf(message) > 0).length > 20);
+    // The two cards that ask are among them as they ask, as they are and behind the mention:
+    // each with the two buttons of its question, and no other.
+    const asked = messages
+      .filter(({ what }) => what.includes(' that asks with '))
+      .map(({ message }) => (message.kind === 'card' ? message.card.buttons : undefined) ?? [])
+      .map((buttons) => buttons.map((button) => button.actionId));
+    const ofHeader = [QUESTION_ACTIONS.cancelAuto, ACTIONS.setAuto];
+    const ofApproval = [QUESTION_ACTIONS.cancelApproveAndAuto, ACTIONS.approveAndAuto];
+    assert.deepEqual(
+      asked,
+      HOSTILE_TEXTS.flatMap(() => [ofHeader, ofHeader, ofApproval, ofApproval]),
+    );
   });
 
   it(
@@ -10930,6 +10963,136 @@ describe('Discord adapter: what leaves the machine in a body', () => {
       }
 
       assert.deepEqual(failures, []);
+    },
+  );
+
+  it(
+    'sends a card that asks before a task is switched to automatic mode as the whole of the card it replaces: one row of two buttons, the one that takes the question back first, each with a custom_id of at most 100 characters and a label of at most 80, the owner listed where the card lists the owner, and no preview; a click on either button comes back as the action and the id the renderer wrote; and the card is put back by what it was posted with',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter, inbound } = harness;
+      await adapter.start();
+      const thread = (await task(harness)).id;
+      // An id as long as a button of the chat profile carries one: the longest `custom_id` the bridge writes.
+      const id = 'i'.repeat(discordProfile.limits.card.buttonValueLength);
+      const header = (asks: boolean): Card =>
+        renderer.controlCard({
+          sessionId: id,
+          agent: 'claude',
+          machine: 'machine-one',
+          cwd: '/work/project',
+          mode: 'ask',
+          autoAvailable: true,
+          asking: asks,
+        });
+      const approval = (asks: boolean): Card =>
+        renderer.withMention(
+          renderer.approvalCard(
+            {
+              id: 'req-1',
+              kind: 'edit',
+              tool: 'Write',
+              summary: 'Write: notes.txt',
+              detail: 'first line',
+              escalation: false,
+            },
+            {
+              agent: 'claude',
+              sessionId: SESSION_ID,
+              approvalId: id,
+              mode: 'ask',
+              machine: 'machine-one',
+              cwd: '/work/project',
+              offers: ['approve', 'deny', 'approve_auto'],
+              asking: asks,
+            },
+          ).card,
+          IDS.owner,
+        );
+      /** A card that can ask, the two actions of its question, and who its request lists. */
+      const cards: [
+        what: string,
+        build: (asks: boolean) => Card,
+        takesBack: string,
+        confirms: string,
+        listed: unknown,
+      ][] = [
+        ['the header of a task', header, QUESTION_ACTIONS.cancelAuto, ACTIONS.setAuto, QUIET],
+        [
+          'the card of an approval',
+          approval,
+          QUESTION_ACTIONS.cancelApproveAndAuto,
+          ACTIONS.approveAndAuto,
+          THE_OWNER,
+        ],
+      ];
+
+      for (const [what, build, takesBack, confirms, listed] of cards) {
+        const before = fake.requests.length;
+        const shown = await adapter.chat.post(threadOf(thread), card(build(false)));
+        const posted = bodyOf(fake, POST, before);
+        const from = fake.requests.length;
+
+        await adapter.chat.update(shown, card(build(true)));
+
+        const body = bodyOf(fake, EDIT, from) as {
+          content: string;
+          components: { type: number; components: { type: number; label: string; custom_id: string }[] }[];
+          allowed_mentions: unknown;
+          flags: number;
+        };
+        assert.deepEqual(
+          body.components.map((row) => [row.type, row.components.map((button) => button.type)]),
+          [[1, [2, 2]]],
+          what,
+        );
+        const buttons = body.components.flatMap((row) => row.components);
+        assert.deepEqual(
+          buttons.map((button) => button.custom_id),
+          [`${takesBack}|${id}`, `${confirms}|${id}`],
+          what,
+        );
+        for (const button of buttons) {
+          assert.ok(button.custom_id.length <= 100, `${what}: a custom_id of ${button.custom_id.length}`);
+          assert.ok(
+            button.label.length > 0 && button.label.length <= 80,
+            `${what}: the label ${button.label}`,
+          );
+        }
+        assert.deepEqual([body.allowed_mentions, body.flags], [listed, MESSAGE_FLAG.SUPPRESS_EMBEDS], what);
+        // Discord took it as it was sent, and notifies whom the card notified.
+        const stored = messageOf(fake, idOf(shown));
+        assert.deepEqual([stored.content, stored.components], [body.content, body.components], what);
+        assert.deepEqual(notified(stored), [listed === THE_OWNER ? [IDS.owner] : [], [], false], what);
+        // A click on either button comes back as it was written.
+        for (const [index, actionId] of [takesBack, confirms].entries()) {
+          const click = fake.owner.click(idOf(shown), buttons[index]?.custom_id ?? '');
+          const action = await inbound.next(
+            (event): event is InboundAction => isAction(event) && event.actionTs === click.id,
+          );
+          assert.deepEqual(
+            action,
+            {
+              kind: 'action',
+              teamId: IDS.guild,
+              userId: IDS.owner,
+              appId: IDS.application,
+              on: shown,
+              threadTs: thread,
+              actionId,
+              value: id,
+              actionTs: click.id,
+            },
+            what,
+          );
+        }
+
+        // The button that takes the question back leads to the card as it was: by the body it was posted with.
+        const again = fake.requests.length;
+        await adapter.chat.update(shown, card(build(false)));
+        assert.deepEqual(bodyOf(fake, EDIT, again), posted, what);
+      }
     },
   );
 

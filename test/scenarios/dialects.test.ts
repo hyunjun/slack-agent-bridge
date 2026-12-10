@@ -23,7 +23,7 @@ import { chatOf } from '../../src/chat.ts';
 import { RECEIPT_EMOJI } from '../../src/core/bridge.ts';
 import { slackProfile } from '../../src/core/profile.ts';
 import { discordProfile } from '../../src/core/profile-discord.ts';
-import { ACTIONS, cardMessage, createRenderer } from '../../src/core/renderer.ts';
+import { ACTIONS, cardMessage, createRenderer, QUESTION_ACTIONS } from '../../src/core/renderer.ts';
 import type { Outgoing, PermissionRequest } from '../../src/core/types.ts';
 import { CLOCK_EPOCH_MS } from '../fakes/clock.ts';
 import { IDS as SERVER, snowflakeTime } from '../fakes/fake-discord-protocol.ts';
@@ -840,11 +840,16 @@ describe('A world of Discord', SUITE, () => {
     assert.ok(card.ref);
     const approvalId = card.buttons[0]?.value ?? '';
 
-    // The buttons stand on Discord's message as the conversion packed them.
+    // The buttons stand on Discord's message as the conversion packed them: to approve, to deny,
+    // and the one that asks before the request is approved and the task switched to automatic mode.
     const held = discord
       .body(card)
       .components?.flatMap((row) => row.components.map((each) => each.custom_id));
-    assert.deepEqual(held, [`${ACTIONS.approve}|${approvalId}`, `${ACTIONS.deny}|${approvalId}`]);
+    assert.deepEqual(held, [
+      `${ACTIONS.approve}|${approvalId}`,
+      `${ACTIONS.deny}|${approvalId}`,
+      `${QUESTION_ACTIONS.askApproveAndAuto}|${approvalId}`,
+    ]);
 
     // Somebody else may press: the click is handed on, and the bridge refuses it.
     const first = await world.stranger.click(card, ACTIONS.deny);

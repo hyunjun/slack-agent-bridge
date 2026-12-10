@@ -14,7 +14,7 @@ import { cardProblem, outgoingProblem } from '../../src/core/cards.ts';
 import { neutralizeDiscordMarkdown } from '../../src/core/markdown-safety.ts';
 import { type ChatProfile, slackProfile } from '../../src/core/profile.ts';
 import { discordProfile } from '../../src/core/profile-discord.ts';
-import { ACTIONS, createRenderer, sanitizeCode } from '../../src/core/renderer.ts';
+import { ACTIONS, createRenderer, QUESTION_ACTIONS, sanitizeCode } from '../../src/core/renderer.ts';
 import type { Card, Outgoing } from '../../src/core/types.ts';
 import {
   DISCORD_OWNER,
@@ -305,13 +305,88 @@ describe("Discord's chat profile: the sizes", () => {
     assert.ok(longest > 1900, `the longest of them has ${longest} characters`);
   });
 
+  it('lays out the fullest cards that ask in one message, with the longest mention, and cuts nothing of the question: the header of a task with the longest names, and an approval with every line it can have', () => {
+    const renderer = createRenderer(discordProfile);
+    const long = 'p'.repeat(3000);
+    // An id as long as a button carries: the two buttons of the question stand on both cards.
+    const id = 'x'.repeat(discordProfile.limits.card.buttonValueLength);
+    const header = renderer.controlCard({
+      sessionId: id,
+      agent: 'claude',
+      machine: long,
+      cwd: `/srv/${long}`,
+      project: long,
+      home: '/srv',
+      mode: 'ask',
+      modeApplies: 'next_turn',
+      asking: true,
+    });
+    // Every line an approval can have: the warning, the request, the facts, where it runs, what
+    // it reaches, the hidden characters, the file, the reply, and below them the question.
+    const { card: approval, attachment } = renderer.approvalCard(
+      {
+        id: 'r1',
+        kind: 'command',
+        tool: long,
+        summary: long,
+        detail: `${String.fromCodePoint(0x200b)}${'x'.repeat(5000)}`,
+        paths: [long, long, long, long],
+        host: long,
+        cwd: long,
+        escalation: true,
+      },
+      {
+        agent: 'claude',
+        sessionId: 'x',
+        approvalId: id,
+        mode: 'ask',
+        machine: long,
+        cwd: `/${long}`,
+        offers: ['approve', 'deny', 'approve_auto'],
+        asking: true,
+      },
+    );
+    assert.notEqual(attachment, undefined, 'the detail went into a file');
+    assert.equal(approval.lines.length, 9);
+    const rows = [
+      [
+        header,
+        '❓ **자동 모드로 전환:** 작업 디렉터리 안의 수정과 샌드박스 안 명령을 묻지 않고 실행합니다. 경계를 넘는 요청은 계속 승인을 요청합니다.',
+        ['취소', '자동으로 전환'],
+      ],
+      [
+        approval,
+        '❓ **승인하고 자동 모드로 전환:** 이 요청을 승인하고, 이후에는 작업 디렉터리 안의 수정과 샌드박스 안 명령을 묻지 않고 실행합니다. 경계를 넘는 요청은 계속 승인을 요청합니다.',
+        ['취소', '승인 + 자동'],
+      ],
+    ] as const;
+    for (const [asking, question, labels] of rows) {
+      assert.equal(asking.lines.at(-1), question);
+      assert.deepEqual(
+        (asking.buttons ?? []).map((button) => [button.label, button.value]),
+        labels.map((label) => [label, id]),
+      );
+      const mentioned = renderer.withMention(asking, LONGEST_DISCORD_OWNER);
+      assert.equal(cardProblem(mentioned, discordProfile.limits), undefined);
+      assert.deepEqual(discordSafety({ kind: 'card', card: mentioned }, LONGEST_DISCORD_OWNER), []);
+      const content = laidOut(mentioned);
+      assert.ok(content.length <= 1953, `${content.length} characters`);
+    }
+    // The approval is as full as a card gets: its lines gave way to the detail and to the question.
+    assert.ok(laidOut(renderer.withMention(approval, LONGEST_DISCORD_OWNER)).length > 1900);
+  });
+
   it('packs the longest action id, a separator and the longest value into the 100 characters of one custom id', () => {
     const { actionIdLength, buttonValueLength } = discordProfile.limits.card;
     assert.equal(actionIdLength + 1 + buttonValueLength, 100);
     // Every action id the renderer writes fits, the one of the last project button among them.
     const { projectsOffered } = createRenderer(discordProfile);
     assert.equal(projectsOffered, 24);
-    for (const action of [...Object.values(ACTIONS), `${ACTIONS.chooseProject}.${projectsOffered - 1}`]) {
+    for (const action of [
+      ...Object.values(ACTIONS),
+      ...Object.values(QUESTION_ACTIONS),
+      `${ACTIONS.chooseProject}.${projectsOffered - 1}`,
+    ]) {
       assert.ok(action.length <= actionIdLength, action);
     }
   });
@@ -328,6 +403,72 @@ describe("Discord's chat profile: the sizes", () => {
       'button 1 confirm title has 7 characters (limit 0)',
     );
     assert.equal(cardProblem(asking, slackProfile.limits), undefined);
+  });
+
+  it('says that a click that needs confirmation takes a second tap, where Slack asks by the dialog of a button', () => {
+    assert.equal(discordProfile.confirmation, 'second_tap');
+    assert.equal(slackProfile.confirmation, 'dialog');
+  });
+
+  it('labels the buttons of a question as the dialog of Slack labels its own, each within the 80 characters of a label of Discord, and writes the title and the text of that dialog as the line of the question', () => {
+    // documented: components/reference (Button): the text on a button has at most 80 characters.
+    const LABEL_LENGTH = 80;
+    const discord = createRenderer(discordProfile);
+    const slack = createRenderer(slackProfile);
+    const session = {
+      sessionId: 'x',
+      agent: 'claude',
+      machine: 'mbp',
+      cwd: '/srv/site',
+      mode: 'ask',
+    } as const;
+    const request = {
+      id: 'r1',
+      kind: 'command',
+      tool: 'Bash',
+      summary: 'npm test',
+      detail: 'npm test',
+      escalation: false,
+    } as const;
+    const where = {
+      agent: 'claude',
+      sessionId: 'x',
+      approvalId: 'x',
+      mode: 'ask',
+      machine: 'mbp',
+      cwd: '/srv/site',
+      offers: ['approve', 'deny', 'approve_auto'],
+    } as const;
+    // The button of Slack that carries the dialog, the card of Discord that offers the same, and that card asking.
+    const rows = [
+      [
+        slack.controlCard(session).buttons?.[0],
+        discord.controlCard(session),
+        discord.controlCard({ ...session, asking: true }),
+      ],
+      [
+        slack.approvalCard(request, where).card.buttons?.[2],
+        discord.approvalCard(request, where).card,
+        discord.approvalCard(request, { ...where, asking: true }).card,
+      ],
+    ] as const;
+    for (const [withDialog, card, asking] of rows) {
+      const dialog = withDialog?.confirm;
+      assert.ok(withDialog !== undefined && dialog !== undefined, 'the button of Slack carries a dialog');
+      assert.equal(card.buttons?.at(-1)?.label, withDialog.label, 'the button that asks');
+      assert.deepEqual(
+        (asking.buttons ?? []).map((button) => button.label),
+        [dialog.deny, dialog.confirm],
+        'the one that cancels, then the click itself',
+      );
+      assert.equal(asking.lines.at(-1), `❓ **${dialog.title}:** ${dialog.text}`);
+      for (const button of [...(card.buttons ?? []), ...(asking.buttons ?? [])]) {
+        assert.ok(button.label.length <= LABEL_LENGTH, button.label);
+        assert.equal(button.confirm, undefined, button.label);
+      }
+      assert.deepEqual(discordSafety({ kind: 'card', card: asking }, DISCORD_OWNER), []);
+      assert.equal(cardProblem(asking, discordProfile.limits), undefined);
+    }
   });
 
   it("paces the outbox with Slack's numbers until those of Discord are measured", () => {
@@ -1156,6 +1297,10 @@ describe("Discord's chat profile: an approval of hostile text of every length", 
     String.fromCodePoint(0x202e),
   ];
 
+  /** The line of the question in front of the choice to approve and switch, as a card of Discord shows it whole. */
+  const APPROVE_AUTO_QUESTION =
+    '❓ **승인하고 자동 모드로 전환:** 이 요청을 승인하고, 이후에는 작업 디렉터리 안의 수정과 샌드박스 안 명령을 묻지 않고 실행합니다. 경계를 넘는 요청은 계속 승인을 요청합니다.';
+
   /** A count as the renderer writes it: with a comma between every three digits. */
   function counted(value: number): string {
     return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
@@ -1259,11 +1404,43 @@ describe("Discord's chat profile: an approval of hostile text of every length", 
       assert.deepEqual(discordSafety({ kind: 'card', card: mentioned }, LONGEST_DISCORD_OWNER), [], label);
       assert.ok(laidOut(mentioned).length <= limits.markdownLength, label);
       assert.deepEqual(
-        (asked.buttons ?? []).map((button) => button.actionId),
-        [ACTIONS.approve, ACTIONS.deny],
-        `${label}: no button asks a question`,
+        (asked.buttons ?? []).map((button) => [button.actionId, button.confirm]),
+        [
+          [ACTIONS.approve, undefined],
+          [ACTIONS.deny, undefined],
+          [QUESTION_ACTIONS.askApproveAndAuto, undefined],
+        ],
+        `${label}: the third choice is offered by a button that only asks, and no button carries a dialog`,
       );
       if (asked.lines.some((line) => line.endsWith('…'))) seen.cut += 1;
+
+      // The card that asks is that card with one line more and the same detail: it fits as well,
+      // holds nothing Discord acts on, is laid out in one message, and comes with the same file.
+      const asking = renderer.approvalCard(request, { ...context, asking: true });
+      const askingMentioned = renderer.withMention(asking.card, LONGEST_DISCORD_OWNER);
+      assert.deepEqual(
+        asking.card.lines.slice(0, -1),
+        asked.lines,
+        `${label}: the lines of the card that asks`,
+      );
+      // Whatever the other lines hold, the question is whole: it says what the second tap does.
+      assert.equal(asking.card.lines.at(-1), APPROVE_AUTO_QUESTION, `${label}: the line of the question`);
+      assert.deepEqual([asking.card.code, asking.attachment], [asked.code, attachment], label);
+      assert.equal(cardProblem(askingMentioned, limits), undefined, label);
+      assert.deepEqual(
+        discordSafety({ kind: 'card', card: askingMentioned }, LONGEST_DISCORD_OWNER),
+        [],
+        label,
+      );
+      assert.ok(laidOut(askingMentioned).length <= limits.markdownLength, label);
+      assert.deepEqual(
+        (asking.card.buttons ?? []).map((button) => [button.actionId, button.confirm]),
+        [
+          [QUESTION_ACTIONS.cancelApproveAndAuto, undefined],
+          [ACTIONS.approveAndAuto, undefined],
+        ],
+        `${label}: the two buttons of the question`,
+      );
 
       const { text: detail } = sanitizeCode(request.detail);
       const file = asked.lines.find((line) => line.startsWith('📎'));

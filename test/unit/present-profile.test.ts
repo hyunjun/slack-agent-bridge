@@ -15,7 +15,7 @@ import { interruptedActivity, present, restartNotice } from '../../src/core/pres
 import type { ChatProfile } from '../../src/core/profile.ts';
 import { slackProfile } from '../../src/core/profile.ts';
 import { discordProfile } from '../../src/core/profile-discord.ts';
-import { ACTIONS, createRenderer, type Renderer } from '../../src/core/renderer.ts';
+import { ACTIONS, createRenderer, QUESTION_ACTIONS, type Renderer } from '../../src/core/renderer.ts';
 import type { Saying, SessionLimits, SessionState } from '../../src/core/session.ts';
 import { applyStep, applyText, startTurn } from '../../src/core/turn.ts';
 import type { Card, Outgoing, PermissionRequest, SessionRecord } from '../../src/core/types.ts';
@@ -281,11 +281,98 @@ for (const subject of SUBJECTS) {
       assert.match(card.code ?? '', /\n… \[발췌 끝: 전체 [\d,]+자 가운데 앞 [\d,]+자만 표시\]$/);
       assert.ok((card.code ?? '').length < detail.length);
       const offered = (card.buttons ?? []).map((button) => button.actionId);
-      const asks = profile.limits.card.confirmTextLength > 0;
+      // The third choice stands behind its dialog where the chat profile confirms by one, and is
+      // offered by a button that only asks where it confirms by a second tap.
+      const third =
+        profile.confirmation === 'second_tap' ? QUESTION_ACTIONS.askApproveAndAuto : ACTIONS.approveAndAuto;
+      assert.deepEqual(offered, [ACTIONS.approve, ACTIONS.deny, third]);
+    });
+
+    it('draws the control card again where it was tapped, as the question in front of the switch to automatic mode or without it: one replacement that is not kept, and no post', () => {
+      const on = { channel: CHANNEL, ts: CONTROL_TS };
+      const view = {
+        sessionId: SESSION,
+        agent: 'claude',
+        machine: 'mbp',
+        cwd: `${HOME}/work/bookmarks`,
+        project: 'bookmarks',
+        home: HOME,
+        mode: 'ask',
+        autoAvailable: true,
+      } as const;
+      for (const asks of [true, false]) {
+        const what: Saying = { kind: 'control', redraw: { on, asking: asks } };
+        const outbounds = present(say(what, false), state(), ctx);
+        assertFits(subject, outbounds, 'the control card, drawn again');
+        const card = renderer.controlCard(asks ? { ...view, asking: true } : view);
+        assert.deepEqual(outbounds, [
+          { op: 'update', ref: on, message: { kind: 'card', card }, durable: false },
+        ]);
+      }
+      // The card of the chat profile: with the two buttons of the question only where a card asks by a second tap.
+      const [asked] = present(say({ kind: 'control', redraw: { on, asking: true } }, false), state(), ctx);
+      assert.ok(asked !== undefined && asked.op === 'update');
       assert.deepEqual(
-        offered,
-        asks ? [ACTIONS.approve, ACTIONS.deny, ACTIONS.approveAndAuto] : [ACTIONS.approve, ACTIONS.deny],
+        (cardOf(asked.message).buttons ?? []).map((button) => button.actionId),
+        profile.confirmation === 'second_tap'
+          ? [QUESTION_ACTIONS.cancelAuto, ACTIONS.setAuto]
+          : [ACTIONS.setAuto],
       );
+    });
+
+    it('draws the card of an approval again where it was tapped, with the mention it was posted with and the same detail, and shares no file a second time', () => {
+      const on = { channel: CHANNEL, ts: '1700000000.000900' };
+      // A detail the card shows whole, and one that went into a file when the card was posted.
+      const details = [
+        'npm test',
+        `${HOSTILE}\n${'x'.repeat(Math.min(2500, profile.limits.card.codeLength))}`,
+      ];
+      for (const detail of details) {
+        const session = asking(detail);
+        const posted = postOf(
+          present(say({ kind: 'approval', approvalId: APPROVAL }, true), session, ctx)[0],
+        );
+        for (const asks of [true, false]) {
+          const what: Saying = { kind: 'approval', approvalId: APPROVAL, redraw: { on, asking: asks } };
+          const outbounds = present(say(what, true), session, ctx);
+          assertFits(subject, outbounds, 'an approval, drawn again');
+          assert.equal(outbounds.length, 1, 'one replacement, and no file');
+          const [update] = outbounds;
+          assert.ok(update !== undefined && update.op === 'update');
+          assert.deepEqual([update.ref, update.durable], [on, false]);
+          const card = cardOf(update.message);
+          const before = cardOf(posted.message);
+          assert.equal(card.lines[0], mention, 'the mention of the card that was posted');
+          assert.deepEqual(
+            [card.header, card.code, card.fallback],
+            [before.header, before.code, before.fallback],
+          );
+          if (asks && profile.confirmation === 'second_tap') {
+            assert.deepEqual(card.lines.slice(0, -1), before.lines, 'the card with one line more');
+            assert.deepEqual(
+              (card.buttons ?? []).map((button) => button.actionId),
+              [QUESTION_ACTIONS.cancelApproveAndAuto, ACTIONS.approveAndAuto],
+            );
+          } else {
+            assert.deepEqual(card, before, 'the card as it was posted');
+          }
+        }
+      }
+    });
+
+    it('draws nothing again for an approval that is not open, and nothing where the place is no place', () => {
+      const on = { channel: CHANNEL, ts: CONTROL_TS };
+      const gone: Saying = { kind: 'approval', approvalId: 'appr_0000000009', redraw: { on, asking: true } };
+      assert.deepEqual(present(say(gone, true), asking('npm test'), ctx), []);
+      assert.deepEqual(present(say({ ...gone, approvalId: APPROVAL }, true), state(), ctx), []);
+      for (const place of [undefined, null, {}, { channel: CHANNEL }, { channel: '', ts: CONTROL_TS }]) {
+        const redraw = { on: place as unknown as typeof on, asking: true };
+        assert.deepEqual(present(say({ kind: 'control', redraw }, false), state(), ctx), []);
+        assert.deepEqual(
+          present(say({ kind: 'approval', approvalId: APPROVAL, redraw }, true), asking('npm test'), ctx),
+          [],
+        );
+      }
     });
 
     it('says that a turn failed with the text of the driver, cut to what the card has room for', () => {

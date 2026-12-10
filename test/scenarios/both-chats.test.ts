@@ -29,9 +29,21 @@ import { denyMessage } from '../../src/core/approvals.ts';
 import { RECEIPT_EMOJI } from '../../src/core/bridge.ts';
 import { ANSWER_FILE_NAME } from '../../src/core/chunk.ts';
 import { AVAILABLE_COMMANDS } from '../../src/core/directives.ts';
-import { ACTIONS, ACTIVITY_STEPS_SHOWN, type ActivityStep } from '../../src/core/renderer.ts';
+import {
+  ACTIONS,
+  ACTIVITY_STEPS_SHOWN,
+  type ActivityStep,
+  QUESTION_ACTIONS,
+} from '../../src/core/renderer.ts';
 import { CONTINUE_TEXT } from '../../src/core/session.ts';
-import type { ApprovalChoice, Card, MessageRef, Mode, PermissionRequest } from '../../src/core/types.ts';
+import type {
+  ApprovalChoice,
+  Card,
+  InboundAction,
+  MessageRef,
+  Mode,
+  PermissionRequest,
+} from '../../src/core/types.ts';
 import { ChatError } from '../../src/ports.ts';
 import { ANNOUNCE_EVERY_MS } from '../../src/runtime.ts';
 import type { ChatMethod } from '../fakes/fake-chat.ts';
@@ -54,6 +66,7 @@ import {
   editRequest,
   endScenario,
   failsWith,
+  IDS,
   otherRequest,
   type Place,
   type Seen,
@@ -91,12 +104,15 @@ type Token = { what: string; written: string; shown: string };
 
 type Difference = {
   /**
-   * Whether a button can ask a question before its click is delivered. A button of Slack can,
-   * and the switch to automatic mode is offered behind that question, on the header of a task,
-   * on its activity message and on an approval. A button of Discord cannot, so none of the three
-   * is offered there: the command `!mode auto` makes the switch.
+   * How the switch of a task to automatic mode is confirmed, which one tap must not make. A
+   * button of Slack asks before its click is delivered (`dialog`): the switch stands behind that
+   * question on the header of a task, on its activity message and on an approval. A button of
+   * Discord cannot ask, so the card does (`second_tap`): the header and an approval offer the
+   * switch by a button that only asks, a tap on it turns the card into the question, and the tap
+   * on the button that confirms there is the switch. The activity message is drawn again every
+   * few seconds and would lose the question, so it does not offer the switch there.
    */
-  buttonsAsk: boolean;
+  confirmsBy: 'dialog' | 'second_tap';
   /** How many characters one message holds, and into how many pieces an answer is cut before it goes out as a file. */
   messageLength: number;
   pieces: number;
@@ -212,7 +228,7 @@ type Difference = {
  */
 const DIFFERS: Readonly<Record<Chat, Difference>> = {
   slack: {
-    buttonsAsk: true,
+    confirmsBy: 'dialog',
     messageLength: 12_000,
     pieces: 3,
     saysItIsUpAtFirstStart: false,
@@ -243,7 +259,7 @@ const DIFFERS: Readonly<Record<Chat, Difference>> = {
     onACard: (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
   },
   discord: {
-    buttonsAsk: false,
+    confirmsBy: 'second_tap',
     messageLength: 2000,
     pieces: 6,
     saysItIsUpAtFirstStart: true,
@@ -389,8 +405,11 @@ function sentText(world: World, seen: Seen): string {
   return content.kind === 'markdown' ? content.text : '';
 }
 
-/** The header of the thread of a task as it has to read while the task is in `mode`. */
-function header(world: World, task: Place, mode: Mode = 'ask'): Card {
+/**
+ * The header of the thread of a task as it has to read while the task is in `mode`: as the
+ * question in front of the switch to automatic mode where `asking` says so.
+ */
+function header(world: World, task: Place, mode: Mode = 'ask', asking: boolean = false): Card {
   const record = world.session(task);
   return world.renderer.controlCard({
     sessionId: record.id,
@@ -401,19 +420,32 @@ function header(world: World, task: Place, mode: Mode = 'ask'): Card {
     home: world.home,
     mode,
     autoAvailable: true,
+    ...(asking ? { asking: true } : {}),
   });
+}
+
+/** Whether the switch to automatic mode stands behind the dialog of a button under a chat service. */
+function asksByDialog(chat: Chat): boolean {
+  return DIFFERS[chat].confirmsBy === 'dialog';
+}
+
+/**
+ * The action id of the button the header of a task shows in ask mode: the switch to automatic
+ * mode behind its dialog, or the button that only asks.
+ */
+function headerButtons(chat: Chat): string[] {
+  return [asksByDialog(chat) ? ACTIONS.setAuto : QUESTION_ACTIONS.askAuto];
 }
 
 /** The action ids of the buttons the activity message of a turn in progress shows, in ask mode. */
 function activityButtons(chat: Chat): string[] {
-  return DIFFERS[chat].buttonsAsk ? [ACTIONS.stop, ACTIONS.setAuto] : [ACTIONS.stop];
+  return asksByDialog(chat) ? [ACTIONS.stop, ACTIONS.setAuto] : [ACTIONS.stop];
 }
 
 /** The action ids of the buttons the card of a request shows, in ask mode, for a request that stays inside the sandbox. */
 function approvalButtons(chat: Chat): string[] {
-  return DIFFERS[chat].buttonsAsk
-    ? [ACTIONS.approve, ACTIONS.deny, ACTIONS.approveAndAuto]
-    : [ACTIONS.approve, ACTIONS.deny];
+  const third = asksByDialog(chat) ? ACTIONS.approveAndAuto : QUESTION_ACTIONS.askApproveAndAuto;
+  return [ACTIONS.approve, ACTIONS.deny, third];
 }
 
 /**
@@ -937,6 +969,32 @@ function assertAsks(world: World, chat: Chat, place: Place, shown: Seen, request
   return approvalId;
 }
 
+/**
+ * The card that asks the owner about `request` in a task of this world, with the mention of the
+ * owner: as it is posted, or as the question in front of its choice to approve and switch to
+ * automatic mode where `asking` says so and the chat service asks by a second tap.
+ */
+function requestCard(
+  world: World,
+  place: Place,
+  request: PermissionRequest,
+  approvalId: string,
+  asking: boolean = false,
+): Card {
+  const { card } = world.renderer.approvalCard(request, {
+    agent: 'claude',
+    sessionId: world.session(place).id,
+    approvalId,
+    mode: 'ask',
+    machine: world.config.machine.name,
+    cwd: world.project().cwd,
+    home: world.home,
+    offers: choices(request, 'ask'),
+    ...(asking ? { asking: true } : {}),
+  });
+  return world.renderer.withMention(card, world.owner.userId);
+}
+
 describe('A request of the agent', SUITE, () => {
   both(
     'An edit inside the project waits on a card that mentions the owner, and approving it lets exactly that request through.',
@@ -1155,7 +1213,7 @@ describe('A request of the agent', SUITE, () => {
       const asked = await agent.ask(task, request);
 
       const card = at(world, task, -1);
-      assertAsks(world, chat, task, card, request);
+      const approvalId = assertAsks(world, chat, task, card, request);
       const lines = card.card?.lines ?? [];
       // Each thing the owner is told has its line: what is asked, who asks with which tool, where
       // it runs, what it reaches, and how it is refused.
@@ -1165,13 +1223,16 @@ describe('A request of the agent', SUITE, () => {
       assert.ok(lines.find((line) => line.startsWith('요청: '))?.endsWith('…'), lines.join('\n'));
       // The card as a whole is no longer than a card of this chat service may be. Lines give way
       // only where it is full: beside the summary, which is never shown longer, a line lost its
-      // end exactly where the card had no room left.
+      // end exactly where the card had no room left. A card that asks by a second tap keeps the
+      // room of the line of its question, so it is full when the card that asks is.
       const sizes = world.chat.profile.limits.card;
       const size = (card.card?.header ?? '').length + lines.join('').length + (card.card?.code ?? '').length;
       assert.ok(size <= sizes.totalLength, `the card holds ${size} characters`);
       assert.ok(lines.every((line) => line.length <= sizes.lineLength));
       const gaveWay = lines.filter((line) => line.endsWith('…')).length - 1;
-      const full = sizes.totalLength - size < world.chat.profile.mention.longest + 20;
+      const question =
+        requestCard(world, task, request, approvalId, true).lines.join('').length - lines.join('').length;
+      const full = sizes.totalLength - size - question < world.chat.profile.mention.longest + 20;
       assert.equal(gaveWay > 0, full, `${gaveWay} line(s) gave way on a card of ${size} characters`);
       // The detail kept its room: it stands on the card whole, and nothing went into a file.
       assert.equal(card.card?.code, request.detail);
@@ -1348,22 +1409,23 @@ describe('The mode of a task', SUITE, () => {
   );
 
   both(
-    'The switch to automatic mode is offered as a button only where a button can ask before its click is delivered; the switch back to ask is a button of the header under both.',
+    'The switch to automatic mode is a button that one tap does not confirm: where a button can ask before its click is delivered it asks, and where none can the header asks and a second tap confirms; the switch back to ask is a button of the header under both.',
     async (chat) => {
       const world = await createWorld({ chat });
-      const { buttonsAsk } = DIFFERS[chat];
+      const dialog = asksByDialog(chat);
       const agent = agentByHand(world);
       const task = await world.owner.dm(PROMPT);
       await world.catchUp();
-      await agent.ask(task, editRequest(world.files.inside));
+      const asked = await agent.ask(task, editRequest(world.files.inside));
 
       // The header of the task, its activity message and the card of a request.
-      assert.deepEqual(actionIds(spoken(world, task, 0)), buttonsAsk ? [ACTIONS.setAuto] : []);
+      assert.deepEqual(actionIds(spoken(world, task, 0)), headerButtons(chat));
       assert.deepEqual(actionIds(spoken(world, task, 1)), activityButtons(chat));
       assert.deepEqual(actionIds(at(world, task, -1)), approvalButtons(chat));
 
-      // Every button the bridge ever showed: one that switches to automatic mode asks first, and
-      // where no button can ask, no such button is shown and none asks anything.
+      // Every button the bridge showed so far. One that switches to automatic mode asks first
+      // where a button can ask. Where none can, no card shows such a button until the owner has
+      // asked for the question, and no button carries a dialog.
       const shown = world.chat
         .calls()
         .flatMap((call) => (call.method === 'post' || call.method === 'update' ? [call.message] : []))
@@ -1371,16 +1433,28 @@ describe('The mode of a task', SUITE, () => {
       const toAutomatic = shown.filter(
         (button) => button.actionId === ACTIONS.setAuto || button.actionId === ACTIONS.approveAndAuto,
       );
-      assert.equal(toAutomatic.length > 0, buttonsAsk);
+      assert.equal(toAutomatic.length > 0, dialog);
       assert.ok(toAutomatic.every((button) => button.confirm !== undefined));
       assert.equal(
         shown.some((button) => button.confirm !== undefined),
-        buttonsAsk,
+        dialog,
       );
 
-      // The switch itself: by the button where there is one, by the command where there is none.
-      if (buttonsAsk) await world.owner.click(spoken(world, task, 0), ACTIONS.setAuto);
-      else await world.owner.reply(task, '!mode auto');
+      // The switch itself, on the header. Where the card asks, the first tap switches nothing: the
+      // header becomes the question, with the button that cancels in the place of the one that asked.
+      if (!dialog) {
+        await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+        await world.catchUp();
+        assert.deepEqual(
+          spoken(world, task, 0).card,
+          header(world, task, 'ask', true),
+          world.transcript(task),
+        );
+        assert.deepEqual(actionIds(spoken(world, task, 0)), [QUESTION_ACTIONS.cancelAuto, ACTIONS.setAuto]);
+        assert.equal(world.session(task).mode, 'ask');
+        assert.equal(asked.outcome, 'pending', 'the request that waits was decided by a tap that only asks');
+      }
+      await world.owner.click(spoken(world, task, 0), ACTIONS.setAuto);
       await world.catchUp();
       assert.equal(world.session(task).mode, 'auto');
       assert.equal(agentOf(world, task).mode, 'auto');
@@ -1394,6 +1468,736 @@ describe('The mode of a task', SUITE, () => {
       await world.catchUp();
       assert.equal(world.session(task).mode, 'ask');
       assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask'), world.transcript(task));
+      agent.finish(task, ANSWER);
+      await world.catchUp();
+      assertSound(world);
+    },
+  );
+});
+
+// ----------------------------------------------------------------------------- the switch by two taps
+
+/**
+ * A scenario about the question a card asks before the switch to automatic mode. It is written
+ * once and runs under every chat service whose cards ask by a second tap, which `DIFFERS` says.
+ * Where a button asks by its dialog, the chat service asks and hands the click on once it is
+ * confirmed: the bridge has nothing of a question to do there.
+ */
+function whereTheCardAsks(name: string, scenario: (chat: Chat) => Promise<void>): void {
+  for (const chat of CHATS) {
+    if (!asksByDialog(chat)) it(`${TITLE[chat]}: ${name}`, () => scenario(chat));
+  }
+}
+
+/** How many times the agent of a task was told a mode since it was opened. */
+function modesTold(world: World, place: Place): Mode[] {
+  const { calls } = agentOf(world, place);
+  const opened = calls.findLastIndex((call) => call.method === 'setMode' && call.mode === 'ask');
+  return calls.slice(opened + 1).flatMap((call) => (call.method === 'setMode' ? [call.mode] : []));
+}
+
+let staleTaps = 0;
+
+/**
+ * A tap from a screen that was not redrawn: the event of a tap the owner made earlier on the same
+ * message, on another of the buttons that message showed then, at a moment of its own.
+ */
+function staleTap(earlier: { event: InboundAction }, actionId: string): InboundAction {
+  staleTaps += 1;
+  const { event } = earlier;
+  return { ...event, actionId, actionTs: String(BigInt(event.actionTs ?? '0') + BigInt(staleTaps)) };
+}
+
+describe('The switch to automatic mode where the card asks', SUITE, () => {
+  whereTheCardAsks(
+    'The choice to approve and switch takes two taps on the card of a request: the first turns the card into the question, with the change still on it whole, and decides and switches nothing; the second approves the request and switches the task.',
+    async (chat) => {
+      const world = await createWorld({ chat });
+      const say = world.renderer;
+      const agent = agentByHand(world);
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const request = editRequest(world.files.inside);
+      const asked = await agent.ask(task, request);
+      const card = at(world, task, -1);
+      const approvalId = assertAsks(world, chat, task, card, request);
+      const posts = world.chat.calls('post').length;
+
+      await world.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+      await world.catchUp();
+
+      // The card asks: it is the card with one line more, and two buttons stand in the place of
+      // its three. The first cancels, the second is the choice, and both carry the id of the approval.
+      const asking = shownNow(world, task, card);
+      assert.deepEqual(
+        asking.card,
+        requestCard(world, task, request, approvalId, true),
+        world.transcript(task),
+      );
+      assert.deepEqual(asking.card?.lines.slice(0, -1), card.card?.lines);
+      assert.equal(asking.card?.code, request.detail);
+      assert.deepEqual(actionIds(asking), [QUESTION_ACTIONS.cancelApproveAndAuto, ACTIONS.approveAndAuto]);
+      assert.ok(
+        asking.buttons.every((button) => button.value === approvalId && button.confirm === undefined),
+      );
+      // Nothing is decided or switched, nothing new was posted, and the owner was not notified again.
+      assert.equal(asked.outcome, 'pending');
+      assert.equal(world.session(task).phase, 'waiting_approval');
+      assert.equal(world.session(task).mode, 'ask');
+      assert.deepEqual(modesTold(world, task), []);
+      assert.deepEqual(ran(world, task), []);
+      assert.equal(world.chat.calls('post').length, posts);
+      assert.equal(world.mentions(task), 1);
+      // Discord shows the same: the question below the lines, the change as code below it, and the
+      // two buttons with the words the question is answered with.
+      const held = onDiscord(world, asking);
+      assert.deepEqual(held?.labels, ['취소', '승인 + 자동']);
+      assert.ok(held?.content.endsWith(`${FENCE}\n${request.detail}\n${FENCE}`), held?.content);
+      assert.ok(held?.content.includes(`${asking.card?.lines.at(-1)}\n${FENCE}`), held?.content);
+
+      await world.owner.click(asking, ACTIONS.approveAndAuto);
+      await world.catchUp();
+
+      // The second tap is the choice: the request runs, the task is in automatic mode, the card
+      // reads as approved, and the header shows the mode.
+      assert.equal(asked.outcome, 'allowed');
+      assert.deepEqual(asked.decision, { allow: true });
+      assert.deepEqual(ran(world, task), [request]);
+      assert.equal(world.session(task).mode, 'auto');
+      assert.deepEqual(modesTold(world, task), ['auto']);
+      const line = shownNow(world, task, card);
+      assert.deepEqual(line.card, say.approvalResolved('approved', request.summary), world.transcript(task));
+      assert.deepEqual(line.buttons, []);
+      assert.deepEqual(onDiscord(world, line)?.labels, []);
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'auto'), world.transcript(task));
+      agent.finish(task, ANSWER);
+      await world.catchUp();
+      assertSound(world);
+    },
+  );
+
+  whereTheCardAsks(
+    'The button that cancels puts the card back as it was, on the header of a task and on the card of a request: nothing was switched or decided, and the question can be asked again.',
+    async (chat) => {
+      const world = await createWorld({ chat });
+      const agent = agentByHand(world);
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const request = editRequest(world.files.inside);
+      const asked = await agent.ask(task, request);
+      const card = at(world, task, -1);
+      const approvalId = assertAsks(world, chat, task, card, request);
+
+      // On the header.
+      await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask', true), world.transcript(task));
+      await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.cancelAuto);
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask'), world.transcript(task));
+      assert.deepEqual(actionIds(spoken(world, task, 0)), headerButtons(chat));
+      assert.deepEqual(onDiscord(world, spoken(world, task, 0))?.labels, ['자동 모드로']);
+
+      // On the card of the request.
+      await world.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+      await world.catchUp();
+      assert.deepEqual(actionIds(shownNow(world, task, card)), [
+        QUESTION_ACTIONS.cancelApproveAndAuto,
+        ACTIONS.approveAndAuto,
+      ]);
+      await world.owner.click(shownNow(world, task, card), QUESTION_ACTIONS.cancelApproveAndAuto);
+      await world.catchUp();
+      const back = shownNow(world, task, card);
+      assert.deepEqual(back.card, requestCard(world, task, request, approvalId), world.transcript(task));
+      assert.deepEqual(back.card, card.card, 'the card as it was posted');
+      assert.deepEqual(actionIds(back), approvalButtons(chat));
+      assert.deepEqual(onDiscord(world, back)?.labels, ['승인', '거부', '승인 + 이후 자동']);
+
+      // Nothing was switched or decided by any of the four taps, and the owner was notified once.
+      assert.equal(asked.outcome, 'pending');
+      assert.equal(world.session(task).mode, 'ask');
+      assert.deepEqual(modesTold(world, task), []);
+      assert.deepEqual(ran(world, task), []);
+      assert.equal(world.mentions(task), 1);
+
+      // The question can be asked again, and answered.
+      await world.owner.click(back, QUESTION_ACTIONS.askApproveAndAuto);
+      await world.catchUp();
+      await world.owner.click(shownNow(world, task, card), ACTIONS.approveAndAuto);
+      await world.catchUp();
+      assert.equal(asked.outcome, 'allowed');
+      assert.equal(world.session(task).mode, 'auto');
+      agent.finish(task, ANSWER);
+      await world.catchUp();
+      assertSound(world);
+    },
+  );
+
+  whereTheCardAsks(
+    'A fast double tap cannot switch: two taps on the button that asks, back to back, are two questions and no switch, and a tap that follows where the first button of the card stood meets the button that cancels.',
+    async (chat) => {
+      const world = await createWorld({ chat });
+      const agent = agentByHand(world);
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const request = editRequest(world.files.inside);
+      const asked = await agent.ask(task, request);
+      const card = at(world, task, -1);
+      assertAsks(world, chat, task, card, request);
+
+      // Two taps before the header is drawn again: both fall on the button that asks.
+      const head = spoken(world, task, 0);
+      await Promise.all([
+        world.owner.click(head, QUESTION_ACTIONS.askAuto),
+        world.owner.click(head, QUESTION_ACTIONS.askAuto),
+      ]);
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask', true), world.transcript(task));
+      assert.equal(world.session(task).mode, 'ask');
+      // A tap that comes once the header asks, where its one button stood: that place cancels.
+      const [first, second] = spoken(world, task, 0).buttons;
+      assert.deepEqual([first?.actionId, second?.actionId], [QUESTION_ACTIONS.cancelAuto, ACTIONS.setAuto]);
+      await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.cancelAuto);
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask'), world.transcript(task));
+      assert.equal(world.session(task).mode, 'ask');
+
+      // The same on the card of the request: two taps on the button that asks decide nothing, and
+      // the first button of the card that asks cancels.
+      await Promise.all([
+        world.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto),
+        world.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto),
+      ]);
+      await world.catchUp();
+      assert.deepEqual(actionIds(shownNow(world, task, card)), [
+        QUESTION_ACTIONS.cancelApproveAndAuto,
+        ACTIONS.approveAndAuto,
+      ]);
+      assert.equal(asked.outcome, 'pending');
+      assert.equal(world.session(task).mode, 'ask');
+      assert.deepEqual(modesTold(world, task), []);
+      assert.deepEqual(ran(world, task), []);
+
+      // The card that asks offers nothing else: the owner cancels, and then decides as ever.
+      await world.owner.click(shownNow(world, task, card), QUESTION_ACTIONS.cancelApproveAndAuto);
+      await world.catchUp();
+      await world.owner.click(shownNow(world, task, card), ACTIONS.deny);
+      assert.equal(asked.outcome, 'denied');
+      agent.finish(task, ANSWER);
+      await world.catchUp();
+      assertSound(world);
+    },
+  );
+
+  whereTheCardAsks(
+    'A question that is open when the bridge is restarted still works: nothing was kept for it, the header still asks when the bridge is back, the button that cancels puts it back, and the tap that confirms switches the task.',
+    async (chat) => {
+      const world = await createWorld({ chat });
+      world.driver.script(eachSend((session) => answerTurn(session, ANSWER)));
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const before = world.session(task);
+
+      await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask', true), world.transcript(task));
+      // Nothing is kept of the question: no message waits in the store to be sent, and the record
+      // of the task is what it was but for the moment its owner was last active.
+      assert.deepEqual(world.store.listPendingPosts(), []);
+      assert.deepEqual({ ...world.session(task), activeAt: before.activeAt }, before);
+
+      // The bridge is stopped in order and started again: the header still asks, and cancels.
+      await world.stop();
+      await world.start();
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask', true), world.transcript(task));
+      await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.cancelAuto);
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask'), world.transcript(task));
+      assert.equal(world.session(task).mode, 'ask');
+
+      // The process dies with the question open: the run that follows takes the tap that confirms.
+      await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+      await world.catchUp();
+      await world.crash();
+      await world.start();
+      await world.catchUp();
+      assert.deepEqual(actionIds(spoken(world, task, 0)), [QUESTION_ACTIONS.cancelAuto, ACTIONS.setAuto]);
+      await world.owner.click(spoken(world, task, 0), ACTIONS.setAuto);
+      await world.catchUp();
+      assert.equal(world.session(task).mode, 'auto');
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'auto'), world.transcript(task));
+      assertSound(world);
+    },
+  );
+
+  whereTheCardAsks(
+    'A question that outlived what it asked about is answered as a late click is: once the request was answered in the thread, or the task switched by the command, the card reads as that left it, and the taps of a screen that still shows the question decide and switch nothing.',
+    async (chat) => {
+      const world = await createWorld({ chat });
+      const say = world.renderer;
+      const agent = agentByHand(world);
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const request = editRequest(world.files.inside);
+      const asked = await agent.ask(task, request);
+      const card = at(world, task, -1);
+      assertAsks(world, chat, task, card, request);
+
+      // The owner asks on the card, and then answers the request in the thread instead.
+      const tapped = await world.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+      await world.catchUp();
+      await world.owner.reply(task, 'please leave the notes of this project as they are for now');
+      await world.catchUp();
+      const outcome = say.approvalResolved('superseded', request.summary);
+      assert.equal(asked.outcome, 'denied');
+      assert.deepEqual(shownNow(world, task, card).card, outcome, world.transcript(task));
+      assert.deepEqual(shownNow(world, task, card).buttons, []);
+
+      // A screen that was not redrawn still shows the question. Its three taps arrive all the same.
+      for (const actionId of [
+        ACTIONS.approveAndAuto,
+        QUESTION_ACTIONS.cancelApproveAndAuto,
+        QUESTION_ACTIONS.askApproveAndAuto,
+      ]) {
+        assert.equal(await world.deliver(staleTap(tapped, actionId)), true, actionId);
+        await world.catchUp();
+        assert.deepEqual(shownNow(world, task, card).card, outcome, actionId);
+        assert.deepEqual(shownNow(world, task, card).buttons, [], actionId);
+        assert.equal(world.session(task).mode, 'ask', actionId);
+        assert.deepEqual(ran(world, task), [], actionId);
+      }
+      assert.deepEqual(modesTold(world, task), []);
+
+      // The header asks, and the owner then switches by the command: the header shows the mode,
+      // and the question is gone with what drew the header again.
+      const asking = await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask', true), world.transcript(task));
+      await world.owner.reply(task, '!mode auto');
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'auto'), world.transcript(task));
+      assert.deepEqual(modesTold(world, task), ['auto']);
+      // The taps of the screen that still asks: the mode is automatic already, and stays so.
+      for (const actionId of [ACTIONS.setAuto, QUESTION_ACTIONS.cancelAuto, QUESTION_ACTIONS.askAuto]) {
+        assert.equal(await world.deliver(staleTap(asking, actionId)), true, actionId);
+        await world.catchUp();
+        assert.equal(world.session(task).mode, 'auto', actionId);
+        assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'auto'), actionId);
+      }
+      assert.deepEqual(modesTold(world, task), ['auto'], 'the agent was told the mode once');
+      agent.finish(task, ANSWER);
+      await world.catchUp();
+      assertSound(world);
+    },
+  );
+
+  /**
+   * What ends a request without an answer of the owner while its card asks, each with how the
+   * card of the request reads afterwards.
+   */
+  const ENDINGS: readonly (readonly [
+    name: string,
+    outcome: 'cancelled' | 'expired',
+    ends: (world: World, task: Sent, agent: AgentByHand) => Promise<void>,
+  ])[] = [
+    [
+      'the owner stops the task',
+      'cancelled',
+      async (world, task) => {
+        await world.owner.reply(task, '!stop');
+      },
+    ],
+    [
+      'nobody answers in time',
+      'expired',
+      async (world) => {
+        await world.advance(world.limits.approvalTtlMs);
+      },
+    ],
+    [
+      'the agent ends its turn',
+      'cancelled',
+      async (_world, task, agent) => {
+        agent.finish(task, ANSWER);
+      },
+    ],
+    [
+      'the bridge is stopped and started again',
+      'cancelled',
+      async (world) => {
+        await world.stop();
+        await world.start();
+      },
+    ],
+    [
+      'the process of the bridge dies and a new one starts',
+      'cancelled',
+      async (world) => {
+        await world.crash();
+        await world.start();
+      },
+    ],
+  ];
+
+  for (const [name, outcome, ends] of ENDINGS) {
+    whereTheCardAsks(
+      `A request that ends while its card asks reads as it ended, and no button of the question is left on its card: ${name}. The taps of a screen that still shows the question decide and switch nothing, and the header of the task, which nothing drew again, still asks and still cancels.`,
+      async (chat) => {
+        const world = await createWorld({ chat, limits: { approvalReminderSec: 60, approvalTtlSec: 300 } });
+        const say = world.renderer;
+        const agent = agentByHand(world);
+        const task = await world.owner.dm(PROMPT);
+        await world.catchUp();
+        const request = editRequest(world.files.inside);
+        const asked = await agent.ask(task, request);
+        const card = at(world, task, -1);
+        assertAsks(world, chat, task, card, request);
+
+        // Both cards ask: the card of the request, and the header of the task.
+        const tapped = await world.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+        await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+        await world.catchUp();
+        assert.deepEqual(actionIds(shownNow(world, task, card)), [
+          QUESTION_ACTIONS.cancelApproveAndAuto,
+          ACTIONS.approveAndAuto,
+        ]);
+        assert.deepEqual(
+          spoken(world, task, 0).card,
+          header(world, task, 'ask', true),
+          world.transcript(task),
+        );
+
+        await ends(world, task, agent);
+        await world.catchUp();
+
+        // The card of the request says how the request ended, and offers nothing.
+        const line = say.approvalResolved(outcome, request.summary);
+        assert.deepEqual(shownNow(world, task, card).card, line, world.transcript(task));
+        assert.deepEqual(shownNow(world, task, card).buttons, []);
+        assert.deepEqual(onDiscord(world, shownNow(world, task, card))?.labels, []);
+        assert.notEqual(asked.outcome, 'pending');
+        assert.notEqual(asked.outcome, 'allowed');
+
+        // A screen that was not redrawn still shows the question. Its three taps arrive all the same.
+        for (const actionId of [
+          ACTIONS.approveAndAuto,
+          QUESTION_ACTIONS.cancelApproveAndAuto,
+          QUESTION_ACTIONS.askApproveAndAuto,
+        ]) {
+          assert.equal(await world.deliver(staleTap(tapped, actionId)), true, actionId);
+          await world.catchUp();
+          assert.deepEqual(shownNow(world, task, card).card, line, actionId);
+          assert.deepEqual(shownNow(world, task, card).buttons, [], actionId);
+          assert.equal(world.session(task).mode, 'ask', actionId);
+        }
+        assert.deepEqual(ran(world, task), []);
+
+        // Nothing drew the header again: it asks as before, and the button that cancels puts it back.
+        assert.deepEqual(
+          spoken(world, task, 0).card,
+          header(world, task, 'ask', true),
+          world.transcript(task),
+        );
+        await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.cancelAuto);
+        await world.catchUp();
+        assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask'), world.transcript(task));
+        assert.equal(world.session(task).mode, 'ask');
+        assertSound(world);
+      },
+    );
+  }
+
+  /** The states a task can be in when its owner taps its header, each with what brings a new task there. */
+  const STATES: readonly (readonly [
+    name: string,
+    reach: (world: World, task: Sent, agent: AgentByHand) => Promise<void>,
+  ])[] = [
+    ['its turn is at work', async () => {}],
+    [
+      'its turn waits for an answer of the owner',
+      async (world, task, agent) => {
+        await agent.ask(task, editRequest(world.files.inside));
+      },
+    ],
+    [
+      'its turn is over and its agent rests',
+      async (_world, task, agent) => {
+        agent.finish(task, ANSWER);
+      },
+    ],
+    [
+      'the owner has stopped it',
+      async (world, task) => {
+        await world.owner.reply(task, '!stop');
+      },
+    ],
+    [
+      'the bridge was restarted after its turn',
+      async (world, task, agent) => {
+        agent.finish(task, ANSWER);
+        await world.catchUp();
+        await world.stop();
+        await world.start();
+      },
+    ],
+  ];
+
+  for (const [name, reach] of STATES) {
+    whereTheCardAsks(
+      `The header of a task asks, cancels and switches in whatever state the task is: ${name}. Somebody else gets no question, the first tap of the owner switches nothing and leaves the task in its state, the button that cancels puts the header back, and the second tap switches.`,
+      async (chat) => {
+        const world = await createWorld({ chat });
+        const agent = agentByHand(world);
+        const task = await world.owner.dm(PROMPT);
+        await world.catchUp();
+        await reach(world, task, agent);
+        await world.catchUp();
+        const { phase } = world.session(task);
+        const told = modesTold(world, task);
+        assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask'), world.transcript(task));
+
+        await world.stranger.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+        await world.catchUp();
+        assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask'), world.transcript(task));
+
+        // The first tap: the header is the question, and the task is where it was.
+        await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+        await world.catchUp();
+        assert.deepEqual(
+          spoken(world, task, 0).card,
+          header(world, task, 'ask', true),
+          world.transcript(task),
+        );
+        assert.deepEqual([world.session(task).mode, world.session(task).phase], ['ask', phase]);
+        assert.deepEqual(modesTold(world, task), told);
+
+        await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.cancelAuto);
+        await world.catchUp();
+        assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask'), world.transcript(task));
+        assert.deepEqual([world.session(task).mode, world.session(task).phase], ['ask', phase]);
+
+        // Asked again, and confirmed: the task is in automatic mode, and its header says so.
+        await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+        await world.catchUp();
+        await world.owner.click(spoken(world, task, 0), ACTIONS.setAuto);
+        await world.catchUp();
+        assert.equal(world.session(task).mode, 'auto');
+        assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'auto'), world.transcript(task));
+        if (agentOf(world, task).turnRunning) agent.finish(task, ANSWER);
+        await world.catchUp();
+        assertSound(world);
+      },
+    );
+  }
+
+  whereTheCardAsks(
+    'A change that is too long for its card is asked about with the same beginning of it on the card, and its file stands in the thread once: neither the tap that asks nor the tap that cancels shares the file again.',
+    async (chat) => {
+      const world = await createWorld({ chat });
+      const agent = agentByHand(world);
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const change = Array.from({ length: 150 }, (_, index) => `line ${index} of the notes of monday`).join(
+        '\n',
+      );
+      const request = editRequest(world.files.inside, { detail: change });
+      const asked = await agent.ask(task, request);
+      const [file, card] = world.thread(task).slice(-2);
+      assert.ok(file && card, world.transcript(task));
+      assert.equal(file.kind, 'file', world.transcript(task));
+      assert.equal(file.text, change);
+      const approvalId = assertAsks(world, chat, task, card, request);
+      const excerpt = card.card?.code ?? '';
+      assert.ok(excerpt !== change && excerpt.startsWith(change.slice(0, 200)), excerpt.slice(0, 80));
+      const before = { length: world.thread(task).length, uploads: world.chat.uploads().length };
+      assert.equal(before.uploads, 1);
+
+      // The card asks: the same beginning of the change, the same word about the file, and the question.
+      await world.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+      await world.catchUp();
+      const asking = shownNow(world, task, card);
+      assert.deepEqual(
+        asking.card,
+        requestCard(world, task, request, approvalId, true),
+        world.transcript(task),
+      );
+      assert.equal(asking.card?.code, excerpt);
+      assert.deepEqual(asking.card?.lines.slice(0, -1), card.card?.lines);
+      const held = onDiscord(world, asking);
+      assert.ok(held?.content.includes(`${asking.card?.lines.at(-1)}\n${FENCE}\n${excerpt}`), held?.content);
+
+      // The button that cancels: the card as it was posted.
+      await world.owner.click(asking, QUESTION_ACTIONS.cancelApproveAndAuto);
+      await world.catchUp();
+      assert.deepEqual(shownNow(world, task, card).card, card.card, world.transcript(task));
+
+      // The thread holds what it held: one file, and no message more.
+      assert.deepEqual(
+        { length: world.thread(task).length, uploads: world.chat.uploads().length },
+        before,
+        world.transcript(task),
+      );
+      assert.equal(filesOnDiscord(world, task)?.length, 1);
+      assert.equal(asked.outcome, 'pending');
+
+      // Asked again and confirmed: the change the file holds is what runs.
+      await world.owner.click(shownNow(world, task, card), QUESTION_ACTIONS.askApproveAndAuto);
+      await world.catchUp();
+      await world.owner.click(shownNow(world, task, card), ACTIONS.approveAndAuto);
+      await world.catchUp();
+      assert.deepEqual(asked.decision, { allow: true });
+      assert.deepEqual(ran(world, task), [request]);
+      assert.equal(world.session(task).mode, 'auto');
+      agent.finish(task, ANSWER);
+      await world.catchUp();
+      assertSound(world);
+    },
+  );
+
+  whereTheCardAsks(
+    'Somebody else changes nothing with a tap, not even the card: the button that asks does not ask for them, and on a card that asks neither button is theirs.',
+    async (chat) => {
+      const world = await createWorld({ chat });
+      const agent = agentByHand(world);
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const request = editRequest(world.files.inside);
+      const asked = await agent.ask(task, request);
+      const card = at(world, task, -1);
+      const approvalId = assertAsks(world, chat, task, card, request);
+      const updates = world.chat.calls('update').length;
+
+      // The two buttons that ask.
+      await world.stranger.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+      await world.stranger.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask'), world.transcript(task));
+      assert.deepEqual(shownNow(world, task, card).card, card.card, world.transcript(task));
+      assert.equal(world.chat.calls('update').length, updates, 'a card was drawn again');
+
+      // The owner asks on both, and somebody else taps each button of each question.
+      await world.owner.click(spoken(world, task, 0), QUESTION_ACTIONS.askAuto);
+      await world.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+      await world.catchUp();
+      const asking = world.chat.calls('update').length;
+      for (const actionId of [QUESTION_ACTIONS.cancelAuto, ACTIONS.setAuto]) {
+        await world.stranger.click(spoken(world, task, 0), actionId);
+      }
+      for (const actionId of [QUESTION_ACTIONS.cancelApproveAndAuto, ACTIONS.approveAndAuto]) {
+        await world.stranger.click(shownNow(world, task, card), actionId);
+      }
+      await world.catchUp();
+      assert.deepEqual(spoken(world, task, 0).card, header(world, task, 'ask', true), world.transcript(task));
+      assert.deepEqual(
+        shownNow(world, task, card).card,
+        requestCard(world, task, request, approvalId, true),
+        world.transcript(task),
+      );
+      assert.equal(world.chat.calls('update').length, asking, 'a card was drawn again');
+      assert.equal(asked.outcome, 'pending');
+      assert.equal(world.session(task).mode, 'ask');
+      assert.deepEqual(modesTold(world, task), []);
+
+      // The owner's own taps count as ever.
+      await world.owner.click(shownNow(world, task, card), ACTIONS.approveAndAuto);
+      await world.catchUp();
+      assert.equal(asked.outcome, 'allowed');
+      assert.equal(world.session(task).mode, 'auto');
+      agent.finish(task, ANSWER);
+      await world.catchUp();
+      assertSound(world);
+    },
+  );
+});
+
+/**
+ * A scenario about a chat service whose buttons ask by their dialog, which `DIFFERS` says: it
+ * runs under every such chat service. No card asks there, and the bridge takes no tap of a question.
+ */
+function whereTheButtonAsks(name: string, scenario: (chat: Chat) => Promise<void>): void {
+  for (const chat of CHATS) {
+    if (asksByDialog(chat)) it(`${TITLE[chat]}: ${name}`, () => scenario(chat));
+  }
+}
+
+describe('The switch to automatic mode where the button asks', SUITE, () => {
+  whereTheButtonAsks(
+    'No card carries a button of a question, and a click that names one is a click on a button the bridge never posted: it is dropped with a word in the log, and draws, decides and switches nothing.',
+    async (chat) => {
+      const world = await createWorld({ chat });
+      const agent = agentByHand(world);
+      const task = await world.owner.dm(PROMPT);
+      await world.catchUp();
+      const request = editRequest(world.files.inside);
+      const asked = await agent.ask(task, request);
+      const card = at(world, task, -1);
+      const approvalId = assertAsks(world, chat, task, card, request);
+      const head = spoken(world, task, 0);
+      assert.ok(head.ref && card.ref);
+
+      // Nothing the bridge ever showed carries one of the four buttons.
+      const question: readonly string[] = Object.values(QUESTION_ACTIONS);
+      const shown = world.chat
+        .calls()
+        .flatMap((call) => (call.method === 'post' || call.method === 'update' ? [call.message] : []))
+        .flatMap((message) => (message.kind === 'card' ? (message.card.buttons ?? []) : []));
+      assert.deepEqual(
+        shown.filter((button) => question.includes(button.actionId)),
+        [],
+      );
+
+      // The owner's own clicks, as a client that was tampered with could send them: on the
+      // header with the id of the task, and on the card of the request with the id of its approval.
+      const forged: readonly (readonly [MessageRef, string, string])[] = [
+        [head.ref, QUESTION_ACTIONS.askAuto, world.session(task).id],
+        [head.ref, QUESTION_ACTIONS.cancelAuto, world.session(task).id],
+        [card.ref, QUESTION_ACTIONS.askApproveAndAuto, approvalId],
+        [card.ref, QUESTION_ACTIONS.cancelApproveAndAuto, approvalId],
+      ];
+      const before = {
+        thread: world.transcript(task),
+        calls: world.chat.calls().length,
+        record: world.session(task),
+        logged: world.log.length,
+      };
+      for (const [index, [on, actionId, value]] of forged.entries()) {
+        const click: InboundAction = {
+          kind: 'action',
+          teamId: world.owner.teamId,
+          userId: world.owner.userId,
+          appId: IDS.app,
+          on,
+          threadTs: task.thread.threadTs,
+          actionId,
+          value,
+          actionTs: `1700000900.00000${index}`,
+        };
+        assert.equal(await world.deliver(click), true, actionId);
+      }
+      await world.catchUp();
+
+      assert.equal(world.transcript(task), before.thread);
+      assert.equal(world.chat.calls().length, before.calls, 'something went to chat');
+      assert.deepEqual(world.session(task), before.record);
+      assert.equal(asked.outcome, 'pending');
+      assert.deepEqual(modesTold(world, task), []);
+      assert.deepEqual(
+        world.log.slice(before.logged).map((line) => [line.level, line.message, line.fields?.action]),
+        forged.map(() => [
+          'warn',
+          'bridge: a click on a button this version does not know was dropped',
+          'unknown',
+        ]),
+      );
+
+      // The buttons of the two cards are what they were, each behind its dialog, and still count.
+      assert.deepEqual(actionIds(spoken(world, task, 0)), headerButtons(chat));
+      assert.deepEqual(actionIds(shownNow(world, task, card)), approvalButtons(chat));
+      await world.owner.click(shownNow(world, task, card), ACTIONS.approveAndAuto);
+      await world.catchUp();
+      assert.equal(asked.outcome, 'allowed');
+      assert.equal(world.session(task).mode, 'auto');
       agent.finish(task, ANSWER);
       await world.catchUp();
       assertSound(world);

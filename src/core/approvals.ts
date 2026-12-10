@@ -9,6 +9,12 @@
  * Whether the click came from the owner, in the owner's workspace and through this machine's app
  * is `authorize`'s question and is asked before this one.
  *
+ * Under a chat profile that confirms by a second tap, the choice "approve, then automatic" has
+ * two buttons more: the one that asks before it, and the one that cancels that question
+ * (`APPROVAL_QUESTION`; `renderer.ts`, "A click that needs confirmation"). Neither decides
+ * anything. A tap on one of them is held to the rules of a click on the choice itself, by the
+ * same check: it counts where that click would count, and nowhere else.
+ *
  * What the owner approves is the request's detail, which the card shows whole (in the card or in
  * a file posted with it) next to the directory the request runs in; a driver puts everything
  * that decides what will run or change into the detail. An allow is bound to all of it: the
@@ -20,7 +26,7 @@
  */
 
 import type { PolicyRule } from './policy.ts';
-import { ACTIONS } from './renderer.ts';
+import { ACTIONS, QUESTION_ACTIONS } from './renderer.ts';
 import type {
   ApprovalChoice,
   ApprovalRecord,
@@ -74,7 +80,14 @@ export type ClickProblem =
   | 'not_offered';
 
 export type ClickCheck =
+  /** A click on a choice that counts. */
   | { ok: true; choice: ApprovalChoice }
+  /**
+   * A tap on a button of the question in front of `approve_auto` that counts. `asking` says
+   * which button it was: `true` for the one that asks, `false` for the one that cancels. The
+   * answer names no choice: such a tap decides nothing.
+   */
+  | { ok: true; asking: boolean }
   | { ok: false; problem: ClickProblem; state?: ApprovalState };
 
 /** The approval buttons and the choice each stands for. */
@@ -82,6 +95,17 @@ export const APPROVAL_CHOICES: ReadonlyMap<string, ApprovalChoice> = new Map<str
   [ACTIONS.approve, 'approve'],
   [ACTIONS.deny, 'deny'],
   [ACTIONS.approveAndAuto, 'approve_auto'],
+]);
+
+/**
+ * The two buttons of the question an approval card asks before "approve, then automatic" where
+ * its chat profile confirms by a second tap, and whether each asks: the one that asks, and the
+ * one that cancels. Each is a button of the choice `approve_auto`: it stands on a card only
+ * where that choice is offered, and a tap on it is checked as a click on that choice is.
+ */
+export const APPROVAL_QUESTION: ReadonlyMap<string, boolean> = new Map<string, boolean>([
+  [QUESTION_ACTIONS.askApproveAndAuto, true],
+  [QUESTION_ACTIONS.cancelApproveAndAuto, false],
 ]);
 
 // ----------------------------------------------------------------------------- values the types rule out
@@ -302,6 +326,11 @@ function isInThread(action: InboundAction, thread: ThreadRef | undefined): boole
  *   clicked message is in `thread` (same conversation, and the thread timestamp of the click, or
  *   for a top-level message its own timestamp, equals the thread's), and the record offers the
  *   choice.
+ * - A button of the question in front of "approve, then automatic" (`APPROVAL_QUESTION`) is an
+ *   approval button, and a tap on it gets the answer a click on that choice gets from the same
+ *   record, thread and message, problem for problem. Where it counts, the answer says with
+ *   `asking` which of the two buttons it was and names no choice: nothing reads a tap as a
+ *   decision. No other answer carries `asking`.
  * - Fails closed and never throws: a record, an action or a thread with a missing or malformed
  *   field is a problem, never a match. A name such as `constructor` is not an approval button.
  * - When several checks fail the first in this order is reported: `not_an_approval_action`,
@@ -320,7 +349,10 @@ export function checkClick(
   action: InboundAction,
   thread: ThreadRef | undefined,
 ): ClickCheck {
-  const choice = APPROVAL_CHOICES.get(field(action, 'actionId') ?? '');
+  const actionId = field(action, 'actionId') ?? '';
+  // A button of the question is checked as the choice it stands in front of.
+  const asking = APPROVAL_QUESTION.get(actionId);
+  const choice = asking === undefined ? APPROVAL_CHOICES.get(actionId) : 'approve_auto';
   if (choice === undefined) return { ok: false, problem: 'not_an_approval_action' };
   const value = field(action, 'value');
   const state = field(record, 'state');
@@ -330,7 +362,7 @@ export function checkClick(
   if (state !== 'pending') return { ok: false, problem: 'not_pending', state };
   if (!isInThread(action, thread)) return { ok: false, problem: 'wrong_thread' };
   if (!knownChoices(field(record, 'offers')).includes(choice)) return { ok: false, problem: 'not_offered' };
-  return { ok: true, choice };
+  return asking === undefined ? { ok: true, choice } : { ok: true, asking };
 }
 
 // ----------------------------------------------------------------------------- a decision

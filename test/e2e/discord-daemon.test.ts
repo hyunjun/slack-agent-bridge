@@ -7,9 +7,10 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { defaultMaxRunningTurns } from '../../src/config.ts';
 import { discordProfile } from '../../src/core/profile-discord.ts';
-import { ACTIONS, createRenderer } from '../../src/core/renderer.ts';
+import { ACTIONS, createRenderer, QUESTION_ACTIONS } from '../../src/core/renderer.ts';
 import { CONTINUE_TEXT } from '../../src/core/session.ts';
-import type { SessionRecord } from '../../src/core/types.ts';
+import { SESSION_RETENTION_MS } from '../../src/core/sessions.ts';
+import type { ApprovalRecord, SessionRecord } from '../../src/core/types.ts';
 import { STOP_DEADLINE_MS } from '../../src/daemon.ts';
 import type { Health } from '../../src/health.ts';
 import { ANNOUNCE_EVERY_MS, ANNOUNCED_KEY } from '../../src/runtime.ts';
@@ -32,6 +33,7 @@ import {
   type FakeDiscord,
   type FakeRequest,
   IDS,
+  type InteractionPayload,
   interactiveComponents,
   ROUTES,
 } from '../fakes/fake-discord.ts';
@@ -39,6 +41,7 @@ import { installLoopbackGuard } from '../fakes/loopback-guard.ts';
 import {
   allowedBy,
   Bench,
+  type Click,
   contentShown,
   type Daemon,
   type LogLine,
@@ -125,6 +128,29 @@ const RECEIPT_WITHIN_MS = 10_000;
 const CLICK_ANSWERED_WITHIN_MS = 3000;
 const ACKNOWLEDGED = 6;
 
+/**
+ * What Discord goes by for the buttons of a message, written out for the same reason: a row of
+ * buttons and a button by their numbers, the look of a button that stands out and of one that
+ * does not, how long the id a button carries and the word it shows may be, and the flag of a
+ * message of which no preview of an address is drawn.
+ */
+const ROW = 1;
+const BUTTON = 2;
+const STANDS_OUT = 1;
+const PLAIN = 2;
+const CUSTOM_ID_HOLDS = 100;
+const LABEL_HOLDS = 80;
+const NO_PREVIEW = 4;
+
+/**
+ * The words on the two buttons of a card that asks before a task is switched to automatic mode,
+ * as the owner reads them: the one that takes the question back, and the one that confirms, on
+ * the header of a task and on the card of an approval.
+ */
+const TAKES_BACK = '취소';
+const SWITCHES = '자동으로 전환';
+const APPROVES_AND_SWITCHES = '승인 + 자동';
+
 /** Whom a message notifies by Discord's rule: nobody, and the owner alone. */
 const NOBODY = { users: [], roles: [], everyone: false };
 const THE_OWNER_ALONE = { users: [IDS.owner], roles: [], everyone: false };
@@ -137,9 +163,11 @@ const BRIDGE_IS_UP = shownAs(discord.withMention(discord.notices.started(MACHINE
 
 /**
  * Who may be notified of a message with which the bridge means to reach the owner, as its
- * request says it: the owner alone, and nobody whom Discord would read out of the text.
+ * request says it: the owner alone, and nobody whom Discord would read out of the text. And who
+ * may be notified of any other message: nobody.
  */
 const MAY_NOTIFY_THE_OWNER = { parse: [], users: [IDS.owner] };
+const MAY_NOTIFY_NOBODY = { parse: [] };
 
 /**
  * The one line a daemon that could not start prints. It names no reason: the log has it, where
@@ -171,6 +199,171 @@ function withoutButtons(machine: Machine, message: Shown, what: string): Promise
     const now = machine.chat.message(message.id);
     return now !== undefined && now.buttons.length === 0 ? now : undefined;
   }, what);
+}
+
+/** A message as it stands once it offers a button. */
+function onceItOffers(machine: Machine, message: Shown, actionId: string, what: string): Promise<Shown> {
+  return machine.until(() => {
+    const now = machine.chat.message(message.id);
+    return now !== undefined && offers(actionId)(now) ? now : undefined;
+  }, what);
+}
+
+/** The card of a thread that asks the owner to decide and is none of the cards before it, once there is one. */
+function nextCard(machine: Machine, task: Written, before: readonly Shown[], what: string): Promise<Shown> {
+  return machine.until(
+    () =>
+      machine.chat
+        .thread(task)
+        .find((message) => offers(ACTIONS.approve)(message) && !before.some(({ id }) => id === message.id)),
+    what,
+  );
+}
+
+/** The `custom_id` of a button of a message, as the adapter writes it: the action, a bar, and the id it carries. */
+function customIdOf(message: Shown, actionId: string): string {
+  const button = message.buttons.find((candidate) => candidate.actionId === actionId);
+  assert.ok(button !== undefined, `the message shows no button ${actionId}`);
+  return `${button.actionId}|${button.value}`;
+}
+
+/**
+ * Holds that a click was answered as Discord wants it: with the word that takes a click and
+ * leaves the message to be changed later, in the time Discord gives.
+ */
+function assertAnsweredInTime(click: Click, what: string): void {
+  assert.equal(click.answer, ACKNOWLEDGED, what);
+  assert.ok(click.afterMs <= CLICK_ANSWERED_WITHIN_MS, `${what} was answered after ${click.afterMs} ms`);
+}
+
+/**
+ * The header of the task of a machine as the bridge draws it: in the mode the task is in, and
+ * as the question in front of the switch to automatic mode where it asks.
+ */
+function headerOf(
+  machine: Machine,
+  sessionId: string,
+  mode: 'ask' | 'auto',
+  asking = false,
+): Parameters<typeof shownAs>[0] {
+  return discord.controlCard({
+    sessionId,
+    agent: 'claude',
+    machine: MACHINE_NAME,
+    cwd: machine.project,
+    project: PROJECT_ALIAS,
+    home: machine.home,
+    mode,
+    autoAvailable: true,
+    ...(asking ? { asking: true } : {}),
+  });
+}
+
+/**
+ * What the card of an approval shows once it asks: the card as it was posted, with the line of
+ * its question above what is to be done, which the card shows as code. The line is the one the
+ * bridge writes on every such card of this machine, whatever the request.
+ */
+function askingAbout(card: Shown, approval: Pick<ApprovalRecord, 'id' | 'offers'>): string {
+  const question = discord
+    .approvalCard(
+      { id: 'r1', kind: 'edit', tool: 'Write', summary: 'a change', detail: 'a change', escalation: false },
+      {
+        agent: 'claude',
+        sessionId: 'a-session',
+        approvalId: approval.id,
+        mode: 'ask',
+        machine: MACHINE_NAME,
+        cwd: '/',
+        offers: approval.offers,
+        asking: true,
+      },
+    )
+    .card.lines.at(-1);
+  assert.ok(question?.includes('자동 모드'), 'the line of the question says what the choice means');
+  const at = card.text.indexOf('\n```\n');
+  assert.ok(at > 0, 'the card shows what is to be done as code');
+  return `${card.text.slice(0, at)}\n${question}${card.text.slice(at)}`;
+}
+
+/** The two buttons of a card that asks, and what its request says of who may be notified. */
+type Question = {
+  /** The action of the button that takes the question back, and of the one that confirms. */
+  takesBack: string;
+  confirms: string;
+  /** The word on the button that confirms. */
+  word: string;
+  /** The id both buttons carry: that of the session, or that of the approval. */
+  id: string;
+  /** Who may be notified, as the card said it when it was posted. */
+  mayNotify: unknown;
+};
+
+/**
+ * Holds that a card left this machine as a card that asks leaves it. The request that made the
+ * message what it is now replaced the whole of it: the text the message shows; one row of two
+ * buttons, first the one that takes the question back and then, standing out, the one that
+ * confirms, each with the id of its card behind its action and neither longer than Discord
+ * takes; who may be notified, as the card said it when it was posted; and no preview.
+ */
+function assertLeftAsQuestion(machine: Machine, asking: Shown, question: Question): void {
+  const { takesBack, confirms, word, id, mayNotify } = question;
+  const buttons = [
+    { type: BUTTON, style: PLAIN, label: TAKES_BACK, custom_id: `${takesBack}|${id}` },
+    { type: BUTTON, style: STANDS_OUT, label: word, custom_id: `${confirms}|${id}` },
+  ];
+  assert.deepEqual(machine.chat.fake.world.message(asking.id)?.sent.at(-1), {
+    kind: 'edit',
+    body: {
+      content: asking.text,
+      components: [{ type: ROW, components: buttons }],
+      allowed_mentions: mayNotify,
+      flags: NO_PREVIEW,
+    },
+  });
+  for (const button of buttons) {
+    assert.ok(button.custom_id.length <= CUSTOM_ID_HOLDS, `${button.custom_id} is too long for a button`);
+    assert.ok(button.label.length <= LABEL_HOLDS, `${button.label} is too long for a button`);
+  }
+}
+
+/**
+ * Do something in the server, with every click Discord sends the daemon for it changed on its
+ * way, or kept from the daemon where `change` gives none: what the daemon is handed is no click
+ * Discord itself would send.
+ */
+function withClicksChanged(
+  fake: FakeDiscord,
+  change: (click: InteractionPayload) => Record<string, unknown> | null,
+  act: () => void,
+): void {
+  const unchanged = fake.onDispatch((dispatch) => {
+    if (dispatch.t !== 'INTERACTION_CREATE') return undefined;
+    const changed = change(dispatch.d as InteractionPayload);
+    return changed === null ? null : { t: dispatch.t, d: changed };
+  });
+  try {
+    act();
+  } finally {
+    unchanged();
+  }
+}
+
+/** A click that names another button than the one that was pressed: the `custom_id` Discord sends is replaced. */
+const namedAs =
+  (customId: string) =>
+  (click: InteractionPayload): Record<string, unknown> => ({
+    ...click,
+    data: { ...click.data, custom_id: customId },
+  });
+
+/** The lines of a log from the `from`th on that tell of a click the bridge took in, each as a row of a table tells one. */
+function clicksTold(machine: Machine, from: number): Said[] {
+  return machine
+    .log()
+    .slice(from)
+    .filter((line) => /^bridge: a (click|tap) /.test(line.msg))
+    .map(({ level, msg, fields }) => ({ level, msg, fields }));
 }
 
 /** The result of a tool call as the model was told it, once a request of the agent carries it. */
@@ -350,11 +543,11 @@ describe('The daemon on a machine of Discord with a task of its owner', () => {
       assert.deepEqual(begun.thread, { channel: IDS.channel, threadTs: task.id });
 
       // The card shows what is to be written and where, offers the choices, and mentions the
-      // owner and nobody else. A button that asks a question before it acts cannot be shown on
-      // Discord and is left out, so the choice that also switches to automatic mode is not offered.
+      // owner and nobody else. A button of Discord cannot ask a question before it acts, so the
+      // choice that also switches to automatic mode is offered by a button that only asks.
       assert.deepEqual(
         card.buttons.map((button) => button.actionId),
-        [ACTIONS.approve, ACTIONS.deny],
+        [ACTIONS.approve, ACTIONS.deny, QUESTION_ACTIONS.askApproveAndAuto],
       );
       assert.ok(card.text.split('\n').includes(`<@${IDS.owner}>`), 'the card mentions the owner');
       assert.deepEqual(card.notifies, THE_OWNER_ALONE);
@@ -1306,6 +1499,1153 @@ describe('Whom the daemon on a machine of Discord obeys', () => {
       for (const text of ['crow-47', 'lark-47', 'finch-47']) {
         assert.equal(log.includes(text), false, `the log holds "${text}"`);
       }
+    },
+  );
+});
+
+// ----------------------------------------------------------------------------- who switches a task to automatic mode
+
+// A task in automatic mode makes the changes of its agent inside the working directory without a
+// question, so the switch to it has to be the owner's, and no slip of a finger. A button of
+// Discord cannot ask before its click is sent, so the switch takes two taps there. The header of
+// a task and the card of an approval offer it by a button that only asks: that tap turns the card
+// into the question, and the switch is the tap on the second button of the card that asks. The
+// first button of that card takes the question back. The command switches as it always did.
+//
+// The scenarios below hold the whole of the bridge to that, from the stand-in to the agent. A
+// task is switched by the owner alone: by two taps on two different buttons of a card in the
+// thread of the task, or by the command. Each row of their tables is something else that happens
+// in Discord, and of each the daemon makes nothing: the cards stand as they stood, the request
+// that waits is not carried out, the task stays in the mode it was in, and the log says why in
+// one line. Which mode a task is in is read off what its agent does next: a file of a task that
+// asks is asked for with a card, and a file of a task in automatic mode is written without one.
+//
+// The bridge keeps nothing of what a card shows: the question is the card. So a click that names
+// the button that confirms is the click of the switch whatever its card showed, as the click of
+// Slack is that a dialog confirmed. What keeps one tap from switching a task is the card: the
+// bridge puts the button that confirms on no card that the owner has not made ask, nobody but
+// this application writes its messages, and Discord makes a click for a button the message
+// carries and names that button (recalled, to be measured). The stand-in makes no other click
+// either. The rows that hand the daemon one all the same say what it does with it: it refuses
+// the click of somebody else, hands on none whose acknowledgement Discord does not take, and
+// takes the click of the owner for the switch (the last scenario).
+
+/** A line of the bridge about a click on a message below the machine channel that it took in. */
+function toldOfClick(msg: string, ts: string, fields: Record<string, unknown>): Said {
+  return { level: 'info', msg: `bridge: ${msg}`, fields: { channel: IDS.channel, ts, ...fields } };
+}
+
+/**
+ * The line with which the adapter drops a click whose acknowledgement Discord does not take: it
+ * knows no click of that id and token.
+ */
+const NOT_ACKNOWLEDGED: Said = {
+  level: 'warn',
+  msg: 'discord: a click could not be acknowledged and is not handed on: the button has to be pressed again',
+  fields: { failure: `${ROUTES.interactionCallback}: refused with status 404 and code 10062` },
+};
+
+/** The record of the one session of a machine once the task was stopped and its agent is gone. */
+function sessionStopped(machine: Machine, what: string): Promise<SessionRecord> {
+  return machine.until(() => {
+    const now = machine.session();
+    return now?.phase === 'dormant' ? now : undefined;
+  }, what);
+}
+
+/**
+ * Let `ms` pass on a machine on which no daemon runs, as far as the bridge can tell how long ago
+ * something last happened in its tasks: the time of each is set back in the state file. No
+ * scenario can wait for the ninety days the bridge keeps a task that is at rest.
+ */
+function setBackLastActivity(machine: Machine, ms: number): void {
+  assert.ok(
+    machine.daemons.every((daemon) => daemon.exit !== undefined),
+    'a daemon that still runs would write its own state over this',
+  );
+  const snapshot = JSON.parse(readFileSync(machine.files.state, 'utf8')) as {
+    sessions: { activeAt: number }[];
+  };
+  assert.ok(snapshot.sessions.length > 0, 'the state file holds a task');
+  for (const record of snapshot.sessions) record.activeAt -= ms;
+  writeFileSync(machine.files.state, JSON.stringify(snapshot));
+}
+
+describe('Who switches a task to automatic mode on a machine of Discord', () => {
+  it(
+    'The owner approves a request and switches the task to automatic mode by two taps on its card: the first turns the card into the question, with the two buttons of the question in the place of its three, and writes nothing; the button that takes the question back puts the card back as it was posted, and the request waits on; the tap on the button that confirms writes the file and switches the task, so that the next file of the turn is written without a card, one line without a button stands where the card was, and the header says that the task is in automatic mode; and Discord is answered each tap in the time it gives.',
+    AGENT,
+    async (t) => {
+      const prompt = 'Please write the two notes of this project, owl-4761.';
+      const done = 'Both notes are written, wren-4762.';
+      const machine = await bench.machine(t);
+      const { fake } = machine.chat;
+      const notes = join(machine.project, 'notes.txt');
+      const more = join(machine.project, 'more.txt');
+      const first = call('Write', { file_path: notes, content: 'first line\n' });
+      const second = call('Write', { file_path: more, content: 'another line\n' });
+      machine.script((view) => {
+        if (view.resultOf(second)) return say(done);
+        return view.resultOf(first) ? second : first;
+      });
+      const daemon = await machine.start();
+      const word = await machine.until(() => machine.chat.top()[0], 'the word that the bridge is up');
+
+      // The card of the first file offers the three choices, the third by a button that only asks,
+      // and the record of the approval lists what the card offers.
+      const task = machine.owner.write(prompt);
+      const card = await messageOffering(
+        machine,
+        task,
+        QUESTION_ACTIONS.askApproveAndAuto,
+        'the approval card',
+      );
+      const asked = await machine.until(() => machine.state()?.approvals[0], 'the approval to be stored');
+      assert.deepEqual(
+        card.buttons,
+        [ACTIONS.approve, ACTIONS.deny, QUESTION_ACTIONS.askApproveAndAuto].map((actionId) => ({
+          actionId,
+          value: asked.id,
+        })),
+      );
+      assert.deepEqual(asked.offers, ['approve', 'deny', 'approve_auto']);
+      const [control, activity] = machine.chat.thread(task);
+      assert.ok(control !== undefined && activity !== undefined, machine.report());
+      assert.deepEqual(
+        control.buttons.map((button) => button.actionId),
+        [QUESTION_ACTIONS.askAuto],
+        'the header offers the switch by a button that only asks',
+      );
+      assert.deepEqual(
+        activity.buttons.map((button) => button.actionId),
+        [ACTIONS.stop],
+        'the message of the turn does not offer it',
+      );
+      const begun = machine.session();
+      assert.ok(begun !== undefined, 'the state file holds the session while its turn runs');
+      const said = machine.log().length;
+      /** Holds that nothing is decided and nothing is switched: the request waits, the task asks, and no file is written. */
+      const undecided = (what: string): void => {
+        assert.equal(machine.state()?.approvals[0]?.state, 'pending', what);
+        assert.equal(machine.session()?.mode, 'ask', what);
+        assert.equal(existsSync(notes), false, `${what}: the file was written before the owner confirmed`);
+      };
+
+      // The first tap asks. The card is the same card with one line more, above what is to be
+      // written, and its three buttons gave way to two: the one that takes the question back,
+      // then the choice. Its request is the whole card, and lists the owner as the card did.
+      const tap = await machine.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+      assertAnsweredInTime(tap, 'the tap on the button that asks');
+      const asking = await onceItOffers(machine, card, ACTIONS.approveAndAuto, 'the card to ask');
+      assert.deepEqual(asking.buttons, [
+        { actionId: QUESTION_ACTIONS.cancelApproveAndAuto, value: asked.id },
+        { actionId: ACTIONS.approveAndAuto, value: asked.id },
+      ]);
+      assert.equal(asking.text, askingAbout(card, asked));
+      assert.deepEqual(asking.notifies, THE_OWNER_ALONE);
+      assert.equal(asking.edits, 1);
+      assertLeftAsQuestion(machine, asking, {
+        takesBack: QUESTION_ACTIONS.cancelApproveAndAuto,
+        confirms: ACTIONS.approveAndAuto,
+        word: APPROVES_AND_SWITCHES,
+        id: asked.id,
+        mayNotify: MAY_NOTIFY_THE_OWNER,
+      });
+      undecided('the card asks');
+
+      // The button that takes the question back puts the card back: it shows what it showed when
+      // it was posted, its three buttons are there again, and the request that put it back says
+      // what the request that posted it said. The approval still waits.
+      const takenBack = await machine.owner.click(asking, QUESTION_ACTIONS.cancelApproveAndAuto);
+      assertAnsweredInTime(takenBack, 'the tap on the button that takes the question back');
+      const back = await onceItOffers(machine, card, ACTIONS.approve, 'the card to stand as it stood');
+      assert.deepEqual(back, { ...card, edits: 2 });
+      const requests = fake.world.message(card.id)?.sent ?? [];
+      assert.deepEqual(requests.at(-1), { kind: 'edit', body: requests[0]?.body });
+      undecided('the question was taken back');
+
+      // The owner taps the button that asks once more, and then the button that confirms. That
+      // tap is the choice: the file is written, one line stands where the card was, and the task
+      // is in automatic mode, so the second file is written without a card.
+      const askedAgain = await machine.owner.click(back, QUESTION_ACTIONS.askApproveAndAuto);
+      assertAnsweredInTime(askedAgain, 'the second tap on the button that asks');
+      const again = await onceItOffers(machine, card, ACTIONS.approveAndAuto, 'the card to ask once more');
+      assert.deepEqual(contentShown(again), contentShown(asking));
+      undecided('the card asks once more');
+      const confirmed = await machine.owner.click(again, ACTIONS.approveAndAuto);
+      assertAnsweredInTime(confirmed, 'the tap on the button that confirms');
+      const written = await resultSeenByModel(machine, first);
+      assert.equal(written.isError, false, written.text);
+      const line = await withoutButtons(machine, card, 'the card to be replaced');
+      assert.ok(showsCard(line, discord.approvalResolved('approved', asked.summary)), machine.report());
+      assert.deepEqual(line.notifies, NOBODY);
+      const next = await resultSeenByModel(machine, second);
+      assert.equal(next.isError, false, next.text);
+      const answer = await messageSaying(machine, task, done, 'the answer');
+      assert.deepEqual(
+        [readFileSync(notes, 'utf8'), readFileSync(more, 'utf8')],
+        ['first line\n', 'another line\n'],
+      );
+      const rested = await sessionAtRest(machine, 'the session to come to rest');
+      assert.equal(rested.mode, 'auto');
+      // The header says which mode the task is in, and offers the way back.
+      await machine.until(
+        () => showsCard(machine.chat.message(control.id), headerOf(machine, begun.id, 'auto')),
+        'the header to say that the task is in automatic mode',
+      );
+      assert.deepEqual(
+        machine.chat.message(control.id)?.buttons.map((button) => button.actionId),
+        [ACTIONS.setAsk],
+      );
+      // One request was asked about, and the thread holds one card: the second file needed none.
+      assert.deepEqual(
+        machine.state()?.approvals.map((approval) => approval.state),
+        ['approved'],
+      );
+      assert.deepEqual(
+        machine.chat.thread(task).map((message) => message.id),
+        [control.id, activity.id, card.id, answer.id],
+        machine.report(),
+      );
+      machine.model.assertReceivedModelRequest();
+
+      assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
+      // The log tells of the four taps: three that decided nothing, and the choice.
+      const place = `${task.id}:${card.id}`;
+      const ofTheCard = { approval: asked.id, session: begun.id };
+      const tapHanded = 'a tap on the question of an approval was handed to its session';
+      assert.deepEqual(clicksTold(machine, said), [
+        toldOfClick(tapHanded, place, {
+          action: QUESTION_ACTIONS.askApproveAndAuto,
+          ...ofTheCard,
+          asking: true,
+        }),
+        toldOfClick(tapHanded, place, {
+          action: QUESTION_ACTIONS.cancelApproveAndAuto,
+          ...ofTheCard,
+          asking: false,
+        }),
+        toldOfClick(tapHanded, place, {
+          action: QUESTION_ACTIONS.askApproveAndAuto,
+          ...ofTheCard,
+          asking: true,
+        }),
+        toldOfClick('a click on an approval was handed to its session', place, {
+          action: ACTIONS.approveAndAuto,
+          ...ofTheCard,
+          choice: 'approve_auto',
+        }),
+      ]);
+      // Each tap was answered with the word that takes a click and changes nothing. The owner
+      // may be notified of the word that the bridge is up and of the card, as it was posted, as
+      // it asked both times and as it was put back, and of nothing else; and nothing the bridge
+      // sent went amiss.
+      assert.deepEqual(
+        fake.calls(ROUTES.interactionCallback).map((request) => request.body),
+        [tap, takenBack, askedAgain, confirmed].map(() => ({ type: ACKNOWLEDGED })),
+      );
+      assert.deepEqual(mentionedOwnerIn(machine), [word.id, card.id, card.id, card.id, card.id]);
+      assert.deepEqual(machine.chat.amiss(), []);
+      // Nothing is left to be sent, and the state file holds the task at rest in automatic mode.
+      const left = machine.state();
+      assert.deepEqual(left?.pendingPosts, []);
+      assert.deepEqual(
+        left?.sessions.map(({ id, phase, mode }) => ({ id, phase, mode })),
+        [{ id: rested.id, phase: 'dormant', mode: 'auto' }],
+      );
+    },
+  );
+
+  it(
+    'Nobody but the owner switches a task from the card of an approval, and no tap on one button does: while the request waits, a tap of a member who is not the owner on the button that asks changes nothing, not even the card, on the card and on the header, and neither does a click that reaches the daemon naming the button that confirms, of that member or with the id and the token of no click that Discord made; two taps of the owner on the button that asks, as a finger makes them that taps twice, make the card ask and decide nothing; while it asks, a tap of that member on either button of the question, a click of the owner on a copy of the card that another application posted, a click on the card that was delivered to another application and the command of that member leave the card asking and the request waiting; the owner takes the question back and approves, and the next file is asked for with a card of its own; and the command of the owner switches the task, so that the file that waits and the one behind it are written without a click.',
+    AGENT,
+    async (t) => {
+      const prompt = 'Please write the three notes of this project, owl-4821.';
+      const done = 'The three notes are written, wren-4822.';
+      const machine = await bench.machine(t);
+      const { fake } = machine.chat;
+      const notes = join(machine.project, 'notes.txt');
+      const more = join(machine.project, 'more.txt');
+      const last = join(machine.project, 'last.txt');
+      const first = call('Write', { file_path: notes, content: 'first line\n' });
+      const second = call('Write', { file_path: more, content: 'another line\n' });
+      const third = call('Write', { file_path: last, content: 'a last line\n' });
+      machine.script((view) => {
+        if (view.resultOf(third)) return say(done);
+        if (view.resultOf(second)) return third;
+        return view.resultOf(first) ? second : first;
+      });
+      const daemon = await machine.start();
+      const word = await machine.until(() => machine.chat.top()[0], 'the word that the bridge is up');
+
+      // The task of the owner waits: its card asks whether the first file may be written.
+      const task = machine.owner.write(prompt);
+      const card = await messageOffering(
+        machine,
+        task,
+        QUESTION_ACTIONS.askApproveAndAuto,
+        'the approval card',
+      );
+      const asked = await machine.until(() => machine.state()?.approvals[0], 'the approval to be stored');
+      const [control, activity] = machine.chat.thread(task);
+      assert.ok(control !== undefined && activity !== undefined, machine.report());
+      const begun = machine.session();
+      assert.ok(begun !== undefined, 'the state file holds the session while its turn runs');
+      /** The name of a message in the thread of the task, as the bridge names it. */
+      const inThread = (message: { id: string } | undefined): string => `${task.id}:${message?.id}`;
+      /** What the button that confirms carries: on the card of the request, and on the header of the task. */
+      const confirming = `${ACTIONS.approveAndAuto}|${asked.id}`;
+      const switching = `${ACTIONS.setAuto}|${begun.id}`;
+      /**
+       * Holds the task to where it was: the request waits, no file is written, the task asks,
+       * the header stands as it was posted and the card of the request as `shown`.
+       */
+      const asItWas = (what: string, shown: Shown): void => {
+        assert.equal(existsSync(notes), false, `${what}: the file was written`);
+        assert.equal(machine.state()?.approvals[0]?.state, 'pending', `${what}: the request`);
+        assert.equal(machine.session()?.mode, 'ask', `${what}: the mode of the task`);
+        assert.deepEqual(machine.chat.message(card.id), shown, `${what}: what the card shows`);
+        assert.deepEqual(machine.chat.message(control.id), control, `${what}: what the header shows`);
+      };
+
+      // Discord makes a click for a button a message carries, and so does the stand-in: on a
+      // card that has not asked, nobody can press the button that confirms.
+      assert.throws(() => fake.owner.click(card.id, confirming), /has no component/);
+      assert.throws(() => fake.owner.click(control.id, switching), /has no component/);
+      const whileItHasNotAsked: Refused[] = [
+        {
+          // Discord is owed an answer to every click, whoever pressed the button, and that answer
+          // is all the daemon asks of it.
+          what: 'a member who is not the owner taps the button that asks on the card of the request',
+          act: async () => {
+            const tap = await machine.stranger.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+            assertAnsweredInTime(tap, 'the tap of that member');
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => notTheOwner('action', inThread(card)),
+        },
+        {
+          what: 'that member taps the button that asks on the header of the task',
+          act: async () => {
+            const tap = await machine.stranger.click(control, QUESTION_ACTIONS.askAuto);
+            assertAnsweredInTime(tap, 'the tap of that member');
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => notTheOwner('action', inThread(control)),
+        },
+        {
+          // The click Discord makes of a tap names the button that was pressed. This one is put
+          // on the session of the daemon naming the button that confirms: it has the id and the
+          // token of the click Discord made, so Discord takes the answer of the daemon to it.
+          what: 'a tap of that member on the card reaches the daemon as a click on the button that confirms',
+          act: () => {
+            withClicksChanged(fake, namedAs(confirming), () => {
+              fake.stranger.click(card.id, customIdOf(card, QUESTION_ACTIONS.askApproveAndAuto));
+            });
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => notTheOwner('action', inThread(card)),
+        },
+        {
+          what: 'a tap of that member on the header reaches the daemon as a click on the button that confirms',
+          act: () => {
+            withClicksChanged(fake, namedAs(switching), () => {
+              fake.stranger.click(control.id, customIdOf(control, QUESTION_ACTIONS.askAuto));
+            });
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => notTheOwner('action', inThread(control)),
+        },
+        {
+          // What Discord would send of a tap of the owner on the card, but for three things: the
+          // button it names, and an id and a token under which Discord knows no click. Discord
+          // refuses the answer of the daemon, and the adapter hands on no click it could not
+          // answer. The click Discord made of that tap is kept from the daemon.
+          what: 'a click on the button that confirms names the owner, and the id and the token of no click that Discord made',
+          act: () => {
+            let made: InteractionPayload | undefined;
+            withClicksChanged(
+              fake,
+              () => null,
+              () => {
+                made = fake.owner.click(card.id, customIdOf(card, QUESTION_ACTIONS.askApproveAndAuto));
+              },
+            );
+            assert.ok(made !== undefined, 'Discord made a click of the tap');
+            fake.dispatch('INTERACTION_CREATE', {
+              ...namedAs(confirming)(made),
+              id: fake.world.nextId(),
+              token: 'a-token-of-no-click',
+            });
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => NOT_ACKNOWLEDGED,
+        },
+      ];
+      for (const row of whileItHasNotAsked) {
+        await refuses(machine, daemon, row, activity);
+        asItWas(row.what, card);
+      }
+
+      // The owner taps the button that asks twice, the second time before the card has changed,
+      // as a finger does that taps twice. Discord makes a click of each, and each is a question
+      // and no more: the card asks, drawn once for each tap, and nothing is decided.
+      const twice = await machine.owner.clicks(card, [
+        QUESTION_ACTIONS.askApproveAndAuto,
+        QUESTION_ACTIONS.askApproveAndAuto,
+      ]);
+      for (const tap of twice) assertAnsweredInTime(tap, 'a tap of the owner on the button that asks');
+      const asking = await machine.until(() => {
+        const now = machine.chat.message(card.id);
+        return now?.edits === twice.length ? now : undefined;
+      }, 'the card to be drawn for both taps');
+      assert.deepEqual(
+        [asking.text, asking.buttons.map((button) => button.actionId)],
+        [askingAbout(card, asked), [QUESTION_ACTIONS.cancelApproveAndAuto, ACTIONS.approveAndAuto]],
+      );
+      asItWas('two taps of the owner on the button that asks', asking);
+      await fake.barrier();
+      const onceItAsks: Refused[] = [
+        {
+          what: 'a member who is not the owner taps the button that confirms on the card that asks',
+          act: async () => {
+            const tap = await machine.stranger.click(asking, ACTIONS.approveAndAuto);
+            assertAnsweredInTime(tap, 'the tap of that member');
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => notTheOwner('action', inThread(card)),
+        },
+        {
+          what: 'that member taps the button that takes the question back',
+          act: async () => {
+            const tap = await machine.stranger.click(asking, QUESTION_ACTIONS.cancelApproveAndAuto);
+            assertAnsweredInTime(tap, 'the tap of that member');
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => notTheOwner('action', inThread(card)),
+        },
+        {
+          // Discord sends a click to the application whose bot wrote the message, and to no other.
+          // This one is put on the session of the daemon all the same: the buttons of the copy
+          // carry what the buttons of the card carry.
+          what: 'the owner taps the button that confirms on a copy of the card that another application posted in the thread',
+          act: () => {
+            const { components } = fake.world.message(card.id) ?? {};
+            const copy = fake.otherBot.post(task.id, 'May I, crow-4823?', { body: { components } });
+            fake.dispatch('INTERACTION_CREATE', fake.owner.click(copy, confirming));
+            return undefined;
+          },
+          says: () => NOT_THIS_APPLICATION,
+        },
+        {
+          // The same of the card itself: what reaches the daemon is the click of the owner on its
+          // button that confirms, and names another application as the one it is for.
+          what: 'the owner taps the button that confirms on the card, and the click is delivered to another application',
+          act: () => {
+            withClicksChanged(
+              fake,
+              (click) => ({ ...click, application_id: IDS.otherApplication }),
+              () => {
+                fake.owner.click(card.id, confirming);
+              },
+            );
+            return undefined;
+          },
+          says: () => NOT_THIS_APPLICATION,
+        },
+        {
+          what: 'the member who is not the owner writes the command that switches a task into the thread',
+          act: () => machine.stranger.reply(task, '!mode auto'),
+          says: (written) => notTheOwner('message', inThread(written)),
+        },
+      ];
+      for (const row of onceItAsks) {
+        await refuses(machine, daemon, row, activity);
+        asItWas(row.what, asking);
+      }
+
+      // The owner takes the question back: the card stands as it was posted, and the request waits.
+      await machine.owner.click(asking, QUESTION_ACTIONS.cancelApproveAndAuto);
+      const back = await onceItOffers(machine, card, ACTIONS.approve, 'the card to stand as it stood');
+      asItWas('the owner took the question back', { ...card, edits: asking.edits + 1 });
+
+      // The owner approves, and no more than that: the file is written. The task asks as before:
+      // the second file is asked for with a card of its own, so nothing of all that switched it.
+      await machine.owner.click(back, ACTIONS.approve);
+      const written = await resultSeenByModel(machine, first);
+      assert.equal(written.isError, false, written.text);
+      const next = await nextCard(machine, task, [card], 'the card of the second file');
+      assert.deepEqual(
+        next.buttons.map((button) => button.actionId),
+        [ACTIONS.approve, ACTIONS.deny, QUESTION_ACTIONS.askApproveAndAuto],
+      );
+      const waiting = await machine.until(
+        () => machine.state()?.approvals.find((approval) => approval.state === 'pending'),
+        'the second approval to be stored',
+      );
+      assert.deepEqual(
+        [readFileSync(notes, 'utf8'), existsSync(more), machine.session()?.mode],
+        ['first line\n', false, 'ask'],
+      );
+
+      // The command of the owner switches the task. A task in automatic mode does not ask about
+      // a file in its working directory: the one that waits is allowed, its card says so in one
+      // line, and the third file is written without a card. The thread is told of the switch,
+      // and the header says which mode the task is in.
+      const command = machine.owner.reply(task, '!mode auto');
+      const allowed = await resultSeenByModel(machine, second);
+      assert.equal(allowed.isError, false, allowed.text);
+      const unasked = await resultSeenByModel(machine, third);
+      assert.equal(unasked.isError, false, unasked.text);
+      const answer = await messageSaying(machine, task, done, 'the answer');
+      assert.deepEqual(
+        [readFileSync(more, 'utf8'), readFileSync(last, 'utf8')],
+        ['another line\n', 'a last line\n'],
+      );
+      const line = await withoutButtons(machine, next, 'the second card to be replaced');
+      assert.ok(showsCard(line, discord.approvalResolved('allowed', waiting.summary)), machine.report());
+      const told = await machine.until(
+        () =>
+          machine.chat
+            .thread(task)
+            .find((message) => showsCard(message, discord.notices.modeChanged('auto'))),
+        'the word that the task was switched',
+      );
+      assert.deepEqual(told.notifies, NOBODY);
+      await machine.until(
+        () => showsCard(machine.chat.message(control.id), headerOf(machine, begun.id, 'auto')),
+        'the header to say that the task is in automatic mode',
+      );
+      const rested = await sessionAtRest(machine, 'the session to come to rest');
+      assert.equal(rested.mode, 'auto');
+      // The log tells of the one command the bridge carried out, by its name.
+      assert.deepEqual(
+        machine
+          .log()
+          .filter((line) => line.msg === 'bridge: a command was answered')
+          .map(({ level, fields }) => [level, fields]),
+        [['info', { channel: IDS.channel, ts: inThread(command), command: 'mode' }]],
+      );
+      // Two requests were asked about, and the thread holds their two cards: the third file needed none.
+      assert.deepEqual(
+        machine.state()?.approvals.map((approval) => approval.state),
+        ['approved', 'allowed'],
+      );
+      assert.deepEqual(
+        machine.chat.thread(task).map((message) => message.id),
+        [control.id, activity.id, card.id, next.id, told.id, answer.id],
+        machine.report(),
+      );
+      machine.model.assertReceivedModelRequest();
+
+      assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
+      // Of all the daemon wrote, the owner may be notified of the word that the bridge is up and
+      // of the two cards as they were posted, and of the first card as it asked for each of the
+      // two taps and as it was put back. Every answer to a click took the click and changed
+      // nothing, and nothing the bridge sent went amiss.
+      assert.deepEqual(mentionedOwnerIn(machine), [
+        word.id,
+        card.id,
+        next.id,
+        ...twice.map(() => card.id),
+        card.id,
+      ]);
+      assert.deepEqual(machine.chat.amiss(), []);
+      // No command reached the model, and the log holds nothing of what anybody wrote.
+      const heard = JSON.stringify(machine.model.requests);
+      const log = machine.logText();
+      assert.equal(heard.includes('!mode'), false, 'the model was told a command');
+      for (const text of ['owl-48', 'wren-48', 'crow-48', '!mode']) {
+        assert.equal(log.includes(text), false, `the log holds "${text}"`);
+      }
+    },
+  );
+
+  it(
+    'The owner switches a task to automatic mode by two taps on its header, and by nothing less: two taps on the button that asks, as a finger makes them that taps twice, are two questions, and a tap where that button stood meets the button that takes the question back; while the header asks, a tap of a member who is not the owner on either of its buttons and a click of the owner on a copy that another application posted change nothing; the tap of the owner on the button that confirms switches the task, so that the file that waited and the one behind it are written without a click, and the header says that the task is in automatic mode; and one tap puts the task back, after which the next file is asked for with a card again.',
+    AGENT,
+    async (t) => {
+      const prompt = 'Please write the two notes of this project, owl-4831.';
+      const done = 'Both notes are written, wren-4832.';
+      const onward = 'And one more note, please, gull-4833.';
+      const finished = 'The last note is written, wren-4834.';
+      const machine = await bench.machine(t);
+      const { fake } = machine.chat;
+      const notes = join(machine.project, 'notes.txt');
+      const more = join(machine.project, 'more.txt');
+      const last = join(machine.project, 'last.txt');
+      const first = call('Write', { file_path: notes, content: 'first line\n' });
+      const second = call('Write', { file_path: more, content: 'another line\n' });
+      const third = call('Write', { file_path: last, content: 'a last line\n' });
+      machine.script((view) => {
+        if (view.has(onward)) return view.resultOf(third) ? say(finished) : third;
+        if (view.resultOf(second)) return say(done);
+        return view.resultOf(first) ? second : first;
+      });
+      const daemon = await machine.start();
+      const word = await machine.until(() => machine.chat.top()[0], 'the word that the bridge is up');
+
+      // The task of the owner waits: its card asks whether the first file may be written, and
+      // its header offers the switch by its one button, which only asks.
+      const task = machine.owner.write(prompt);
+      const card = await messageOffering(machine, task, ACTIONS.approve, 'the approval card');
+      const asked = await machine.until(() => machine.state()?.approvals[0], 'the approval to be stored');
+      const [control, activity] = machine.chat.thread(task);
+      assert.ok(control !== undefined && activity !== undefined, machine.report());
+      const begun = machine.session();
+      assert.ok(begun !== undefined, 'the state file holds the session while its turn runs');
+      assert.ok(showsCard(control, headerOf(machine, begun.id, 'ask')), machine.report());
+      assert.deepEqual(control.buttons, [{ actionId: QUESTION_ACTIONS.askAuto, value: begun.id }]);
+      const said = machine.log().length;
+      const place = `${task.id}:${control.id}`;
+      /** The header once it shows what the header of a task in a mode shows: as the question where it asks. */
+      const headerShowing = (mode: 'ask' | 'auto', asking: boolean, what: string): Promise<Shown> =>
+        machine.until(() => {
+          const now = machine.chat.message(control.id);
+          return showsCard(now, headerOf(machine, begun.id, mode, asking)) ? now : undefined;
+        }, what);
+      /**
+       * Holds the task to where it was: the request waits and its card stands as it was posted,
+       * no file is written, and the task asks.
+       */
+      const asItWas = (what: string): void => {
+        assert.equal(existsSync(notes), false, `${what}: the file was written`);
+        assert.equal(machine.state()?.approvals[0]?.state, 'pending', `${what}: the request`);
+        assert.equal(machine.session()?.mode, 'ask', `${what}: the mode of the task`);
+        assert.deepEqual(machine.chat.message(card.id), card, `${what}: what the card shows`);
+      };
+
+      // Two taps on the button that asks, the second before the header has changed: Discord
+      // makes a click of each, and each is a question. The header asks, drawn once for each
+      // tap, and nothing is switched. It is the header as it was posted with one line more,
+      // which says what the switch means, and with the two buttons of the question in the place
+      // of its one. Its request is the whole header, and lists nobody.
+      const twice = await machine.owner.clicks(control, [QUESTION_ACTIONS.askAuto, QUESTION_ACTIONS.askAuto]);
+      for (const tap of twice) assertAnsweredInTime(tap, 'a tap on the button that asks');
+      const asking = await machine.until(() => {
+        const now = machine.chat.message(control.id);
+        return now?.edits === twice.length ? now : undefined;
+      }, 'the header to be drawn for both taps');
+      assert.ok(showsCard(asking, headerOf(machine, begun.id, 'ask', true)), machine.report());
+      const [added, ...beyond] = asking.text.startsWith(`${control.text}\n`)
+        ? asking.text.slice(control.text.length + 1).split('\n')
+        : [];
+      assert.ok(added?.includes('자동 모드') && beyond.length === 0, `the header asks as: ${asking.text}`);
+      assert.deepEqual(asking.buttons, [
+        { actionId: QUESTION_ACTIONS.cancelAuto, value: begun.id },
+        { actionId: ACTIONS.setAuto, value: begun.id },
+      ]);
+      assert.deepEqual(asking.notifies, NOBODY);
+      assertLeftAsQuestion(machine, asking, {
+        takesBack: QUESTION_ACTIONS.cancelAuto,
+        confirms: ACTIONS.setAuto,
+        word: SWITCHES,
+        id: begun.id,
+        mayNotify: MAY_NOTIFY_NOBODY,
+      });
+      asItWas('two taps on the button that asks');
+
+      // The first button of the header that asks stands where its one button stood, and takes
+      // the question back: a tap in the same place once more switches nothing either. The
+      // header stands as it was posted, by what the request that posted it said.
+      const takenBack = await machine.owner.click(asking, asking.buttons[0]?.actionId ?? '');
+      assertAnsweredInTime(takenBack, 'the tap on the button that takes the question back');
+      const back = await headerShowing('ask', false, 'the header to stand as it stood');
+      const requests = fake.world.message(control.id)?.sent ?? [];
+      assert.deepEqual(requests.at(-1), { kind: 'edit', body: requests[0]?.body });
+      asItWas('the question was taken back');
+
+      // The owner taps the button that asks once more, and the header asks.
+      await machine.owner.click(back, QUESTION_ACTIONS.askAuto);
+      const again = await headerShowing('ask', true, 'the header to ask once more');
+      await fake.barrier();
+      const whileItAsks: Refused[] = [
+        {
+          what: 'a member who is not the owner taps the button that confirms on the header that asks',
+          act: async () => {
+            const tap = await machine.stranger.click(again, ACTIONS.setAuto);
+            assertAnsweredInTime(tap, 'the tap of that member');
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => notTheOwner('action', place),
+        },
+        {
+          what: 'that member taps the button that takes the question back',
+          act: async () => {
+            const tap = await machine.stranger.click(again, QUESTION_ACTIONS.cancelAuto);
+            assertAnsweredInTime(tap, 'the tap of that member');
+            return undefined;
+          },
+          asks: [ROUTES.interactionCallback],
+          says: () => notTheOwner('action', place),
+        },
+        {
+          // Discord sends a click to the application whose bot wrote the message, and to no other.
+          // This one is put on the session of the daemon all the same: the buttons of the copy
+          // carry what the buttons of the header carry.
+          what: 'the owner taps the button that confirms on a copy of the header that another application posted in the thread',
+          act: () => {
+            const { components } = fake.world.message(control.id) ?? {};
+            const copy = fake.otherBot.post(task.id, 'Shall I, crow-4835?', { body: { components } });
+            fake.dispatch('INTERACTION_CREATE', fake.owner.click(copy, customIdOf(again, ACTIONS.setAuto)));
+            return undefined;
+          },
+          says: () => NOT_THIS_APPLICATION,
+        },
+      ];
+      for (const row of whileItAsks) {
+        await refuses(machine, daemon, row, activity);
+        asItWas(row.what);
+        assert.deepEqual(machine.chat.message(control.id), again, `${row.what}: what the header shows`);
+      }
+
+      // The owner taps the button that confirms: the task is in automatic mode. A task in that
+      // mode does not ask about a file in its working directory: the one that waited is allowed,
+      // its card says so in one line, and the second file is written without a card. The header
+      // says which mode the task is in, and offers the way back.
+      const confirmed = await machine.owner.click(again, ACTIONS.setAuto);
+      assertAnsweredInTime(confirmed, 'the tap on the button that confirms');
+      const allowed = await resultSeenByModel(machine, first);
+      assert.equal(allowed.isError, false, allowed.text);
+      const unasked = await resultSeenByModel(machine, second);
+      assert.equal(unasked.isError, false, unasked.text);
+      const answer = await messageSaying(machine, task, done, 'the answer');
+      assert.deepEqual(
+        [readFileSync(notes, 'utf8'), readFileSync(more, 'utf8')],
+        ['first line\n', 'another line\n'],
+      );
+      const line = await withoutButtons(machine, card, 'the card to be replaced');
+      assert.ok(showsCard(line, discord.approvalResolved('allowed', asked.summary)), machine.report());
+      assert.deepEqual(line.notifies, NOBODY);
+      const switched = await headerShowing(
+        'auto',
+        false,
+        'the header to say that the task is in automatic mode',
+      );
+      assert.deepEqual(switched.buttons, [{ actionId: ACTIONS.setAsk, value: begun.id }]);
+      const rested = await sessionAtRest(machine, 'the session to come to rest');
+      assert.equal(rested.mode, 'auto');
+      assert.deepEqual(
+        machine.state()?.approvals.map((approval) => approval.state),
+        ['allowed'],
+      );
+      assert.deepEqual(
+        machine.chat.thread(task).map((message) => message.id),
+        [control.id, activity.id, card.id, answer.id],
+        machine.report(),
+      );
+
+      // The way back takes one tap: a task that asks gives its agent no room. The header offers
+      // the switch as it did at first, and the file of the next line of the owner is asked for
+      // with a card.
+      const putBack = await machine.owner.click(switched, ACTIONS.setAsk);
+      assertAnsweredInTime(putBack, 'the tap on the button that switches back');
+      await headerShowing('ask', false, 'the header to offer the switch again');
+      assert.equal(machine.session()?.mode, 'ask');
+      machine.owner.reply(task, onward);
+      const further = await nextCard(machine, task, [card], 'the card of the third file');
+      assert.deepEqual(
+        further.buttons.map((button) => button.actionId),
+        [ACTIONS.approve, ACTIONS.deny, QUESTION_ACTIONS.askApproveAndAuto],
+      );
+      const waiting = await machine.until(
+        () => machine.state()?.approvals.find((approval) => approval.state === 'pending'),
+        'the second approval to be stored',
+      );
+      assert.deepEqual([existsSync(last), machine.session()?.mode], [false, 'ask']);
+      await machine.owner.click(further, ACTIONS.approve);
+      const approved = await resultSeenByModel(machine, third);
+      assert.equal(approved.isError, false, approved.text);
+      await messageSaying(machine, task, finished, 'the answer to the next line');
+      const atRest = await sessionAtRest(machine, 'the session to come to rest again');
+      assert.equal(atRest.mode, 'ask');
+      machine.model.assertReceivedModelRequest();
+
+      assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
+      // The log tells of the six taps of the owner on the header, four that switched nothing,
+      // the switch and the way back, and of the approval of the third file.
+      const tapOn = (action: string): Said =>
+        toldOfClick('a click was handed to its session', place, { action, session: begun.id });
+      assert.deepEqual(clicksTold(machine, said), [
+        tapOn(QUESTION_ACTIONS.askAuto),
+        tapOn(QUESTION_ACTIONS.askAuto),
+        tapOn(QUESTION_ACTIONS.cancelAuto),
+        tapOn(QUESTION_ACTIONS.askAuto),
+        tapOn(ACTIONS.setAuto),
+        tapOn(ACTIONS.setAsk),
+        toldOfClick('a click on an approval was handed to its session', `${task.id}:${further.id}`, {
+          action: ACTIONS.approve,
+          approval: waiting.id,
+          session: begun.id,
+          choice: 'approve',
+        }),
+      ]);
+      // Of all the daemon wrote, the owner may be notified of the word that the bridge is up and
+      // of the two cards that asked for a decision: no request for the header lists anybody.
+      assert.deepEqual(mentionedOwnerIn(machine), [word.id, card.id, further.id]);
+      assert.deepEqual(machine.chat.amiss(), []);
+    },
+  );
+
+  it(
+    'A tap on the question of a card that comes too late decides nothing and switches nothing: when the owner stops the task while its card asks, the tap on the button that confirms that was on its way finds the request cancelled, and the task asks as before when it goes on; and of two taps on the button that confirms, as a finger makes them that taps twice, the first is the choice and the second finds the request decided; each is answered with the line that says how the request ended, which stands where the card was, without a button.',
+    AGENT,
+    async (t) => {
+      const prompt = 'Please write the notes of this project, owl-4841.';
+      const onward = 'Please write the other notes now, gull-4842.';
+      const done = 'The other notes are written, wren-4843.';
+      const machine = await bench.machine(t);
+      const { fake } = machine.chat;
+      const notes = join(machine.project, 'notes.txt');
+      const more = join(machine.project, 'more.txt');
+      const last = join(machine.project, 'last.txt');
+      const first = call('Write', { file_path: notes, content: 'first line\n' });
+      const second = call('Write', { file_path: more, content: 'another line\n' });
+      const third = call('Write', { file_path: last, content: 'a last line\n' });
+      machine.script((view) => {
+        if (!view.has(onward)) return view.resultOf(first) ? say('It was stopped, wren-4844.') : first;
+        if (view.resultOf(third)) return say(done);
+        return view.resultOf(second) ? third : second;
+      });
+      const daemon = await machine.start();
+      await machine.until(() => machine.chat.top()[0], 'the word that the bridge is up');
+
+      // The task of the owner waits, and its card asks: the owner has tapped the button that asks.
+      const task = machine.owner.write(prompt);
+      const card = await messageOffering(
+        machine,
+        task,
+        QUESTION_ACTIONS.askApproveAndAuto,
+        'the approval card',
+      );
+      const asked = await machine.until(() => machine.state()?.approvals[0], 'the approval to be stored');
+      const [, activity] = machine.chat.thread(task);
+      assert.ok(activity !== undefined, machine.report());
+      const begun = machine.session();
+      assert.ok(begun !== undefined, 'the state file holds the session while its turn runs');
+      /** The name of a message in the thread of the task, as the bridge names it. */
+      const inThread = (message: { id: string } | undefined): string => `${task.id}:${message?.id}`;
+      const decided = 'a click came for an approval that was decided';
+      await machine.owner.click(card, QUESTION_ACTIONS.askApproveAndAuto);
+      const asking = await onceItOffers(machine, card, ACTIONS.approveAndAuto, 'the card to ask');
+
+      // The owner taps the button that confirms, and stops the task before the bridge has heard
+      // of that tap: Discord has the answer of the daemon to it in its time, and what Discord
+      // answers to that reaches the daemon late.
+      const onItsWay = await machine.owner.clickHeardOfLate(asking, ACTIONS.approveAndAuto);
+      assertAnsweredInTime(onItsWay.click, 'the tap that was on its way');
+      machine.owner.reply(task, '!stop');
+      // The request is cancelled with its turn: one line stands where the card was, the thread
+      // is told that the task was stopped, and no agent is left.
+      const over = await withoutButtons(machine, card, 'the card to say that the request is over');
+      assert.ok(showsCard(over, discord.approvalResolved('cancelled', asked.summary)), machine.report());
+      await messageOffering(machine, task, ACTIONS.resume, 'the word that the task was stopped');
+      await withoutButtons(machine, activity, 'the message of the turn to end');
+      await sessionStopped(machine, 'the session to be at rest without its agent');
+      await machine.until(() => agentsOf(daemon).length === 0, 'the agent to be gone', PROCESSES_EVERY_MS);
+      await fake.barrier();
+
+      // Now the bridge is handed the tap. It is no choice any more: the line is drawn once more
+      // where it stands, and that is all. The task asks as it did, and nothing was written.
+      await refuses(machine, daemon, {
+        what: 'the tap on the button that confirms reaches the bridge when the task was stopped',
+        act: () => {
+          onItsWay.release();
+          return undefined;
+        },
+        asks: [ROUTES.editMessage],
+        says: () =>
+          toldOfClick(decided, inThread(card), {
+            action: ACTIONS.approveAndAuto,
+            approval: asked.id,
+            session: begun.id,
+            state: 'cancelled',
+          }),
+      });
+      assert.deepEqual(machine.chat.message(card.id), { ...over, edits: over.edits + 1 });
+      assert.deepEqual(
+        [machine.session()?.mode, machine.state()?.approvals.map((approval) => approval.state)],
+        ['ask', ['cancelled']],
+      );
+      assert.equal(existsSync(notes), false, 'the file was written for a tap that came too late');
+
+      // The owner lets the task go on. It asks as before: the next file has a card of its own.
+      machine.owner.reply(task, onward);
+      const next = await nextCard(machine, task, [card], 'the card of the second file');
+      const waiting = await machine.until(
+        () => machine.state()?.approvals.find((approval) => approval.state === 'pending'),
+        'the second approval to be stored',
+      );
+      assert.deepEqual([existsSync(more), machine.session()?.mode], [false, 'ask']);
+
+      // That card asks, and the owner taps the button that confirms twice, the second time
+      // before the card has changed. The first tap is the choice: the file is written, and the
+      // task is in automatic mode, so the third file is written without a card. The second
+      // finds the request decided, and decides nothing.
+      await machine.owner.click(next, QUESTION_ACTIONS.askApproveAndAuto);
+      const nextAsking = await onceItOffers(machine, next, ACTIONS.approveAndAuto, 'the second card to ask');
+      const said = machine.log().length;
+      const twice = await machine.owner.clicks(nextAsking, [ACTIONS.approveAndAuto, ACTIONS.approveAndAuto]);
+      for (const tap of twice) assertAnsweredInTime(tap, 'a tap on the button that confirms');
+      const written = await resultSeenByModel(machine, second);
+      assert.equal(written.isError, false, written.text);
+      const unasked = await resultSeenByModel(machine, third);
+      assert.equal(unasked.isError, false, unasked.text);
+      await messageSaying(machine, task, done, 'the answer');
+      const line = await withoutButtons(machine, next, 'the second card to be replaced');
+      assert.ok(showsCard(line, discord.approvalResolved('approved', waiting.summary)), machine.report());
+      const rested = await sessionAtRest(machine, 'the session to come to rest');
+      assert.equal(rested.mode, 'auto');
+      assert.deepEqual(
+        [existsSync(notes), readFileSync(more, 'utf8'), readFileSync(last, 'utf8')],
+        [false, 'another line\n', 'a last line\n'],
+      );
+      assert.deepEqual(
+        machine.state()?.approvals.map((approval) => approval.state),
+        ['cancelled', 'approved'],
+      );
+      machine.model.assertReceivedModelRequest();
+
+      assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
+      const ofTheCard = { action: ACTIONS.approveAndAuto, approval: waiting.id, session: begun.id };
+      assert.deepEqual(clicksTold(machine, said), [
+        toldOfClick('a click on an approval was handed to its session', inThread(next), {
+          ...ofTheCard,
+          choice: 'approve_auto',
+        }),
+        toldOfClick(decided, inThread(next), { ...ofTheCard, state: 'approved' }),
+      ]);
+      assert.deepEqual(machine.chat.amiss(), []);
+    },
+  );
+
+  it(
+    'The question on the header of a task is the header, and nothing the daemon keeps: it stands when the daemon is started again, a tap of a member who is not the owner on the button that confirms is refused by the daemon that runs then, and the tap of the owner switches the task; and once the days have passed for which a task at rest is kept, a tap on a question that still stands finds no task: the thread is told so, and nothing is switched.',
+    AGENT,
+    async (t) => {
+      const prompt = 'Please greet the owner, owl-4851.';
+      const greeting = 'Greetings from the fake model, heron-4852.';
+      // The scenario is about what a daemon does when it is started again, and not about how
+      // soon Discord takes a second Identify: the stand-in takes one at once.
+      const machine = await bench.machine(t, { discord: { identifyWindowMs: 0 } });
+      const { fake } = machine.chat;
+      machine.script(() => say(greeting));
+      const first = await machine.start();
+      const word = await machine.until(() => machine.chat.top()[0], 'the word that the bridge is up');
+
+      // A task of the owner has had its turn and is at rest, in the mode that asks.
+      const task = machine.owner.write(prompt);
+      await messageSaying(machine, task, greeting, 'the answer');
+      const rested = await sessionAtRest(machine, 'the session to come to rest');
+      const [control] = machine.chat.thread(task);
+      assert.ok(control !== undefined, machine.report());
+      assert.ok(showsCard(control, headerOf(machine, rested.id, 'ask')), machine.report());
+      const place = `${task.id}:${control.id}`;
+      const asked = machine.model.requests.length;
+
+      // The owner taps the button that asks, and the header asks. Of that tap the record of the
+      // task holds when it came, and nothing else: the question is the header.
+      await machine.caughtUp();
+      const before = machine.session();
+      assert.ok(before !== undefined, 'the state file holds the session');
+      await machine.owner.click(control, QUESTION_ACTIONS.askAuto);
+      const asking = await onceItOffers(machine, control, ACTIONS.setAuto, 'the header to ask');
+      assert.ok(showsCard(asking, headerOf(machine, rested.id, 'ask', true)), machine.report());
+      const tapped = machine.session();
+      assert.ok(
+        tapped !== undefined && tapped.activeAt > before.activeAt,
+        'the tap counts as the owner at work',
+      );
+      assert.deepEqual({ ...tapped, activeAt: before.activeAt }, before);
+
+      // The daemon is stopped while the header asks. The state file holds the task at rest in
+      // the mode that asks, and nothing that is still to be sent.
+      await fake.barrier();
+      assert.deepEqual(await machine.stop(first), STOPPED_IN_ORDER);
+      assert.equal(first.stderr, '');
+      assert.equal(await fake.waitForNoConnections(WAIT_MS), true, 'the connection to Discord was closed');
+      const kept = machine.state();
+      assert.deepEqual(
+        [kept?.sessions.map(({ id, phase, mode }) => ({ id, phase, mode })), kept?.pendingPosts],
+        [[{ id: rested.id, phase: 'dormant', mode: 'ask' }], []],
+      );
+
+      // The daemon that runs now finds the header asking, as Discord kept it. It refuses the
+      // tap of a member who is not the owner as the first would have.
+      const second = await machine.start();
+      await machine.caughtUp();
+      assert.deepEqual(machine.chat.message(control.id), asking, 'the header stands as it stood');
+      await refuses(machine, second, {
+        what: 'a member who is not the owner taps the button that confirms on a header that asked a daemon before this one',
+        act: async () => {
+          const tap = await machine.stranger.click(asking, ACTIONS.setAuto);
+          assertAnsweredInTime(tap, 'the tap of that member');
+          return undefined;
+        },
+        asks: [ROUTES.interactionCallback],
+        says: () => notTheOwner('action', place),
+      });
+      assert.deepEqual(machine.chat.message(control.id), asking);
+      assert.equal(machine.session()?.mode, 'ask');
+
+      // The owner taps the button that confirms, and the task is in automatic mode: the header
+      // says so, and the state file holds it.
+      let said = machine.log().length;
+      const confirmed = await machine.owner.click(asking, ACTIONS.setAuto);
+      assertAnsweredInTime(confirmed, 'the tap on the button that confirms');
+      const switched = await onceItOffers(machine, control, ACTIONS.setAsk, 'the header to be drawn again');
+      assert.ok(showsCard(switched, headerOf(machine, rested.id, 'auto')), machine.report());
+      assert.equal(machine.session()?.mode, 'auto');
+      await machine.caughtUp();
+      assert.deepEqual(clicksTold(machine, said), [
+        toldOfClick('a click was handed to its session', place, {
+          action: ACTIONS.setAuto,
+          session: rested.id,
+        }),
+      ]);
+
+      // The owner puts the task back and taps the button that asks once more. The header asks,
+      // the daemon is stopped, and the days pass for which the bridge keeps a task at rest.
+      await machine.owner.click(switched, ACTIONS.setAsk);
+      const offering = await onceItOffers(
+        machine,
+        control,
+        QUESTION_ACTIONS.askAuto,
+        'the header to offer the switch',
+      );
+      await machine.owner.click(offering, QUESTION_ACTIONS.askAuto);
+      const stale = await onceItOffers(machine, control, ACTIONS.setAuto, 'the header to ask once more');
+      await fake.barrier();
+      assert.deepEqual(await machine.stop(second), STOPPED_IN_ORDER);
+      assert.equal(second.stderr, '');
+      assert.equal(await fake.waitForNoConnections(WAIT_MS), true, 'the connection to Discord was closed');
+      setBackLastActivity(machine, SESSION_RETENTION_MS + 60_000);
+      const third = await machine.start();
+      await machine.until(() => machine.state()?.sessions.length === 0, 'the task to be gone');
+      await machine.caughtUp();
+      assert.deepEqual(machine.chat.message(control.id), stale, 'the header stands as it stood');
+
+      // The tap of the owner on the button that confirms finds no task. The thread is told so,
+      // nobody is notified, and the header stands as it stood.
+      said = machine.log().length;
+      const posted = machine.chat.thread(task).length;
+      const late = await machine.owner.click(stale, ACTIONS.setAuto);
+      assertAnsweredInTime(late, 'the tap on a question whose task is gone');
+      const told = await machine.until(
+        () => machine.chat.thread(task)[posted],
+        'the word that the thread holds no task',
+      );
+      assert.deepEqual(contentShown(told), shownAs(discord.notices.noSession()));
+      assert.deepEqual(told.notifies, NOBODY);
+      await machine.caughtUp();
+      await fake.barrier();
+      assert.deepEqual(clicksTold(machine, said), [
+        toldOfClick('a click named no session', place, { action: ACTIONS.setAuto }),
+      ]);
+      assert.deepEqual(machine.chat.message(control.id), stale);
+      // No task was begun for it: the state file holds none, no agent runs, and the model was
+      // asked nothing since the one turn of the task.
+      assert.deepEqual(machine.state()?.sessions, []);
+      assert.deepEqual(agentsOf(third), []);
+      assert.equal(machine.model.requests.length, asked);
+      machine.model.assertReceivedModelRequest();
+
+      assert.deepEqual(await machine.stop(third), STOPPED_IN_ORDER);
+      assert.equal(third.stderr, '');
+      // Of all three daemons wrote, the owner may be notified of the word that the bridge is up.
+      assert.deepEqual(mentionedOwnerIn(machine), [word.id]);
+      assert.deepEqual(machine.chat.amiss(), []);
+    },
+  );
+
+  it(
+    'A click of the owner that names the button that confirms is the switch to the bridge, whatever its card shows, as the click of Slack is that a dialog confirmed, because the bridge keeps nothing of what a card asked: Discord makes no such click on a card that has not asked, and neither does the stand-in; handed to the daemon all the same in the place of the click of one tap of the owner on the button that asks, it switches the task, and the file that waited and the one behind it are written without the owner having been asked.',
+    AGENT,
+    async (t) => {
+      const prompt = 'Please write the two notes of this project, owl-4861.';
+      const done = 'Both notes are written, wren-4862.';
+      const machine = await bench.machine(t);
+      const { fake } = machine.chat;
+      const notes = join(machine.project, 'notes.txt');
+      const more = join(machine.project, 'more.txt');
+      const first = call('Write', { file_path: notes, content: 'first line\n' });
+      const second = call('Write', { file_path: more, content: 'another line\n' });
+      machine.script((view) => {
+        if (view.resultOf(second)) return say(done);
+        return view.resultOf(first) ? second : first;
+      });
+      const daemon = await machine.start();
+      await machine.until(() => machine.chat.top()[0], 'the word that the bridge is up');
+
+      // The task of the owner waits: its card asks whether the first file may be written, and
+      // its header has its one button, which only asks.
+      const task = machine.owner.write(prompt);
+      const card = await messageOffering(machine, task, ACTIONS.approve, 'the approval card');
+      const asked = await machine.until(() => machine.state()?.approvals[0], 'the approval to be stored');
+      const [control] = machine.chat.thread(task);
+      assert.ok(control !== undefined, machine.report());
+      const begun = machine.session();
+      assert.ok(begun !== undefined, 'the state file holds the session while its turn runs');
+      const switching = `${ACTIONS.setAuto}|${begun.id}`;
+      const said = machine.log().length;
+
+      // Nobody can press the button that confirms on that header: it does not carry it, and
+      // Discord makes a click for a button a message carries, as the stand-in does.
+      assert.throws(() => fake.owner.click(control.id, switching), /has no component/);
+      // The owner taps the button that asks, once. The click Discord makes of the tap names that
+      // button. This one is put on the session of the daemon naming the button that confirms.
+      withClicksChanged(fake, namedAs(switching), () => {
+        fake.owner.click(control.id, customIdOf(control, QUESTION_ACTIONS.askAuto));
+      });
+
+      // The bridge takes it for the switch: the task is in automatic mode. The file that waited
+      // is allowed and the second is written without a card, and the header says which mode the
+      // task is in. It was drawn once since it was posted, and never asked.
+      const allowed = await resultSeenByModel(machine, first);
+      assert.equal(allowed.isError, false, allowed.text);
+      const unasked = await resultSeenByModel(machine, second);
+      assert.equal(unasked.isError, false, unasked.text);
+      await messageSaying(machine, task, done, 'the answer');
+      assert.deepEqual(
+        [readFileSync(notes, 'utf8'), readFileSync(more, 'utf8')],
+        ['first line\n', 'another line\n'],
+      );
+      const line = await withoutButtons(machine, card, 'the card to be replaced');
+      assert.ok(showsCard(line, discord.approvalResolved('allowed', asked.summary)), machine.report());
+      const rested = await sessionAtRest(machine, 'the session to come to rest');
+      assert.equal(rested.mode, 'auto');
+      await machine.until(
+        () => showsCard(machine.chat.message(control.id), headerOf(machine, begun.id, 'auto')),
+        'the header to say that the task is in automatic mode',
+      );
+      assert.deepEqual(
+        fake.world.message(control.id)?.sent.map((request) => request.kind),
+        ['create', 'edit'],
+      );
+      machine.model.assertReceivedModelRequest();
+
+      assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
+      // The log tells of one click, on the button that switches.
+      assert.deepEqual(clicksTold(machine, said), [
+        toldOfClick('a click was handed to its session', `${task.id}:${control.id}`, {
+          action: ACTIONS.setAuto,
+          session: begun.id,
+        }),
+      ]);
+      assert.deepEqual(machine.chat.amiss(), []);
     },
   );
 });

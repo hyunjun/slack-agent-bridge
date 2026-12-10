@@ -258,34 +258,66 @@ describe('what the renderer of the toy builds, sent to a fake chat of the toy', 
       await chat.post(thread, md(`${toy.mentionPrefix(TOY_OWNER)}\n\n${chunk}`));
     }
 
-    const control = toy.controlCard({
+    const session = {
       sessionId: 's-1',
       agent: 'claude',
       machine: HOSTILE,
       cwd: `/srv/${HOSTILE}`,
       mode: 'ask',
-    });
+    } as const;
+    const control = toy.controlCard(session);
     const posted = await chat.post(thread, cardMessage(control));
-    assert.deepEqual(chat.buttons(posted), [], 'no button asks a question on the toy');
-
-    const { card: approval, attachment } = toy.approvalCard(
-      { id: 'r1', kind: 'command', tool: HOSTILE, summary: HOSTILE, detail: HOSTILE, escalation: true },
-      {
-        agent: 'claude',
-        sessionId: 's-1',
-        approvalId: 'ap-1',
-        mode: 'ask',
-        machine: HOSTILE,
-        cwd: '/srv/site',
-        offers: ['approve', 'deny', 'approve_auto'],
-      },
+    assert.deepEqual(
+      chat.buttons(posted),
+      [{ actionId: 'session.ask_auto', value: 's-1', label: '자동 모드로' }],
+      'no button asks a question on the toy: the switch is offered by a button that only asks',
     );
+    // The card that asks takes the place of the card, and the card takes its place again.
+    await chat.update(posted, cardMessage(toy.controlCard({ ...session, asking: true })));
+    assert.deepEqual(
+      chat.buttons(posted).map((each) => each.actionId),
+      ['session.cancel_auto', 'session.set_auto'],
+    );
+    await chat.update(posted, cardMessage(control));
+    assert.deepEqual(
+      chat.buttons(posted).map((each) => each.actionId),
+      ['session.ask_auto'],
+    );
+
+    const request = {
+      id: 'r1',
+      kind: 'command',
+      tool: HOSTILE,
+      summary: HOSTILE,
+      detail: HOSTILE,
+      escalation: true,
+    } as const;
+    const where = {
+      agent: 'claude',
+      sessionId: 's-1',
+      approvalId: 'ap-1',
+      mode: 'ask',
+      machine: HOSTILE,
+      cwd: '/srv/site',
+      offers: ['approve', 'deny', 'approve_auto'],
+    } as const;
+    const { card: approval, attachment } = toy.approvalCard(request, where);
     assert.ok(attachment !== undefined, 'a detail with a fence goes into a file');
     await chat.upload(thread, attachment);
     const asked = await chat.post(thread, cardMessage(toy.withMention(approval, TOY_OWNER)));
     assert.deepEqual(
       chat.buttons(asked).map((each) => each.actionId),
-      ['approval.approve', 'approval.deny'],
+      ['approval.approve', 'approval.deny', 'approval.ask_auto'],
+    );
+    const asking = toy.approvalCard(request, { ...where, asking: true }).card;
+    await chat.update(asked, cardMessage(toy.withMention(asking, TOY_OWNER)));
+    assert.deepEqual(
+      chat.buttons(asked).map((each) => each.actionId),
+      ['approval.cancel_auto', 'approval.approve_auto'],
+    );
+    assert.ok(
+      chat.buttons(asked).every((each) => each.confirm === undefined),
+      'a button of the question carries no dialog',
     );
     await chat.update(asked, cardMessage(toy.approvalResolved('approved', HOSTILE)));
     await chat.update(posted, cardMessage(toy.notices.modeChanged('auto')));
@@ -442,34 +474,66 @@ describe("a fake chat for Discord's chat profile", () => {
       await chat.post(thread, md(`${discord.mentionPrefix(DISCORD_OWNER)}\n\n${chunk}`));
     }
 
-    const control = discord.controlCard({
+    const session = {
       sessionId: 's-1',
       agent: 'claude',
       machine: HOSTILE,
       cwd: `/srv/${HOSTILE}`,
       mode: 'ask',
-    });
+    } as const;
+    const control = discord.controlCard(session);
     const posted = await chat.post(thread, cardMessage(control));
-    assert.deepEqual(chat.buttons(posted), [], 'no button asks a question on Discord');
-
-    const { card: approval, attachment } = discord.approvalCard(
-      { id: 'r1', kind: 'command', tool: HOSTILE, summary: HOSTILE, detail: HOSTILE, escalation: true },
-      {
-        agent: 'claude',
-        sessionId: 's-1',
-        approvalId: 'ap-1',
-        mode: 'ask',
-        machine: HOSTILE,
-        cwd: '/srv/site',
-        offers: ['approve', 'deny', 'approve_auto'],
-      },
+    assert.deepEqual(
+      chat.buttons(posted),
+      [{ actionId: 'session.ask_auto', value: 's-1', label: '자동 모드로' }],
+      'no button asks a question on Discord: the switch is offered by a button that only asks',
     );
+    // The card that asks takes the place of the card, and the card takes its place again.
+    await chat.update(posted, cardMessage(discord.controlCard({ ...session, asking: true })));
+    assert.deepEqual(
+      chat.buttons(posted).map((each) => each.actionId),
+      ['session.cancel_auto', 'session.set_auto'],
+    );
+    await chat.update(posted, cardMessage(control));
+    assert.deepEqual(
+      chat.buttons(posted).map((each) => each.actionId),
+      ['session.ask_auto'],
+    );
+
+    const request = {
+      id: 'r1',
+      kind: 'command',
+      tool: HOSTILE,
+      summary: HOSTILE,
+      detail: HOSTILE,
+      escalation: true,
+    } as const;
+    const where = {
+      agent: 'claude',
+      sessionId: 's-1',
+      approvalId: 'ap-1',
+      mode: 'ask',
+      machine: HOSTILE,
+      cwd: '/srv/site',
+      offers: ['approve', 'deny', 'approve_auto'],
+    } as const;
+    const { card: approval, attachment } = discord.approvalCard(request, where);
     assert.ok(attachment !== undefined, 'a detail with a fence goes into a file');
     await chat.upload(thread, attachment);
     const asked = await chat.post(thread, cardMessage(discord.withMention(approval, DISCORD_OWNER)));
     assert.deepEqual(
       chat.buttons(asked).map((each) => each.actionId),
-      ['approval.approve', 'approval.deny'],
+      ['approval.approve', 'approval.deny', 'approval.ask_auto'],
+    );
+    const asking = discord.approvalCard(request, { ...where, asking: true }).card;
+    await chat.update(asked, cardMessage(discord.withMention(asking, DISCORD_OWNER)));
+    assert.deepEqual(
+      chat.buttons(asked).map((each) => each.actionId),
+      ['approval.cancel_auto', 'approval.approve_auto'],
+    );
+    assert.ok(
+      chat.buttons(asked).every((each) => each.confirm === undefined),
+      'a button of the question carries no dialog',
     );
     await chat.update(asked, cardMessage(discord.approvalResolved('approved', HOSTILE)));
     await chat.update(posted, cardMessage(discord.notices.modeChanged('auto')));

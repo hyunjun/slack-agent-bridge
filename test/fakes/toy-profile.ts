@@ -20,7 +20,8 @@
  * - In a Markdown message nothing protects an at sign, code or not, and a closing square bracket
  *   directly in front of an opening parenthesis makes a link with a hidden target.
  * - Preformatted text ends at a run of three backticks, so the toy writes such a run with the
- *   full-width form of the backtick. No button asks a question before its click is delivered.
+ *   full-width form of the backtick. No button asks a question before its click is delivered:
+ *   a click that needs confirmation takes a second tap on the card.
  * - A message, a card, a line, a file name and an answer hold far less than on Slack, and the
  *   outbox may send faster.
  * - The id of a message is no time, whatever it looks like: a message says when it was sent
@@ -177,6 +178,8 @@ export const toyProfile: ChatProfile = {
     asksForProject: '프로젝트를 고르지 않은 로비 글에는 버튼으로 프로젝트를 묻습니다.',
     runsInDefault: '프로젝트를 고르지 않은 로비 글은 기본 프로젝트에서 실행합니다.',
   },
+
+  confirmation: 'second_tap',
 
   messageIdIsTime: false,
 

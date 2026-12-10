@@ -1,8 +1,9 @@
 /**
  * What the renderer and `safeAnswer` build under every chat profile: Slack's, a toy that differs
  * from it in everything the type allows, profiles made from the toy for the sizes of the
- * dialog, the fence, and the smallest sizes there are, Slack's writers at small sizes, where
- * the lines of a card can hold more than the whole card, and Discord's.
+ * dialog, the fence, and the smallest sizes there are for each way of confirming a click,
+ * Slack's writers at small sizes, where the lines of a card can hold more than the whole card,
+ * and Discord's.
  *
  * Every builder, every notice, every Markdown text and every plan of an answer is tried with
  * input that is hostile to each of these services, and held to the chat profile it was built
@@ -32,9 +33,16 @@ import type {
   OpenRefusal,
   ProjectChoice,
   Renderer,
+  SessionView,
   StoppedReason,
 } from '../../src/core/renderer.ts';
-import { ACTIONS, agentFailures, cardMessage, createRenderer } from '../../src/core/renderer.ts';
+import {
+  ACTIONS,
+  agentFailures,
+  cardMessage,
+  createRenderer,
+  QUESTION_ACTIONS,
+} from '../../src/core/renderer.ts';
 import type {
   AgentKind,
   ApprovalChoice,
@@ -52,6 +60,7 @@ import {
 } from '../fakes/discord-safety.ts';
 import { type SafetyJudge, slackSafety } from '../fakes/fake-chat.ts';
 import {
+  type Asking,
   assertProfileContract,
   SMALLEST_FILE_NAME_LENGTH,
   smallestCardLimits,
@@ -84,18 +93,29 @@ function toyWith(sizes: Partial<CardLimits>): ChatProfile {
 }
 
 /**
- * The toy at the smallest sizes under which every card of the renderer fits. A Markdown message
- * holds exactly its own help text at its longest: every agent, every command, and a machine
- * name of 60 characters that the neutraliser of the toy lengthens as much as it can. A piece of
- * an answer is as long as the card that shows one as plain text holds whole at these sizes,
- * where the two lines of that card are cut to make room for it.
+ * A chat profile that confirms by the dialog of a button, with the writers and the sizes of
+ * `profile`. Where those sizes have no room for the dialog, the switch to automatic mode is left
+ * out of its cards.
  */
-const SMALLEST: ChatProfile = (() => {
+function byDialog(profile: ChatProfile): ChatProfile {
+  return { ...profile, confirmation: 'dialog' };
+}
+
+/**
+ * The toy at the smallest sizes under which every card of the renderer fits, for a way of
+ * asking before the switch to automatic mode. A Markdown message holds exactly its own help
+ * text at its longest: every agent, every command, and a machine name of 60 characters that the
+ * neutraliser of the toy lengthens as much as it can. A piece of an answer is as long as the
+ * card that shows one as plain text holds whole at these sizes, where the two lines of that
+ * card are cut to make room for it.
+ */
+function smallestToy(asking: 'never' | 'second_tap'): ChatProfile {
   const sized: ChatProfile = {
     ...toyProfile,
+    confirmation: asking === 'second_tap' ? 'second_tap' : 'dialog',
     limits: {
       ...toyProfile.limits,
-      card: smallestCardLimits(toyProfile.mention.longest, false),
+      card: smallestCardLimits(toyProfile.mention.longest, asking === 'second_tap' ? asking : false),
       fileNameLength: SMALLEST_FILE_NAME_LENGTH,
       markdownLength: 100_000,
     },
@@ -110,7 +130,19 @@ const SMALLEST: ChatProfile = (() => {
     limits: { ...sized.limits, markdownLength: longestHelp },
     answer: { ...sized.answer, chunkLength: piece },
   };
-})();
+}
+
+/**
+ * The toy at the smallest sizes of a chat profile whose cards never ask: it confirms by a
+ * dialog that its sizes have no room for, so the switch to automatic mode is left out.
+ */
+const SMALLEST: ChatProfile = smallestToy('never');
+
+/**
+ * The toy at the smallest sizes of a chat profile that confirms by a second tap: a card has one
+ * line more, the question of an approval, and the whole card one character more for it.
+ */
+const SMALLEST_TWO_TAPS: ChatProfile = smallestToy('second_tap');
 
 /**
  * Slack's writers at small sizes: a card of 1,900 characters whose lines hold up to 1,000 each
@@ -159,6 +191,12 @@ type Subject = {
   toy: boolean;
   /** Whether a button can ask its question under the chat profile. */
   asks: boolean;
+  /**
+   * Whether a click that needs confirmation takes a second tap under the chat profile: no
+   * button carries a dialog there, and the switch to automatic mode is offered by a button that
+   * only asks. Absent means that it does not.
+   */
+  secondTap?: true;
   /** Whether its sizes leave every sentence of the renderer whole, and a short detail inside its card. */
   roomy: boolean;
   /** How many generated inputs every builder is tried with, besides the strange ones. */
@@ -188,12 +226,13 @@ const SUBJECTS: readonly Subject[] = [
     owners: [TOY_OWNER],
     toy: true,
     asks: false,
+    secondTap: true,
     roomy: true,
     seeds: 40,
   },
   {
     name: 'the toy with room for the dialog of a button',
-    profile: toyWith({ confirmTitleLength: 16, confirmTextLength: 90, confirmButtonLength: 8 }),
+    profile: byDialog(toyWith({ confirmTitleLength: 16, confirmTextLength: 90, confirmButtonLength: 8 })),
     judge: toySafety,
     owners: [TOY_OWNER],
     toy: true,
@@ -203,7 +242,7 @@ const SUBJECTS: readonly Subject[] = [
   },
   {
     name: 'the toy with a dialog whose text is too small for the question',
-    profile: toyWith({ confirmTitleLength: 16, confirmTextLength: 10, confirmButtonLength: 8 }),
+    profile: byDialog(toyWith({ confirmTitleLength: 16, confirmTextLength: 10, confirmButtonLength: 8 })),
     judge: toySafety,
     owners: [TOY_OWNER],
     toy: true,
@@ -218,6 +257,7 @@ const SUBJECTS: readonly Subject[] = [
     owners: [TOY_OWNER],
     toy: true,
     asks: false,
+    secondTap: true,
     roomy: true,
     seeds: 10,
   },
@@ -228,6 +268,17 @@ const SUBJECTS: readonly Subject[] = [
     owners: [TOY_OWNER],
     toy: true,
     asks: false,
+    roomy: false,
+    seeds: 40,
+  },
+  {
+    name: 'the toy at the smallest sizes of a card that asks by a second tap',
+    profile: SMALLEST_TWO_TAPS,
+    judge: toySafety,
+    owners: [TOY_OWNER],
+    toy: true,
+    asks: false,
+    secondTap: true,
     roomy: false,
     seeds: 40,
   },
@@ -248,11 +299,17 @@ const SUBJECTS: readonly Subject[] = [
     owners: [DISCORD_OWNER, LONGEST_DISCORD_OWNER],
     toy: false,
     asks: false,
+    secondTap: true,
     roomy: true,
     seeds: 40,
     foreign: SLACK_OWNER,
   },
 ];
+
+/** How the cards of a subject ask before the switch to automatic mode, as the smallest sizes go by it. */
+function askingOf(subject: Subject): Asking | boolean {
+  return subject.secondTap === true ? 'second_tap' : subject.asks;
+}
 
 /** A user id that is none of the subject's chat profile: one of another chat service. */
 function foreignId(subject: Subject): string {
@@ -616,6 +673,19 @@ const CARDS: { readonly [Name in CardBuilder]: readonly ((r: Renderer, s: Strang
         autoAvailable: s.flag,
       }),
     (r, s) => r.controlCard({ sessionId: s.id, agent: 'claude', machine: s.text, cwd: s.text, mode: 'ask' }),
+    // The card that asks whether to switch to automatic mode, where a card asks by a second tap.
+    (r, s) =>
+      r.controlCard({
+        sessionId: s.id,
+        agent: s.word as AgentKind,
+        machine: s.text,
+        cwd: s.text,
+        project: s.text,
+        home: s.text,
+        mode: 'ask',
+        modeApplies: s.word as 'now',
+        asking: true,
+      }),
   ],
   activityCard: [
     (r, s) =>
@@ -701,6 +771,46 @@ const CARDS: { readonly [Name in CardBuilder]: readonly ((r: Renderer, s: Strang
           machine: s.text,
           cwd: '/srv/session',
           offers: EVERY_CHOICE,
+        },
+      ),
+    // The same with one line more: the card that asks whether to approve and switch to automatic
+    // mode, where a card asks by a second tap.
+    (r, s) =>
+      r.approvalCard(
+        {
+          id: s.id,
+          kind: 'edit',
+          tool: s.text,
+          summary: s.text,
+          detail: `${ZERO_WIDTH_SPACE}${s.text}`,
+          paths: [s.text, s.text, s.text, s.text],
+          host: s.text,
+          cwd: s.text,
+          escalation: true,
+        },
+        {
+          agent: 'codex',
+          sessionId: s.id,
+          approvalId: s.id,
+          mode: 'ask',
+          machine: s.text,
+          cwd: '/srv/session',
+          offers: EVERY_CHOICE,
+          asking: true,
+        },
+      ),
+    (r, s) =>
+      r.approvalCard(
+        { id: s.id, kind: 'command', tool: s.text, summary: s.text, detail: s.text, escalation: false },
+        {
+          agent: 'claude',
+          sessionId: s.id,
+          approvalId: s.id,
+          mode: 'ask',
+          machine: s.text,
+          cwd: s.text,
+          offers: EVERY_CHOICE,
+          asking: s.flag,
         },
       ),
   ],
@@ -1379,7 +1489,8 @@ describe('a button that asks before its click is delivered', () => {
     ...(autoAvailable === undefined ? {} : { autoAvailable }),
   });
 
-  for (const subject of SUBJECTS) {
+  // A chat profile that confirms by a second tap has no such button: see the tests below these.
+  for (const subject of SUBJECTS.filter((each) => each.secondTap !== true)) {
     const renderer = createRenderer(subject.profile);
     const where = subject.asks ? 'is offered with its question' : 'is left out, and so is its question';
 
@@ -1445,6 +1556,438 @@ describe('a button that asks before its click is delivered', () => {
         assert.equal(cardProblem(card, subject.profile.limits), undefined);
         for (const button of card.buttons ?? []) {
           assert.equal(button.confirm !== undefined, button.actionId === ACTIONS.approveAndAuto);
+        }
+      }
+    });
+
+    it(`under ${subject.name} no card asks by a second tap: a view that asks is built as the card it is, and no button of a question stands on it`, () => {
+      const session = { sessionId: ID, agent: 'claude', machine: 'mbp', cwd: '/srv/site' } as const;
+      for (const mode of ['ask', 'auto'] as const) {
+        const control = renderer.controlCard({ ...session, mode });
+        assert.deepEqual(renderer.controlCard({ ...session, mode, asking: true }), control, `mode ${mode}`);
+        assert.deepEqual(noQuestionOn(control), [], `mode ${mode}`);
+      }
+      for (const offers of [EVERY_CHOICE, ['approve', 'deny'] as const]) {
+        const asked = renderer.approvalCard(request, context(offers));
+        assert.deepEqual(renderer.approvalCard(request, { ...context(offers), asking: true }), asked);
+        assert.deepEqual(noQuestionOn(asked.card), []);
+      }
+    });
+  }
+
+  /** The buttons of a question a card carries: none, under a chat profile that confirms by a dialog. */
+  function noQuestionOn(card: Card): string[] {
+    const question: readonly string[] = Object.values(QUESTION_ACTIONS);
+    return actionIds(card).filter((actionId) => question.includes(actionId));
+  }
+
+  it('is the way of every chat profile that does not say that it confirms by a second tap: what else it says, or nothing, offers the switch behind a dialog that fits and leaves it out behind one that does not', () => {
+    const others: readonly unknown[] = [undefined, null, '', 'dialog', 'SECOND_TAP', 'second tap', true, 2];
+    const roomy = toyWith({ confirmTitleLength: 16, confirmTextLength: 90, confirmButtonLength: 8 });
+    for (const said of others) {
+      const says = (profile: ChatProfile): ChatProfile =>
+        ({ ...profile, confirmation: said }) as unknown as ChatProfile;
+      const label = `a chat profile that says ${JSON.stringify(said)}`;
+      const session = {
+        sessionId: ID,
+        agent: 'claude',
+        machine: 'mbp',
+        cwd: '/srv/site',
+        mode: 'ask',
+      } as const;
+      // The sizes of the toy have no room for a dialog: nothing that needs confirmation is offered.
+      const without = createRenderer(says(toyProfile));
+      assert.deepEqual(actionIds(without.controlCard({ ...session, asking: true })), [], label);
+      assert.deepEqual(actionIds(without.activityCard(activity('ask', true))), [ACTIONS.stop], label);
+      assert.deepEqual(
+        actionIds(without.approvalCard(request, { ...context(EVERY_CHOICE), asking: true }).card),
+        [ACTIONS.approve, ACTIONS.deny],
+        label,
+      );
+      // With room for it, the switch stands behind its dialog, on all three cards.
+      const within = createRenderer(says(roomy));
+      const asking = [
+        within.controlCard(session),
+        within.activityCard(activity('ask', true)),
+        within.approvalCard(request, context(EVERY_CHOICE)).card,
+      ].map((card) => (card.buttons ?? []).filter((button) => button.confirm !== undefined));
+      assert.deepEqual(
+        asking.map((buttons) => buttons.map((button) => button.actionId)),
+        [[ACTIONS.setAuto], [ACTIONS.setAuto], [ACTIONS.approveAndAuto]],
+        label,
+      );
+    }
+  });
+});
+
+// ----------------------------------------------------------------------------- the question by a second tap
+
+describe('a card that asks by a second tap', () => {
+  /** An id every chat profile here can carry in a button, the smallest one too. */
+  const ID = 'x';
+
+  const session = (over: Partial<SessionView> = {}): SessionView => ({
+    sessionId: ID,
+    agent: 'claude',
+    machine: 'mbp',
+    cwd: '/srv/site',
+    mode: 'ask',
+    ...over,
+  });
+  const context = (offers: readonly ApprovalChoice[], asking?: unknown): ApprovalContext => ({
+    agent: 'claude',
+    sessionId: ID,
+    approvalId: ID,
+    mode: 'ask',
+    machine: 'mbp',
+    cwd: '/srv/site',
+    offers,
+    ...(asking === undefined ? {} : { asking: asking as boolean }),
+  });
+  const request = (over: Partial<PermissionRequest> = {}): PermissionRequest => ({
+    id: 'r1',
+    kind: 'command',
+    tool: 'Bash',
+    summary: 'npm test',
+    detail: 'npm test',
+    escalation: false,
+    ...over,
+  });
+  const activity = (mode: Mode, autoAvailable: boolean | undefined): ActivityView => ({
+    sessionId: ID,
+    mode,
+    phase: 'running',
+    steps: [],
+    elapsedMs: 0,
+    ...(autoAvailable === undefined ? {} : { autoAvailable }),
+  });
+
+  // The words of the question are those of the dialog a card of Slack carries in front of the
+  // same click, and the button that asks is labelled as the button with that dialog is.
+  const slack = createRenderer(slackProfile);
+  const toAuto = slack.controlCard(session()).buttons?.[0];
+  const third = slack.approvalCard(request(), context(EVERY_CHOICE)).card.buttons?.[2];
+  type Dialog = NonNullable<NonNullable<typeof toAuto>['confirm']>;
+
+  /** The line of a question as a chat profile writes it: the title of the dialog in bold, and its text. */
+  function lineOf(profile: ChatProfile, dialog: Dialog): string {
+    return `❓ ${profile.card.bold(`${dialog.title}:`)} ${dialog.text}`;
+  }
+
+  /** The dialog of a button of Slack; the test fails where the button has none. */
+  function dialogOf(button: typeof toAuto): Dialog {
+    assert.ok(button?.confirm !== undefined, 'the button of Slack carries a dialog');
+    return button.confirm;
+  }
+
+  it('reads its words from the dialog of Slack: the two questions there are the switch to automatic mode and the approval that switches', () => {
+    assert.equal(toAuto?.actionId, ACTIONS.setAuto);
+    assert.equal(third?.actionId, ACTIONS.approveAndAuto);
+    assert.deepEqual(dialogOf(toAuto), {
+      title: '자동 모드로 전환',
+      text: '작업 디렉터리 안의 수정과 샌드박스 안 명령을 묻지 않고 실행합니다. 경계를 넘는 요청은 계속 승인을 요청합니다.',
+      confirm: '자동으로 전환',
+      deny: '취소',
+    });
+    assert.deepEqual(dialogOf(third), {
+      title: '승인하고 자동 모드로 전환',
+      text: '이 요청을 승인하고, 이후에는 작업 디렉터리 안의 수정과 샌드박스 안 명령을 묻지 않고 실행합니다. 경계를 넘는 요청은 계속 승인을 요청합니다.',
+      confirm: '승인 + 자동',
+      deny: '취소',
+    });
+  });
+
+  it('has four buttons of its own, each under an id that is no id of a click', () => {
+    assert.deepEqual(QUESTION_ACTIONS, {
+      askAuto: 'session.ask_auto',
+      cancelAuto: 'session.cancel_auto',
+      askApproveAndAuto: 'approval.ask_auto',
+      cancelApproveAndAuto: 'approval.cancel_auto',
+    });
+    const clicks: readonly string[] = Object.values(ACTIONS);
+    for (const actionId of Object.values(QUESTION_ACTIONS)) {
+      assert.ok(!clicks.includes(actionId), actionId);
+      assert.ok(
+        actionId.length <= ACTIONS.approveAndAuto.length,
+        `${actionId} is no longer than the longest id`,
+      );
+    }
+  });
+
+  for (const subject of SUBJECTS.filter((each) => each.secondTap === true)) {
+    const { profile } = subject;
+    const renderer = createRenderer(profile);
+    const fits = (card: Card, label: string): void => {
+      assert.equal(cardProblem(card, profile.limits), undefined, label);
+      for (const owner of subject.owners) {
+        assert.equal(cardProblem(renderer.withMention(card, owner), profile.limits), undefined, label);
+      }
+    };
+
+    it(`under ${subject.name} the control card offers the switch to automatic mode by a button that only asks, the activity message does not offer it, and no button carries a dialog`, () => {
+      const ask = [QUESTION_ACTIONS.askAuto];
+      const back = [ACTIONS.setAsk];
+      // The mode of the session, what the caller says of automatic mode, and what the two cards offer.
+      const rows: readonly (readonly [Mode, boolean | undefined, readonly string[], readonly string[]])[] = [
+        ['ask', true, ask, []],
+        ['ask', undefined, ask, []],
+        ['ask', false, [], []],
+        ['auto', true, back, back],
+        ['auto', false, back, back],
+        ['surprise' as Mode, true, back, back],
+      ];
+      for (const [mode, autoAvailable, onControl, onActivity] of rows) {
+        const label = `mode ${mode}, automatic mode ${String(autoAvailable)}`;
+        const control = renderer.controlCard(
+          session({ mode, ...(autoAvailable === undefined ? {} : { autoAvailable }) }),
+        );
+        assert.deepEqual(actionIds(control), onControl, `the control card: ${label}`);
+        const shown = renderer.activityCard(activity(mode, autoAvailable));
+        assert.deepEqual(actionIds(shown), [ACTIONS.stop, ...onActivity], `the activity card: ${label}`);
+        for (const card of [control, shown]) {
+          assert.ok(
+            (card.buttons ?? []).every((button) => button.confirm === undefined),
+            `${label}: a button with a dialog`,
+          );
+          fits(card, label);
+        }
+      }
+      // The button that asks carries the session id and the words of the button with the dialog.
+      assert.deepEqual(renderer.controlCard(session()).buttons, [
+        { actionId: QUESTION_ACTIONS.askAuto, value: ID, label: toAuto?.label },
+      ]);
+    });
+
+    it(`under ${subject.name} the control card that asks is that card with one line more, and with two buttons in the place of its one: the first cancels and the second switches`, () => {
+      const dialog = dialogOf(toAuto);
+      for (const over of [{}, { modeApplies: 'next_turn' as const }, { project: 'site', home: '/srv' }]) {
+        const card = renderer.controlCard(session(over));
+        const asking = renderer.controlCard(session({ ...over, asking: true }));
+        assert.deepEqual(asking.lines.slice(0, -1), card.lines, 'every line of the card, in its order');
+        assert.equal(asking.lines.length, card.lines.length + 1);
+        if (subject.roomy) assert.equal(asking.lines.at(-1), lineOf(profile, dialog));
+        assert.deepEqual(
+          [asking.header, asking.fallback, asking.code],
+          [card.header, card.fallback, card.code],
+        );
+        assert.deepEqual(asking.buttons, [
+          { actionId: QUESTION_ACTIONS.cancelAuto, value: ID, label: dialog.deny },
+          { actionId: ACTIONS.setAuto, value: ID, label: dialog.confirm, style: 'primary' },
+        ]);
+        fits(asking, 'the card that asks');
+      }
+    });
+
+    it(`under ${subject.name} a view of the control card that asks where the card offers no switch to automatic mode, or that does not say exactly that it asks, is built as the card without the question`, () => {
+      // What the view holds, and what it holds without the word that it asks.
+      const rows: readonly (readonly [string, Partial<SessionView>])[] = [
+        ['a session in automatic mode', { mode: 'auto' }],
+        ['a machine where automatic mode cannot be used', { autoAvailable: false }],
+        ['a mode this version does not know', { mode: 'surprise' as Mode }],
+      ];
+      for (const [label, over] of rows) {
+        assert.deepEqual(
+          renderer.controlCard(session({ ...over, asking: true })),
+          renderer.controlCard(session(over)),
+          label,
+        );
+      }
+      for (const said of [false, 'true', 1, {}, null]) {
+        assert.deepEqual(
+          renderer.controlCard(session({ asking: said as boolean })),
+          renderer.controlCard(session()),
+          `asking: ${JSON.stringify(said)}`,
+        );
+      }
+    });
+
+    it(`under ${subject.name} the card of an approval offers its third choice by a button that only asks, in the place of the third choice, and no button carries a dialog`, () => {
+      const ask = QUESTION_ACTIONS.askApproveAndAuto;
+      // The choices the approval offers, and the buttons of its card.
+      const rows: readonly (readonly [readonly ApprovalChoice[], readonly string[]])[] = [
+        [EVERY_CHOICE, [ACTIONS.approve, ACTIONS.deny, ask]],
+        [
+          ['approve_auto', 'deny', 'approve'],
+          [ACTIONS.approve, ACTIONS.deny, ask],
+        ],
+        [
+          ['approve', 'deny'],
+          [ACTIONS.approve, ACTIONS.deny],
+        ],
+        [
+          ['deny', 'approve_auto'],
+          [ACTIONS.deny, ask],
+        ],
+        [['approve_auto'], [ask]],
+        [[], []],
+      ];
+      for (const [offers, buttons] of rows) {
+        const { card } = renderer.approvalCard(request(), context(offers));
+        assert.deepEqual(actionIds(card), buttons, `offers ${offers.join(', ')}`);
+        assert.ok((card.buttons ?? []).every((button) => button.confirm === undefined));
+        assert.ok((card.buttons ?? []).every((button) => button.value === ID));
+        fits(card, `offers ${offers.join(', ')}`);
+      }
+      assert.deepEqual(renderer.approvalCard(request(), context(EVERY_CHOICE)).card.buttons?.[2], {
+        actionId: ask,
+        value: ID,
+        label: third?.label,
+      });
+    });
+
+    it(`under ${subject.name} the card of an approval that asks is that card with one line more and the same detail, and with exactly two buttons in the place of its buttons: the first cancels and the second approves and switches`, () => {
+      const dialog = dialogOf(third);
+      // A detail the card shows whole, and one that goes into a file.
+      const details = ['npm test', `${ZERO_WIDTH_SPACE}${'x'.repeat(3000)}`];
+      const offered: readonly (readonly ApprovalChoice[])[] = [
+        EVERY_CHOICE,
+        ['approve_auto'],
+        ['deny', 'approve_auto'],
+      ];
+      for (const detail of details) {
+        for (const offers of offered) {
+          for (const escalation of [false, true]) {
+            const label = `a detail of ${detail.length} characters, offers ${offers.join(', ')}, escalation ${escalation}`;
+            const asked = request({ detail, escalation });
+            const { card, attachment } = renderer.approvalCard(asked, context(offers));
+            const asking = renderer.approvalCard(asked, context(offers, true));
+            assert.deepEqual(asking.card.lines.slice(0, -1), card.lines, `${label}: every line of the card`);
+            assert.equal(asking.card.lines.length, card.lines.length + 1, label);
+            if (subject.roomy) assert.equal(asking.card.lines.at(-1), lineOf(profile, dialog), label);
+            assert.deepEqual(
+              [asking.card.header, asking.card.fallback, asking.card.code, asking.attachment],
+              [card.header, card.fallback, card.code, attachment],
+              `${label}: the same detail, and the same file`,
+            );
+            assert.deepEqual(
+              asking.card.buttons,
+              [
+                { actionId: QUESTION_ACTIONS.cancelApproveAndAuto, value: ID, label: dialog.deny },
+                {
+                  actionId: ACTIONS.approveAndAuto,
+                  value: ID,
+                  label: dialog.confirm,
+                  style: escalation ? 'danger' : 'primary',
+                },
+              ],
+              label,
+            );
+            fits(asking.card, label);
+          }
+        }
+      }
+    });
+
+    it(`under ${subject.name} a context of an approval that asks where the card does not offer its third choice, or that does not say exactly that it asks, is built as the card without the question`, () => {
+      for (const offers of [['approve', 'deny'], ['deny'], []] as const) {
+        assert.deepEqual(
+          renderer.approvalCard(request(), context(offers, true)),
+          renderer.approvalCard(request(), context(offers)),
+          `offers ${offers.join(', ')}`,
+        );
+      }
+      for (const said of [false, 'true', 1, {}, null]) {
+        assert.deepEqual(
+          renderer.approvalCard(request(), context(EVERY_CHOICE, said)),
+          renderer.approvalCard(request(), context(EVERY_CHOICE)),
+          `asking: ${JSON.stringify(said)}`,
+        );
+      }
+    });
+
+    it(`under ${subject.name} a card and the card that asks differ in the last line of the one and in their buttons, whatever they hold: every other line, the header, the detail and its file are the same`, () => {
+      for (const [label, input] of strangeInputs(subject)) {
+        const view: SessionView = {
+          sessionId: input.id,
+          agent: 'claude',
+          machine: input.text,
+          cwd: input.text,
+          project: input.text,
+          home: input.text,
+          mode: 'ask',
+          modeApplies: input.word as 'now',
+        };
+        const control = renderer.controlCard(view);
+        const controlAsking = renderer.controlCard({ ...view, asking: true });
+        const where: ApprovalContext = {
+          agent: 'claude',
+          sessionId: input.id,
+          approvalId: input.id,
+          mode: 'ask',
+          machine: input.text,
+          cwd: input.text,
+          home: input.text,
+          offers: EVERY_CHOICE,
+        };
+        const asked: PermissionRequest = {
+          id: input.id,
+          kind: 'command',
+          tool: input.text,
+          summary: input.text,
+          detail: input.text,
+          paths: listOf(input, input.text),
+          host: input.text,
+          cwd: input.text,
+          escalation: input.flag,
+        };
+        const approval = renderer.approvalCard(asked, where);
+        const approvalAsking = renderer.approvalCard(asked, { ...where, asking: true });
+        assert.deepEqual(
+          approvalAsking.attachment,
+          approval.attachment,
+          `the file of an approval with ${label}`,
+        );
+        const pairs: readonly (readonly [string, Card, Card, readonly string[]])[] = [
+          ['the control card', control, controlAsking, [QUESTION_ACTIONS.cancelAuto, ACTIONS.setAuto]],
+          [
+            'an approval',
+            approval.card,
+            approvalAsking.card,
+            [QUESTION_ACTIONS.cancelApproveAndAuto, ACTIONS.approveAndAuto],
+          ],
+        ];
+        for (const [what, card, asking, two] of pairs) {
+          const here = `${what} with ${label}`;
+          // A button that cannot carry its id is left out, of the card and of the card that asks
+          // alike. Such a card has no button to ask with: it is the card without the question.
+          const carried = (card.buttons ?? []).length > 0;
+          if (!carried) {
+            assert.deepEqual(asking, card, `${here}: a question without the buttons that answer it`);
+            continue;
+          }
+          assert.deepEqual(asking.lines.slice(0, -1), card.lines, `${here}: a line is not what it was`);
+          assert.equal(asking.lines.length, card.lines.length + 1, here);
+          assert.deepEqual(
+            [asking.header, asking.fallback, asking.code],
+            [card.header, card.fallback, card.code],
+            here,
+          );
+          assert.deepEqual(actionIds(asking), two, `${here}: the buttons of the question`);
+          assertCard(subject, renderer, asking, here);
+        }
+      }
+    });
+
+    it(`under ${subject.name} no card shows the line of a question without the two buttons that answer it: a view that asks with an id no button can carry is built as the card without the question`, () => {
+      const tooLong = 'x'.repeat(profile.limits.card.buttonValueLength + 1);
+      for (const id of ['', tooLong, 7 as unknown as string]) {
+        const label = `an id of ${JSON.stringify(id).length - 2} characters`;
+        const control = renderer.controlCard(session({ sessionId: id, asking: true }));
+        assert.deepEqual(
+          control,
+          renderer.controlCard(session({ sessionId: id })),
+          `the control card: ${label}`,
+        );
+        assert.equal(control.buttons, undefined, `the control card: ${label}`);
+        const where = { ...context(EVERY_CHOICE), approvalId: id };
+        const approval = renderer.approvalCard(request(), { ...where, asking: true });
+        assert.deepEqual(approval, renderer.approvalCard(request(), where), `an approval: ${label}`);
+        assert.equal(approval.card.buttons, undefined, `an approval: ${label}`);
+        for (const card of [control, approval.card]) {
+          assert.ok(
+            !card.lines.some((line) => line.startsWith('❓')),
+            `${label}: a question nobody can answer`,
+          );
         }
       }
     });
@@ -1710,7 +2253,8 @@ describe('the sizes of a chat profile', () => {
         mode: 'ask',
         machine: 'mbp',
         cwd: '@'.repeat(95),
-        offers: EVERY_CHOICE,
+        // What a request that leaves the sandbox is offered: the card has no question to keep room for.
+        offers: ['approve', 'deny'],
       },
     );
     assert.ok(attachment !== undefined);
@@ -2164,7 +2708,7 @@ describe('the smallest sizes of a chat profile', () => {
     // A name of 60 characters makes the longest header, and long hostile text the longest lines.
     const labels = ['ordinary input', 'one very long word', 'hostile markup, very long', 'lists of 30'];
     for (const [base, roomy] of bases) {
-      const least = smallestCardLimits(base.profile.mention.longest, base.asks);
+      const least = smallestCardLimits(base.profile.mention.longest, askingOf(base));
       const inputs = strangeInputs(toy).filter(([label]) => labels.includes(label));
       assert.equal(inputs.length, labels.length);
       for (let combination = 1; combination < 2 ** together.length; combination += 1) {
@@ -2228,6 +2772,129 @@ describe('the smallest sizes of a chat profile', () => {
     assert.deepEqual(toySafety(cardMessage(mentioned), TOY_OWNER), [
       'card line 1 holds an at sign outside a closed span',
     ]);
+  });
+});
+
+describe('the smallest sizes of a chat profile that confirms by a second tap', () => {
+  const smallest = SMALLEST_TWO_TAPS.limits.card;
+  const M = SMALLEST_TWO_TAPS.mention.longest;
+
+  /** The toy at these sizes, with one size smaller still. */
+  function below(sizes: Partial<CardLimits>): ChatProfile {
+    return {
+      ...SMALLEST_TWO_TAPS,
+      limits: { ...SMALLEST_TWO_TAPS.limits, card: { ...smallest, ...sizes } },
+    };
+  }
+
+  /** An approval with every line its card can have and every choice, and a detail that goes into a file. */
+  function fullApproval(renderer: Renderer, asking: boolean): Card {
+    return renderer.approvalCard(
+      {
+        id: 'r1',
+        kind: 'command',
+        tool: 'Bash',
+        summary: 'npm test',
+        detail: `${ZERO_WIDTH_SPACE}${'x'.repeat(3000)}`,
+        paths: ['/srv/site/a'],
+        cwd: '/tmp',
+        escalation: true,
+      },
+      {
+        agent: 'claude',
+        sessionId: 'x',
+        approvalId: 'x',
+        mode: 'ask',
+        machine: 'mbp',
+        cwd: '/srv',
+        offers: EVERY_CHOICE,
+        asking,
+      },
+    ).card;
+  }
+
+  it('are those of a chat profile whose cards never ask, with one line more and one character more for it, and a third button', () => {
+    const never = smallestCardLimits(M, false);
+    assert.deepEqual(smallest, smallestCardLimits(M, 'second_tap'));
+    assert.deepEqual(smallest, {
+      ...never,
+      lines: never.lines + 1,
+      totalLength: never.totalLength + 1,
+      buttons: 3,
+    });
+  });
+
+  it('are what the contract of a chat profile asks of one that confirms by a second tap at the least', () => {
+    assertProfileContract(SMALLEST_TWO_TAPS, { ids: [TOY_OWNER], notIds: [] });
+    for (const name of Object.keys(smallest) as (keyof CardLimits)[]) {
+      if (smallest[name] === 0) continue;
+      assert.throws(
+        () => assertProfileContract(below({ [name]: smallest[name] - 1 }), { ids: [TOY_OWNER], notIds: [] }),
+        new RegExp(`limits\\.card\\.${name}`),
+        `one less than the smallest ${name}`,
+      );
+    }
+    // The sizes of a card that never asks are too small for one that asks by a second tap.
+    const tooSmall: ChatProfile = { ...SMALLEST, confirmation: 'second_tap' };
+    assert.throws(
+      () => assertProfileContract(tooSmall, { ids: [TOY_OWNER], notIds: [] }),
+      /limits\.card\.lines is 8: below 9/,
+    );
+  });
+
+  it('leave an approval and the approval that asks fitting, with every sentence cut: eight lines and nine, the file and the mention', () => {
+    const renderer = createRenderer(SMALLEST_TWO_TAPS);
+    const card = fullApproval(renderer, false);
+    assert.equal(card.lines.length, 8);
+    assert.deepEqual(actionIds(card), [ACTIONS.approve, ACTIONS.deny, QUESTION_ACTIONS.askApproveAndAuto]);
+    const asking = fullApproval(renderer, true);
+    assert.equal(asking.lines.length, 9);
+    assert.deepEqual(asking.lines.slice(0, -1), card.lines);
+    assert.deepEqual(actionIds(asking), [QUESTION_ACTIONS.cancelApproveAndAuto, ACTIONS.approveAndAuto]);
+    for (const each of [card, asking]) {
+      assert.equal(each.header, '…');
+      assert.ok(each.lines.every((line) => line.endsWith('…')));
+      const mentioned = renderer.withMention(each, TOY_OWNER);
+      assert.equal(mentioned.lines.length, 9);
+      assert.equal(cardProblem(mentioned, SMALLEST_TWO_TAPS.limits), undefined);
+    }
+    assert.equal(
+      renderer.withMention(asking, TOY_OWNER).lines[0],
+      `${renderer.mentionPrefix(TOY_OWNER)} …`,
+      'the card that asks has no line to spare: the mention goes in front of its first line',
+    );
+  });
+
+  it('count the whole card as the mention and a space, the header of an approval, nine lines of a character each and the longest mark of an excerpt', () => {
+    const count = String(MAX_STRING_LENGTH).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    const excerptMark = `\n… [발췌 끝: 전체 ${count}자 가운데 앞 ${count}자만 표시]`;
+    assert.equal(smallest.totalLength, M + 1 + '승인 필요'.length + 9 + excerptMark.length);
+    assert.equal(smallest.actionIdLength, ACTIONS.approveAndAuto.length);
+    for (const actionId of Object.values(QUESTION_ACTIONS)) {
+      assert.ok(actionId.length <= smallest.actionIdLength, actionId);
+    }
+  });
+
+  it('are the smallest: with one line less the approval that asks has too many, and with one button less the approval has too many', () => {
+    const lines = createRenderer(below({ lines: smallest.lines - 1 }));
+    assert.equal(
+      cardProblem(fullApproval(lines, true), below({ lines: smallest.lines - 1 }).limits),
+      'card has 9 lines (limit 8)',
+    );
+    assert.equal(
+      cardProblem(fullApproval(lines, false), below({ lines: smallest.lines - 1 }).limits),
+      undefined,
+    );
+    const buttons = createRenderer(below({ buttons: smallest.buttons - 1 }));
+    assert.equal(
+      cardProblem(fullApproval(buttons, false), below({ buttons: smallest.buttons - 1 }).limits),
+      'card has 3 buttons (limit 2)',
+    );
+    assert.equal(
+      cardProblem(fullApproval(buttons, true), below({ buttons: smallest.buttons - 1 }).limits),
+      undefined,
+      'the card that asks has two',
+    );
   });
 });
 

@@ -317,7 +317,40 @@
  *   counts for a session whose project is gone goes to the session as `project_gone`, whichever
  *   button it was on (see "A thread whose project is gone").
  * - A button of the card that asks for a project: see "A click on the card".
+ * - A button of a question, under a chat profile that confirms by a second tap: see "A switch
+ *   that takes two taps".
  * - Any other action is logged and dropped.
+ *
+ * ### A switch that takes two taps
+ *
+ * The switch of a task to automatic mode needs confirmation, and the chat profile says how it
+ * is confirmed (`ChatProfile.confirmation`). The bridge reads that from the renderer it is
+ * handed, which writes for that chat profile; a bridge that is handed none goes by Slack's.
+ *
+ * Under `dialog` the chat service asks, and the click of the switch arrives once the owner has
+ * confirmed there: `ACTIONS.setAuto` on a session button, `ACTIONS.approveAndAuto` on an
+ * approval. No card carries a button of a question then, and a click that names one is a click
+ * on a button this version does not know: it is logged, without its id, and dropped.
+ *
+ * Under `second_tap` the card asks. The control card and the card of an approval carry a
+ * button that only asks, and the card that asks carries one that cancels beside the click
+ * itself (`QUESTION_ACTIONS`). A tap on one of those two switches nothing and decides nothing,
+ * and it is held to the rules of the click it stands in front of:
+ * - On the control card (`askAuto`, `cancelAuto`), to those of a session button: the session is
+ *   known, the tapped message is in its thread, and a session whose project is gone is handed
+ *   `project_gone`. Otherwise the tap goes to the session as `question` for the control card.
+ * - On the card of an approval (`askApproveAndAuto`, `cancelApproveAndAuto`), to those of the
+ *   choice "approve, then automatic": `checkClick` judges it as that choice. A tap that counts
+ *   goes to the session as `question` for that approval. A tap on a card whose approval is not
+ *   open, or is not known, is answered as every click on such a card is, with the line that
+ *   says how it ended or that the request is no longer valid.
+ * The session draws the tapped card again, as the question or without it (`session.ts`), and
+ * nothing else happens. The second tap, on the button that confirms, is the click of that
+ * button and is taken by the rules above as ever: `set_mode` to `auto`, or `approval_click`
+ * with `approve_auto`. So the bridge keeps nothing of a question. Its buttons carry the id of
+ * the session or of the approval as every button does: a question that is open when the bridge
+ * restarts is answered by the run that follows, and a tap on one whose approval was decided,
+ * whose session is gone or whose mode is automatic already is answered as a late click is.
  *
  * ## Commands
  *
@@ -424,7 +457,7 @@
  */
 
 import type { Clock, IdGen, Logger, PostTarget, Store } from '../ports.ts';
-import { APPROVAL_CHOICES, checkClick } from './approvals.ts';
+import { APPROVAL_CHOICES, APPROVAL_QUESTION, checkClick } from './approvals.ts';
 import type { DenyReason, OwnerIdentity } from './authz.ts';
 import { authorize } from './authz.ts';
 import type { Command, Task, UnknownCommand } from './directives.ts';
@@ -432,7 +465,7 @@ import { AVAILABLE_COMMANDS } from './directives.ts';
 import type { Delivery, Outbox } from './outbox.ts';
 import { profileOr } from './profile.ts';
 import type { ChoiceOutcome, ProjectsView, Renderer, StatusView } from './renderer.ts';
-import { ACTIONS, cardMessage, rendererOr } from './renderer.ts';
+import { ACTIONS, cardMessage, QUESTION_ACTIONS, rendererOr } from './renderer.ts';
 import type { Intent, RouterContext } from './router.ts';
 import { route } from './router.ts';
 import type { OwnerInput, Sessions } from './sessions.ts';
@@ -643,6 +676,22 @@ const SESSION_BUTTONS: ReadonlyMap<string, OwnerInput> = new Map<string, OwnerIn
   [ACTIONS.startFresh, { type: 'fresh' }],
 ]);
 
+/**
+ * The two buttons of the question a control card asks by a second tap, and whether each asks:
+ * the one that asks, and the one that cancels. A tap on either goes to the session its value
+ * names as `question`, by the rules of a session button.
+ */
+const CONTROL_QUESTION: ReadonlyMap<string, boolean> = new Map<string, boolean>([
+  [QUESTION_ACTIONS.askAuto, true],
+  [QUESTION_ACTIONS.cancelAuto, false],
+]);
+
+/**
+ * The action id of every button of a question. They are buttons of the bridge only under a
+ * chat profile that confirms by a second tap, and a log line repeats them only there.
+ */
+const QUESTION_BUTTONS: ReadonlySet<string> = new Set<string>(Object.values(QUESTION_ACTIONS));
+
 /** What the action id of a project button starts with: the place of its project follows. */
 const PROJECT_BUTTON = `${ACTIONS.chooseProject}.`;
 
@@ -650,8 +699,9 @@ const PROJECT_BUTTON = `${ACTIONS.chooseProject}.`;
 const PLACE = /^(?:0|[1-9]\d{0,3})$/;
 
 /**
- * The action id of every button the bridge posts under a fixed id: the only ones a log line
- * repeats. A project button is named by what its id starts with (`actionName`).
+ * The action id of every button the bridge posts under a fixed id, whatever its chat profile:
+ * the ones a log line repeats, beside those of a question where the cards carry one
+ * (`QUESTION_BUTTONS`). A project button is named by what its id starts with (`actionName`).
  */
 const KNOWN_ACTIONS: ReadonlySet<string> = new Set<string>(
   Object.values(ACTIONS).filter((actionId) => actionId !== ACTIONS.chooseProject),
@@ -703,6 +753,7 @@ const ID_SHAPED = /^[\w.:-]{1,80}$/;
  * - A log line names things (ids, kinds, reasons) and never quotes a message or a button value.
  */
 export function createBridge(deps: BridgeDeps): Bridge {
+  const renderer = rendererOr(deps.renderer);
   const {
     approvalResolved,
     helpText,
@@ -714,7 +765,13 @@ export function createBridge(deps: BridgeDeps): Bridge {
     statusText,
     versionText,
     withMention,
-  } = rendererOr(deps.renderer);
+  } = renderer;
+
+  // Whether the cards of this machine ask before the switch to automatic mode by a second tap:
+  // what the chat profile of the renderer says. Only `second_tap` says that they do, and only
+  // then is a button of a question a button of this bridge.
+  const confirmation: unknown = renderer.profile.confirmation;
+  const twoTaps = confirmation === 'second_tap';
 
   // Whether a message that does not say when it was sent is read by its timestamp: what the
   // bridge is told of the id of a message, or what Slack's chat profile says where it is told
@@ -1399,7 +1456,7 @@ export function createBridge(deps: BridgeDeps): Bridge {
       log('warn', 'bridge: a click that names no button or no message was dropped', {});
       return;
     }
-    const what = { ...placeOf(action), action: actionName(action.actionId) };
+    const what = { ...placeOf(action), action: nameOfButton(action.actionId) };
     // A click that carries no time cannot be told from the next one on the same button: it then
     // counts once for that button of that message.
     const clickedAt = isText(action.actionTs) ? action.actionTs : '';
@@ -1408,11 +1465,25 @@ export function createBridge(deps: BridgeDeps): Bridge {
       return;
     }
     const input = SESSION_BUTTONS.get(action.actionId);
-    if (APPROVAL_CHOICES.has(action.actionId)) approvalClick(action, what);
-    else if (input !== undefined) sessionClick(action, input, what);
-    else if (action.actionId === ACTIONS.cancelChoice || offerOf(action.actionId) !== undefined) {
+    // A button of a question is a button of this bridge only where its cards ask by a second tap.
+    const asking = twoTaps ? CONTROL_QUESTION.get(action.actionId) : undefined;
+    if (APPROVAL_CHOICES.has(action.actionId) || (twoTaps && APPROVAL_QUESTION.has(action.actionId))) {
+      approvalClick(action, what);
+    } else if (input !== undefined) sessionClick(action, input, what);
+    else if (asking !== undefined) {
+      sessionClick(action, { type: 'question', card: 'control', asking, on: refOf(action.on) }, what);
+    } else if (action.actionId === ACTIONS.cancelChoice || offerOf(action.actionId) !== undefined) {
       choiceClick(action, what);
     } else log('warn', 'bridge: a click on a button this version does not know was dropped', what);
+  }
+
+  /**
+   * The id of a button for a log line: as `actionName` names it, and the id of a button of a
+   * question where the cards of this machine carry one. Anywhere else such an id names no
+   * button of the bridge.
+   */
+  function nameOfButton(actionId: string): string {
+    return twoTaps && QUESTION_BUTTONS.has(actionId) ? actionId : actionName(actionId);
   }
 
   function approvalClick(action: InboundAction, what: Record<string, unknown>): void {
@@ -1427,6 +1498,17 @@ export function createBridge(deps: BridgeDeps): Bridge {
     const named = { ...what, approval: record.id, session: record.sessionId };
     if (check.ok) {
       const on = refOf(action.on);
+      if ('asking' in check) {
+        // A tap on a button of the question decides nothing: the session draws the card again.
+        const { asking } = check;
+        if (hand(record.sessionId, { type: 'question', card: { approval: record.id }, asking, on })) {
+          log('info', 'bridge: a tap on the question of an approval was handed to its session', {
+            ...named,
+            asking,
+          });
+        }
+        return;
+      }
       if (
         hand(record.sessionId, { type: 'approval_click', approvalId: record.id, choice: check.choice, on })
       ) {
