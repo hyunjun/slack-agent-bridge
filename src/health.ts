@@ -14,10 +14,12 @@
  * (`why`, `HealthWhy`). Beside `starting` and `disconnected` it says what the daemon waits for:
  * few session starts are left and it does not connect before a time (`session_starts`), or the
  * chat service cannot be reached and it keeps trying (`unreachable`). Beside `failed` it says
- * why the daemon stopped: its connection ended for good (`ended`), with the word of the
- * connection for the reason. The member is written only when there is something to say. A record
- * without it is a whole record, and the member changes no other: a reader that does not know it
- * reads the members it knows.
+ * why the daemon is not there. Its connection ended for good (`ended`), with the word of the
+ * connection for the reason. Or the connection refused to start (`refused`), with its word for
+ * what is wrong and its one sentence about it: what is wrong, and what a person does about it,
+ * in fixed English words that hold no token, no id and nothing anybody wrote in chat. The member
+ * is written only when there is something to say. A record without it is a whole record, and
+ * the member changes no other: a reader that does not know it reads the members it knows.
  */
 
 import { closeSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -37,7 +39,13 @@ export type HealthWhy =
    * The connection ended for good, and the daemon stopped over it: a person has to repair
    * something before a daemon can connect again. `reason` is the word of the connection for why.
    */
-  | { kind: 'ended'; reason: string };
+  | { kind: 'ended'; reason: string }
+  /**
+   * The connection refused to start, and the start of the daemon failed over it: a person has to
+   * repair something before a start can work. `reason` is the word of the connection for what
+   * is wrong, and `sentence` its one sentence about it: what is wrong, and what to do.
+   */
+  | { kind: 'refused'; reason: string; sentence: string };
 
 export type Health = {
   /** Process id of the daemon that wrote the file. */
@@ -53,8 +61,8 @@ export type Health = {
   sandbox?: string;
   /**
    * Why the daemon is not connected, where the connection of its chat service says why: what it
-   * waits for beside `starting` and `disconnected`, and why its connection ended for good beside
-   * `failed`. Absent when there is nothing to say.
+   * waits for beside `starting` and `disconnected`, and why its connection ended for good or
+   * refused to start beside `failed`. Absent when there is nothing to say.
    */
   why?: HealthWhy;
 };
@@ -113,16 +121,17 @@ function isText(value: unknown): value is string {
 }
 
 /**
- * Why a daemon is not connected, as a record holds it: an object of one of the three kinds, with
- * the time or the word of its kind as a text that is not empty. Of such an object only what its
- * kind has is kept. Undefined for anything else.
+ * Why a daemon is not connected, as a record holds it: an object of one of the four kinds, with
+ * the time, the word and the sentence of its kind each as a text that is not empty. Of such an
+ * object only what its kind has is kept. Undefined for anything else.
  */
 function whyOf(value: unknown): HealthWhy | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
-  const { kind, until, reason } = value as Record<string, unknown>;
+  const { kind, until, reason, sentence } = value as Record<string, unknown>;
   if (kind === 'session_starts') return isText(until) ? { kind, until } : undefined;
   if (kind === 'unreachable') return { kind };
   if (kind === 'ended') return isText(reason) ? { kind, reason } : undefined;
+  if (kind === 'refused') return isText(reason) && isText(sentence) ? { kind, reason, sentence } : undefined;
   return undefined;
 }
 
@@ -133,8 +142,9 @@ function whyOf(value: unknown): HealthWhy | undefined {
  *   does not hold a health record: a process id that is a whole number above zero, a known
  *   state, and a version, a start time and a time of writing that are texts and not empty. What
  *   those texts say is not checked, nor whether a process can have that id: whoever shows one of
- *   them or asks the system about the process takes care of that. The same holds for the time
- *   and the word of `why`, which is left out when it is no reason of a kind this reader knows.
+ *   them or asks the system about the process takes care of that. The same holds for the time,
+ *   the word and the sentence of `why`, which is left out when it is no reason of a kind this
+ *   reader knows.
  *   Fields it does not know are left out of the result. Never throws, and never waits: what is
  *   no regular file cannot be read, and nothing is read from it.
  */

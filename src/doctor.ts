@@ -36,42 +36,86 @@
  * | `sandbox`       | `deps.sandbox` says the sandbox works                                          | fail, with its reason |
  * | `service`       | the service is loaded and running, the Node binary its installed definition names is there as a program (`deps.isProgram`), and so is the file the definition runs | fail when that binary or that file is not there, warn when the service is not loaded, fail when it is loaded and not running; on Linux warn when the user manager of the account cannot be reached; skip where `deps.service` is absent, on a Linux without systemd, and with `fit` |
  * | `service.boot`  | on Linux: lingering is on for the account (`deps.service.linger`), so that the service is started when the machine boots | warn when lingering is off, and when logind did not say; skip where no service is installed, where `deps.service` is absent, and with `fit` |
- * | `health`        | the health file (`readHealth`) names a live process whose state is `connected` | warn when there is no file, and when the process lives and its state is `starting`, `disconnected` or `stopping`; when the state is `failed` or the process is gone, fail while the service is loaded and running and warn otherwise; skip with `fit`. Where the record says why the daemon is not connected, the row says it (below) |
+ * | `health`        | the health file (`readHealth`) names a live process whose state is `connected` | warn when there is no file, and when the process lives and its state is `starting`, `disconnected` or `stopping`; when the state is `failed` or the process is gone, fail while the service is loaded and running and warn otherwise; skip with `fit`. Where the record says why the daemon is not connected, or why its start failed, the row says it (below) |
  * | `slack.bot`     | Slack confirms the bot token, the workspace is the configured one, the token carries every scope of the manifest, and the clocks agree | fail; for the clock see below; skip without `deps.slack` |
  * | `slack.app`     | Slack confirms the app-level token                                             | fail; skip without `deps.slack` |
+ * | `discord.bot`   | Discord takes the bot token and says who the bot is, and the application of the bot is the configured one, shows the switch for the content of messages and has no interactions endpoint | fail, each in a sentence of its own; warn when anybody may add the bot to a server; skip without `deps.discord`, and with `fit` |
+ * | `discord.channel` | the machine channel of the configuration is a text channel of the server of the configuration, and the bot can see it | fail; skip without `deps.discord`, and with `fit` |
+ * | `discord.starts` | Discord allows the bot `SESSION_STARTS_WARN` session starts or more before its limit resets | warn below that; fail below `SESSION_STARTS_FAIL`; skip without `deps.discord`, and with `fit` |
+ * | `discord.clock` | the clock of this machine and the clock of Discord agree                       | fail and warn as the clock of `slack.bot`; skip where no answer of Discord told its time, without `deps.discord`, and with `fit` |
  * | `live.claude`   | `deps.live` reports a turn that the configured model answered                  | fail; skip without `deps.live` |
  *
- * Dependencies between checks: `secrets.agent`, `projects`, `slack.bot` (its workspace part) and
- * `live.claude` need the configuration; `slack.bot` and `slack.app` need the Slack secrets;
- * `live.claude` needs the agent secrets, the sandbox and the binary. `agent.claude` is skipped
- * when the configuration is read and names no `claude` agent.
+ * Dependencies between checks: `secrets.agent`, `projects`, `slack.bot` (its workspace part),
+ * `discord.bot` (its application part), `discord.channel` and `live.claude` need the
+ * configuration; `slack.bot` and `slack.app` need the Slack secrets; the four rows that ask
+ * Discord need the token of `discord.env`; `live.claude` needs the agent secrets, the sandbox and
+ * the binary. `agent.claude` is skipped when the configuration is read and names no `claude`
+ * agent.
  *
  * The chat service: a machine has one, and its report has the rows of that one. `secrets.slack`,
  * `slack.bot` and `slack.app` are the rows of a machine whose configuration names Slack.
- * `secrets.discord` is the row of a machine whose configuration names Discord, and stands where
- * `secrets.slack` stands in the report of the other: such a machine reads `discord.env` and no
- * `slack.env`, and nothing is asked of Discord. Every other row is in both reports, and says
- * the same in both, but for `health`, which names the chat service of the machine where it
- * speaks of the daemon's connection and has words of its own for the reasons the connection
- * of Discord ends for, and for two hints of `secrets.agent` (below). Which chat service a
- * machine has, the check `config` finds, and the rows of a chat service stand behind it: it is
- * the one the configuration names, also where the configuration breaks a rule, as long as the
- * file holds the section of exactly one (`chatServiceOfFile`). Where the file does not say (it
- * is not there, cannot be read as JSON, or holds both sections or neither), the report has the
- * rows of Slack.
+ * `secrets.discord`, `discord.bot`, `discord.channel`, `discord.starts` and `discord.clock` are
+ * the rows of a machine whose configuration names Discord: the first stands where
+ * `secrets.slack` stands in the report of the other, and the four that ask Discord where the
+ * two stand that ask Slack. Such a machine reads `discord.env` and no `slack.env`, and nothing
+ * is asked of Slack; on a machine of Slack nothing is asked of Discord. Every other row is in
+ * both reports, and says the same in both, but for `health`, which names the chat service of
+ * the machine where it speaks of the daemon's connection and has words of its own for the
+ * reasons the connection of Discord ends for, and for two hints of `secrets.agent` (below).
+ * Which chat service a machine has, the check `config` finds, and the rows of a chat service
+ * stand behind it: it is the one the configuration names, also where the configuration breaks a
+ * rule, as long as the file holds the section of exactly one (`chatServiceOfFile`). Where the
+ * file does not say (it is not there, cannot be read as JSON, or holds both sections or
+ * neither), the report has the rows of Slack.
  *
  * Two more things hold of a machine of Discord. Whether the value of its token is one the
  * daemon can use, the row `secrets.discord` asks the judge the Discord adapter sends a token
  * by (`isSendableToken`), and has no judgement of its own: what the row passes, the daemon does
- * not refuse as no token. And no hint names `init`, which sets a machine up for Slack alone
- * (`init.ts`): the two hints of `secrets.agent` that name it on a machine of Slack say only
- * what to do with the file there, because `init` changes nothing on such a machine and
- * `init --force` would start it over for Slack.
+ * not refuse as no token. And no hint names `init`, which without an option sets a machine up
+ * for Slack (`init.ts`): the two hints of `secrets.agent` that name it on a machine of Slack
+ * say only what to do with the file there, because `init` changes nothing on such a machine
+ * and `init --force` would start it over for Slack.
  *
  * The clock: the bridge does not carry out a message that reaches it more than 30 seconds after
  * it was sent, judged by this machine's clock (`LATE_MS` in `core/bridge.ts`). A clock that runs
- * `CLOCK_FAIL_MS` or more ahead of Slack's therefore fails the check; one that is off by
- * `CLOCK_WARN_MS` or more in either direction warns.
+ * `CLOCK_FAIL_MS` or more ahead of the chat service's therefore fails the check; one that is off
+ * by `CLOCK_WARN_MS` or more in either direction warns. On a machine of Slack that is a part of
+ * `slack.bot`, and on a machine of Discord the row `discord.clock`.
+ *
+ * Asking Discord: the four rows ask through `deps.discord` (`adapters/discord-check.ts`). Each
+ * question is one request of the HTTP API with the token of `discord.env`, and none goes over
+ * the gateway: a run spends no session start of the bot, and sends nothing to chat.
+ *
+ * - `discord.bot` asks who the bot is and, where Discord said so, which application it belongs
+ *   to. What the daemon refuses to start over, the row fails for: a token Discord does not take,
+ *   an application other than the configured one, and a switch for the content of messages
+ *   (Message Content Intent) that is off. It says of each what the row `health` says of a start
+ *   that was refused over it (`DISCORD_REFUSED`), and what to do in the Developer Portal. An
+ *   Interactions Endpoint URL fails the row as well: Discord sends the clicks on a button there
+ *   and none to the daemon, which starts all the same. A bot anybody may add to a server (Public
+ *   Bot) only warns, and only where Discord plainly says so. Everything the row found is said,
+ *   and the status and the hints are those of the worst of it. The application is compared with
+ *   the configuration where that is read, and the row says so where it is not.
+ * - `discord.channel` asks what the machine channel of the configuration is. It fails for a
+ *   channel that is no text channel, for one of another server, for one the bot may not see and
+ *   for one Discord does not know, each in a sentence of its own. The last two each say to look
+ *   whether the bot is in the server: which of them Discord answers with for a channel of a
+ *   server the bot is not in is not measured.
+ * - `discord.starts` asks how many session starts are left. The gateway client of the daemon
+ *   paces itself by that number (`SESSION_START_PACE`): below `SESSION_STARTS_WARN` it waits
+ *   five minutes before it connects, longer than a deploy waits for a new release
+ *   (`HEALTH_TIMEOUT_MS` of `deploy.ts`), so a deploy would go back; below `SESSION_STARTS_FAIL`
+ *   it does not connect before the limit has reset. The row names the time of the reset as the
+ *   date and the time of day of this machine, where the answer tells it.
+ * - `discord.clock` asks nothing. It judges how far this machine's clock is from Discord's, as
+ *   the first answer of the run in which Discord said yes told it.
+ *
+ * An answer that is no yes and no word about a row's own question is said in the same words by
+ * every row: Discord could not be reached (with other words where it answered that there were
+ * too many requests), Discord refused the token, there is no token that can be sent, or Discord
+ * did not say what was asked. Behind the sentence stand the HTTP status and the JSON error code
+ * Discord answered with, as numbers. Each row asks for itself and fails for itself: a token
+ * Discord refuses fails three rows.
  *
  * The service: what its installed definition runs is read from the definition itself, whether
  * or not the service is loaded: the property list of launchd, and on Linux the unit of the user
@@ -137,6 +181,14 @@
  *   The reasons the connection of Discord gives have their words on a machine of Discord
  *   (`DISCORD_ENDED`). Any other reason is named by its word, when that is small letters and
  *   underscores alone, and the hint points to the log.
+ * - Beside `failed`, a record whose connection refused to start says what the row says of
+ *   every start that failed and, in a second sentence behind it, what is wrong; the hint says
+ *   what to do about that, where it otherwise points to the log. The row fails and warns as for
+ *   every `failed` record. The reasons the connection of Discord gives have their words on a
+ *   machine of Discord (`DISCORD_REFUSED`). Any other reason is named by its word behind the
+ *   words about the start, when that is small letters and underscores alone, and the hint
+ *   points to the log. The sentence the record holds is never printed: it is English, it is
+ *   what the log holds as well, and the row says the same in its own words for the reason.
  * - A reason beside a state it does not belong to says nothing: the row is the one of a record
  *   without it.
  *
@@ -145,17 +197,21 @@
  * to replace. With `deps.fit` exactly `true`, `service`, `service.boot` and `health`, the checks
  * that describe the daemon that runs now and how it is kept up, are reported as `skip` with a
  * detail that says so, and nothing is asked about the service, its definition, lingering or a
- * process; every other check runs as always. So a daemon that exits at every start does not
- * keep the release from being deployed that repairs it.
+ * process; so a daemon that exits at every start does not keep the release from being deployed
+ * that repairs it. The four rows that ask Discord are reported as `skip` in the same words, and
+ * nothing is asked of Discord: on a machine of Discord that form asks nobody. Every other check
+ * runs as always.
  *
  * # What a result may say
  *
  * `detail` and `hint` are Korean sentences for the owner of the machine. They may name aliases,
  * file names, versions, scopes, a process id, error codes, a time of the health file and the
- * word a connection has for a reason. They never hold a token, a key or any other secret of a
- * secrets file (every value `secretValues` returns for it), the content of a line of such a
- * file, or an identifier of the workspace or of a person: of the configuration
- * of a machine of Discord, none of its four ids. What a secrets file
+ * word a connection has for a reason; of an answer of Discord the HTTP status and the JSON error
+ * code as numbers, how many session starts are left and the time their limit resets. They never
+ * hold a token, a key or any other secret of a secrets file (every value `secretValues` returns
+ * for it), the content of a line of such a file, or an identifier of the workspace or of a
+ * person: of the configuration of a machine of Discord, none of its four ids, and no id an
+ * answer of Discord names. What a secrets file
  * holds that is no secret (a region, a model id, the name of a profile) is not struck out: it
  * would take the same letters out of the paths and names a result is made of. A path below the
  * home directory is written with `~`.
@@ -168,6 +224,12 @@
 import { opendirSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
+import type {
+  ApplicationAnswer,
+  BotAnswer,
+  ChannelAnswer,
+  SessionStartsAnswer,
+} from './adapters/discord-check.ts';
 import type { GatewayEndReason } from './adapters/discord-gateway.ts';
 import { isSendableToken } from './adapters/discord-rest-shape.ts';
 import type { BaseEnv } from './adapters/env.ts';
@@ -181,7 +243,7 @@ import { installedProgram as installedUnit, SystemdError } from './adapters/serv
 import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './adapters/slack-check.ts';
 import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
 import { inspectStateFile, StateFileError, type StateSummary } from './adapters/store-file.ts';
-import { DISCORD_BOT_TOKEN, SECRETS_FILES } from './chat.ts';
+import { DISCORD_BOT_TOKEN, type DiscordRefusalReason, SECRETS_FILES } from './chat.ts';
 import type { ChatServiceName, Config } from './config.ts';
 import {
   bridgePaths,
@@ -201,11 +263,23 @@ import { readRelease } from './release.ts';
 /** The oldest major version of Node the bridge runs on: it relies on type stripping without a flag. */
 export const MIN_NODE_MAJOR = 26;
 
-/** A clock this far ahead of Slack's makes every message late: the check fails. */
+/** A clock this far ahead of the chat service's makes every message late: the check fails. */
 export const CLOCK_FAIL_MS = 20_000;
 
-/** A clock this far from Slack's, either way, is worth a warning. */
+/** A clock this far from the chat service's, either way, is worth a warning. */
 export const CLOCK_WARN_MS = 5000;
+
+/**
+ * With fewer session starts of Discord left than this, the daemon waits for minutes before it
+ * connects: longer than a deploy waits for it. The check warns.
+ */
+export const SESSION_STARTS_WARN = 500;
+
+/**
+ * With fewer session starts of Discord left than this, the daemon does not connect before the
+ * limit has reset. The check fails.
+ */
+export const SESSION_STARTS_FAIL = 100;
 
 export type CheckStatus = 'ok' | 'warn' | 'fail' | 'skip';
 
@@ -280,6 +354,18 @@ export type DoctorDeps = {
   slack?: {
     askBotToken(botToken: string): Promise<BotTokenAnswer>;
     askAppToken(appToken: string): Promise<AppTokenAnswer>;
+  };
+  /**
+   * Asks Discord: each question is one request of its HTTP API and none goes over the gateway,
+   * so a run spends no session start (`adapters/discord-check.ts`). Absent for a run that must
+   * not use the network. Nothing is asked through it on a machine whose chat service is Slack,
+   * and nothing in the form a deploy runs.
+   */
+  discord?: {
+    askBot(token: string): Promise<BotAnswer>;
+    askApplication(token: string): Promise<ApplicationAnswer>;
+    askChannel(token: string, channelId: string): Promise<ChannelAnswer>;
+    askSessionStarts(token: string): Promise<SessionStartsAnswer>;
   };
   /**
    * One real turn of an agent with the machine's own credentials: it costs money, so it is only
@@ -427,6 +513,13 @@ type Machine = {
   chat?: ChatServiceName;
   /** The two tokens of `slack.env`, once they have their shapes. */
   tokens?: { bot: string; app: string };
+  /** The token of `discord.env`, once it is one the daemon sends. */
+  discordToken?: string;
+  /**
+   * This machine's clock minus Discord's, in milliseconds, as the first answer of Discord in
+   * this run told it.
+   */
+  discordSkewMs?: number;
   /** The content of `agent.env`, once an agent environment was built from it. */
   agentSecrets?: Record<string, string>;
   /** What the service manager said. */
@@ -463,9 +556,9 @@ function serviceOf(machine: Machine): ChatServiceName {
 }
 
 /**
- * Whether `init` can set this machine up, and so whether a hint may name it. `init` sets a
- * machine up for Slack and for no other chat service yet: of any other it changes nothing, and
- * `init --force` would start the machine over for Slack (`init.ts`).
+ * Whether a hint may name `init`, the command without an option: it sets a machine up for
+ * Slack. On a machine of any other chat service it changes nothing, and `init --force` would
+ * start the machine over for Slack (`init.ts`).
  */
 function initSetsUp(machine: Machine): boolean {
   return serviceOf(machine) === 'slack';
@@ -570,7 +663,7 @@ const LINE_PROBLEMS: readonly (readonly [RegExp, string])[] = [
 /**
  * Read a secrets file as the daemon does. The secrets it holds (`secretValues`) are struck out of
  * every result from here on; what it holds that is no secret is left in the words of a result.
- * @param missing What to do about a file that is not there, where `init` does not make it.
+ * @param missing What to do about a file that is not there, where the hint may not name `init`.
  */
 function readSecrets(machine: Machine, file: string, missing?: string): SecretsRead {
   let values: Record<string, string>;
@@ -661,8 +754,8 @@ function checkSlackSecrets(machine: Machine): Outcome {
  * there and is one the adapter of the daemon sends (`isSendableToken`): visible ASCII characters
  * alone. White space, a character nobody sees that a paste brought along and a letter of another
  * script make a value the daemon refuses as no token before it asks Discord anything, so the
- * row fails for exactly those. `init` does not make this file, so no hint of this row names
- * `init`.
+ * row fails for exactly those. No hint of this row names `init`, as no hint of such a machine
+ * does: its hints say what to put into the file.
  */
 function checkDiscordSecrets(machine: Machine): Outcome {
   const file = configFile(machine, SECRETS_FILES.discord);
@@ -681,6 +774,7 @@ function checkDiscordSecrets(machine: Machine): Outcome {
       put,
     );
   }
+  machine.discordToken = token;
   return ok(file);
 }
 
@@ -721,7 +815,7 @@ function refusedEnvironment(error: unknown, file: string): Outcome {
 function checkAgentSecrets(machine: Machine): Outcome {
   const config = configOf(machine);
   const file = configFile(machine, 'agent.env');
-  // Where `init` cannot set the machine up, a hint says what to do with the file and no more.
+  // Where a hint may not name `init`, it says what to do with the file and no more.
   const byInit = initSetsUp(machine);
   const read = readSecrets(machine, file, byInit ? undefined : `${file} 파일을 만들어 주세요.`);
   if (!read.ok) return read.outcome;
@@ -1215,6 +1309,79 @@ function endedOf(
   return { detail: `${CONNECTION[chat].with} 연결이 완전히 끝나 데몬이 멈췄습니다${word}.`, hint: logs };
 }
 
+/** Said where a start may work the next time, and the bridge is too old for Discord where it does not. */
+const AGAIN_OR_UPDATE =
+  '데몬을 다시 시작해 주세요. 같은 이유로 또 실패하면 브리지를 새 버전으로 업데이트해야 합니다.';
+
+/**
+ * What each reason for which the connection of Discord refuses a start means for the owner: what
+ * is wrong, and what to do about it. `token` is the secrets file of the machine and `config` its
+ * configuration.
+ */
+const DISCORD_REFUSED: Readonly<
+  Record<
+    DiscordRefusalReason,
+    (files: { token: string; config: string }) => readonly [why: string, hint: string]
+  >
+> = {
+  token_refused: ({ token }) => [
+    'Discord가 봇 토큰을 거부했습니다.',
+    `${token} 파일의 ${DISCORD_BOT_TOKEN}에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다. ${THEN_IT_CONNECTS}`,
+  ],
+  no_token: ({ token }) => [
+    'Discord에 보낼 수 있는 봇 토큰이 없습니다.',
+    `${token} 파일의 ${DISCORD_BOT_TOKEN} 값을 확인해 주세요. ${THEN_IT_CONNECTS}`,
+  ],
+  no_bot: () => ['Discord가 봇이 누구인지 알려 주지 않았습니다.', AGAIN_OR_UPDATE],
+  no_application: () => [
+    'Discord가 봇이 어느 애플리케이션에 속하는지 알려 주지 않았습니다.',
+    AGAIN_OR_UPDATE,
+  ],
+  message_content_off: () => [
+    '애플리케이션의 Message Content Intent가 꺼져 있어 봇이 메시지 내용을 읽을 수 없습니다.',
+    `Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요. ${THEN_IT_CONNECTS}`,
+  ],
+  no_machine_channel: ({ config }) => [
+    '설정에 적힌 머신 채널이 설정에 적힌 서버의 텍스트 채널이 아니거나 봇이 볼 수 없는 채널입니다.',
+    `${config} 파일의 discord.channelId와 discord.guildId를 확인하고, 봇이 그 채널을 볼 수 있게 해 주세요. ${THEN_IT_CONNECTS}`,
+  ],
+  other_bot: () => [
+    '게이트웨이가 알려 준 봇이나 애플리케이션이 HTTP API가 알려 준 것과 다릅니다.',
+    '데몬을 다시 시작해 주세요. 시작하는 동안 토큰이 바뀌었습니다.',
+  ],
+  other_application: ({ token, config }) => [
+    '봇 토큰이 설정에 적힌 애플리케이션의 것이 아닙니다.',
+    `${token} 파일의 ${DISCORD_BOT_TOKEN}과 ${config} 파일의 discord.applicationId가 같은 애플리케이션을 가리키는지 확인해 주세요. ${THEN_IT_CONNECTS}`,
+  ],
+};
+
+/**
+ * What the health check says of a start that failed, where its record says that the connection
+ * refused it: `first`, the words about the start that failed, and behind them what is wrong, with
+ * what to do about it. A reason of Discord has its own words on a machine of Discord. Any other
+ * is named by its word behind `first`, when that is a plain one, and the hint is `logs`. The
+ * sentence of the record is not printed. Undefined for a record that names no such refusal.
+ * @param first What the row says of a start that failed, without the full stop at its end.
+ */
+function refusedOf(
+  machine: Machine,
+  why: HealthWhy | undefined,
+  first: string,
+  logs: string,
+): { detail: string; hint: string } | undefined {
+  if (why?.kind !== 'refused') return undefined;
+  if (serviceOf(machine) === 'discord' && Object.hasOwn(DISCORD_REFUSED, why.reason)) {
+    const said = DISCORD_REFUSED[why.reason as DiscordRefusalReason];
+    const [wrong, hint] = said({
+      token: configFile(machine, SECRETS_FILES.discord),
+      config: configFile(machine, 'config.json'),
+    });
+    return { detail: `${first}. ${wrong}`, hint };
+  }
+  const word = REASON_WORD.test(why.reason) ? ` (${why.reason})` : '';
+  return { detail: `${first}${word}.`, hint: logs };
+}
+
 /** What a daemon that lives and is not connected is doing, and what to do about it. */
 function notConnected(
   chat: ChatServiceName,
@@ -1254,9 +1421,11 @@ function checkHealth(machine: Machine): Outcome {
     if (ended !== undefined) {
       return serviceRuns ? fail(ended.detail, ended.hint) : warn(ended.detail, ended.hint);
     }
-    return serviceRuns
-      ? fail('데몬이 시작하지 못했다고 기록했습니다.', logs)
-      : warn('데몬의 마지막 시작이 실패했습니다.', logs);
+    // A start the connection refused says why: that stands behind the words about the start
+    // that failed, and what to do about it where those words point to the log.
+    const first = serviceRuns ? '데몬이 시작하지 못했다고 기록했습니다' : '데몬의 마지막 시작이 실패했습니다';
+    const refused = refusedOf(machine, health.why, first, logs) ?? { detail: `${first}.`, hint: logs };
+    return serviceRuns ? fail(refused.detail, refused.hint) : warn(refused.detail, refused.hint);
   }
   if (deps.isAlive(health.pid) !== true) {
     const detail = `상태를 기록한 데몬(pid ${health.pid})이 실행 중이 아닙니다.`;
@@ -1306,23 +1475,25 @@ function refusedToken(answer: SlackRefusal, hint: string): Outcome {
 }
 
 /**
- * What the difference between this machine's clock and Slack's means. The bridge does not carry
- * out a message that looks late, so a clock far ahead fails; one that is off either way warns.
- * @param skewMs This machine's clock minus Slack's.
+ * What the difference between this machine's clock and the chat service's means. The bridge does
+ * not carry out a message that looks late, so a clock far ahead fails; one that is off either
+ * way warns.
+ * @param skewMs This machine's clock minus the chat service's.
+ * @param service The chat service, as a result names it.
  */
-function clockFinding(skewMs: number): Finding | undefined {
+function clockFinding(skewMs: number, service: 'Slack' | 'Discord'): Finding | undefined {
   const hint = '이 머신의 시계를 자동으로 맞추도록 설정해 주세요.';
   const seconds = Math.round(Math.abs(skewMs) / 1000);
   if (skewMs >= CLOCK_FAIL_MS) {
     return {
       status: 'fail',
-      detail: `이 머신의 시계가 Slack보다 ${seconds}초 빨라 메시지가 늦게 도착한 것으로 보여 실행되지 않습니다.`,
+      detail: `이 머신의 시계가 ${service}보다 ${seconds}초 빨라 메시지가 늦게 도착한 것으로 보여 실행되지 않습니다.`,
       hint,
     };
   }
   if (Math.abs(skewMs) >= CLOCK_WARN_MS) {
     const direction = skewMs > 0 ? '빠릅니다' : '느립니다';
-    return { status: 'warn', detail: `이 머신의 시계가 Slack보다 ${seconds}초 ${direction}.`, hint };
+    return { status: 'warn', detail: `이 머신의 시계가 ${service}보다 ${seconds}초 ${direction}.`, hint };
   }
   return undefined;
 }
@@ -1359,7 +1530,7 @@ async function checkBotToken(machine: Machine): Promise<Outcome> {
   // A skew Slack's answer did not tell is not judged: nothing says that the clocks differ.
   const skewMs: unknown = answer.clockSkewMs;
   const told = typeof skewMs === 'number' && Number.isFinite(skewMs);
-  const clock = told ? clockFinding(skewMs) : undefined;
+  const clock = told ? clockFinding(skewMs, 'Slack') : undefined;
   if (clock !== undefined) findings.push(clock);
   if (!told) notes.push('Slack의 시각을 받지 못해 시계는 비교하지 않았습니다.');
 
@@ -1390,6 +1561,320 @@ async function checkAppToken(machine: Machine): Promise<Outcome> {
     answer,
     `${configFile(machine, 'slack.env')} 파일의 SLACK_APP_TOKEN과 그 토큰의 connections:write 범위를 확인해 주세요.`,
   );
+}
+
+// ----------------------------------------------------------------------------- discord
+
+/** What to do about an answer of Discord that the bridge does not read. */
+const AGAIN_OR_NEWER = '다시 실행해 주세요. 같은 답이 이어지면 브리지를 새 버전으로 업데이트해야 합니다.';
+
+/** Whether a value is a whole number of at least zero: a count. */
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** The longest JSON error code a result shows. Discord's are numbers of up to seven digits. */
+const LONGEST_CODE = 9_999_999;
+
+/**
+ * The HTTP status and the JSON error code of an answer of Discord, as a result shows them in
+ * brackets behind its sentence. Only what is a number a status or a code can be is shown: a
+ * status from 100 to 999, and a code from 1 to `LONGEST_CODE`. Empty where the answer names
+ * neither.
+ */
+function numbersOf(answer: unknown): string {
+  const { status, code } = (answer ?? {}) as { status?: unknown; code?: unknown };
+  const shownNumbers: string[] = [];
+  if (isCount(status) && status >= 100 && status <= 999) shownNumbers.push(`HTTP ${status}`);
+  if (isCount(code) && code >= 1 && code <= LONGEST_CODE) shownNumbers.push(`코드 ${code}`);
+  return shownNumbers.length === 0 ? '' : ` (${shownNumbers.join(', ')})`;
+}
+
+/** The files a row about Discord names: the secrets file of the machine, and its configuration. */
+function discordFiles(machine: Machine): { token: string; config: string } {
+  return {
+    token: configFile(machine, SECRETS_FILES.discord),
+    config: configFile(machine, 'config.json'),
+  };
+}
+
+/**
+ * What an answer of Discord that is no yes means for a row, where it is no word about the row's
+ * own question: Discord could not be reached, the token will not do, or Discord did not say what
+ * was asked. Of the token it says what the row about the daemon says of a start that was refused
+ * over it (`DISCORD_REFUSED`), with what to do in the Developer Portal.
+ * @param notSaid What the row says where Discord answered and did not say what was asked,
+ *   without the full stop at its end: the numbers Discord answered with stand behind it.
+ * @throws TypeError for what is no such answer.
+ */
+function notConfirmed(machine: Machine, answer: unknown, notSaid: string): Outcome {
+  const refusal = (answer ?? {}) as { ok?: unknown; problem?: unknown; status?: unknown };
+  if (refusal.ok !== false) throw new TypeError('the answer of Discord has an unknown shape');
+  const files = discordFiles(machine);
+  const numbers = numbersOf(refusal);
+  switch (refusal.problem) {
+    case 'unreachable':
+      // Too many requests say nothing about the network: the owner is told to wait.
+      return refusal.status === 429
+        ? fail(`Discord가 요청이 너무 많다며 답해 주지 않았습니다${numbers}.`, '잠시 뒤 다시 실행해 주세요.')
+        : fail(
+            `Discord에서 쓸 수 있는 답을 받지 못했습니다${numbers}.`,
+            '네트워크 연결을 확인하고 다시 실행해 주세요.',
+          );
+    case 'token_refused':
+      return fail(
+        DISCORD_REFUSED.token_refused(files)[0],
+        `${files.token} 파일의 ${DISCORD_BOT_TOKEN}에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다.`,
+      );
+    case 'no_token':
+      return fail(
+        DISCORD_REFUSED.no_token(files)[0],
+        `${files.token} 파일의 ${DISCORD_BOT_TOKEN} 값을 확인해 주세요.`,
+      );
+    case 'refused':
+      return fail(`${notSaid}${numbers}.`, AGAIN_OR_NEWER);
+    default:
+      throw new TypeError('the answer of Discord has an unknown shape');
+  }
+}
+
+/**
+ * Keep how far this machine's clock is from Discord's, as an answer in which Discord said yes
+ * told it: the first such answer of a run is the one the row about the clock judges.
+ */
+function heardClock(machine: Machine, answer: { clockSkewMs?: unknown }): void {
+  const skewMs = answer.clockSkewMs;
+  if (machine.discordSkewMs === undefined && typeof skewMs === 'number' && Number.isFinite(skewMs)) {
+    machine.discordSkewMs = skewMs;
+  }
+}
+
+/**
+ * What a row comes to that looked at several things: everything it found is said, and the status
+ * and the hints are those of the worst of it. `checked` is what it says when it found nothing.
+ */
+function verdictOf(findings: readonly Finding[], notes: readonly string[], checked: string): Outcome {
+  if (findings.length === 0) return ok([checked, ...notes].join(' '));
+  const worst = findings.some((finding) => finding.status === 'fail') ? 'fail' : 'warn';
+  const hints = new Set(
+    findings.filter((finding) => finding.status === worst).map((finding) => finding.hint),
+  );
+  return {
+    status: worst,
+    detail: [...findings.map((finding) => finding.detail), ...notes].join(' '),
+    hint: [...hints].join(' '),
+  };
+}
+
+/** What a row needs to ask Discord: what the run was given to ask with, and the token of `discord.env`. */
+function askingDiscord(machine: Machine): { discord: NonNullable<DoctorDeps['discord']>; token: string } {
+  const { discord } = machine.deps;
+  const token = machine.discordToken;
+  if (discord == null || token === undefined) throw new Error('Discord or its token was not given');
+  return { discord, token };
+}
+
+/**
+ * The row about the bot: Discord takes the token and says who the bot is (GET /users/@me), and
+ * the application the bot belongs to (GET /applications/@me) is the configured one, shows the
+ * switch for the content of messages and has no interactions endpoint. Each of these fails the
+ * row in a sentence of its own, with what to do about it in the Developer Portal. A bot that
+ * anybody may add to a server only warns. The application is not asked for where Discord did
+ * not say who the bot is.
+ *
+ * documented: quick-start/getting-started: the Bot page of the app's settings has the token
+ * ("Reset Token") and the privileged intents, and its General Information page the Application
+ * ID and the Interactions Endpoint URL; topics/oauth2 (Bot Authorization Flow): "you can leave
+ * the `Public Bot` option unchecked in your application's settings. If unchecked, only you can
+ * add the bot to guilds".
+ */
+async function checkDiscordBot(machine: Machine): Promise<Outcome> {
+  const { discord, token } = askingDiscord(machine);
+  const files = discordFiles(machine);
+
+  const bot = await discord.askBot(token);
+  if (bot?.ok !== true) return notConfirmed(machine, bot, 'Discord가 봇이 누구인지 알려 주지 않았습니다');
+  if (typeof bot.botUserId !== 'string') throw new TypeError('the answer of Discord has an unknown shape');
+  machine.struck.push(bot.botUserId);
+  heardClock(machine, bot);
+
+  const application = await discord.askApplication(token);
+  if (application?.ok !== true) {
+    return notConfirmed(
+      machine,
+      application,
+      'Discord가 봇이 어느 애플리케이션에 속하는지 알려 주지 않았습니다',
+    );
+  }
+  const { applicationId, messageContent, interactionsEndpoint } = application;
+  if (
+    typeof applicationId !== 'string' ||
+    typeof messageContent !== 'boolean' ||
+    typeof interactionsEndpoint !== 'boolean'
+  ) {
+    throw new TypeError('the answer of Discord has an unknown shape');
+  }
+  machine.struck.push(applicationId, application.ownerUserId);
+  heardClock(machine, application);
+
+  const findings: Finding[] = [];
+  const notes: string[] = [];
+  const { config } = machine;
+  if (config === undefined) {
+    notes.push('애플리케이션은 설정을 읽지 못해 비교하지 않았습니다.');
+  } else if (!('discord' in config) || applicationId !== config.discord.applicationId) {
+    findings.push({
+      status: 'fail',
+      detail: DISCORD_REFUSED.other_application(files)[0],
+      hint: `${files.token} 파일의 ${DISCORD_BOT_TOKEN}과 ${files.config} 파일의 discord.applicationId가 같은 애플리케이션을 가리키는지 확인해 주세요. Application ID는 Developer Portal에서 애플리케이션의 General Information 페이지에 있습니다.`,
+    });
+  }
+  if (!messageContent) {
+    findings.push({
+      status: 'fail',
+      detail: DISCORD_REFUSED.message_content_off(files)[0],
+      hint: 'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요.',
+    });
+  }
+  if (interactionsEndpoint) {
+    findings.push({
+      status: 'fail',
+      detail:
+        '애플리케이션에 Interactions Endpoint URL이 설정되어 있어 버튼을 눌러도 브리지에 전해지지 않습니다.',
+      hint: 'Developer Portal에서 애플리케이션의 General Information 페이지에 있는 Interactions Endpoint URL을 비워 주세요.',
+    });
+  }
+  // Only a plain yes says that anybody may add the bot: an answer that does not say warns of nothing.
+  if (application.publicBot === true) {
+    findings.push({
+      status: 'warn',
+      detail: '누구나 이 봇을 자기 서버에 추가할 수 있습니다.',
+      hint: 'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Public Bot을 꺼 주세요.',
+    });
+  }
+  return verdictOf(findings, notes, '봇 토큰과 애플리케이션 설정을 확인했습니다.');
+}
+
+/**
+ * The row about the machine channel: the channel the configuration names (GET /channels/{id}) is
+ * a text channel of the server the configuration names, and the bot can see it. A channel the
+ * bot may not see and a channel Discord does not know each have a sentence of their own.
+ *
+ * recalled, to be measured: which of the two Discord answers for a channel of a server the bot
+ * was never added to. So neither sentence says that the channel is not there, and both hints
+ * name the server: whichever answer comes, the row says what is true and what to do.
+ */
+async function checkDiscordChannel(machine: Machine): Promise<Outcome> {
+  const { discord, token } = askingDiscord(machine);
+  const config = configOf(machine);
+  if (!('discord' in config)) throw new Error('the configuration names no machine channel');
+  const { guildId, channelId } = config.discord;
+  const files = discordFiles(machine);
+
+  const channel = await discord.askChannel(token, channelId);
+  if (channel?.ok !== true) {
+    const problem: unknown = (channel as { problem?: unknown } | null | undefined)?.problem;
+    if (channel?.ok === false && problem === 'not_visible') {
+      return fail(
+        `봇이 설정에 적힌 머신 채널을 볼 수 없습니다${numbersOf(channel)}.`,
+        '봇이 설정에 적힌 서버에 들어와 있는지 확인하고, 서버에서 봇이 그 채널을 볼 수 있게(View Channel) 해 주세요.',
+      );
+    }
+    if (channel?.ok === false && problem === 'not_found') {
+      return fail(
+        `Discord가 설정에 적힌 머신 채널을 모른다고 답했습니다${numbersOf(channel)}.`,
+        `${files.config} 파일의 discord.channelId를 확인해 주세요. ID가 맞다면 봇이 설정에 적힌 서버에 들어와 있는지 확인해 주세요.`,
+      );
+    }
+    return notConfirmed(machine, channel, 'Discord가 머신 채널이 어떤 채널인지 알려 주지 않았습니다');
+  }
+  if (typeof channel.channelId !== 'string' || typeof channel.text !== 'boolean') {
+    throw new TypeError('the answer of Discord has an unknown shape');
+  }
+  machine.struck.push(channel.channelId, channel.guildId);
+  heardClock(machine, channel);
+
+  const findings: Finding[] = [];
+  if (!channel.text) {
+    findings.push({
+      status: 'fail',
+      detail: '설정에 적힌 머신 채널이 텍스트 채널이 아닙니다.',
+      hint: `${files.config} 파일의 discord.channelId에 서버의 텍스트 채널 ID를 넣어 주세요.`,
+    });
+  }
+  if (channel.guildId !== guildId) {
+    findings.push({
+      status: 'fail',
+      detail: '설정에 적힌 머신 채널이 설정에 적힌 서버의 채널이 아닙니다.',
+      hint: `${files.config} 파일의 discord.guildId와 discord.channelId를 확인해 주세요.`,
+    });
+  }
+  return verdictOf(findings, [], '설정에 적힌 서버의 텍스트 채널이고 봇이 볼 수 있습니다.');
+}
+
+/** A time in epoch milliseconds as the owner reads it; undefined for what is no time a date can say. */
+function shownAt(ms: unknown): string | undefined {
+  if (typeof ms !== 'number') return undefined;
+  const at = new Date(ms);
+  return Number.isNaN(at.getTime()) ? undefined : shownTime(at.toISOString());
+}
+
+/**
+ * The row about the session starts: how many Discord allows the bot before its limit resets
+ * (GET /gateway/bot). The gateway client of the daemon paces itself by that number
+ * (`SESSION_START_PACE` of `adapters/discord-gateway-state.ts`). Below `SESSION_STARTS_WARN` it
+ * waits five minutes before it identifies, which is longer than a deploy waits for the new
+ * release to connect (`HEALTH_TIMEOUT_MS` of `deploy.ts`): the row warns. Below
+ * `SESSION_STARTS_FAIL` it does not identify before the limit has reset: the row fails, and
+ * names the time of the reset as the clock of this machine shows it. A daemon that is connected
+ * stays connected: the number counts for the next connection it has to make.
+ */
+async function checkDiscordStarts(machine: Machine): Promise<Outcome> {
+  const { discord, token } = askingDiscord(machine);
+  const starts = await discord.askSessionStarts(token);
+  if (starts?.ok !== true) {
+    return notConfirmed(machine, starts, 'Discord가 남은 세션 시작 횟수를 알려 주지 않았습니다');
+  }
+  const { remaining, total } = starts;
+  if (!isCount(remaining)) throw new TypeError('the answer of Discord has an unknown shape');
+  heardClock(machine, starts);
+
+  const left = `Discord가 하루에 허용하는 세션 시작 횟수가 ${remaining}번 남았습니다.`;
+  const reset = shownAt(starts.resetsAt);
+  if (remaining < SESSION_STARTS_FAIL) {
+    return reset === undefined
+      ? fail(
+          `${left} ${SESSION_STARTS_FAIL}번 아래에서는 데몬이 횟수가 다시 채워질 때까지 새로 연결하지 않습니다.`,
+          '횟수가 다시 채워지면 데몬이 스스로 연결합니다. 그때까지 서비스를 다시 시작하거나 배포하지 말아 주세요.',
+        )
+      : fail(
+          `${left} ${SESSION_STARTS_FAIL}번 아래에서는 데몬이 횟수가 다시 채워지는 ${reset}까지 새로 연결하지 않습니다.`,
+          '그 시각이 지나면 데몬이 스스로 연결합니다. 그때까지 서비스를 다시 시작하거나 배포하지 말아 주세요.',
+        );
+  }
+  if (remaining < SESSION_STARTS_WARN) {
+    return warn(
+      `${left} ${SESSION_STARTS_WARN}번 아래에서는 데몬이 새로 연결할 때마다 5분을 기다려, 배포가 새 릴리스를 기다리다 이전 릴리스로 돌아갑니다.`,
+      reset === undefined
+        ? '횟수가 다시 채워진 뒤에 배포해 주세요.'
+        : `횟수가 다시 채워지는 ${reset} 뒤에 배포해 주세요.`,
+    );
+  }
+  return ok(
+    isCount(total) ? `Discord가 하루에 허용하는 세션 시작 ${total}번 중 ${remaining}번이 남았습니다.` : left,
+  );
+}
+
+/**
+ * The row about the clock, judged as the clock of a machine of Slack is: by how far this
+ * machine's clock is from Discord's, as the first answer of this run in which Discord said yes
+ * told it. The row asks nothing itself. Where no answer told the time of Discord, nothing says
+ * that the clocks differ, and the row is skipped with a detail that says so.
+ */
+function checkDiscordClock(machine: Machine): Outcome {
+  const skewMs = machine.discordSkewMs;
+  if (skewMs === undefined) return skip('Discord의 시각을 받지 못해 시계는 비교하지 않았습니다.');
+  return clockFinding(skewMs, 'Discord') ?? ok('이 머신의 시계가 Discord의 시계와 맞습니다.');
 }
 
 // ----------------------------------------------------------------------------- live turn
@@ -1424,17 +1909,20 @@ async function checkLiveClaude(machine: Machine): Promise<Outcome> {
 // ----------------------------------------------------------------------------- the table
 
 /** What a check needs an earlier one to have found, and what a check finds for the later ones. */
-type Fact = 'config' | 'slack secrets' | 'agent secrets' | 'sandbox' | 'binary';
+type Fact = 'config' | 'slack secrets' | 'discord secrets' | 'agent secrets' | 'sandbox' | 'binary';
 
 /** A part of the machine a run is given or not. */
-type Asked = 'service' | 'slack' | 'live';
+type Asked = 'service' | 'slack' | 'discord' | 'live';
 
 type Check = {
   id: string;
   title: string;
   /** The check is skipped unless every one of these was found, in the words of the first that was not. */
   needs: readonly Fact[];
-  /** The check is skipped where the run was not given this. */
+  /**
+   * The check is skipped where the run was not given this. A check that asks Discord is left out
+   * of the form a deploy runs (`fit`) as well.
+   */
   asks?: Asked;
   /**
    * The check describes the daemon that runs now or how it is kept up: the form a deploy runs
@@ -1465,7 +1953,14 @@ const CHECKS: readonly Check[] = [
     finds: 'slack secrets',
     run: checkSlackSecrets,
   },
-  { id: 'secrets.discord', title: 'Discord 토큰 파일', needs: [], of: 'discord', run: checkDiscordSecrets },
+  {
+    id: 'secrets.discord',
+    title: 'Discord 토큰 파일',
+    needs: [],
+    of: 'discord',
+    finds: 'discord secrets',
+    run: checkDiscordSecrets,
+  },
   {
     id: 'secrets.agent',
     title: '에이전트 자격증명 파일',
@@ -1505,6 +2000,38 @@ const CHECKS: readonly Check[] = [
     run: checkAppToken,
   },
   {
+    id: 'discord.bot',
+    title: 'Discord 봇',
+    needs: ['discord secrets'],
+    asks: 'discord',
+    of: 'discord',
+    run: checkDiscordBot,
+  },
+  {
+    id: 'discord.channel',
+    title: 'Discord 머신 채널',
+    needs: ['config', 'discord secrets'],
+    asks: 'discord',
+    of: 'discord',
+    run: checkDiscordChannel,
+  },
+  {
+    id: 'discord.starts',
+    title: 'Discord 세션 시작 횟수',
+    needs: ['discord secrets'],
+    asks: 'discord',
+    of: 'discord',
+    run: checkDiscordStarts,
+  },
+  {
+    id: 'discord.clock',
+    title: '머신 시계',
+    needs: ['discord secrets'],
+    asks: 'discord',
+    of: 'discord',
+    run: checkDiscordClock,
+  },
+  {
     id: 'live.claude',
     title: 'Claude 실제 응답',
     needs: ['config', 'agent secrets', 'sandbox', 'binary'],
@@ -1517,6 +2044,7 @@ const CHECKS: readonly Check[] = [
 const WITHOUT: Readonly<Record<Fact, string>> = {
   config: '설정 파일을 읽지 못해 건너뜁니다.',
   'slack secrets': 'slack.env의 토큰을 쓸 수 없어 건너뜁니다.',
+  'discord secrets': 'discord.env의 토큰을 쓸 수 없어 건너뜁니다.',
   'agent secrets': 'agent.env를 쓸 수 없어 건너뜁니다.',
   sandbox: '샌드박스가 동작하지 않아 건너뜁니다.',
   binary: 'Claude 바이너리를 쓸 수 없어 건너뜁니다.',
@@ -1526,16 +2054,25 @@ const WITHOUT: Readonly<Record<Fact, string>> = {
 const NOT_GIVEN: Readonly<Record<Asked, string>> = {
   service: '이 운영체제의 서비스 관리자는 아직 다루지 않습니다.',
   slack: '네트워크를 쓰지 않는 실행이라 Slack에 묻지 않았습니다.',
+  discord: '네트워크를 쓰지 않는 실행이라 Discord에 묻지 않았습니다.',
   live: '실제 턴은 비용이 들어 --live를 줄 때만 실행합니다.',
 };
 
-/** Why a check of the daemon that runs now is skipped in the form a deploy runs. */
+/** Why a check is skipped in the form a deploy runs: one of the daemon that runs now, and one that asks Discord. */
 const BEFORE_DEPLOY = '배포 전 점검에서는 건너뜁니다.';
+
+/**
+ * Whether the form a deploy runs leaves a check out: it describes the daemon that runs now, or it
+ * asks Discord.
+ */
+function leftOutOfFit(check: Check): boolean {
+  return check.ofDaemon === true || check.asks === 'discord';
+}
 
 /** One check: skipped by the table, or run; whatever it throws is a failure named by its error. */
 async function outcomeOf(check: Check, machine: Machine, found: ReadonlySet<Fact>): Promise<Outcome> {
   try {
-    if (check.ofDaemon === true && machine.deps.fit === true) return skip(BEFORE_DEPLOY);
+    if (machine.deps.fit === true && leftOutOfFit(check)) return skip(BEFORE_DEPLOY);
     if (check.asks !== undefined && machine.deps[check.asks] == null) return skip(NOT_GIVEN[check.asks]);
     const missing = check.needs.find((fact) => !found.has(fact));
     if (missing !== undefined) return skip(WITHOUT[missing]);

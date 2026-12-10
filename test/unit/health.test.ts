@@ -335,6 +335,9 @@ describe('why a daemon is not connected, in the health file', () => {
   /** The time a daemon that waits for session starts waits until, as the file holds a time. */
   const UNTIL = '2026-01-01T00:05:00.000Z';
 
+  /** The one sentence of a start that was refused: what is wrong, and what a person does about it. */
+  const SENTENCE = 'Discord refused the bot token: give the bridge a valid one';
+
   /** Every reason a daemon gives, each beside a state it gives it with. */
   const REASONS: readonly (readonly [Health['state'], Why])[] = [
     ['starting', { kind: 'session_starts', until: UNTIL }],
@@ -342,9 +345,10 @@ describe('why a daemon is not connected, in the health file', () => {
     ['disconnected', { kind: 'session_starts', until: UNTIL }],
     ['disconnected', { kind: 'unreachable' }],
     ['failed', { kind: 'ended', reason: 'token_refused' }],
+    ['failed', { kind: 'refused', reason: 'token_refused', sentence: SENTENCE }],
   ];
 
-  it('reads back what a daemon waits for, and why its connection ended for good', () => {
+  it('reads back what a daemon waits for, why its connection ended for good, and why its start was refused', () => {
     const file = healthFile(dir);
     for (const [state, why] of REASONS) {
       writeHealth(file, health({ state, why }));
@@ -404,8 +408,18 @@ describe('why a daemon is not connected, in the health file', () => {
       { kind: 'ended', reason: 7 },
       { kind: 'ended', reason: ['token_refused'] },
       { kind: 'ended', until: UNTIL },
+      { kind: 'refused' },
+      { kind: 'refused', reason: 'token_refused' },
+      { kind: 'refused', sentence: SENTENCE },
+      { kind: 'refused', reason: '', sentence: SENTENCE },
+      { kind: 'refused', reason: 'token_refused', sentence: '' },
+      { kind: 'refused', reason: 7, sentence: SENTENCE },
+      { kind: 'refused', reason: 'token_refused', sentence: [SENTENCE] },
+      { kind: 'refused', reason: 'token_refused', until: UNTIL },
+      { kind: 'Refused', reason: 'token_refused', sentence: SENTENCE },
       { until: UNTIL },
       { reason: 'token_refused' },
+      { reason: 'token_refused', sentence: SENTENCE },
     ];
     for (const why of none) {
       for (const state of ['starting', 'disconnected', 'failed', 'connected'] as const) {
@@ -430,6 +444,10 @@ describe('why a daemon is not connected, in the health file', () => {
         { kind: 'ended', reason: 'close_code', closeCode: 4013, until: UNTIL, sentence: 'x' },
         { kind: 'ended', reason: 'close_code' },
       ],
+      [
+        { kind: 'refused', reason: 'no_token', sentence: SENTENCE, until: UNTIL, message: 'x', token: 'x' },
+        { kind: 'refused', reason: 'no_token', sentence: SENTENCE },
+      ],
     ];
     for (const [written, read] of rows) {
       writeFileSync(file, JSON.stringify({ ...health({ state: 'starting' }), why: written }));
@@ -437,11 +455,12 @@ describe('why a daemon is not connected, in the health file', () => {
     }
   });
 
-  it('checks neither what the time nor what the word of a reason says, as it checks no other text of a record', () => {
+  it('checks neither what the time nor what the word or the sentence of a reason says, as it checks no other text of a record', () => {
     const file = healthFile(dir);
     for (const why of [
       { kind: 'session_starts', until: 'soon' },
       { kind: 'ended', reason: 'a reason of a later release' },
+      { kind: 'refused', reason: 'A reason of a later release', sentence: 'two\nlines' },
     ] as const) {
       writeFileSync(file, JSON.stringify({ ...health({ state: 'starting' }), why }));
       assert.deepEqual(readHealth(file), health({ state: 'starting', why }));

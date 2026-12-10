@@ -5,7 +5,7 @@
  * | ---------------------------------------------- | ---------------------------------------------------------------- |
  * | `run`                                          | runs the daemon until it is told to stop (`runDaemon`)           |
  * | `doctor [--offline] [--live] [--fit]`          | checks this machine (`runDoctor`) and prints the report          |
- * | `init [--force]`                               | sets this machine up: tokens, owner, configuration (`runInit`)   |
+ * | `init [--discord] [--force]`                   | sets this machine up: tokens, owner, configuration (`runInit`, `runDiscordInit`) |
  * | `project add <directory> [alias] | list | remove <alias> | rename <alias> <new alias> | move <alias> <directory> | default <alias>` | registers the working directories of this machine in the configuration (`project.ts`) |
  * | `service install [--dev] | uninstall | restart | stop | start | status` | manages the service of the bridge on this machine |
  * | `deploy [--force] [--no-ci-check]`             | makes the commit of this working copy the running release (`deploy`) |
@@ -42,12 +42,14 @@
  *   cannot be read or is no JSON, the command says so and exits with 1; `init --force` looks
  *   for a running daemon before it looks for the manifest. On a machine whose configuration
  *   names Discord (`chatServiceOfFile`) nothing needs those scopes: `doctor` has no row of
- *   Slack there, and `init` changes nothing there. The two commands do not ask for the manifest
- *   on such a machine, and a program that has none runs them all the same. What they hand on in
- *   its place reads the file only when the scopes are asked for after all (`manifestWhenAsked`).
- *   `init --force` starts a machine over for Slack, whatever its configuration names, and needs
- *   the manifest as on every machine. The manifest is never waited for: what stands in its
- *   place and is no regular file (a named pipe, a device, a socket) cannot be read.
+ *   Slack there, and `init` says there that the machine is set up, and changes nothing. The
+ *   two commands do not ask for the manifest on such a machine, and a program that has none
+ *   runs them all the same. What they hand on in its place reads the file only when the scopes
+ *   are asked for after all (`manifestWhenAsked`). `init --force` starts a machine over for
+ *   Slack, whatever its configuration names, and needs the manifest as on every machine.
+ *   `init --discord` sets a machine up for Discord and asks for the manifest on no machine,
+ *   with `--force` or without. The manifest is never waited for: what stands in its place and
+ *   is no regular file (a named pipe, a device, a socket) cannot be read.
  * - Everything the command line says itself is for the person at the terminal, in Korean, one
  *   fact per line (the line of `version` is a name and a number, and a line of `project list`
  *   an alias and a directory). It never holds a token, a key or a value of a secrets file. An
@@ -72,9 +74,16 @@
  * manager writes that to its output file, where it is read beside the log. The result is the
  * daemon's exit code.
  *
- * `doctor`: `runDoctor` with the real probes; `--offline` leaves Slack out, `--live` adds the
- * real turn. `--fit` is the form a deploy runs before it replaces a release: the checks of the
- * daemon that is running now are left out (`DoctorDeps.fit`). Whether the Node binary of the
+ * `doctor`: `runDoctor` with the real probes; `--offline` leaves the chat service out, `--live`
+ * adds the real turn. Without `--offline` the checks are handed what asks Slack and what asks
+ * Discord (`DoctorDeps.slack`, `DoctorDeps.discord`), and ask the chat service of the machine
+ * with it. Each of the two is a module that is loaded when a check asks through it and not
+ * before (`Modules.slackCheck`, `Wiring.discordCheck`), so a machine loads what asks its own
+ * chat service and nothing of the other, and a run that asks nobody loads neither. Discord is
+ * asked with the token and the channel the check hands over and nothing else: at its own
+ * address. `--fit` is the form a deploy runs before it replaces a release: the checks of the
+ * daemon that is running now are left out (`DoctorDeps.fit`), and so are the checks that ask
+ * Discord, which the checks themselves decide. Whether the Node binary of the
  * installed service definition is there, the checks ask the command line's own judgement of a
  * binary (`isProgram`, see `service`). The checks are handed the service of the platform, on
  * macOS and on Linux, and none anywhere else; on Linux also whether lingering is on for the
@@ -91,6 +100,20 @@
  * own rule), `init --force` says so, names `service stop`, asks nothing and exits with 1. When
  * what lies under the name of the lock does not let it tell, it says that and where the lock
  * lies, asks nothing and exits with 1 as well.
+ *
+ * `init --discord` is `runDiscordInit` on the same terminal: the conversation that sets the
+ * machine up for Discord in the place of Slack. It is handed the questions to Discord (`askBot`,
+ * `askApplication` and `askGuilds` of `adapters/discord-check.ts`), the pairing and the proof
+ * (`pairInChannel` and `proveChannel` of `adapters/discord-pairing.ts`), and pairing codes of
+ * as many digits as that pairing takes. Each is called with the token and what the conversation
+ * names and with nothing else: they go to Discord's own addresses. The pairing alone is told
+ * one thing more, how long this process has run (`performance.now`): by that it keeps its
+ * Identify apart from the one of a run that ended a moment ago. The three modules are named
+ * by one member of the wiring (`Wiring.discordInit`) and loaded when the command runs; nothing
+ * that asks Slack is loaded for it, and the app manifest is not read. `--force` means for it
+ * what it means for the conversation of Slack, the look for a running daemon included: a
+ * daemon of either chat service that runs beside the pairing would see the pairing message as
+ * well. The lines about a daemon then name the command as `init --discord --force`.
  *
  * `project`: the six forms of `project.ts` for the home directory of the account. `add
  * <directory> [alias]` is `addProject`, which is handed the directory and the alias as they
@@ -359,7 +382,7 @@ const USAGE = [
   '명령:',
   '  run                                  데몬을 실행합니다. 중지 신호를 받을 때까지 돕니다.',
   '  doctor [--offline] [--live] [--fit]  이 머신을 점검하고 결과를 출력합니다.',
-  '  init [--force]                       이 머신을 설정합니다: 토큰, 소유자, 설정 파일.',
+  '  init [--discord] [--force]           이 머신을 설정합니다: 토큰, 소유자, 설정 파일. --discord를 주면 Slack 대신 Discord로 설정합니다.',
   '  project add <디렉터리> [별칭]        디렉터리를 프로젝트로 등록합니다. 별칭을 적지 않으면 디렉터리 이름을 씁니다.',
   '  project list                         등록된 프로젝트를 보여 줍니다.',
   '  project remove <별칭>                프로젝트 등록을 지웁니다. 디렉터리는 그대로 둡니다.',
@@ -405,7 +428,7 @@ const ACCEPTS: {
 } = {
   run: [],
   doctor: ['--offline', '--live', '--fit'],
-  init: ['--force'],
+  init: ['--force', '--discord'],
   project: { add: [], list: [], remove: [], rename: [], move: [], default: [] },
   service: { install: ['--dev'], uninstall: [], restart: [], stop: [], start: [], status: [] },
   deploy: ['--force', '--no-ci-check'],
@@ -1081,6 +1104,31 @@ export type Wiring = {
   cwd(): string;
   /** Asks a server on the network. Only a deploy that finds no `gh` uses it, to ask GitHub. */
   fetch: typeof fetch;
+  /**
+   * What asks Discord for `doctor`: the module `adapters/discord-check.ts`, loaded when it is
+   * called and not before. A wiring may name none: the checks are then handed nothing to ask
+   * Discord with, as in a run that must not use the network.
+   */
+  discordCheck?(): Promise<
+    Pick<
+      typeof import('./adapters/discord-check.ts'),
+      'askBot' | 'askApplication' | 'askChannel' | 'askSessionStarts'
+    >
+  >;
+  /**
+   * What `init --discord` runs and talks to Discord with: the conversation for Discord of
+   * `init.ts`, the questions of `adapters/discord-check.ts` and the pairing of
+   * `adapters/discord-pairing.ts`, each loaded when this is called and not before. A wiring may
+   * name none: `init --discord` then says that it cannot set Discord up, and exits with 1.
+   */
+  discordInit?(): Promise<{
+    init: Pick<typeof import('./init.ts'), 'runDiscordInit' | 'importClaudeSettings'>;
+    check: Pick<typeof import('./adapters/discord-check.ts'), 'askBot' | 'askApplication' | 'askGuilds'>;
+    pairing: Pick<
+      typeof import('./adapters/discord-pairing.ts'),
+      'pairInChannel' | 'proveChannel' | 'PAIRING_CODE_DIGITS'
+    >;
+  }>;
   modules: Modules;
 };
 
@@ -1133,6 +1181,15 @@ export function processWiring(
     terminal: () => ({ input: process.stdin, output: process.stdout }),
     cwd: () => process.cwd(),
     fetch,
+    discordCheck: () => import('./adapters/discord-check.ts'),
+    discordInit: async () => {
+      const [init, check, pairing] = await Promise.all([
+        import('./init.ts'),
+        import('./adapters/discord-check.ts'),
+        import('./adapters/discord-pairing.ts'),
+      ]);
+      return { init, check, pairing };
+    },
     modules: {
       doctor: () => import('./doctor.ts'),
       slackCheck: () => import('./adapters/slack-check.ts'),
@@ -1313,6 +1370,15 @@ async function doctorCommand({ io, args }: CommandContext, wiring: Wiring): Prom
       askBotToken: async (token) => (await wiring.modules.slackCheck()).askBotToken(token),
       askAppToken: async (token) => (await wiring.modules.slackCheck()).askAppToken(token),
     };
+    const discordCheck = wiring.discordCheck?.bind(wiring);
+    if (discordCheck !== undefined) {
+      deps.discord = {
+        askBot: async (token) => (await discordCheck()).askBot(token),
+        askApplication: async (token) => (await discordCheck()).askApplication(token),
+        askChannel: async (token, channelId) => (await discordCheck()).askChannel(token, channelId),
+        askSessionStarts: async (token) => (await discordCheck()).askSessionStarts(token),
+      };
+    }
   }
   if (args.includes('--live')) deps.live = liveTurnOf(wiring, base, (line) => io.printError(line));
   if (args.includes('--fit')) deps.fit = true;
@@ -1329,22 +1395,25 @@ async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promis
   if (args.includes('--force')) {
     // Asked before the terminal is touched: the pairing must not share the app's connection with a daemon.
     const lock = join(bridgePaths(home).stateDir, LOCK_FILE);
+    // The command as a line names it, in whichever order its two options were given.
+    const named = args.includes('--discord') ? 'init --discord --force' : 'init --force';
     let daemon: number | undefined;
     try {
       daemon = await wiring.daemon(home);
     } catch (error) {
       io.printError(
-        `데몬이 실행 중인지 확인하지 못해 init --force를 시작하지 않았습니다 (${nameAndCode(error)}).`,
+        `데몬이 실행 중인지 확인하지 못해 ${named}를 시작하지 않았습니다 (${nameAndCode(error)}).`,
       );
       io.printError(`${lock} 경로에 있는 것을 확인해 주세요.`);
       return EXIT.failed;
     }
     if (daemon !== undefined) {
-      io.printError(`데몬이 실행 중이어서 init --force를 시작하지 않았습니다 (pid ${daemon}).`);
+      io.printError(`데몬이 실행 중이어서 ${named}를 시작하지 않았습니다 (pid ${daemon}).`);
       io.printError('service stop으로 데몬을 멈춘 뒤 다시 실행해 주세요.');
       return EXIT.failed;
     }
   }
+  if (args.includes('--discord')) return initForDiscord(home, args.includes('--force'), wiring);
   // A run that starts the machine over sets it up for Slack, whatever it is set up for now.
   const manifest = args.includes('--force') ? readManifest(io.root) : manifestFor(io.root, home);
   const [init, terminal, slack] = await Promise.all([
@@ -1374,6 +1443,65 @@ async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promis
           teamId: expected.teamId,
           signal,
           listening,
+        }),
+      importClaude: () => init.importClaudeSettings(home),
+      after(ms, fn) {
+        const timer = setTimeout(fn, ms);
+        return () => clearTimeout(timer);
+      },
+    });
+    // A machine that is set up already is what was asked for; `init` has said that it changed nothing.
+    return result.outcome === 'configured' || result.outcome === 'already_configured' ? EXIT.ok : EXIT.failed;
+  } finally {
+    try {
+      prompter.close();
+    } catch {
+      // The conversation is over and its outcome stands, also when the terminal cannot be let go of.
+    }
+  }
+}
+
+/**
+ * `init --discord` (see the header): the conversation for Discord on the terminal of the
+ * process, with the questions, the pairing and the proof the wiring names.
+ * @param force Whether an existing configuration is replaced. The command has looked for a
+ *   running daemon by then.
+ */
+async function initForDiscord(home: string, force: boolean, wiring: Wiring): Promise<number> {
+  const load = wiring.discordInit?.bind(wiring);
+  if (load === undefined) throw new CliError('이 프로그램으로는 Discord를 설정할 수 없습니다.');
+  const [{ init, check, pairing }, terminal] = await Promise.all([load(), wiring.modules.terminal()]);
+  const { input, output } = wiring.terminal();
+  const prompter = terminal.createTerminalPrompter(input, output);
+  try {
+    const result = await init.runDiscordInit({
+      home,
+      prompter,
+      hostname: hostname(),
+      force,
+      discord: {
+        askBot: (token) => check.askBot(token),
+        askApplication: (token) => check.askApplication(token),
+        askGuilds: (token) => check.askGuilds(token),
+      },
+      pairingCode: () => pairingCode(pairing.PAIRING_CODE_DIGITS),
+      pair: (token, expected, signal, listening, note) =>
+        pairing.pairInChannel({
+          token,
+          code: expected.code,
+          guildId: expected.guildId,
+          signal,
+          listening,
+          onNote: note,
+          ranForMs: () => performance.now(),
+        }),
+      prove: (token, place, said) =>
+        pairing.proveChannel({
+          token,
+          channelId: place.channelId,
+          messageId: place.messageId,
+          threadName: said.threadName,
+          text: said.text,
         }),
       importClaude: () => init.importClaudeSettings(home),
       after(ms, fn) {

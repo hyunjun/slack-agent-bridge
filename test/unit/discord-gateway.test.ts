@@ -765,6 +765,7 @@ describe('Discord gateway rules: connecting', SUITE, () => {
         [
           { type: 'cancel', name: 'phase' },
           { type: 'end', socket: 2 },
+          { type: 'connection', connection: { state: 'retrying' } },
           { type: 'timer', name: 'phase', ms: 1500 },
         ],
         `interval ${String(interval)}`,
@@ -998,6 +999,7 @@ describe('Discord gateway rules: heartbeats', SUITE, () => {
     assert.deepEqual(bench.since(mark), [
       { type: 'cancel', name: 'phase' },
       { type: 'end', socket: 2 },
+      { type: 'connection', connection: { state: 'retrying' } },
       { type: 'timer', name: 'phase', ms: 1000 },
     ]);
   });
@@ -1898,6 +1900,7 @@ describe('Discord gateway rules: the budget of session starts', SUITE, () => {
         plain(effects),
         [
           { type: 'cancel', name: 'phase' },
+          { type: 'connection', connection: { state: 'retrying' } },
           { type: 'timer', name: 'phase', ms: 1500 },
         ],
         JSON.stringify(limit),
@@ -1947,6 +1950,7 @@ describe('Discord gateway rules: one attempt after another', SUITE, () => {
         plain(effects),
         [
           { type: 'cancel', name: 'phase' },
+          { type: 'connection', connection: { state: 'retrying' } },
           { type: 'timer', name: 'phase', ms: 1000 },
         ],
         code,
@@ -2022,6 +2026,7 @@ describe('Discord gateway rules: one attempt after another', SUITE, () => {
 
     assert.deepEqual(bench.since(mark), [
       { type: 'drop_ask', ask: 1 },
+      { type: 'connection', connection: { state: 'retrying' } },
       { type: 'timer', name: 'phase', ms: 1000 },
       { type: 'ask', ask: 2 },
       { type: 'timer', name: 'phase', ms: 30_000 },
@@ -2883,10 +2888,12 @@ describe('Discord gateway rules: what is said about the connection', SUITE, () =
     bench.close(4004);
 
     assert.deepEqual(bench.said, [
+      { state: 'retrying' },
       { state: 'waiting', until: started + 31_000, remaining: 600 },
       { state: 'reconnecting' },
       { state: 'connected', resumed: false },
       { state: 'reconnecting' },
+      { state: 'retrying' },
       { state: 'connected', resumed: true },
       { state: 'reconnecting' },
       { state: 'waiting', until: lowAt + 10_000, remaining: 40 },
@@ -2909,6 +2916,248 @@ describe('Discord gateway rules: what is said about the connection', SUITE, () =
       { state: 'reconnecting' },
       { state: 'waiting', until: started + 6000 + 8000, remaining: 10 },
     ]);
+  });
+
+  /** A session that has run for forty seconds, its heartbeat acknowledged: a connection that lasted. */
+  function lasting(): Bench {
+    const bench = new Bench();
+    bench.connect();
+    bench.clock.advance(22_500);
+    bench.ack();
+    bench.clock.advance(17_500);
+    return bench;
+  }
+
+  /** Every way an attempt to make a connection comes to nothing, for a client that has just asked for the gateway address. */
+  const COMES_TO_NOTHING: readonly (readonly [what: string, happen: (bench: Bench) => void])[] = [
+    ['GET /gateway/bot fails', (bench) => bench.fail('unavailable')],
+    ['GET /gateway/bot is rate limited', (bench) => bench.fail('rate_limited', 5000)],
+    ['GET /gateway/bot is refused, and not for the token', (bench) => bench.fail('rejected')],
+    ['GET /gateway/bot answers that nothing is there', (bench) => bench.fail('gone')],
+    ['GET /gateway/bot is not answered in time', (bench) => bench.clock.advance(30_000)],
+    [
+      'GET /gateway/bot names an address the token must not travel to',
+      (bench) => bench.answer({ url: 'ws://elsewhere.example.com' }),
+    ],
+    ['GET /gateway/bot names no session start limit', (bench) => bench.answer({ remaining: Number.NaN })],
+    [
+      'the socket closes before Hello',
+      (bench) => {
+        bench.answer();
+        bench.close(1006);
+      },
+    ],
+    [
+      'the socket says no Hello in time',
+      (bench) => {
+        bench.answer();
+        bench.clock.advance(20_000);
+      },
+    ],
+    [
+      'Hello names a heartbeat interval the client cannot keep',
+      (bench) => {
+        bench.answer();
+        bench.hello(999);
+      },
+    ],
+    [
+      'the socket closes after the Identify, without a code',
+      (bench) => {
+        bench.answer();
+        bench.hello();
+        bench.close(1006);
+      },
+    ],
+    [
+      'the gateway closes the socket after the Identify with a code that allows another attempt',
+      (bench) => {
+        bench.answer();
+        bench.hello();
+        bench.close(4000);
+      },
+    ],
+    [
+      'no READY comes in time, although every heartbeat is acknowledged',
+      (bench) => {
+        bench.answer();
+        bench.hello();
+        for (let passed = 0; passed < 300_000; passed += 15_000) {
+          bench.clock.advance(15_000);
+          bench.ack();
+        }
+      },
+    ],
+    [
+      'a heartbeat is not acknowledged before READY has come',
+      (bench) => {
+        bench.answer();
+        bench.hello();
+        bench.clock.advance(22_500 + INTERVAL);
+      },
+    ],
+  ];
+
+  it('says that it is retrying once an attempt to make a connection has come to nothing, however it did', () => {
+    for (const [what, happen] of COMES_TO_NOTHING) {
+      const bench = new Bench();
+      bench.start();
+
+      happen(bench);
+
+      assert.deepEqual(bench.said, [{ state: 'retrying' }], what);
+      assert.deepEqual(bench.state.phase, { name: 'waiting', before: 'ask' }, what);
+    }
+  });
+
+  it('says so once, however many attempts come to nothing in a row, and nothing more until it is connected', () => {
+    const bench = new Bench();
+    bench.start();
+    bench.fail('unavailable');
+    bench.passWait();
+    bench.answer();
+    bench.close(1006);
+    bench.passWait();
+    bench.answer();
+    bench.clock.advance(20_000);
+    bench.passWait();
+    bench.answer();
+    bench.hello();
+    const beforeReady = [...bench.said];
+    bench.ready();
+
+    assert.deepEqual(beforeReady, [{ state: 'retrying' }]);
+    assert.deepEqual(bench.said, [{ state: 'retrying' }, { state: 'connected', resumed: false }]);
+    assert.equal(bench.of('ask').length, 4);
+    assert.equal(bench.of('open').length, 3);
+  });
+
+  it('says reconnecting, and not that it is retrying, when a connection it had is lost, however short it lasted and however it was lost', () => {
+    const losses: readonly (readonly [what: string, lose: (bench: Bench) => void])[] = [
+      ['the socket closes without a code', (bench) => bench.close(1006)],
+      ['the gateway closes it with a code that allows a resume', (bench) => bench.close(4000)],
+      ['the gateway closes it with a code that ends the session', (bench) => bench.close(4009)],
+      ['the gateway asks for a reconnect', (bench) => bench.text({ op: OP.RECONNECT, d: null })],
+      ['the gateway calls the session invalid', (bench) => bench.text({ op: OP.INVALID_SESSION, d: false })],
+    ];
+    for (const [what, lose] of losses) {
+      for (const [age, connection] of [
+        [
+          'a connection of no time at all',
+          () => {
+            const bench = new Bench();
+            bench.connect();
+            return bench;
+          },
+        ],
+        ['a connection that lasted', lasting],
+      ] as const) {
+        const bench = connection();
+
+        lose(bench);
+
+        assert.deepEqual(
+          bench.said,
+          [{ state: 'connected', resumed: false }, { state: 'reconnecting' }],
+          `${what}, ${age}`,
+        );
+      }
+    }
+    // A peer that stops answering is a connection that is lost as well.
+    const silent = new Bench();
+    silent.connect();
+    silent.clock.advance(22_500 + INTERVAL);
+    assert.deepEqual(silent.said, [{ state: 'connected', resumed: false }, { state: 'reconnecting' }]);
+  });
+
+  it('says nothing new when the gateway itself asks for the next attempt before a session runs: the client is making its connection as before', () => {
+    const asked: readonly (readonly [what: string, ask: (bench: Bench) => void])[] = [
+      ['Reconnect in place of Hello', (bench) => bench.text({ op: OP.RECONNECT, d: null })],
+      [
+        'Reconnect in answer to the Identify',
+        (bench) => {
+          bench.hello();
+          bench.text({ op: OP.RECONNECT, d: null });
+        },
+      ],
+      [
+        'Invalid Session in answer to the Identify',
+        (bench) => {
+          bench.hello();
+          bench.text({ op: OP.INVALID_SESSION, d: false });
+        },
+      ],
+    ];
+    for (const [what, ask] of asked) {
+      const bench = new Bench();
+      bench.start();
+      bench.answer();
+
+      ask(bench);
+
+      assert.deepEqual(bench.said, [], what);
+      // The wait before the next attempt grows all the same: only what is said differs.
+      assert.equal(bench.state.failures, 1, what);
+      assert.equal(bench.state.phase.name, 'waiting', what);
+    }
+    // A Resume the gateway answers with Invalid Session is no attempt that came to nothing either.
+    const bench = lasting();
+    bench.close(1006);
+    bench.hello();
+    bench.text({ op: OP.INVALID_SESSION, d: false });
+    assert.deepEqual(bench.said, [{ state: 'connected', resumed: false }, { state: 'reconnecting' }]);
+  });
+
+  it('says that it is reconnecting again when the gateway answers an attempt after ones that came to nothing, and asks for the next', () => {
+    const bench = new Bench();
+    bench.start();
+    bench.fail('unavailable');
+    bench.passWait();
+    bench.answer();
+    bench.hello();
+    const beforeTheAnswer = [...bench.said];
+
+    bench.text({ op: OP.INVALID_SESSION, d: false });
+
+    assert.deepEqual(beforeTheAnswer, [{ state: 'retrying' }]);
+    assert.deepEqual(bench.said, [{ state: 'retrying' }, { state: 'reconnecting' }]);
+  });
+
+  it('says that it waits for the budget after attempts that came to nothing as after none, and that it is reconnecting when that wait is over', () => {
+    const bench = new Bench();
+    bench.start();
+    bench.fail('unavailable');
+    bench.passWait();
+    const answered = bench.clock.now();
+    bench.answer({ remaining: 600 });
+    bench.clock.advance(30_000);
+
+    assert.deepEqual(bench.said, [
+      { state: 'retrying' },
+      { state: 'waiting', until: answered + 30_000, remaining: 600 },
+      { state: 'reconnecting' },
+    ]);
+    assert.equal(bench.of('open').length, 1);
+  });
+
+  it('says reconnecting when a connection is lost, and retrying only once the attempt to have it again has come to nothing: from then on until the session is resumed', () => {
+    const bench = lasting();
+
+    bench.close(1006);
+    const lost = [...bench.said];
+    bench.close(1006);
+    const inVain = [...bench.said];
+    bench.passWait();
+    bench.close(1006);
+    bench.passWait();
+    bench.hello();
+    const greeted = [...bench.said];
+    bench.dispatch('RESUMED', 2);
+
+    assert.deepEqual(lost, [{ state: 'connected', resumed: false }, { state: 'reconnecting' }]);
+    assert.deepEqual(inVain, [...lost, { state: 'retrying' }]);
+    assert.deepEqual(greeted, inVain, 'an attempt that is under way says nothing');
+    assert.deepEqual(bench.said, [...inVain, { state: 'connected', resumed: true }]);
   });
 });
 
@@ -3175,6 +3424,8 @@ class Model {
   /** Something happens: the rules are asked, and every effect is checked as a shell would meet it. */
   feed(input: GatewayInput): void {
     const phase = this.state.phase;
+    const failures = this.state.failures;
+    const saidSoFar = this.said.length;
     const onTheirSocket =
       'socket' in phase && 'socket' in input && phase.socket === input.socket && phase.name !== 'closing';
     this.#trace.push(`at ${this.time}: ${JSON.stringify(input).slice(0, 200)}`);
@@ -3189,6 +3440,43 @@ class Model {
       this.#meet(effect);
     }
     this.#after();
+    this.#saysWhatBecameOfTheAttempt(input, phase, failures, saidSoFar);
+  }
+
+  /**
+   * What an input made the rules say fits what became of the attempt it found. `retrying` is said
+   * of an attempt that came to nothing and of nothing else: the rules counted a failure, what they
+   * left was no connection, and `reconnecting` was what they had said before. It gives way to
+   * `reconnecting` only when the gateway itself spoke. And every attempt that failed over an
+   * answer, a timer or a socket that is over is said to have come to nothing.
+   * @param found The phase the input found, and how many failures in a row the rules had counted.
+   * @param saidSoFar How much the rules had said before the input.
+   */
+  #saysWhatBecameOfTheAttempt(
+    input: GatewayInput,
+    found: GatewayState['phase'],
+    failures: number,
+    saidSoFar: number,
+  ): void {
+    const failed = this.state.failures > failures;
+    const anAttempt = found.name === 'asking' || found.name === 'opening' || found.name === 'greeted';
+    for (let index = saidSoFar; index < this.said.length; index += 1) {
+      const now = this.said[index]?.state;
+      const before = this.said[index - 1]?.state ?? 'reconnecting';
+      if (now === 'retrying' && !(failed && anAttempt)) {
+        this.wrong(`retrying was said of ${found.name}, and no attempt had come to nothing`);
+      }
+      if (now === 'retrying' && before !== 'reconnecting') this.wrong(`retrying was said after ${before}`);
+      if (now === 'reconnecting' && before === 'retrying' && input.type !== 'text') {
+        this.wrong(
+          `reconnecting was said after retrying over ${input.type}, and the gateway had said nothing`,
+        );
+      }
+    }
+    const last = this.said.at(-1)?.state ?? 'reconnecting';
+    if (failed && anAttempt && input.type !== 'text' && last !== 'retrying') {
+      this.wrong(`an attempt came to nothing over ${input.type}, and the last thing said is ${last}`);
+    }
   }
 
   /** What an input says by itself, before the rules have seen it. */
@@ -3413,7 +3701,10 @@ class Model {
     this.#saysWhy(phase);
   }
 
-  /** What was said last fits what is: a client that is not connected is making a connection, waits and says until when, or has ended. */
+  /**
+   * What was said last fits what is: a client that is not connected is making a connection, goes
+   * on after an attempt that came to nothing, waits and says until when, or has ended.
+   */
   #saysWhy(phase: GatewayState['phase']): void {
     const last = this.said.at(-1) ?? { state: 'reconnecting' };
     const said = (...states: GatewayConnection['state'][]): void => {
@@ -3422,9 +3713,11 @@ class Model {
     };
     if (phase.name === 'connected') said('connected');
     if (phase.name === 'ended') said('ended');
-    if (phase.name === 'asking' || phase.name === 'opening' || phase.name === 'greeted') said('reconnecting');
+    if (phase.name === 'asking' || phase.name === 'opening' || phase.name === 'greeted') {
+      said('reconnecting', 'retrying');
+    }
     if (phase.name !== 'waiting') return;
-    said('reconnecting', 'waiting');
+    said('reconnecting', 'retrying', 'waiting');
     const left = (this.timers.get('phase') ?? Number.NaN) - this.time;
     if (last.state === 'waiting') {
       const until = this.time + this.offset + left;
@@ -4848,6 +5141,32 @@ describe('Discord gateway client: the function for GET /gateway/bot', SUITE, () 
 });
 
 describe('Discord gateway client: listeners', SUITE, () => {
+  it('tells the connection listener that it is retrying when an attempt has come to nothing, once, and that it is connected when one works', async () => {
+    const rig = shell();
+    const starting = outcome(rig.gateway.start());
+    await settle();
+
+    // The function for the gateway address rejects, and then the socket ends before it says Hello.
+    rig.asks.at(-1)?.fail(new Error('network'));
+    await settle();
+    const afterTheQuestion = [...rig.said];
+    rig.clock.advance(1500);
+    await rig.answer();
+    rig.socket().events.onClose(1006);
+    rig.clock.advance(15_000);
+    await rig.answer();
+    const beforeHello = [...rig.said];
+    rig.hello();
+    rig.ready();
+    await starting();
+
+    assert.deepEqual(afterTheQuestion, [{ state: 'retrying' }]);
+    assert.deepEqual(beforeHello, [{ state: 'retrying' }]);
+    assert.deepEqual(rig.said, [{ state: 'retrying' }, { state: 'connected', resumed: false }]);
+    assert.equal(rig.sockets.length, 2);
+    await rig.stop();
+  });
+
   it('hands every dispatch on in order, also when the listener throws or its promise rejects', async () => {
     const seen: number[] = [];
     const rig = shell({

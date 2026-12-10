@@ -723,6 +723,64 @@ describe('FakeDiscord: where it listens and who may ask', SUITE, () => {
     );
     assert.deepEqual(fake.world.botMessages(), []);
   });
+
+  it('names the time of its own clock in the Date header of every answer, in whole seconds, whatever the answer says', async (t) => {
+    let clock = NOW + 999;
+    const fake = await setup(t, { now: () => clock });
+    fake.script(ROUTES.currentApplication, () => answers.serverError(503));
+
+    const taken = await call(fake, 'GET', '/users/@me');
+    const refusedToken = await call(fake, 'GET', '/users/@me', { authorization: 'Bot not-the-token' });
+    const unknown = await call(fake, 'GET', `/channels/${String(FIRST_MADE_ID + 900n)}`);
+    const failed = await call(fake, 'GET', '/applications/@me');
+    const outside = await fetch(`${fake.origin}/nowhere`);
+    await outside.text();
+    clock += 86_400_000;
+    const aDayLater = await call(fake, 'GET', '/gateway/bot');
+
+    assert.equal(new Date(NOW).toUTCString(), 'Fri, 15 Jan 2027 08:00:00 GMT');
+    assert.deepEqual(
+      [taken, refusedToken, unknown, failed].map((answer) => [answer.status, answer.headers.get('date')]),
+      [
+        [200, 'Fri, 15 Jan 2027 08:00:00 GMT'],
+        [401, 'Fri, 15 Jan 2027 08:00:00 GMT'],
+        [404, 'Fri, 15 Jan 2027 08:00:00 GMT'],
+        [503, 'Fri, 15 Jan 2027 08:00:00 GMT'],
+      ],
+    );
+    assert.equal(outside.headers.get('date'), 'Fri, 15 Jan 2027 08:00:00 GMT');
+    assert.equal(aDayLater.headers.get('date'), 'Sat, 16 Jan 2027 08:00:00 GMT');
+    // The record of an answer holds the header as it was sent.
+    assert.equal(fake.requests[0]?.response?.headers.date, 'Fri, 15 Jan 2027 08:00:00 GMT');
+  });
+
+  it('sends no Date header when the test says so, and keeps the one a scripted answer names', async (t) => {
+    const fake = await setup(t);
+    fake.script(ROUTES.currentUser, (_request, next) =>
+      next().then((answer) => ({ ...answer, headers: { ...answer.headers, Date: 'yesterday' } })),
+    );
+
+    const scripted = await call(fake, 'GET', '/users/@me');
+    fake.sendsDate = false;
+    const without = await call(fake, 'GET', '/users/@me');
+    const refusedToken = await call(fake, 'GET', '/users/@me', { authorization: null });
+    fake.script(ROUTES.currentUser, () => answers.json(200, {}, { date: 'Thu, 01 Jan 1970 00:00:00 GMT' }));
+    const named = await call(fake, 'GET', '/users/@me');
+
+    assert.equal(scripted.headers.get('date'), 'yesterday');
+    assert.deepEqual([without.status, without.headers.get('date')], [200, null]);
+    assert.deepEqual([refusedToken.status, refusedToken.headers.get('date')], [401, null]);
+    assert.equal(named.headers.get('date'), 'Thu, 01 Jan 1970 00:00:00 GMT');
+  });
+
+  it('sends no Date header for a clock that names no time a date can say', async (t) => {
+    for (const time of [Number.NaN, Number.POSITIVE_INFINITY, 8.64e15 + 1]) {
+      // Snowflakes that count: the model reads its clock for no id here.
+      const fake = await setup(t, { now: () => time });
+      const answer = await call(fake, 'GET', '/users/@me');
+      assert.deepEqual([answer.status, answer.headers.get('date')], [200, null], String(time));
+    }
+  });
 });
 
 describe('FakeDiscord: who the bot is and where', SUITE, () => {
@@ -806,6 +864,81 @@ describe('FakeDiscord: who the bot is and where', SUITE, () => {
     assert.deepEqual(missing, [false, undefined, false, undefined]);
     // What the switch of the Developer Portal says is the same all along: only the answer leaves it out.
     assert.equal(fake.world.applicationFlags(), LIMITED);
+  });
+
+  it('shows in the application whether anybody may add the bot: nobody but its owner, unless the test switched Public Bot on', async (t) => {
+    // documented: resources/application (Application Structure): `bot_public`, "When `false`, only
+    // the app owner can add the app to guilds".
+    const fake = await setup(t);
+
+    const asMade = await call(fake, 'GET', '/applications/@me');
+    fake.world.botPublic = true;
+    const switchedOn = await call(fake, 'GET', '/applications/@me');
+
+    assert.equal(asMade.json.bot_public, false);
+    assert.equal(switchedOn.json.bot_public, true);
+  });
+
+  it('names who owns the application: the owner of the bridge, another person, a team with its owner and its members, or nobody', async (t) => {
+    // documented: resources/application (Application Structure): `owner?`, "Partial user object for
+    // the owner of the app", and `team`, "If the app belongs to a team, this will be a list of the
+    // members of that team"; topics/teams (Team Object, Team Member Object, Membership State Enum);
+    // resources/user (User Flags): `1 << 10`, "User is a team".
+    const fake = await setup(t);
+    const TEAM = String(FIRST_MADE_ID + 700n);
+    const shown = async (): Promise<Json> => (await call(fake, 'GET', '/applications/@me')).json;
+
+    const asMade = await shown();
+    fake.world.applicationOwner = { user: IDS.stranger };
+    const ofAnother = await shown();
+    fake.world.applicationOwner = { team: TEAM, owner: IDS.stranger, members: [IDS.owner] };
+    const ofATeam = await shown();
+    fake.world.applicationOwner = 'unnamed';
+    const ofNobody = await shown();
+
+    assert.deepEqual([(asMade.owner as Json).id, asMade.team], [IDS.owner, null]);
+    assert.deepEqual(asMade.owner, JSON.parse(JSON.stringify(fake.world.userJson(fake.world.ownerUser))));
+    assert.deepEqual([(ofAnother.owner as Json).id, ofAnother.team], [IDS.stranger, null]);
+
+    // The owner of an application of a team is the team, written as a user that is no person.
+    assert.deepEqual(
+      [(ofATeam.owner as Json).id, (ofATeam.owner as Json).flags, (ofATeam.owner as Json).bot],
+      [TEAM, 1 << 10, undefined],
+    );
+    const team = ofATeam.team as Json;
+    assert.deepEqual([team.id, team.owner_user_id], [TEAM, IDS.stranger]);
+    assert.deepEqual(
+      (team.members as Json[]).map((member) => [
+        (member.user as Json).id,
+        member.team_id,
+        member.membership_state,
+        member.role,
+      ]),
+      [
+        // The owner of a team has no role of its own: the team names that user as its owner.
+        [IDS.stranger, TEAM, 2, 'admin'],
+        [IDS.owner, TEAM, 2, 'developer'],
+      ],
+    );
+
+    assert.deepEqual(['owner' in ofNobody, ofNobody.team], [false, null]);
+    // Whoever owns it, the application is the same one and the bot is its bot.
+    for (const application of [asMade, ofAnother, ofATeam, ofNobody]) {
+      assert.deepEqual(
+        [application.id, (application.bot as Json).id, application.bot_public],
+        [IDS.application, IDS.bot, false],
+      );
+    }
+  });
+
+  it('refuses to name an owner of the application it does not know', async (t) => {
+    const fake = await setup(t);
+    const nobody = String(FIRST_MADE_ID + 900n);
+
+    fake.world.applicationOwner = { user: nobody };
+    assert.throws(() => fake.world.applicationJson(), /the stand-in knows no user/);
+    fake.world.applicationOwner = { team: String(FIRST_MADE_ID + 700n), owner: IDS.owner, members: [nobody] };
+    assert.throws(() => fake.world.applicationJson(), /the stand-in knows no user/);
   });
 
   it('lists the role Discord manages for the bot among the roles of the server: named as the bot, with the bot in its tags', async (t) => {

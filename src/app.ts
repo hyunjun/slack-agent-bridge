@@ -22,10 +22,19 @@
  * fails says so in it and writes the reason into the log, whether it fails while the bridge is
  * put together (`startApp` rejects) or on its way to the connection (`ready` rejects).
  *
+ * a start the connection refuses (`ChatHooks.onRefused`): the connection says itself what is
+ * wrong, in a word and in one sentence that says it and what a person does about it. The health
+ * file holds both beside `failed` (`Health.why`), so that whoever looks later, when the log has
+ * moved on, finds why nothing runs. The sentence is of the connection alone and holds no token,
+ * no id and nothing anybody wrote in chat. What the chat service refused a question with stands
+ * in the error of the start, which goes into the log as the reason of every start that fails,
+ * and nowhere else. A start that fails over anything else leaves no reason in the file.
+ *
  * not connected: where the connection says why it is not up (`ChatHooks.onWait` of `chat.ts`),
  * the health file says it beside `starting` and beside `disconnected` (`Health.why`): what the
- * connection waits for, and until when where it names a time. It says so until the connection
- * says something else or is up. Beside any other state the file says nothing of a wait.
+ * connection waits for, and until when where it names a time, or that the chat service cannot
+ * be reached. It says so until the connection says something else or is up, while the bridge
+ * starts and while it runs. Beside any other state the file says nothing of a wait.
  *
  * a connection that ends for good (`ChatHooks.onEnded`): the chat service takes the bridge back
  * only once a person has repaired something. When that happens while the bridge takes events,
@@ -69,6 +78,7 @@ import {
   type ConnectionEnd,
   type ConnectionWait,
   chatOf,
+  type StartRefusal,
 } from './chat.ts';
 import {
   bridgePaths,
@@ -151,20 +161,27 @@ export type App = {
 /**
  * What the health file says beside a state about why the daemon is not connected (`Health.why`).
  *
- * Beside `failed`: that the connection ended for good, with its reason, when it did. Beside
- * `starting` and `disconnected`: what the connection waits for, when it said so, with the time
- * it waits until as an ISO time. Beside every other state, and where the connection said
- * nothing, it says nothing. A wait until a time that no date holds is not said.
+ * Beside `failed`: that the connection ended for good, with its reason, when it did; else that
+ * the connection refused to start, with its word for what is wrong and its sentence about it,
+ * when it did. Beside `starting` and `disconnected`: what the connection waits for, when it
+ * said so, with the time it waits until as an ISO time. Beside every other state, and where the
+ * connection said nothing, it says nothing. A wait until a time that no date holds is not said.
  *
  * @param wait What the connection said last about why it is not up.
  * @param over How the connection ended for good, once it has.
+ * @param refused Why the connection refused to start, once it has.
  */
 export function healthWhy(
   state: HealthState,
   wait: ConnectionWait | undefined,
   over: ConnectionEnd | undefined,
+  refused?: StartRefusal,
 ): HealthWhy | undefined {
-  if (state === 'failed') return over === undefined ? undefined : { kind: 'ended', reason: over.reason };
+  if (state === 'failed') {
+    if (over !== undefined) return { kind: 'ended', reason: over.reason };
+    if (refused === undefined) return undefined;
+    return { kind: 'refused', reason: refused.reason, sentence: refused.sentence };
+  }
   if ((state !== 'starting' && state !== 'disconnected') || wait === undefined) return undefined;
   if (wait.kind === 'unreachable') return { kind: 'unreachable' };
   const until = new Date(wait.until);
@@ -213,6 +230,8 @@ export async function startApp(options: AppOptions): Promise<App> {
   let wait: ConnectionWait | undefined;
   /** How the connection ended for good, once it has. */
   let over: ConnectionEnd | undefined;
+  /** Why the connection refused to start, once it has. */
+  let refused: StartRefusal | undefined;
 
   const health = (state: HealthState): void => {
     fileSays = state;
@@ -224,7 +243,7 @@ export async function startApp(options: AppOptions): Promise<App> {
       updatedAt: new Date(clock.now()).toISOString(),
     };
     if (sandboxProblem !== undefined) body.sandbox = sandboxProblem;
-    const why = healthWhy(state, wait, over);
+    const why = healthWhy(state, wait, over, refused);
     if (why !== undefined) body.why = why;
     try {
       (options.overrides?.writeHealth ?? writeHealth)(healthPath, body);
@@ -311,6 +330,10 @@ export async function startApp(options: AppOptions): Promise<App> {
         over = end;
         // An end that comes while the start is under way rejects the start, which says the rest.
         if (takesEvents) endedForGood(end);
+      },
+      onRefused: (refusal) => {
+        // The start rejects over it, and the health file says why beside the word that it failed.
+        refused = refusal;
       },
       ...(options.overrides === undefined ? {} : { overrides: options.overrides }),
     });

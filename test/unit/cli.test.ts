@@ -281,7 +281,7 @@ describe('usage', { timeout: 30_000 }, () => {
     for (const word of [
       'run',
       'doctor [--offline] [--live] [--fit]',
-      'init [--force]',
+      'init [--discord] [--force]',
       'project add <디렉터리> [별칭]',
       'project list',
       'project remove <별칭>',

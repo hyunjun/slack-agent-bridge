@@ -23,7 +23,7 @@
 import { writeSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 
-import type { ConnectionState, DiscordAdapterOptions } from '../../src/adapters/discord.ts';
+import type { DiscordAdapterOptions, DiscordStatus } from '../../src/adapters/discord.ts';
 import type { Inbound, InboundAction, InboundMessage } from '../../src/core/types.ts';
 
 /** What the test hands the process. */
@@ -53,8 +53,8 @@ export type ChildReport = {
   starts: string[];
   /** How long `stop()` took, in milliseconds. */
   stopMs: number;
-  /** What was said about the connection, in order. */
-  states: ConnectionState[];
+  /** What the adapter said of its connection, in order: the name of each status. */
+  states: DiscordStatus['state'][];
   /** What was handed on: the kind of each event, with the subtype of a message. */
   seen: string[];
   /** What each step of the task came to: `ok`, or the code of the `ChatError` it failed with. */
@@ -104,7 +104,7 @@ const afterImport = listeners();
 const idle = resources();
 
 const lines: ChildReport['lines'] = [];
-const states: ConnectionState[] = [];
+const states: DiscordStatus['state'][] = [];
 const seen: Inbound[] = [];
 const steps: string[] = [];
 let changed: () => void = () => {};
@@ -137,8 +137,8 @@ const make = (): ReturnType<typeof createDiscordAdapter> =>
       seen.push(inbound);
       changed();
     },
-    onConnection: (state) => {
-      states.push(state);
+    onStatus: (status) => {
+      states.push(status.state);
     },
     restBaseUrl: settings.apiUrl,
     ...(settings.timing === undefined ? {} : { timing: settings.timing }),

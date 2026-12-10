@@ -258,6 +258,25 @@ export type InteractionPayload = Json & {
   message: MessagePayload;
 };
 
+/**
+ * Who owns the bot's application.
+ *
+ * documented: resources/application (Application Structure): `owner?`, "Partial user object for
+ * the owner of the app", and `team`, "If the app belongs to a team, this will be a list of the
+ * members of that team"; topics/teams (Team Object): `owner_user_id`, "User ID of the current
+ * team owner".
+ */
+export type ApplicationOwner =
+  /** A person: the user with this id, whom the model knows. */
+  | { user: string }
+  /**
+   * A team with this id: `owner` is the user who owns the team, and `members` are its other
+   * members. The model knows all of them.
+   */
+  | { team: string; owner: string; members?: readonly string[] }
+  /** The answer names no owner and no team. */
+  | 'unnamed';
+
 export type WorldOptions = {
   /** The clock of timestamps and of the deadline of a click. Default: the clock of the machine. */
   now?: () => number;
@@ -490,6 +509,14 @@ export class DiscordWorld {
   applicationFlagsShown: 'set' | 'null' | 'missing' = 'set';
   /** The Interactions Endpoint URL of the application; with one set, clicks would not come over the gateway. */
   interactionsEndpointUrl: string | null = null;
+  /**
+   * The switch Public Bot of the Developer Portal: whether anybody may add the bot to a server.
+   * documented: resources/application (Application Structure): `bot_public`, "When `false`, only
+   * the app owner can add the app to guilds". Off, as the bot of a bridge is meant to be.
+   */
+  botPublic = false;
+  /** Who owns the application: the owner of the bridge, unless a test names somebody else. */
+  applicationOwner: ApplicationOwner = { user: IDS.owner };
   /**
    * How long after INTERACTION_CREATE a first answer is still taken.
    * documented: interactions/receiving-and-responding (Interaction Callback): 3 seconds.
@@ -1052,19 +1079,64 @@ export class DiscordWorld {
     return { flags, flags_new: String(flags) };
   }
 
+  /**
+   * Who owns the application, as an application object says it: `owner`, which is left out when
+   * nobody is named, and `team`, which is `null` unless a team owns the application.
+   *
+   * documented: topics/teams (Team Object, Team Member Object): a team names the user who owns it
+   * as `owner_user_id` and lists its members, each with a `membership_state`, 2 for one who
+   * accepted, and a `role`; "The owner role is not represented in the `role` field". resources/user
+   * (User Flags): `1 << 10`, "User is a team".
+   * guess: the `owner` of an application of a team is that team written as a user, with the id of
+   * the team and that flag, and the member who owns the team carries the role `admin`. No page
+   * says either; the example of resources/application shows an owner with the flag 1024.
+   */
+  #applicationOwnerJson(): { owner?: Json; team: Json | null } {
+    const owner = this.applicationOwner;
+    if (owner === 'unnamed') return { team: null };
+    if ('user' in owner) return { owner: this.userJson(this.#user(owner.user)), team: null };
+    const member = (userId: string, role: string): Json => ({
+      membership_state: 2,
+      team_id: owner.team,
+      user: this.userJson(this.#user(userId)),
+      role,
+    });
+    return {
+      owner: {
+        id: owner.team,
+        username: `team${owner.team}`,
+        discriminator: '0000',
+        global_name: null,
+        avatar: null,
+        flags: 1 << 10,
+      },
+      team: {
+        icon: null,
+        id: owner.team,
+        members: [
+          member(owner.owner, 'admin'),
+          ...(owner.members ?? []).map((userId) => member(userId, 'developer')),
+        ],
+        name: 'a team',
+        owner_user_id: owner.owner,
+      },
+    };
+  }
+
   /** documented: resources/application (Application Structure). */
   applicationJson(): Json {
+    const { owner, team } = this.#applicationOwnerJson();
     return {
       id: IDS.application,
       name: 'bridge',
       icon: null,
       description: '',
-      bot_public: false,
+      bot_public: this.botPublic,
       bot_require_code_grant: false,
       bot: this.userJson(this.bot),
-      owner: this.userJson(this.ownerUser),
+      ...(owner === undefined ? {} : { owner }),
       verify_key: '0'.repeat(64),
-      team: null,
+      team,
       ...this.applicationFlagsJson(),
       interactions_endpoint_url: this.interactionsEndpointUrl,
       integration_types_config: { '0': {} },

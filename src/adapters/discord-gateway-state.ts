@@ -78,9 +78,18 @@
  * ## What is said about the connection
  *
  * `connected` with whether the session was resumed; `reconnecting` while a connection is being
- * made; `waiting` with the time while the budget of session starts makes the client wait; `ended`
- * with the reason once it has ended for good. The client starts out as `reconnecting`, and the
- * same thing is never said twice in a row. Nothing is said about a stop.
+ * made; `retrying` once an attempt to make one has come to nothing; `waiting` with the time while
+ * the budget of session starts makes the client wait; `ended` with the reason once it has ended
+ * for good. The client starts out as `reconnecting`, and the same thing is never said twice in a
+ * row. Nothing is said about a stop.
+ *
+ * An attempt has come to nothing when GET /gateway/bot gave no answer the client can use, and when
+ * a socket brought no session: it did not open, said no Hello the client can keep, or was over or
+ * silent before READY or RESUMED came. `retrying` holds through the attempts that follow, each
+ * after its wait, until something else is said: that the client is connected, that it waits for
+ * the budget, or that it has ended. A connection that was lost is no such attempt, however short
+ * it lasted, and neither is an attempt the gateway itself answered by asking for the next one
+ * (Reconnect, Invalid Session): `reconnecting` is said then, also after `retrying`.
  *
  * ## Stopping
  *
@@ -280,6 +289,11 @@ export type GatewayConnection =
   | { state: 'connected'; resumed: boolean }
   /** No connection, and the client is making one. This is also where it starts. */
   | { state: 'reconnecting' }
+  /**
+   * No connection, and an attempt to make one has come to nothing: the client makes the next after
+   * a wait, and goes on so.
+   */
+  | { state: 'retrying' }
   /**
    * No connection, and the client will not identify before `until` (epoch milliseconds), because
    * of the session starts that remain.
@@ -595,11 +609,19 @@ export function reduce(
     if (hasSocket(phase) && how.socketIsOver !== true) effects.push({ type: 'end', socket: phase.socket });
   };
 
+  /**
+   * Say that a connection is being made. Not once an attempt has come to nothing: that holds until
+   * something else is said, and the attempt that follows a wait says nothing of its own.
+   */
+  const making = (): void => {
+    if (next.said.state !== 'retrying') say({ state: 'reconnecting' });
+  };
+
   const ask = (): void => {
     const id = nextNumber();
     next.phase = { name: 'asking', ask: id };
     effects.push({ type: 'ask', ask: id }, { type: 'timer', name: 'phase', ms: timing.askTimeoutMs });
-    say({ state: 'reconnecting' });
+    making();
   };
 
   const wait = (before: 'ask' | Purpose, ms: number): void => {
@@ -627,17 +649,20 @@ export function reduce(
       { type: 'open', socket, address },
       { type: 'timer', name: 'phase', ms: timing.helloTimeoutMs },
     );
-    say({ state: 'reconnecting' });
+    making();
   };
 
   /**
    * The attempt that follows the phase that was left: a Resume while there is a session, else the
-   * question and an Identify. `lasted` says that what was left was a connection that held.
+   * question and an Identify. `lasted` says that what was left was a connection that held, and
+   * `inVain` that it was an attempt that came to nothing.
    */
-  const again = (how: { lasted?: boolean; afterInvalidSession?: boolean; atLeastMs?: number } = {}): void => {
+  const again = (
+    how: { lasted?: boolean; afterInvalidSession?: boolean; atLeastMs?: number; inVain?: boolean } = {},
+  ): void => {
     next.failures = how.lasted === true ? 0 : next.failures + 1;
     const grown = reconnectWait(next.failures, at.random, timing);
-    say({ state: 'reconnecting' });
+    say(how.inVain === true ? { state: 'retrying' } : { state: 'reconnecting' });
     if (next.session !== undefined) {
       if (grown > 0) wait('resume', grown);
       else open('resume');
@@ -650,9 +675,14 @@ export function reduce(
     else ask();
   };
 
-  /** The socket of the phase is given up, or is over: count what that says, and make the next attempt. */
+  /**
+   * The socket of the phase is given up, or is over: count what that says, and make the next
+   * attempt. A socket that carried no session is an attempt that came to nothing, unless
+   * `inVain` says that it is given up for another reason: the gateway itself asked for the next
+   * attempt, or nothing was left to resume.
+   */
   const lose = (
-    how: { fired?: TimerName; socketIsOver?: boolean; afterInvalidSession?: boolean } = {},
+    how: { fired?: TimerName; socketIsOver?: boolean; afterInvalidSession?: boolean; inVain?: false } = {},
   ): void => {
     const phase = next.phase;
     leave(how);
@@ -667,7 +697,11 @@ export function reduce(
       }
     }
     const lasted = phase.name === 'connected' && at.now - phase.since >= timing.stableAfterMs;
-    again(how.afterInvalidSession === true ? { lasted, afterInvalidSession: true } : { lasted });
+    // A connection that was lost is being made again: it is no attempt that came to nothing.
+    const inVain = how.inVain ?? phase.name !== 'connected';
+    again(
+      how.afterInvalidSession === true ? { lasted, inVain, afterInvalidSession: true } : { lasted, inVain },
+    );
   };
 
   /** End for good: nothing is tried again. */
@@ -724,20 +758,20 @@ export function reduce(
       }
       log('warn', 'discord gateway: GET /gateway/bot failed', { code: answer.code });
       const told = answer.code === 'rate_limited' ? (answer.retryAfterMs ?? 0) : 0;
-      again(Number.isFinite(told) && told > 0 ? { atLeastMs: told } : {});
+      again(Number.isFinite(told) && told > 0 ? { inVain: true, atLeastMs: told } : { inVain: true });
       return;
     }
     const address = config.address ?? gatewayAddress(answer.url);
     if (address === undefined) {
       log('warn', 'discord gateway: GET /gateway/bot named an address the token must not travel to');
-      again();
+      again({ inVain: true });
       return;
     }
     const { remaining, resetAfterMs } = answer.sessionStartLimit;
     const counted = Number.isSafeInteger(remaining) && remaining >= 0;
     if (!counted || !Number.isFinite(resetAfterMs) || resetAfterMs < 0) {
       log('warn', 'discord gateway: GET /gateway/bot named no session start limit');
-      again();
+      again({ inVain: true });
       return;
     }
     next.firstAddress = address;
@@ -782,7 +816,7 @@ export function reduce(
     const session = next.session;
     if (phase.purpose === 'resume' && session === undefined) {
       // Nothing is left to resume: the next attempt asks and identifies.
-      lose();
+      lose({ inVain: false });
       return;
     }
     next.heartbeat = { socket: phase.socket, intervalMs: interval, awaitingAck: false };
@@ -892,13 +926,13 @@ export function reduce(
         return;
       case OP.RECONNECT:
         log('info', 'discord gateway: the gateway asked for a reconnect');
-        lose();
+        lose({ inVain: false });
         return;
       case OP.INVALID_SESSION: {
         const resumable = payload.d === true;
         log('info', 'discord gateway: invalid session', { resumable });
         if (!resumable) next.session = undefined;
-        lose({ afterInvalidSession: true });
+        lose({ inVain: false, afterInvalidSession: true });
         return;
       }
       default:
@@ -940,7 +974,7 @@ export function reduce(
       case 'asking':
         log('warn', 'discord gateway: GET /gateway/bot was not answered in time');
         leave({ fired: 'phase' });
-        again();
+        again({ inVain: true });
         return;
       case 'waiting':
         if (phase.before === 'ask') ask();

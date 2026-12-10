@@ -138,7 +138,7 @@ export type DiscordGateway = {
    * Connect and report who the bot is: resolves with the first READY.
    *
    * While Discord cannot be reached, and while the budget of session starts makes the client
-   * wait, this keeps trying and stays pending; `onConnection` says when it is the budget. It
+   * wait, this keeps trying and stays pending; `onConnection` says which of the two it is. It
    * rejects with a `GatewayEndedError` when the client ends for good before that, and with an
    * error that says so when `stop()` is called before it is done. It can be called once: a client
    * that was started cannot be started again, whatever became of the start.

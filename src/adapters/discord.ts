@@ -37,7 +37,10 @@
  * - an answer does not say who the bot is, or which application it belongs to.
  *
  * Each of these sentences says what is wrong and, behind it, what a person does about it. Where
- * Discord refused the question, what it refused it with follows in brackets.
+ * Discord refused the question, what it refused it with follows in brackets. `start()` rejects
+ * with a `StartRefusedError` then, which carries beside that message the word for what is wrong
+ * (`reason`) and the sentence alone (`sentence`): the sentence is one of this file and holds
+ * nothing Discord sent, also where the message does.
  *
  * The caller may judge the bot as well (`judgeBot`). It is asked once, when the first two
  * answers have said who the bot is and which application it belongs to, before the flags of
@@ -47,8 +50,9 @@
  *
  * While Discord cannot be reached (no answer, a failure on its side, a rate limit) the question
  * is asked again, after a wait that grows as the waits of the gateway client grow, for as long
- * as it takes: `start()` stays pending. Every question is one request, and a question that was
- * answered is not asked again.
+ * as it takes: `start()` stays pending, and the adapter says that Discord cannot be reached
+ * ("The connection"). Every question is one request, and a question that was answered is not
+ * asked again.
  *
  * Then the gateway client is started, with the intents GUILDS, GUILD_MESSAGES and
  * MESSAGE_CONTENT and no other, and `start()` resolves with its first READY: with who the bot is
@@ -195,18 +199,41 @@
  *
  * # The connection
  *
- * `onConnection` hears `connected` when a session of the gateway is running and `disconnected`
- * when none is, never the same twice in a row; the adapter starts out as disconnected, and a
- * stop is not reported. When the gateway client ends for good (Discord refused the token, an
- * intent is not allowed, or another of `GatewayEndReason`), `onEnded` hears it once, with the
- * reason, after `disconnected`; a log line says once, beside the reason, what a person does
- * about it (`REPAIR`); and a `start()` that is still pending rejects with the sentence of the
- * gateway client and, behind it, that same advice, the error of the gateway client as its cause.
+ * The adapter says what its connection is through one listener, `onStatus`, as one of five
+ * statuses (`DiscordStatus`):
  *
- * Nothing but that ends the connection for good. The gateway client asks GET /gateway/bot
- * through a function of this file, which reports `unauthorized` only when Discord refused the
- * token itself (`tokenWasRefused`). Every other failure of that request, a missing permission
- * and a token that could not be read included, is an attempt that failed, and is made again.
+ * - `connecting`: no session runs, and one is being made: `start()` asks its questions, or the
+ *   gateway client connects. The adapter starts out so, and says it only once it has said
+ *   something else: a start that has nothing to wait for says `connected` first.
+ * - `waiting`: no session runs, and none is begun before a time, because few session starts are
+ *   left (`discord-gateway-state.ts`, "The budget of session starts"). The status names that
+ *   time and how many are left. When the time has come the gateway client goes on, and the
+ *   adapter is `connecting`.
+ * - `unreachable`: no session runs, and Discord cannot be reached. Either a question of
+ *   `start()` got no answer and is asked again, which holds until that question is answered:
+ *   the adapter is `connecting` then. Or an attempt of the gateway client to connect came to
+ *   nothing, while `start()` is under way or long after it, which holds through the attempts
+ *   that follow until the gateway client says something else (`discord-gateway-state.ts`, "What
+ *   is said about the connection"). A connection that is lost is `connecting`: it is
+ *   `unreachable` only once an attempt to have it again has come to nothing.
+ * - `connected`: a session of the gateway runs.
+ * - `ended`: the gateway client has ended for good (Discord refused the token, an intent is not
+ *   allowed, or another of `GatewayEndReason`). The status carries the reason, the close code
+ *   where one said so, and one sentence: what the gateway client says of the end and, behind
+ *   it, what a person does about it (`REPAIR`). It is said once, and nothing after it. A log
+ *   line says the reason and that advice, and a `start()` that is still pending rejects with
+ *   the sentence, the error of the gateway client as its cause.
+ *
+ * The same status is never said twice in a row. A stop is not said, and nothing is said once
+ * `stop()` was called. What the listener throws is logged by the class of the error and changes
+ * nothing. A start the adapter refuses itself (`REFUSED`) is no end of the connection and is
+ * said by no status: its rejection says it.
+ *
+ * Nothing but the end of the gateway client ends the connection for good. The gateway client
+ * asks GET /gateway/bot through a function of this file, which reports `unauthorized` only when
+ * Discord refused the token itself (`tokenWasRefused`). Every other failure of that request, a
+ * missing permission and a token that could not be read included, is an attempt that failed,
+ * and is made again.
  *
  * # Stopping
  *
@@ -262,8 +289,29 @@ import { systemClock } from './system.ts';
 
 // ----------------------------------------------------------------------------- public types
 
-/** Whether a session of the gateway that delivers events is running. */
-export type ConnectionState = 'connected' | 'disconnected';
+/**
+ * What the adapter says of its connection through `onStatus`. "The connection" at the top of this
+ * file says when it says which.
+ */
+export type DiscordStatus =
+  /** No session runs, and one is being made. This is also where the adapter starts. */
+  | { state: 'connecting' }
+  /**
+   * No session runs, and none is begun before `until` (epoch milliseconds): `remaining` session
+   * starts are left.
+   */
+  | { state: 'waiting'; until: number; remaining: number }
+  /** No session runs, and Discord cannot be reached: the adapter goes on trying. */
+  | { state: 'unreachable' }
+  /** A session of the gateway runs. */
+  | { state: 'connected' }
+  /**
+   * The connection has ended for good: none is made again before a person has repaired something.
+   * `closeCode` is there when a close code of the gateway said so. `sentence` says what happened
+   * and what a person does about it, in fixed words of the adapter and of its gateway client and
+   * the number of that close code: it holds no token, no id and nothing else Discord sent.
+   */
+  | { state: 'ended'; reason: GatewayEndReason; closeCode?: number; sentence: string };
 
 /**
  * Who the bot is, as Discord says, and where it acts, as the adapter was told. For the core the
@@ -283,9 +331,6 @@ export type DiscordIdentity = {
   /** The machine channel the adapter was told. */
   channelId: string;
 };
-
-/** Why the connection ended for good. `closeCode` is there when a close code of the gateway said so. */
-export type DiscordEnd = { reason: GatewayEndReason; closeCode?: number };
 
 /** What `createDiscordAdapter` needs. */
 export type DiscordAdapterOptions = {
@@ -313,10 +358,11 @@ export type DiscordAdapterOptions = {
    * when a call rejects, the event is lost, and a log line says so.
    */
   onInbound(inbound: Inbound): Promise<void>;
-  /** Called when the connection state changes, never twice in a row with the same state. */
-  onConnection?(state: ConnectionState): void;
-  /** Called once when the connection has ended for good: a person has to repair something. */
-  onEnded?(end: DiscordEnd): void;
+  /**
+   * Called when what there is to say of the connection changes, never twice in a row with the
+   * same status, and never once `stop()` was called. What it throws is logged and changes nothing.
+   */
+  onStatus?(status: DiscordStatus): void;
   /**
    * Judges the bot the token belongs to. `start()` calls it once, when the HTTP API has said who
    * the bot is and which application it belongs to, before it asks for the machine channel and
@@ -365,8 +411,9 @@ export type DiscordAdapter = {
    * who the bot is.
    *
    * While Discord cannot be reached this keeps trying and stays pending. It rejects with one
-   * sentence when a person has to repair something first: that is also so when the gateway
-   * client ended for good, whose `GatewayEndedError` is then the cause of the rejection. It
+   * sentence when a person has to repair something first: with a `StartRefusedError` when the
+   * adapter itself refuses to go on, and with an error whose cause is the `GatewayEndedError`
+   * of the gateway client when that ended for good, which `onStatus` hears as well. It
    * rejects with what `judgeBot` threw when the caller does not take the bot. And it rejects
    * when `stop()` is called before it is done. It can be called once: an adapter that was
    * started cannot be started again, whatever became of the start.
@@ -375,7 +422,7 @@ export type DiscordAdapter = {
   /**
    * Close the connection for good and hand nothing more on. Resolves once the gateway client has
    * stopped and every request the adapter itself had under way has ended: within the longer of
-   * the close timeout of the gateway client and the time of one request. `onConnection` is not
+   * the close timeout of the gateway client and the time of one request. `onStatus` is not
    * called for it. A `start()` that is still under way rejects. Does nothing before `start()`.
    */
   stop(): Promise<void>;
@@ -473,33 +520,61 @@ export const LOOKUPS_AT_A_TIME = 8;
 const STOPPED = 'the Discord adapter was stopped';
 
 /**
- * Why `start()` does not go on. One sentence each: what is wrong, and behind it what a person
- * does about it. None repeats an id or anything Discord sent.
+ * Why `start()` does not go on, by the word for each reason. One sentence each: what is wrong,
+ * and behind it what a person does about it. None repeats an id or anything Discord sent.
  *
  * documented: quick-start/getting-started: "On the Bot page under Token, click "Reset Token" to
  * generate a new bot token", and "Privileged intents can be toggled on the Bot page in your
  * app's settings".
  */
 const REFUSED = {
-  token:
+  token_refused:
     'Discord refused the bot token: give the bridge a valid one; Reset Token on the Bot page of the application in the Developer Portal makes a new one',
-  noToken:
+  no_token:
     'there is no bot token that can be sent to Discord: the bridge was given none, or one with a character no token holds; give it the token as the Developer Portal showed it',
-  bot: 'Discord did not say who the bot is: start the bridge again; when it says so again, it no longer reads what Discord answers and has to be updated',
-  application:
+  no_bot:
+    'Discord did not say who the bot is: start the bridge again; when it says so again, it no longer reads what Discord answers and has to be updated',
+  no_application:
     'Discord did not say which application the bot belongs to: start the bridge again; when it says so again, it no longer reads what Discord answers and has to be updated',
-  content:
+  message_content_off:
     'the application may not read what a message holds: its Message Content Intent is switched off, so every message would arrive empty; switch it on on the Bot page of the application in the Developer Portal',
-  channel:
+  no_machine_channel:
     "the machine's channel is not a text channel of the configured server that the bot can see: check the channel id and the server id the bridge was given, and that the bot may view the channel",
-  otherBot:
+  other_bot:
     'the gateway names another bot or another application than the HTTP API does: start the bridge again; the token was changed while it started',
 } as const;
 
+/** The word for each reason for which `start()` refuses to go on: small letters and underscores. */
+export type StartRefusalReason = keyof typeof REFUSED;
+
+/**
+ * What `start()` rejects with when the adapter itself refuses to go on: a person has to repair
+ * something before a start can work. Its message is the sentence of `REFUSED` for the reason
+ * and, where Discord refused a question, what it refused it with behind it in brackets. Its name
+ * is `Error`, as of every other error a start rejects with: its class tells it apart.
+ */
+export class StartRefusedError extends Error {
+  /** The word for what is wrong. */
+  readonly reason: StartRefusalReason;
+  /**
+   * What is wrong and what a person does about it: the sentence of `REFUSED` alone, which holds
+   * no token, no id and nothing Discord sent.
+   */
+  readonly sentence: string;
+
+  /** @param refusedWith What Discord refused the question with, as `describeFailure` writes it. */
+  constructor(reason: StartRefusalReason, refusedWith?: string) {
+    const sentence = REFUSED[reason];
+    super(refusedWith === undefined ? sentence : `${sentence} (${refusedWith})`);
+    this.reason = reason;
+    this.sentence = sentence;
+  }
+}
+
 /**
  * What a person does about each reason for which the gateway client ends for good. The log line
- * of that end holds the sentence beside the reason, and a `start()` that the end rejects says it
- * behind the sentence of the gateway client.
+ * of that end holds the sentence beside the reason, and the status of the end and a `start()`
+ * that the end rejects say it behind the sentence of the gateway client (`endSentence`).
  */
 const REPAIR: Readonly<Record<GatewayEndReason, string>> = {
   token_refused: 'give the bridge a valid token of the bot and start it again',
@@ -510,6 +585,14 @@ const REPAIR: Readonly<Record<GatewayEndReason, string>> = {
   no_identity:
     'start the bridge again; when it ends so again, it no longer reads what Discord sends and has to be updated',
 };
+
+/**
+ * The one sentence about an end of the gateway client for good: what the client says of it and,
+ * behind it, what a person does about it.
+ */
+function endSentence(end: GatewayEndedError): string {
+  return `${end.message}: ${REPAIR[end.reason]}`;
+}
 
 /** Why a call for a thread makes no request. */
 const NOT_BELOW = 'the thread is not below the machine channel';
@@ -667,8 +750,8 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
   const stopped = (): boolean => halted;
   /** True once `start()` has learned who the bot is: from then on a channel can be read. */
   let identified = false;
-  /** What was said last about the connection. */
-  let connection: ConnectionState = 'disconnected';
+  /** What was said last of the connection, as text. The adapter starts out as connecting. */
+  let said = JSON.stringify({ state: 'connecting' } satisfies DiscordStatus);
   /** Gives up the wait `start()` is in, when it is in one. */
   let giveUpWait: (() => void) | undefined;
   /** The requests the adapter itself has under way, each as a promise that never rejects. */
@@ -706,33 +789,47 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
 
   // --------------------------------------------------------------------------- the connection
 
-  function report(state: ConnectionState): void {
-    if (state === connection) return;
-    connection = state;
+  /**
+   * Say what the connection is now, unless that was said last. The members of a status are
+   * written in one order, so the same status is the same text. Nothing is said once `stop()`
+   * was called.
+   */
+  function tell(status: DiscordStatus): void {
+    if (stopped()) return;
+    const text = JSON.stringify(status);
+    if (text === said) return;
+    said = text;
     try {
-      options.onConnection?.(state);
+      options.onStatus?.(status);
     } catch (error) {
       say('error', 'discord: connection callback failed', { error: nameOf(error) });
     }
   }
 
   /** What the gateway client says about the connection. It says that it has ended for good once. */
-  function onGatewayConnection(said: GatewayConnection): void {
-    if (said.state !== 'ended') {
-      report(said.state === 'connected' ? 'connected' : 'disconnected');
-      return;
-    }
-    report('disconnected');
-    const { reason, closeCode } = said;
-    const end: DiscordEnd = closeCode === undefined ? { reason } : { reason, closeCode };
-    say('error', 'discord: the connection has ended for good and is not made again', {
-      ...end,
-      repair: REPAIR[reason],
-    });
-    try {
-      options.onEnded?.(end);
-    } catch (error) {
-      say('error', 'discord: the callback for the end of the connection failed', { error: nameOf(error) });
+  function onGatewayConnection(connection: GatewayConnection): void {
+    switch (connection.state) {
+      case 'connected':
+        tell({ state: 'connected' });
+        return;
+      case 'reconnecting':
+        tell({ state: 'connecting' });
+        return;
+      case 'retrying':
+        tell({ state: 'unreachable' });
+        return;
+      case 'waiting':
+        tell({ state: 'waiting', until: connection.until, remaining: connection.remaining });
+        return;
+      case 'ended': {
+        const { reason, closeCode } = connection;
+        const end = closeCode === undefined ? { reason } : { reason, closeCode };
+        say('error', 'discord: the connection has ended for good and is not made again', {
+          ...end,
+          repair: REPAIR[reason],
+        });
+        tell({ state: 'ended', ...end, sentence: endSentence(new GatewayEndedError(reason, closeCode)) });
+      }
     }
   }
 
@@ -1119,8 +1216,9 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
 
   /**
    * Ask Discord one thing until it answers: with what it sent, or with a failure that asking
-   * again would not change. One request for each attempt. Once the adapter was stopped nothing is
-   * asked and no wait is begun.
+   * again would not change. One request for each attempt. While the question gets no answer and
+   * is asked again, the adapter says that Discord cannot be reached, and that it is connecting
+   * once the question is over. Once the adapter was stopped nothing is asked and no wait is begun.
    */
   async function ask<T>(question: () => Promise<RestResult<T>>): Promise<RestResult<T>> {
     for (let failures = 1; ; failures += 1) {
@@ -1128,47 +1226,54 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
       const asked = question();
       track(asked);
       const result = await asked;
-      if (result.ok) return result;
+      const means = result.ok ? undefined : chatErrorCodeOf(result.failure);
+      if (result.ok || (means !== 'unavailable' && means !== 'rate_limited')) {
+        // The question is not asked again: it is not Discord being out of reach that keeps the
+        // start now, which goes on or is over.
+        tell({ state: 'connecting' });
+        return result;
+      }
       const { failure } = result;
-      const means = chatErrorCodeOf(failure);
-      if (means !== 'unavailable' && means !== 'rate_limited') return result;
       // A stop that came while the question was under way is not followed by a wait.
       refuseWhenStopped();
       say('warn', 'discord: Discord could not be asked; the start goes on trying', {
         failure: summaryOf(failure),
       });
+      tell({ state: 'unreachable' });
       const told = failure.kind === 'rate_limited' ? (failure.retryAfterMs ?? 0) : 0;
       await pause(Math.max(reconnectWait(failures, Math.random(), timing), told));
     }
   }
 
   /**
-   * The error `start()` rejects with for a question Discord refused: the sentence, and behind it
-   * in brackets what Discord refused the question with.
+   * The error `start()` rejects with for a question Discord refused: the sentence of the reason,
+   * and behind it in brackets what Discord refused the question with.
    */
-  function refusal(failure: RestFailure, sentence: string): Error {
-    if (tokenWasRefused(failure)) return new Error(REFUSED.token);
-    if (failure.kind === 'no_token') return new Error(REFUSED.noToken);
-    return new Error(`${sentence} (${describeFailure(failure)})`);
+  function refusal(failure: RestFailure, reason: StartRefusalReason): StartRefusedError {
+    if (tokenWasRefused(failure)) return new StartRefusedError('token_refused');
+    if (failure.kind === 'no_token') return new StartRefusedError('no_token');
+    return new StartRefusedError(reason, describeFailure(failure));
   }
 
   /** Ask who the bot is and where it acts, then connect. Resolves with what READY says of the bot. */
   async function connect(): Promise<{ botUserId: string; applicationId: string }> {
     const user = await ask(() => rest.currentUser());
-    if (!user.ok) throw refusal(user.failure, REFUSED.bot);
-    if (!isDiscordId(user.value.id)) throw new Error(REFUSED.bot);
+    if (!user.ok) throw refusal(user.failure, 'no_bot');
+    if (!isDiscordId(user.value.id)) throw new StartRefusedError('no_bot');
 
     const application = await ask(() => rest.currentApplication());
-    if (!application.ok) throw refusal(application.failure, REFUSED.application);
-    if (!isDiscordId(application.value.id)) throw new Error(REFUSED.application);
+    if (!application.ok) throw refusal(application.failure, 'no_application');
+    if (!isDiscordId(application.value.id)) throw new StartRefusedError('no_application');
     // Whose bot this is comes before what it may do: the caller refuses one that is not its own.
     options.judgeBot?.({ botUserId: user.value.id, applicationId: application.value.id });
-    if (!showsMessageContent(application.value)) throw new Error(REFUSED.content);
+    if (!showsMessageContent(application.value)) throw new StartRefusedError('message_content_off');
 
     const channel = await ask(() => rest.channel(channelId));
-    if (!channel.ok) throw refusal(channel.failure, REFUSED.channel);
+    if (!channel.ok) throw refusal(channel.failure, 'no_machine_channel');
     const { id, type, guild_id: inGuild } = channel.value;
-    if (id !== channelId || type !== GUILD_TEXT || inGuild !== guildId) throw new Error(REFUSED.channel);
+    if (id !== channelId || type !== GUILD_TEXT || inGuild !== guildId) {
+      throw new StartRefusedError('no_machine_channel');
+    }
 
     known.botUserId = user.value.id;
     known.applicationId = application.value.id;
@@ -1188,14 +1293,12 @@ export function createDiscordAdapter(options: DiscordAdapterOptions): DiscordAda
       // Whatever a stop() in the middle made the clients fail with, the reason is the stop.
       refuseWhenStopped();
       // The gateway client says what is wrong: what a person does about it stands behind that.
-      if (error instanceof GatewayEndedError) {
-        throw new Error(`${error.message}: ${REPAIR[error.reason]}`, { cause: error });
-      }
+      if (error instanceof GatewayEndedError) throw new Error(endSentence(error), { cause: error });
       throw error;
     });
     if (ready.botUserId !== known.botUserId || ready.applicationId !== known.applicationId) {
       await stop();
-      throw new Error(REFUSED.otherBot);
+      throw new StartRefusedError('other_bot');
     }
     // The session is this bot's: what came with its READY is taken in now, in its order.
     const waited = early ?? [];

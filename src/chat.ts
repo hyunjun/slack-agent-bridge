@@ -50,35 +50,44 @@
  * connection of Discord says:
  *
  * - why it is not up (`onWait`). Few session starts are left, and its gateway client does not
- *   identify before a time (`session_starts`). Or Discord could not be asked a question of the
- *   start, and the adapter asks again (`unreachable`). What it said holds until it says
- *   something else, and until it is connected: a connection that is up waits for nothing, and
- *   says so by being up. When the time it waits until has come, and when the gateway client
- *   goes on without a connection, it says that it waits for nothing it knows of any more: the
- *   time it names is never one that has passed;
+ *   identify before a time (`session_starts`). Or Discord cannot be reached, and the adapter
+ *   goes on trying (`unreachable`): a question of the start got no answer, or an attempt to
+ *   connect came to nothing, while the connection starts and after it has started. What it said
+ *   holds until it says something else, and until it is connected: a connection that is up
+ *   waits for nothing, and says so by being up. When the time it waits until has come, and when
+ *   Discord has answered while nothing is connected yet, it says that it waits for nothing it
+ *   knows of any more: the time it names is never one that has passed;
  * - that it has ended for good (`onEnded`), once, after it said that it is not connected: with
  *   the reason, and with one sentence that says what happened and what a person does about it.
  *   The sentence is the one a start that such an end rejects is rejected with: the words of the
- *   gateway client for the end, and behind them the advice of the adapter.
+ *   gateway client for the end, and behind them the advice of the adapter;
+ * - that it refuses to start (`onRefused`), once, before its start rejects: with the word for
+ *   what is wrong, and with one sentence that says it and what a person does about it. The
+ *   sentence is the adapter's own for the reason (`StartRefusedError`), or this module's for a
+ *   bot of another application than the configured one. It holds nothing Discord wrote: what
+ *   Discord refused a question with stands in the error the start rejects with, and nowhere
+ *   else. A start that ends over anything else says no such thing: one that was stopped, one
+ *   whose connection ended for good, which `onEnded` says, and one that fails for a reason
+ *   nobody has a sentence for.
  *
- * The connection of Slack says neither: its client connects again by itself for as long as it
- * runs, and there is no end of it that a person would have to repair.
+ * The connection of Slack says none of the three: its client connects again by itself for as
+ * long as it runs, there is no end of it that a person would have to repair, and a start of it
+ * that fails says why in its error alone.
  *
- * Of these, the Discord adapter hands on through a callback that its connection ended, and the
- * reason. The rest it says in its log and nowhere else: what a person does about the end, that
- * a question of its start could not be asked, and, in the lines of its gateway client, that the
- * client waits before it identifies and for how long. This module reads those lines where they
- * are said (`DISCORD_LOG`), on their way into the log, which gets every line as it was said. No
- * line says that such a wait is over: this module counts the time the line named, on the clock
- * the adapter counts it on.
+ * The Discord adapter says what it knows itself: what its connection is through the one
+ * listener for its status (`DiscordStatus`), and that it refuses to start through the error its
+ * start rejects with, which is this module's own where the start ends over its judgement of
+ * the bot. This module hands that on, and reads nothing out of a log: the sentences of a log
+ * are the adapter's to change.
  */
 
+import type { DiscordStatus, StartRefusalReason } from './adapters/discord.ts';
 import type { ChatServiceName, Config, DiscordConfig, SlackConfig } from './config.ts';
 import type { OwnerIdentity } from './core/authz.ts';
 import { type ChatProfile, slackProfile } from './core/profile.ts';
 import { discordProfile } from './core/profile-discord.ts';
 import type { Inbound } from './core/types.ts';
-import type { ChatPort, Clock, Logger } from './ports.ts';
+import type { ChatPort, Logger } from './ports.ts';
 
 /** The secrets file of each chat service, by its name beside `config.json`. Frozen. */
 export const SECRETS_FILES: Readonly<Record<ChatServiceName, string>> = Object.freeze({
@@ -127,6 +136,24 @@ export type ConnectionEnd = {
   sentence: string;
 };
 
+/** A start the connection itself refuses: none can work before a person has repaired something. */
+export type StartRefusal = {
+  /** The word of the connection for what is wrong: small letters and underscores. */
+  reason: string;
+  /**
+   * What is wrong and what a person does about it: one English sentence in fixed words of the
+   * connection, which holds no token, no id and nothing the chat service wrote.
+   */
+  sentence: string;
+};
+
+/**
+ * The words the connection of Discord has for why it refuses a start (`StartRefusal.reason`):
+ * those of its adapter, and the one of this module for a bot that belongs to another application
+ * than the configuration names.
+ */
+export type DiscordRefusalReason = StartRefusalReason | 'other_application';
+
 /**
  * Where the clients of a chat service go in place of the real service. Production names none; a
  * test of the whole bridge names a stand-in on this machine.
@@ -164,6 +191,11 @@ export type ChatHooks = {
    * with the sentence of the end. See the top of this file for which connection says it.
    */
   onEnded?(end: ConnectionEnd): void;
+  /**
+   * Called once when the connection refuses to start, before `start()` rejects over it. What it
+   * throws changes nothing of that. See the top of this file for which connection says it.
+   */
+  onRefused?(refusal: StartRefusal): void;
   overrides?: ChatOverrides;
 };
 
@@ -176,8 +208,9 @@ export type ChatConnection = {
   chat: ChatPort;
   /**
    * Connect and report who the bot is. While the chat service cannot be reached it stays
-   * pending. It rejects when a person has to repair something first, and when `stop()` is called
-   * before it is done. It can be called once.
+   * pending. It rejects when a person has to repair something first, which `onRefused` or
+   * `onEnded` has heard by then where the connection says such a thing, and when `stop()` is
+   * called before it is done. It can be called once.
    */
   start(): Promise<ConnectedBot>;
   /** Close the connection for good. A `start()` that is under way rejects. Does nothing before `start()`. */
@@ -257,161 +290,83 @@ function slackOf(config: SlackConfig): ChatService {
   };
 }
 
-/**
- * The lines of the log in which the Discord adapter and its gateway client say what they hand on
- * through no callback (see the top of this file), each by its sentence.
- */
-const DISCORD_LOG = Object.freeze({
-  /** `adapters/discord.ts`: the connection ended for good. Its field `repair` says what a person does about it. */
-  ended: 'discord: the connection has ended for good and is not made again',
-  /** `adapters/discord.ts`: a question of the start could not be asked, and is asked again. */
-  notAsked: 'discord: Discord could not be asked; the start goes on trying',
-  /**
-   * `adapters/discord-gateway-state.ts`: the gateway client waits before it identifies. The field
-   * `waitMs` of either line says for how long, from the moment the line is said.
-   */
-  waits: Object.freeze([
-    'discord gateway: too few session starts are left; waiting for the limit to reset',
-    'discord gateway: session starts are running low; waiting before the Identify',
-  ]),
-  /** How every line of the gateway client begins. */
-  gatewayClient: 'discord gateway: ',
-});
+/** What `ownerOf` says of a bot of Discord that belongs to another application than the configured one. */
+const OTHER_APPLICATION = 'the Discord bot token belongs to another application than the configuration names';
 
-/** What `chat.ts` says in the log itself when the listener for a wait throws. */
-const WAIT_LISTENER_FAILED = 'discord: the callback for a wait of the connection failed';
+/** What a person does about that, as a start that is refused over it says behind the sentence. */
+const OTHER_APPLICATION_REPAIR =
+  'give the bridge the token of the application the configuration names, or name the application of the token in the configuration';
 
-/** What is read out of the log of the Discord adapter, for the connection this module makes of it. */
-export type DiscordLog = {
-  /** The logger the adapter is handed: every line goes on into the log as it was said. */
-  logger: Logger;
-  /** The connection is up. Whatever it waited for is over, and it says so by being up. */
-  connected(): void;
-  /** The connection was stopped. Nothing is said of a wait any more, and no time is counted. */
-  stopped(): void;
-  /**
-   * The one sentence about an end of the connection: `happened`, and behind it what the adapter
-   * told a person to do about the end, once its line about the end has said so. Until then it is
-   * `happened` alone.
-   */
-  endSentence(happened: string): string;
-};
+/** What `chat.ts` says in the log itself when the hook for a refused start throws. */
+const REFUSAL_HOOK_FAILED = 'discord: the callback for a refused start failed';
 
 /**
- * Read what the Discord adapter says in its log and through no callback, by the rules at the top
- * of this file, on the way into `logger`. The connection of Discord is made with it
- * (`ChatService.connector`).
+ * What the hooks of a connection hear of the statuses the Discord adapter says, by the rules at
+ * the top of this file. The function this returns is the one listener of the adapter.
  *
- * `onWait` hears why the connection is not up: that Discord cannot be reached when the adapter
- * says that a question of its start could not be asked, and the time the gateway client waits
- * until when it says that it waits before it identifies, which is the time the line is said
- * and the wait it names. When that time has come, `onWait` hears that nothing is waited for any
- * more: the gateway client goes on then, and says so in no line. Any other line of the gateway
- * client says that the client has gone on as well. `onWait` never hears the same thing twice in
- * a row, and nothing once the connection was stopped. What it throws is said in the log in one
- * fixed line, behind the line that was read, and changes nothing else. A line is read also when
- * the log fails to take it: that failure reaches whoever wrote the line, as it would without
- * the reading.
+ * `onConnection` hears `connected` for the status of that name and `disconnected` for the first
+ * status after it that is another, never the same twice in a row; the connection starts out as
+ * disconnected. `onWait` hears why the connection is not up: the time of a status that waits
+ * for session starts, that Discord cannot be reached, and nothing for a status that is only
+ * connecting, never the same twice in a row and nothing for a connection that is up. `onEnded`
+ * hears the end, after `onConnection` heard that the connection is gone.
  *
- * @param clock Tells the time a wait is said at, and counts the time it names: the clock the
- *   adapter counts its own waits on. No timer of it is left once the connection is up, was
- *   stopped, or waits for nothing.
+ * Every hook hears what is its to hear of a status, also when one before it throws. The first
+ * thing a hook throws goes on to the adapter, which says in its log that its listener failed.
  */
-export function readingDiscordLog(
-  logger: Logger,
-  onWait: (wait: ConnectionWait | undefined) => void,
-  clock: Pick<Clock, 'now' | 'after'>,
-): DiscordLog {
+function hearing(
+  hooks: Pick<ChatHooks, 'onConnection' | 'onWait' | 'onEnded'>,
+): (status: DiscordStatus) => void {
+  let up = false;
   /** What `onWait` heard last, as text; the empty text for nothing. */
   let heard = '';
-  let repair: string | undefined;
-  let stopped = false;
-  /** Gives up the timer that counts the time of the wait that was said last, while one does. */
-  let giveUp: (() => void) | undefined;
 
-  /** Count the time of a wait no longer: something else has taken the place of that wait. */
-  const stopCounting = (): void => {
-    giveUp?.();
-    giveUp = undefined;
+  /** What a status says of why the connection is not up. Undefined for one that says nothing of it. */
+  const waitOf = (status: DiscordStatus): ConnectionWait | undefined => {
+    if (status.state === 'waiting') return { kind: 'session_starts', until: status.until };
+    return status.state === 'unreachable' ? { kind: 'unreachable' } : undefined;
   };
 
-  /**
-   * @param forMs For how long what is said holds, where it names a time: when that has passed,
-   *   nothing is waited for any more.
-   */
-  const say = (wait: ConnectionWait | undefined, forMs?: number): void => {
-    if (stopped) return;
-    const text = wait === undefined ? '' : JSON.stringify(wait);
-    if (text === heard) return;
-    stopCounting();
-    heard = text;
-    if (forMs !== undefined) {
-      giveUp = clock.after(forMs, () => {
-        giveUp = undefined;
-        say(undefined);
-      });
+  return (status) => {
+    /** What the hooks are told of this status, in this order. */
+    const told: (() => void)[] = [];
+    const isUp = status.state === 'connected';
+    if (isUp !== up) {
+      up = isUp;
+      told.push(() => hooks.onConnection(isUp ? 'connected' : 'disconnected'));
     }
-    try {
-      onWait(wait);
-    } catch {
-      try {
-        logger.error(WAIT_LISTENER_FAILED);
-      } catch {
-        // There is nowhere left to say it.
-      }
-    }
-  };
-
-  const read = (message: string, fields: Record<string, unknown> | undefined): void => {
-    if (message === DISCORD_LOG.ended) {
-      if (typeof fields?.repair === 'string' && fields.repair !== '') repair = fields.repair;
-      return;
-    }
-    if (message === DISCORD_LOG.notAsked) {
-      say({ kind: 'unreachable' });
-      return;
-    }
-    if (!message.startsWith(DISCORD_LOG.gatewayClient)) return;
-    const waitMs = DISCORD_LOG.waits.includes(message) ? fields?.waitMs : undefined;
-    if (typeof waitMs === 'number' && Number.isFinite(waitMs) && waitMs >= 0) {
-      say({ kind: 'session_starts', until: clock.now() + waitMs }, waitMs);
-      return;
-    }
-    // The gateway client has gone on: what kept the connection waiting no longer does.
-    say(undefined);
-  };
-
-  const line =
-    (level: 'info' | 'warn' | 'error') =>
-    (message: string, fields?: Record<string, unknown>): void => {
-      try {
-        logger[level](message, fields);
-      } finally {
-        // Read also when the log did not take the line: what the adapter said, it said.
-        read(message, fields);
-      }
-    };
-
-  return {
-    logger: { info: line('info'), warn: line('warn'), error: line('error') },
-    connected() {
-      stopCounting();
+    if (status.state === 'ended') {
+      const { reason, sentence } = status;
+      told.push(() => hooks.onEnded?.({ reason, sentence }));
+    } else if (isUp) {
+      // A connection that is up waits for nothing, and says so by being up.
       heard = '';
-    },
-    stopped() {
-      stopCounting();
-      stopped = true;
-    },
-    endSentence: (happened) => (repair === undefined ? happened : `${happened}: ${repair}`),
+    } else {
+      const wait = waitOf(status);
+      const text = wait === undefined ? '' : JSON.stringify(wait);
+      if (text !== heard) {
+        heard = text;
+        told.push(() => hooks.onWait?.(wait));
+      }
+    }
+    let failed = false;
+    let thrown: unknown;
+    for (const tell of told) {
+      try {
+        tell();
+      } catch (error) {
+        if (!failed) thrown = error;
+        failed = true;
+      }
+    }
+    if (failed) throw thrown;
   };
 }
 
 function discordOf(config: DiscordConfig): ChatService {
   const { guildId, channelId, ownerUserId, applicationId } = config.discord;
   const ownerOf = (bot: ConnectedBot): OwnerIdentity => {
-    if (bot.appId !== applicationId) {
-      throw new Error('the Discord bot token belongs to another application than the configuration names');
-    }
+    if (bot.appId !== applicationId) throw new Error(OTHER_APPLICATION);
     return { teamId: guildId, ownerUserId, appId: applicationId };
   };
   return {
@@ -423,52 +378,67 @@ function discordOf(config: DiscordConfig): ChatService {
     ownerOf,
     connector(secrets, file) {
       const token = required(secrets, DISCORD_BOT_TOKEN, file);
-      return async ({ logger, onInbound, onConnection, onWait, onEnded, overrides }) => {
-        const { createDiscordAdapter } = await import('./adapters/discord.ts');
-        const { GatewayEndedError } = await import('./adapters/discord-gateway.ts');
-        const { systemClock } = await import('./adapters/system.ts');
-        // The clock the adapter counts its waits on, where it is handed none.
-        const said = readingDiscordLog(logger, (wait) => onWait?.(wait), systemClock());
+      return async ({ logger, onInbound, onConnection, onWait, onEnded, onRefused, overrides }) => {
+        const { createDiscordAdapter, StartRefusedError } = await import('./adapters/discord.ts');
+        /** What the judgement of the bot threw, once it has refused one. */
+        let notTheConfiguredOne: unknown;
         const adapter = createDiscordAdapter({
           token: () => token,
           guildId,
           channelId,
           ownerUserId,
-          logger: said.logger,
+          logger,
           ...(overrides?.discordRestBaseUrl === undefined
             ? {}
             : { restBaseUrl: overrides.discordRestBaseUrl }),
           onInbound,
-          onConnection: (state) => {
-            if (state === 'connected') said.connected();
-            onConnection(state);
-          },
-          onEnded: (end) => {
-            // The sentence a start that this end rejects is rejected with: what the gateway client
-            // says of the end, and behind it what the adapter tells a person to do.
-            const happened = new GatewayEndedError(end.reason, end.closeCode).message;
-            onEnded?.({ reason: end.reason, sentence: said.endSentence(happened) });
-          },
+          onStatus: hearing({ onConnection, onWait, onEnded }),
           // The same judgement as `ownerOf`, made before the gateway is connected: a start with
           // the token of another application spends no session start, however often it is made.
           judgeBot: (bot) => {
-            ownerOf({ teamId: guildId, appId: bot.applicationId, botUserId: bot.botUserId });
+            try {
+              ownerOf({ teamId: guildId, appId: bot.applicationId, botUserId: bot.botUserId });
+            } catch (error) {
+              notTheConfiguredOne = error;
+              throw error;
+            }
           },
         });
-        let started = false;
+
+        /** What the connection says of an error its start rejected with, where it is a refusal. */
+        const refusalOf = (error: unknown): StartRefusal | undefined => {
+          if (error instanceof StartRefusedError) return { reason: error.reason, sentence: error.sentence };
+          if (notTheConfiguredOne === undefined || error !== notTheConfiguredOne) return undefined;
+          const reason: DiscordRefusalReason = 'other_application';
+          return { reason, sentence: `${OTHER_APPLICATION}: ${OTHER_APPLICATION_REPAIR}` };
+        };
+
+        /** Tell the hook of a refused start. What it throws is said in the log in one fixed line. */
+        const refused = (refusal: StartRefusal): void => {
+          try {
+            onRefused?.(refusal);
+          } catch {
+            try {
+              logger.error(REFUSAL_HOOK_FAILED);
+            } catch {
+              // There is nowhere left to say it.
+            }
+          }
+        };
+
         return {
           chat: adapter.chat,
           async start() {
-            started = true;
-            const bot = await adapter.start();
-            return { teamId: bot.guildId, appId: bot.applicationId, botUserId: bot.botUserId };
+            try {
+              const bot = await adapter.start();
+              return { teamId: bot.guildId, appId: bot.applicationId, botUserId: bot.botUserId };
+            } catch (error) {
+              const refusal = refusalOf(error);
+              if (refusal !== undefined) refused(refusal);
+              throw error;
+            }
           },
-          stop() {
-            // A stop before the start does nothing: a connection that is started after it says
-            // what it waits for.
-            if (started) said.stopped();
-            return adapter.stop();
-          },
+          stop: () => adapter.stop(),
         };
       };
     },

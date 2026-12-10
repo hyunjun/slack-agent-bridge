@@ -39,7 +39,9 @@
  *   PATCH of a channel; thread members; the interaction callback. Every request but GET /gateway and
  *   the callback needs `Authorization: Bot <token>` (401 otherwise), every request a User-Agent of
  *   the form `DiscordBot (url, version)`. Rate-limit headers stand on every answer to a request
- *   that was let in, from buckets a test can set (`setBucket`, `globalLimit`).
+ *   that was let in, from buckets a test can set (`setBucket`, `globalLimit`). Every answer names
+ *   the time of the stand-in's clock (`now`) in its `Date` header, unless a test says otherwise
+ *   (`sendsDate`) or scripts an answer with a date of its own.
  * - The gateway: Hello, heartbeats acknowledged, Identify answered by READY and GUILD_CREATE or
  *   refused with Discord's close codes, a sequence log per session, Resume answered by a replay and
  *   RESUMED or by Invalid Session, dispatches for what happens in the model, sent only to a session
@@ -662,6 +664,15 @@ export class FakeDiscord {
   resumeGatewayUrl: string | undefined;
   /** Refuse an HTTP request without a User-Agent of Discord's form. guess: with 403 and code 40333. */
   requireUserAgent = true;
+  /**
+   * Name the time of the stand-in's clock (`now`) in the `Date` header of every HTTP answer, in
+   * whole seconds, as a server writes it. Set to false to send no such header. An answer that
+   * names a `Date` header itself keeps it either way, and a clock whose time no date can say
+   * leaves the header out.
+   * documented: RFC 9110, 6.6.1: a server with a clock names the time of an answer in this header.
+   * recalled, to be measured: that the answers of Discord's API carry it.
+   */
+  sendsDate = true;
   /** Refuse a socket that was not opened with `v=10&encoding=json`. */
   requireGatewayQuery = true;
   /**
@@ -1931,6 +1942,11 @@ export class FakeDiscord {
       payload = Buffer.from(response.bytes);
     }
     Object.assign(headers, response.headers);
+    const dated = Object.keys(headers).some((name) => name.toLowerCase() === 'date');
+    const date = this.sendsDate && !dated ? httpDate(this.world.now()) : undefined;
+    if (date !== undefined) headers.date = date;
+    // The server of Node would name the time of this machine where the stand-in names none.
+    res.sendDate = false;
     request.response = { status, headers, body: response.json ?? response.text ?? response.bytes };
     if (response.cutAfter !== undefined) {
       request.responded = 'cut';
@@ -2178,6 +2194,15 @@ function registered<Entry>(list: Entry[], entry: Entry): () => void {
 
 function atLeast<Item>(items: Item[], count: number): Item[] | undefined {
   return items.length >= count ? items : undefined;
+}
+
+/**
+ * A time as the `Date` header of an HTTP answer names it, in whole seconds: `Sun, 06 Nov 1994
+ * 08:49:37 GMT`. Undefined for a time no date can say. documented: RFC 9110, 5.6.7.
+ */
+function httpDate(ms: number): string | undefined {
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? undefined : date.toUTCString();
 }
 
 /** documented: topics/opcodes-and-status-codes (Gateway Close Event Codes): after 4007 and 4009 a new session is to be started. */

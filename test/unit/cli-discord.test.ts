@@ -1,17 +1,23 @@
 /**
  * The command line on a machine whose configuration names Discord, run as a program: `init`
- * says that it cannot set Discord up yet, `project` works on the configuration and keeps its
- * section, and `run` looks for `discord.env` and for no other secrets file of a chat service.
- * No command here gets as far as a connection. And `doctor`, run in this process with the checks
- * that need a program of the system and the real turn replaced: in the form a deploy runs it
- * passes and loads no check of Slack, and with `--live` the real turn is handed the
- * configuration of the machine. Neither `doctor` nor `init` asks for the app manifest of Slack
- * on such a machine, and both ask for it on every other. Everything else about the command
- * line is held by `test/unit/cli.test.ts`.
+ * says that the machine is set up and names the command that starts a machine of Discord over,
+ * `project` works on the configuration and keeps its section, and `run` looks for `discord.env`
+ * and for no other secrets file of a chat service. No command here gets as far as a connection.
+ * `init --discord`, the conversation that sets a machine up for Discord: what the command line
+ * understands of it, what it hands the conversation, and what it loads for it; the conversation
+ * itself is held by `test/unit/init-discord.test.ts`. And `doctor`, run in this process with
+ * the checks that need a program of the system and the real turn replaced: in the form a deploy
+ * runs it passes and loads no check of Slack and none of Discord, and with `--live` the real
+ * turn is handed the configuration of the machine. A plain `doctor` asks Discord with the token
+ * of `discord.env` and the machine channel of the configuration, through a module it loads only
+ * then; `--offline` asks nothing. Once the real questions are asked, of a stand-in Discord on
+ * this machine. Neither `doctor` nor `init` asks for the app manifest of Slack on such a
+ * machine, and both ask for it on every other. Everything else about the command line is held
+ * by `test/unit/cli.test.ts`.
  */
 
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import {
   chmodSync,
   mkdirSync,
@@ -22,15 +28,31 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, it } from 'node:test';
+import { after, afterEach, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
+import type { PairingOptions } from '../../src/adapters/discord-pairing.ts';
+import { PAIRING_CODE_DIGITS, pairInChannel, proveChannel } from '../../src/adapters/discord-pairing.ts';
 import { requiredBotScopes } from '../../src/adapters/slack-check.ts';
-import { type CliIo, createCommands, main, processWiring, type Wiring } from '../../src/cli.ts';
+import type { TerminalPrompter } from '../../src/adapters/terminal.ts';
+import { type CliIo, createCommands, type Modules, main, processWiring, type Wiring } from '../../src/cli.ts';
 import { bridgePaths } from '../../src/config.ts';
 import type { DoctorDeps } from '../../src/doctor.ts';
+import type { DiscordInitDeps, InitResult } from '../../src/init.ts';
+import { importClaudeSettings, runDiscordInit } from '../../src/init.ts';
+import { BOT_TOKEN, FakeDiscord, IDS, ROUTES } from '../fakes/fake-discord.ts';
+import { blockedConnections, installLoopbackGuard } from '../fakes/loopback-guard.ts';
+
+// One test here asks the real questions to Discord, of a stand-in on 127.0.0.1. Nothing may reach
+// the real service: every connection of this process that is not loopback is refused and counted,
+// and the count is asserted to be zero when the file is done.
+installLoopbackGuard();
+after(() => {
+  assert.deepEqual(blockedConnections, [], 'a command tried to leave the machine');
+});
 
 const REPO = join(import.meta.dirname, '..', '..');
 const CLI = join(REPO, 'src', 'cli.ts');
@@ -115,17 +137,66 @@ function namesIn(dir: string): string[] {
 }
 
 describe('the command line on a machine of Discord', { timeout: 120_000 }, () => {
-  it('init: says in one sentence that it cannot set Discord up yet and which files to edit by hand, changes nothing and exits with 0', async () => {
+  it('init: says that the machine is set up and names init --discord --force, the command that starts a machine of Discord over, changes nothing and exits with 0', async () => {
     const { home, configDir } = machine();
     assert.deepEqual(await program(['init'], home), {
       code: 0,
       stdout:
-        '이 머신은 Discord로 설정되어 있는데, init은 아직 Discord를 설정하지 못해 아무것도 바꾸지 않았으니 설정을 바꾸려면 설정 디렉터리(~/.config/slack-agent-bridge)의 config.json, discord.env, agent.env를 직접 고쳐 주세요.\n',
+        '이 머신은 이미 설정되어 있습니다.\nDiscord로 설정된 머신이니, 다시 설정하려면 init --discord --force를 실행하세요.\n',
       stderr: '',
     });
     assert.deepEqual(namesIn(configDir), ['config.json']);
     assert.equal(readFileSync(join(configDir, 'config.json'), 'utf8'), CONFIG);
     assert.deepEqual(namesIn(home), ['.config', 'agent-scratch', 'tmp']);
+  });
+
+  it('init --discord: says that the machine is set up and names init --discord --force, changes nothing and exits with 0', async () => {
+    const { home, configDir } = machine();
+    assert.deepEqual(await program(['init', '--discord'], home), {
+      code: 0,
+      stdout: '이 머신은 이미 설정되어 있습니다.\n다시 설정하려면 init --discord --force를 실행하세요.\n',
+      stderr: '',
+    });
+    assert.deepEqual(namesIn(configDir), ['config.json']);
+    assert.equal(readFileSync(join(configDir, 'config.json'), 'utf8'), CONFIG);
+    assert.deepEqual(namesIn(home), ['.config', 'agent-scratch', 'tmp']);
+  });
+
+  it('init --discord on a machine that is not set up: asks for the machine name first, and with no input ends with nothing written, nothing asked of Discord and exit code 1', async () => {
+    const { home, configDir } = machine();
+    rmSync(join(configDir, 'config.json'));
+
+    const ran = await program(['init', '--discord'], home);
+
+    assert.equal(ran.code, 1);
+    assert.equal(ran.stderr, '');
+    assert.match(
+      ran.stdout,
+      /^이 머신의 이름: (?:\[[^\]\n]*\] )?\n입력이 끝나 설정을 중단합니다\.\n설정 파일은 쓰지 않았습니다\.\n$/,
+    );
+    assert.deepEqual(namesIn(configDir), []);
+  });
+
+  it('the usage names the flag, in the line of init and in no other', async () => {
+    const { home } = machine();
+    const help = await program(['help'], home);
+    assert.equal(help.code, 0);
+    assert.deepEqual(
+      help.stdout.split('\n').filter((line) => line.includes('--discord')),
+      [
+        '  init [--discord] [--force]           이 머신을 설정합니다: 토큰, 소유자, 설정 파일. --discord를 주면 Slack 대신 Discord로 설정합니다.',
+      ],
+    );
+    // A command line that gives the flag twice, or to another command, is not understood.
+    for (const args of [
+      ['init', '--discord', '--discord'],
+      ['doctor', '--discord'],
+      ['init', '--Discord'],
+      ['init', 'discord'],
+    ]) {
+      const refused = await program(args, home);
+      assert.deepEqual([refused.code, refused.stdout, refused.stderr], [2, '', help.stdout], args.join(' '));
+    }
   });
 
   it('project add and project list: register a directory in the configuration and keep its section of Discord', async () => {
@@ -167,16 +238,29 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
 
   type Turn = { agent: string; sections: string[] };
 
+  /** What asks Discord for the checks: the module of the command line's wiring. */
+  type DiscordCheck = NonNullable<Wiring['discordCheck']>;
+
   /**
    * Run `doctor` through the command line in this process. The checks that need a program of
-   * the system get an answer here (the sandbox, the pinned binary), the service manager and
-   * the check of Slack say when they are asked, and the real turn is a stand-in that says what
-   * it was handed.
+   * the system get an answer here (the sandbox, the pinned binary), the service manager, the
+   * check of Slack and the check of Discord say when they are asked, and the real turn is a
+   * stand-in that says what it was handed. A test that lets Discord be asked hands in what
+   * answers (`discordCheck`), or null for a wiring that names no check of Discord, and a test
+   * of a machine of Slack what answers for Slack (`slackCheck`). Such a run is no form a deploy
+   * runs and asks about the service as well: the test says that no service is registered
+   * (`unregistered`), which only warns.
    */
   async function doctor(
     args: readonly string[],
     home: string,
-    program: { root?: string; handed?: DoctorDeps[] } = {},
+    program: {
+      root?: string;
+      handed?: DoctorDeps[];
+      discordCheck?: DiscordCheck | null;
+      slackCheck?: Modules['slackCheck'];
+      unregistered?: true;
+    } = {},
   ): Promise<{ code: number; out: string[]; err: string[]; asked: string[]; turns: Turn[] }> {
     const asked: string[] = [];
     const turns: Turn[] = [];
@@ -190,9 +274,15 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
         ...real.launchd(of),
         status: async () => {
           asked.push('the service');
+          if (program.unregistered === true) return { loaded: false };
           throw new Error('the service is not asked about in the form a deploy runs');
         },
       }),
+      discordCheck: async () => {
+        asked.push('the check of Discord');
+        if (program.discordCheck == null) throw new Error('Discord is not asked here');
+        return program.discordCheck();
+      },
       modules: {
         ...real.modules,
         // The real checks, with a look at what the command line hands them.
@@ -208,7 +298,8 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
         },
         slackCheck: async () => {
           asked.push('the check of Slack');
-          throw new Error('Slack is not asked on a machine of Discord');
+          if (program.slackCheck === undefined) throw new Error('Slack is not asked on a machine of Discord');
+          return program.slackCheck();
         },
         liveCheck: async () => ({
           LiveCheckError,
@@ -219,6 +310,8 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
         }),
       },
     };
+    // A wiring may name no check of Discord at all.
+    if (program.discordCheck === null) delete wiring.discordCheck;
     const out: string[] = [];
     const err: string[] = [];
     const io: CliIo = {
@@ -234,6 +327,38 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
     return { code, out, err, asked, turns };
   }
 
+  /** What the four rows that ask Discord print in the form a deploy runs. */
+  const NOT_BEFORE_A_DEPLOY: readonly string[] = [
+    '– Discord 봇: 배포 전 점검에서는 건너뜁니다.',
+    '– Discord 머신 채널: 배포 전 점검에서는 건너뜁니다.',
+    '– Discord 세션 시작 횟수: 배포 전 점검에서는 건너뜁니다.',
+    '– 머신 시계: 배포 전 점검에서는 건너뜁니다.',
+  ];
+
+  /** What they print in a run that must not use the network. */
+  const NOT_OFFLINE: readonly string[] = [
+    '– Discord 봇: 네트워크를 쓰지 않는 실행이라 Discord에 묻지 않았습니다.',
+    '– Discord 머신 채널: 네트워크를 쓰지 않는 실행이라 Discord에 묻지 않았습니다.',
+    '– Discord 세션 시작 횟수: 네트워크를 쓰지 않는 실행이라 Discord에 묻지 않았습니다.',
+    '– 머신 시계: 네트워크를 쓰지 않는 실행이라 Discord에 묻지 않았습니다.',
+  ];
+
+  /** What they print of a machine on which all is in place. */
+  const ALL_IN_PLACE: readonly string[] = [
+    '✔ Discord 봇: 봇 토큰과 애플리케이션 설정을 확인했습니다.',
+    '✔ Discord 머신 채널: 설정에 적힌 서버의 텍스트 채널이고 봇이 볼 수 있습니다.',
+    '✔ Discord 세션 시작 횟수: Discord가 하루에 허용하는 세션 시작 1000번 중 998번이 남았습니다.',
+    '✔ 머신 시계: 이 머신의 시계가 Discord의 시계와 맞습니다.',
+  ];
+
+  /** The lines of a report about the rows that ask Discord, each with the hint below it. */
+  const rowsOfDiscord = (out: readonly string[]): string[] => {
+    const first = out.findIndex((line) => /^\S Discord 봇(?::|$)/.test(line));
+    const last = out.findIndex((line) => /^\S Claude 실제 응답(?::|$)/.test(line));
+    assert.ok(first >= 0 && last > first, out.join('\n'));
+    return out.slice(first, last);
+  };
+
   /** What `doctor --fit` prints of a machine of Discord where all is in place, but for its last two lines. */
   const FITS: readonly string[] = [
     `✔ Node 버전: Node ${process.versions.node}`,
@@ -248,22 +373,23 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
     '– 데몬 상태: 배포 전 점검에서는 건너뜁니다.',
   ];
 
-  it('doctor --fit, the form a deploy runs in a new release: passes, prints the rows of the machine, and loads no check of Slack although the run is not offline', async () => {
+  it('doctor --fit, the form a deploy runs in a new release: passes, prints the rows of the machine, and loads no check of Slack and none of Discord although the run is not offline', async () => {
     const { home, configDir } = complete();
 
     const fit = await doctor(['--fit'], home);
     assert.equal(fit.code, 0);
     assert.deepEqual(fit.out, [
       ...FITS,
+      ...NOT_BEFORE_A_DEPLOY,
       '– Claude 실제 응답: 실제 턴은 비용이 들어 --live를 줄 때만 실행합니다.',
       '실패 0건, 경고 0건',
     ]);
     assert.deepEqual(fit.err, []);
-    assert.deepEqual(fit.asked, [], 'neither Slack nor the service manager was asked anything');
+    assert.deepEqual(fit.asked, [], 'neither Slack, nor Discord, nor the service manager was asked anything');
     assert.deepEqual(fit.turns, [], 'no real turn was made');
     assert.equal(fit.out.join('\n').includes(TOKEN), false);
 
-    // A run that must not use the network prints the same: there is nothing to leave out.
+    // A run that must not use the network prints the same: that form asks nobody as it is.
     const offline = await doctor(['--fit', '--offline'], home);
     assert.deepEqual([offline.code, offline.out, offline.asked], [0, fit.out, []]);
 
@@ -286,6 +412,7 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
     assert.equal(live.code, 0);
     assert.deepEqual(live.out, [
       ...FITS,
+      ...NOT_BEFORE_A_DEPLOY,
       '✔ Claude 실제 응답: 설정한 모델(a-model)이 답했습니다: OK',
       '실패 0건, 경고 0건',
     ]);
@@ -296,6 +423,265 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
       },
     ]);
     assert.deepEqual(live.asked, []);
+  });
+
+  /** A check of Discord that answers every question with a yes, and says what it was asked with. */
+  function answering(askedWith: unknown[][]): DiscordCheck {
+    return async () => ({
+      askBot: async (...given: unknown[]) => {
+        askedWith.push(['askBot', ...given]);
+        return { ok: true, botUserId: '100000000000000705', clockSkewMs: 0 } as const;
+      },
+      askApplication: async (...given: unknown[]) => {
+        askedWith.push(['askApplication', ...given]);
+        return {
+          ok: true,
+          applicationId: SECTION.applicationId,
+          messageContent: true,
+          interactionsEndpoint: false,
+          publicBot: false,
+          ownedByTeam: false,
+          clockSkewMs: 0,
+        } as const;
+      },
+      askChannel: async (...given: unknown[]) => {
+        askedWith.push(['askChannel', ...given]);
+        return { ok: true, channelId: SECTION.channelId, text: true, guildId: SECTION.guildId } as const;
+      },
+      askSessionStarts: async (...given: unknown[]) => {
+        askedWith.push(['askSessionStarts', ...given]);
+        return { ok: true, remaining: 998, total: 1000, resetAfterMs: 60_000 } as const;
+      },
+    });
+  }
+
+  it('doctor: asks Discord with the token of discord.env and the machine channel of the configuration, with nothing else, and loads the module that asks only when a check asks', async () => {
+    const { home } = complete();
+    const askedWith: unknown[][] = [];
+    const handed: DoctorDeps[] = [];
+
+    const plain = await doctor([], home, { discordCheck: answering(askedWith), handed, unregistered: true });
+
+    assert.equal(plain.code, 0, plain.out.join('\n'));
+    assert.deepEqual(rowsOfDiscord(plain.out), ALL_IN_PLACE);
+    assert.deepEqual(plain.err, []);
+    // The token and the channel, and no word of where Discord is: the questions go to Discord itself.
+    assert.deepEqual(askedWith, [
+      ['askBot', TOKEN],
+      ['askApplication', TOKEN],
+      ['askChannel', TOKEN, SECTION.channelId],
+      ['askSessionStarts', TOKEN],
+    ]);
+    assert.equal(plain.out.join('\n').includes(TOKEN), false);
+    // Slack is not asked on such a machine, and the module that asks Discord was loaded for each question.
+    assert.deepEqual(plain.asked, [
+      'the service',
+      'the check of Discord',
+      'the check of Discord',
+      'the check of Discord',
+      'the check of Discord',
+    ]);
+
+    // What the checks are handed asks nothing by itself: where no check asks, no module is loaded.
+    const fit = await doctor(['--fit'], home, { discordCheck: answering(askedWith), handed });
+    assert.deepEqual(fit.asked, []);
+    assert.ok(handed[1]?.discord !== undefined, 'the checks could have asked');
+    assert.equal(askedWith.length, 4);
+  });
+
+  it('doctor --offline: hands the checks nothing to ask Discord with, loads no check of it, and the four rows say that nothing was asked', async () => {
+    const { home } = complete();
+    const askedWith: unknown[][] = [];
+    const handed: DoctorDeps[] = [];
+
+    for (const args of [['--offline'], ['--offline', '--live']]) {
+      const offline = await doctor(args, home, { discordCheck: answering(askedWith), handed });
+      assert.deepEqual(rowsOfDiscord(offline.out), NOT_OFFLINE, args.join(' '));
+      assert.deepEqual(
+        offline.asked.filter((line) => line !== 'the service'),
+        [],
+        args.join(' '),
+      );
+    }
+    assert.deepEqual(askedWith, []);
+    assert.deepEqual(
+      handed.map((deps) => [deps.slack, deps.discord]),
+      [
+        [undefined, undefined],
+        [undefined, undefined],
+      ],
+    );
+  });
+
+  it('doctor: asks nothing of Discord through a wiring that names no check of it, and says so as a run that must not use the network', async () => {
+    const { home } = complete();
+    const handed: DoctorDeps[] = [];
+
+    const without = await doctor([], home, { discordCheck: null, handed });
+
+    assert.deepEqual(rowsOfDiscord(without.out), NOT_OFFLINE);
+    assert.deepEqual(
+      without.asked.filter((line) => line !== 'the service'),
+      [],
+    );
+    assert.equal(handed[0]?.discord, undefined);
+    assert.ok(handed[0]?.slack !== undefined, 'what asks Slack is handed on as on every machine');
+  });
+
+  it('doctor: fails, and exits with 1, for what Discord says of the bot, with what to do below the row', async () => {
+    const { home } = complete();
+    const refusing: DiscordCheck = async () => ({
+      ...(await answering([])()),
+      askBot: async () => ({ ok: false, problem: 'token_refused', status: 401 }) as const,
+    });
+
+    assert.equal((await doctor([], home, { discordCheck: answering([]), unregistered: true })).code, 0);
+    const refused = await doctor([], home, { discordCheck: refusing, unregistered: true });
+
+    assert.equal(refused.code, 1);
+    assert.deepEqual(rowsOfDiscord(refused.out).slice(0, 2), [
+      '✖ Discord 봇: Discord가 봇 토큰을 거부했습니다.',
+      '  ~/.config/slack-agent-bridge/discord.env 파일의 DISCORD_BOT_TOKEN에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다.',
+    ]);
+    assert.equal(refused.out.join('\n').includes(TOKEN), false);
+  });
+
+  it('doctor: asks the real questions of Discord, each once and none over the gateway: here of a stand-in on this machine', async (t) => {
+    const fake = await new FakeDiscord().start();
+    t.after(async () => {
+      await fake.stop();
+      assert.deepEqual(fake.failures, [], 'the stand-in itself failed');
+    });
+    // A machine that is set up for the server, the channel and the application of the stand-in.
+    const { home, configDir } = complete();
+    const section = {
+      guildId: IDS.guild,
+      channelId: IDS.channel,
+      ownerUserId: IDS.owner,
+      applicationId: IDS.application,
+    };
+    writeFileSync(
+      join(configDir, 'config.json'),
+      JSON.stringify({ ...JSON.parse(CONFIG), discord: section }),
+    );
+    secrets(join(configDir, 'discord.env'), `DISCORD_BOT_TOKEN=${BOT_TOKEN}\n`);
+    // The module of the command line itself, pointed at the stand-in and at nothing else.
+    const real = await import('../../src/adapters/discord-check.ts');
+    const at = { restBaseUrl: fake.apiUrl };
+    const pointed: DiscordCheck = async () => ({
+      askBot: (token) => real.askBot(token, at),
+      askApplication: (token) => real.askApplication(token, at),
+      askChannel: (token, channelId) => real.askChannel(token, channelId, at),
+      askSessionStarts: (token) => real.askSessionStarts(token, at),
+    });
+
+    const plain = await doctor([], home, { discordCheck: pointed, unregistered: true });
+
+    assert.equal(plain.code, 0, plain.out.join('\n'));
+    assert.deepEqual(rowsOfDiscord(plain.out), [
+      ...ALL_IN_PLACE.slice(0, 2),
+      '✔ Discord 세션 시작 횟수: Discord가 하루에 허용하는 세션 시작 1000번 중 1000번이 남았습니다.',
+      ALL_IN_PLACE[3],
+    ]);
+    assert.deepEqual(plain.err, []);
+    assert.deepEqual(
+      fake.requests.map((request) => [request.method, request.route, request.tokenKind]),
+      [
+        ['GET', ROUTES.currentUser, 'bot'],
+        ['GET', ROUTES.currentApplication, 'bot'],
+        ['GET', ROUTES.channel, 'bot'],
+        ['GET', ROUTES.gatewayBot, 'bot'],
+      ],
+    );
+    assert.deepEqual(fake.connections, [], 'no socket of the gateway was opened');
+    assert.equal(fake.sessionStartLimit.remaining, 1000, 'no session start was spent');
+    for (const id of Object.values(section)) assert.equal(plain.out.join('\n').includes(id), false);
+    assert.equal(plain.out.join('\n').includes(BOT_TOKEN), false);
+
+    // The owner switches Message Content Intent off in the Developer Portal: the row says so.
+    fake.world.privilegedIntents = 0;
+    const switchedOff = await doctor([], home, { discordCheck: pointed, unregistered: true });
+    assert.equal(switchedOff.code, 1);
+    assert.deepEqual(rowsOfDiscord(switchedOff.out).slice(0, 2), [
+      '✖ Discord 봇: 애플리케이션의 Message Content Intent가 꺼져 있어 봇이 메시지 내용을 읽을 수 없습니다.',
+      '  Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요.',
+    ]);
+  });
+
+  /**
+   * What `doctor` loads of the modules of the adapters, with the wiring of the program itself in
+   * a process of its own, which loads nothing a test of this file needed. The checks that need a
+   * program of the system get an answer there, and the platform is one without a service
+   * manager: nothing of this machine is asked. Afterwards the process loads what the wiring
+   * names for the questions to Discord, and says which questions that module has: so the look at
+   * what was loaded is shown to see that module.
+   */
+  function loadedByDoctor(
+    args: readonly string[],
+    home: string,
+  ): { code: number; out: string[]; byDoctor: string[]; afterwards: string[]; questions: string[] } {
+    const script = [
+      "import { registerHooks } from 'node:module';",
+      'const loaded = [];',
+      'registerHooks({ load(url, context, nextLoad) { loaded.push(url); return nextLoad(url, context); } });',
+      `const { createCommands, main, processWiring } = await import(${JSON.stringify(pathToFileURL(CLI).href)});`,
+      'const [home, root, ...argv] = process.argv.slice(1);',
+      'const real = processWiring();',
+      'const wiring = {',
+      '  ...real,',
+      '  sandbox: async () => ({ ok: true }),',
+      "  agentVersion: () => ({ pinned: '2.1.336', reported: async () => '2.1.336 (Claude Code)' }),",
+      '};',
+      'const out = [];',
+      'const io = {',
+      '  argv,',
+      "  env: { HOME: home, PATH: '/usr/bin:/bin', TMPDIR: home + '/tmp' },",
+      '  print: (line) => out.push(line),',
+      '  printError: (line) => out.push(line),',
+      '  isTerminal: false,',
+      '  root,',
+      "  platform: 'freebsd',",
+      '};',
+      'const code = await main(io, createCommands(wiring));',
+      "const adapters = () => [...new Set(loaded.flatMap((url) => url.split('/src/adapters/').slice(1)))].sort();",
+      'const byDoctor = adapters();',
+      'const questions = Object.keys(await real.discordCheck()).filter((name) => /^ask/.test(name)).sort();',
+      'process.stdout.write(JSON.stringify({ code, out, byDoctor, afterwards: adapters(), questions }));',
+    ].join('\n');
+    const output = execFileSync(
+      process.execPath,
+      ['--input-type=module', '--eval', script, home, REPO, 'doctor', ...args],
+      { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 60_000, killSignal: 'SIGKILL' },
+    );
+    return JSON.parse(output);
+  }
+
+  it('doctor --fit and doctor --offline: load nothing that asks Discord, and no client of it; the wiring of the program names the module of the questions, which is loaded when it is called', () => {
+    const { home } = complete();
+    /** What asks Discord: the questions, and the client and the adapter they would go through. */
+    const asksDiscord = (name: string): boolean =>
+      /^discord(?:-check|-rest|-gateway|-socket)?\.ts$/.test(name);
+
+    for (const args of [['--fit'], ['--offline'], ['--fit', '--offline']]) {
+      const ran = loadedByDoctor(args, home);
+      assert.deepEqual(ran.byDoctor.filter(asksDiscord), [], args.join(' '));
+      // The checks did run, with what judges a token as the daemon does.
+      assert.ok(ran.byDoctor.includes('discord-rest-shape.ts'), ran.byDoctor.join(' '));
+      assert.ok(
+        ran.out.includes('✔ Discord 토큰 파일: ~/.config/slack-agent-bridge/discord.env'),
+        ran.out.join('\n'),
+      );
+      assert.equal(ran.code, 0, ran.out.join('\n'));
+      // Called, the wiring loads the questions and the client they are asked through.
+      assert.deepEqual(ran.afterwards.filter(asksDiscord), ['discord-check.ts', 'discord-rest.ts']);
+      assert.deepEqual(ran.questions, [
+        'askApplication',
+        'askBot',
+        'askChannel',
+        'askGuilds',
+        'askSessionStarts',
+      ]);
+    }
   });
 
   it('run: the daemon looks for discord.env and for no other secrets file of a chat service; without it, it says which file it cannot open, exits with 1 and leaves no lock', async () => {
@@ -326,9 +712,13 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
   /** What `doctor` and `init` say when they need the app manifest of Slack and cannot read it. */
   const NO_MANIFEST = 'manifest/slack-app.json을 읽을 수 없습니다. 설치가 온전한지 확인해 주세요.';
 
-  /** What `init` says of a machine of Discord, and of a machine that is set up for Slack. */
+  /** What `init` says of a machine of Discord that is set up. */
   const INIT_ON_DISCORD =
-    '이 머신은 Discord로 설정되어 있는데, init은 아직 Discord를 설정하지 못해 아무것도 바꾸지 않았으니 설정을 바꾸려면 설정 디렉터리(~/.config/slack-agent-bridge)의 config.json, discord.env, agent.env를 직접 고쳐 주세요.\n';
+    '이 머신은 이미 설정되어 있습니다.\nDiscord로 설정된 머신이니, 다시 설정하려면 init --discord --force를 실행하세요.\n';
+
+  /** What `init --discord` says of a machine that is set up. */
+  const INIT_DISCORD_ON_DISCORD =
+    '이 머신은 이미 설정되어 있습니다.\n다시 설정하려면 init --discord --force를 실행하세요.\n';
 
   /** The scopes the app manifest of these tests names. */
   const SCOPES = ['chat:write', 'im:history'];
@@ -425,7 +815,7 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
     assert.deepEqual(requiredBotScopes(deps.manifest), SCOPES);
   });
 
-  it('init: does not ask for it either: a program that has none says that it cannot set Discord up, changes nothing and exits with 0', async () => {
+  it('init: does not ask for it either: a program that has none says that the machine is set up, changes nothing and exits with 0', async () => {
     const { home, configDir } = machine();
 
     assert.deepEqual(await init([], home, programWithoutManifest()), {
@@ -437,6 +827,30 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
     });
     assert.deepEqual(namesIn(configDir), ['config.json']);
     assert.equal(readFileSync(join(configDir, 'config.json'), 'utf8'), CONFIG);
+  });
+
+  it('init --discord: asks for the app manifest of Slack on no machine, with --force or without: a program that has none holds the conversation', async () => {
+    const { home, configDir } = machine();
+    const root = programWithoutManifest();
+
+    assert.deepEqual(await init(['--discord'], home, root), {
+      code: 0,
+      said: INIT_DISCORD_ON_DISCORD,
+      out: [],
+      err: [],
+      askedAboutDaemon: 0,
+    });
+    // With --force the conversation begins, after the look for a daemon: its first question is asked, and the input ends.
+    const forced = await init(['--discord', '--force'], home, root);
+    assert.deepEqual([forced.code, forced.out, forced.err, forced.askedAboutDaemon], [1, [], [], 1]);
+    assert.match(forced.said, /^이 머신의 이름: /);
+    assert.match(forced.said, /입력이 끝나 설정을 중단합니다\.\n설정 파일은 쓰지 않았습니다\.\n$/);
+    // On a machine that is not one of Discord as well, where plain init needs the manifest.
+    rmSync(join(configDir, 'config.json'));
+    const fresh = await init(['--discord'], home, root);
+    assert.deepEqual([fresh.code, fresh.out, fresh.err, fresh.askedAboutDaemon], [1, [], [], 0]);
+    assert.match(fresh.said, /^이 머신의 이름: /);
+    assert.deepEqual(namesIn(configDir), []);
   });
 
   it('init --force: starts the machine over for Slack and needs the manifest for that: a program that has none says so, asks nothing and exits with 1', async () => {
@@ -488,6 +902,48 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
       });
     }
 
+    it('a machine of Slack: doctor asks Slack as ever, and loads no check of Discord although the checks are handed what asks it', async () => {
+      const { home, configDir } = machine();
+      writeFileSync(join(configDir, 'config.json'), ofSlack);
+      // Assembled at run time: no token-shaped literal in this file.
+      const bot = ['xoxb', 'a', 'token', 'of', 'a', 'test'].join('-');
+      const app = ['xapp', '1', 'a', 'token', 'of', 'a', 'test'].join('-');
+      secrets(join(configDir, 'slack.env'), `SLACK_BOT_TOKEN=${bot}\nSLACK_APP_TOKEN=${app}\n`);
+      secrets(join(configDir, 'agent.env'), 'AWS_BEARER_TOKEN_BEDROCK=a-word-of-a-test\n');
+      secrets(join(configDir, 'discord.env'), `DISCORD_BOT_TOKEN=${TOKEN}\n`);
+      const scopes = requiredBotScopes(
+        JSON.parse(readFileSync(join(REPO, 'manifest', 'slack-app.json'), 'utf8')),
+      );
+      const askedWith: unknown[][] = [];
+      const handed: DoctorDeps[] = [];
+
+      const checked = await doctor([], home, {
+        unregistered: true,
+        handed,
+        discordCheck: answering(askedWith),
+        slackCheck: async () => ({
+          askBotToken: async () => ({
+            ok: true,
+            teamId: slack.teamId,
+            botUserId: 'U0000000702',
+            scopes,
+            clockSkewMs: 0,
+          }),
+          askAppToken: async () => ({ ok: true }),
+        }),
+      });
+
+      assert.equal(checked.code, 0, checked.out.join('\n'));
+      assert.deepEqual(checked.asked, ['the service', 'the check of Slack', 'the check of Slack']);
+      assert.deepEqual(askedWith, []);
+      assert.ok(handed[0]?.discord !== undefined, 'the checks could have asked Discord');
+      assert.doesNotMatch(checked.out.join('\n'), /Discord|discord/);
+      assert.ok(
+        checked.out.includes(`✔ Slack 봇 토큰: 권한 ${scopes.length}개와 시계를 확인했습니다.`),
+        checked.out.join('\n'),
+      );
+    });
+
     it('a home directory in which the bridge cannot name its configuration: with the manifest, doctor checks what it can and prints its report', async () => {
       const { home } = machine();
       // The same directory under a name with a step back in it, which the bridge takes for no home.
@@ -507,5 +963,387 @@ describe('the command line on a machine of Discord', { timeout: 120_000 }, () =>
         checked.out.join('\n'),
       );
     });
+  });
+});
+
+// ----------------------------------------------------------------------------- init --discord
+
+describe('init --discord: what the command line hands the conversation', { timeout: 30_000 }, () => {
+  type Setup = Awaited<ReturnType<NonNullable<Wiring['discordInit']>>>;
+
+  type Seen = {
+    deps: DiscordInitDeps[];
+    streams: { input: unknown; output: unknown }[];
+    /** What each question to Discord, the pairing and the proof were called with, by name. */
+    called: [name: string, ...given: unknown[]][];
+    imported: string[];
+    closed: number;
+    order: string[];
+    /** What the command loaded through the wiring. */
+    loaded: string[];
+    /** The home directories whose daemon the command asked about. */
+    asked: string[];
+  };
+
+  /** A synthetic id of Discord: no real id holds eight zeros in a row. */
+  const SERVER = '100000000000000801';
+  const PLACE = { channelId: '100000000000000802', messageId: '100000000000000803' };
+
+  /**
+   * Run `init --discord` with a conversation, questions, a pairing and a proof that record what
+   * they were given; the conversation ends as the test says. Nothing of Slack may be loaded, and
+   * nothing of the machine touched but the terminal and, where the test allows it, the lock.
+   */
+  const initWith = async (
+    args: readonly string[],
+    options: {
+      outcome?: InitResult | Error;
+      env?: CliIo['env'];
+      root?: string;
+      daemon?: () => Promise<number | undefined>;
+      onClose?: () => void;
+      /** A wiring that names nothing for Discord. */
+      unnamed?: true;
+    } = {},
+  ) => {
+    const seen: Seen = {
+      deps: [],
+      streams: [],
+      called: [],
+      imported: [],
+      closed: 0,
+      order: [],
+      loaded: [],
+      asked: [],
+    };
+    const outcome = options.outcome ?? { outcome: 'configured', files: [] };
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const prompter: TerminalPrompter = {
+      say() {},
+      ask: async () => '',
+      close() {
+        seen.closed += 1;
+        seen.order.push('close');
+        options.onClose?.();
+      },
+    };
+    const noted =
+      <Given extends unknown[], Answer>(name: string, answer: Answer) =>
+      async (...given: Given): Promise<Answer> => {
+        seen.called.push([name, ...given]);
+        return answer;
+      };
+    const setup: Setup = {
+      init: {
+        async runDiscordInit(deps) {
+          seen.deps.push(deps);
+          seen.order.push('runDiscordInit');
+          if (outcome instanceof Error) throw outcome;
+          return outcome;
+        },
+        importClaudeSettings(home) {
+          seen.imported.push(home);
+          return { region: 'us-east-1' };
+        },
+      },
+      check: {
+        askBot: noted('askBot', { ok: false, problem: 'unreachable' } as const),
+        askApplication: noted('askApplication', { ok: false, problem: 'unreachable' } as const),
+        askGuilds: noted('askGuilds', { ok: true, guilds: [] } as const),
+      },
+      pairing: {
+        PAIRING_CODE_DIGITS,
+        pairInChannel: noted('pairInChannel', {
+          userId: '100000000000000804',
+          ...PLACE,
+          name: 'Owner',
+          username: 'owner',
+        }),
+        proveChannel: noted('proveChannel', { ok: true } as const),
+      },
+    };
+    const refuse = (name: string) => async (): Promise<never> =>
+      assert.fail(`the ${name} module is not to be loaded for init --discord`);
+    const real = processWiring();
+    const wiring: Wiring = {
+      ...real,
+      launchd: () => assert.fail('the service is not to be touched here'),
+      systemd: () => assert.fail('the service is not to be touched here'),
+      daemon(home) {
+        seen.asked.push(home);
+        return (options.daemon ?? (async () => undefined))();
+      },
+      terminal: () => ({ input, output }),
+      discordCheck: refuse('discord-check of doctor'),
+      discordInit: async () => {
+        seen.loaded.push('discordInit');
+        return setup;
+      },
+      modules: {
+        doctor: refuse('doctor'),
+        slackCheck: refuse('slack-check'),
+        liveCheck: refuse('live-check'),
+        init: refuse('init'),
+        project: refuse('project'),
+        deploy: refuse('deploy'),
+        terminal: async () => {
+          seen.loaded.push('terminal');
+          return {
+            createTerminalPrompter(given, written) {
+              seen.streams.push({ input: given, output: written });
+              return prompter;
+            },
+          };
+        },
+      },
+    };
+    if (options.unnamed === true) delete wiring.discordInit;
+    const out: string[] = [];
+    const err: string[] = [];
+    const io: CliIo = {
+      argv: ['init', ...args],
+      env: options.env ?? { HOME: '/home/user' },
+      print: (line) => out.push(line),
+      printError: (line) => err.push(line),
+      isTerminal: false,
+      // A directory without an app manifest: the conversation for Discord needs none.
+      root: options.root ?? join(REPO, 'test'),
+      platform: 'darwin',
+    };
+    const code = await main(io, createCommands(wiring));
+    return { code, out, err, seen, input, output, prompter };
+  };
+
+  it('holds the conversation for Discord on the terminal of the process, for the home of the account, and closes it afterwards', async () => {
+    const { code, seen, input, output, prompter, out, err } = await initWith(['--discord']);
+
+    assert.equal(code, 0);
+    assert.deepEqual(seen.streams, [{ input, output }]);
+    const [deps] = seen.deps;
+    assert.ok(deps);
+    assert.equal(deps.home, '/home/user');
+    assert.equal(deps.prompter, prompter);
+    assert.equal(deps.hostname, hostname());
+    assert.equal(deps.force, false);
+    assert.deepEqual(seen.order, ['runDiscordInit', 'close']);
+    assert.deepEqual([out, err], [[], []], 'the conversation is the prompter’s, not the command’s');
+    // The conversation of Slack, what asks Slack and the app manifest were not asked for.
+    assert.deepEqual(seen.loaded.sort(), ['discordInit', 'terminal']);
+    assert.deepEqual(seen.asked, [], 'a conversation that replaces nothing does not ask about the daemon');
+  });
+
+  it('hands the conversation the questions, the pairing and the proof, each with the token and what the conversation names, the pairing with how long this process has run as well, and with nothing else', async () => {
+    const { seen } = await initWith(['--discord']);
+    const [deps] = seen.deps;
+    assert.ok(deps);
+
+    assert.deepEqual(await deps.discord.askBot('a-token'), { ok: false, problem: 'unreachable' });
+    assert.deepEqual(await deps.discord.askApplication('a-token'), { ok: false, problem: 'unreachable' });
+    assert.deepEqual(await deps.discord.askGuilds('a-token'), { ok: true, guilds: [] });
+    const signal = new AbortController().signal;
+    const listening = (): void => {};
+    const note = (): void => {};
+    assert.deepEqual(
+      await deps.pair('a-token', { code: '012345', guildId: SERVER }, signal, listening, note),
+      {
+        userId: '100000000000000804',
+        ...PLACE,
+        name: 'Owner',
+        username: 'owner',
+      },
+    );
+    assert.deepEqual(await deps.prove('a-token', PLACE, { threadName: 'a thread', text: 'a line' }), {
+      ok: true,
+    });
+
+    // No word of where Discord is: the questions, the pairing and the proof go to Discord itself.
+    const paired = seen.called[3]?.[1] as PairingOptions;
+    const { ranForMs, ...named } = paired;
+    assert.deepEqual(seen.called, [
+      ['askBot', 'a-token'],
+      ['askApplication', 'a-token'],
+      ['askGuilds', 'a-token'],
+      ['pairInChannel', paired],
+      ['proveChannel', { token: 'a-token', ...PLACE, threadName: 'a thread', text: 'a line' }],
+    ]);
+    assert.deepEqual(named, {
+      token: 'a-token',
+      code: '012345',
+      guildId: SERVER,
+      signal,
+      listening,
+      onNote: note,
+    });
+    assert.equal(paired.signal, signal, 'the pairing is told to stop by the conversation itself');
+    assert.equal(paired.listening, listening, 'and tells the conversation itself that it listens');
+    assert.equal(paired.onNote, note, 'and where a code came that made nobody the owner');
+    // How long this process has run: by that the pairing keeps its Identify apart from an earlier one.
+    const before = performance.now();
+    const ranFor = ranForMs?.();
+    const after = performance.now();
+    assert.ok(
+      typeof ranFor === 'number' && ranFor >= before && ranFor <= after,
+      'the pairing is not told how long this process has run',
+    );
+  });
+
+  it('hands the conversation the person’s own Claude settings and a timer, and pairing codes of as many digits as the pairing of Discord takes', async (t) => {
+    const { seen } = await initWith(['--discord']);
+    const [deps] = seen.deps;
+    assert.ok(deps);
+
+    assert.deepEqual(deps.importClaude?.(), { region: 'us-east-1' });
+    assert.deepEqual(seen.imported, ['/home/user']);
+
+    // The timer fires once, after the time it is given and not before, unless it is cancelled.
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const fired: string[] = [];
+    const cancel = deps.after(60_000, () => fired.push('never'));
+    deps.after(300_000, () => fired.push('once'));
+    cancel();
+    t.mock.timers.tick(299_999);
+    assert.deepEqual(fired, [], 'not before the delay');
+    t.mock.timers.tick(1);
+    assert.deepEqual(fired, ['once']);
+    t.mock.timers.tick(600_000);
+    assert.deepEqual(fired, ['once']);
+    t.mock.timers.reset();
+
+    assert.equal(PAIRING_CODE_DIGITS, 6);
+    const codes = Array.from({ length: 50 }, () => deps.pairingCode());
+    for (const code of codes) assert.match(code, /^[0-9]{6}$/);
+    assert.ok(new Set(codes).size > 40, 'the codes differ');
+  });
+
+  it('replaces an existing configuration only with --force, in whichever order the two options stand, and asks whether a daemon runs before it does', async () => {
+    for (const args of [
+      ['--discord', '--force'],
+      ['--force', '--discord'],
+    ]) {
+      const forced = await initWith(args);
+      assert.equal(forced.code, 0, args.join(' '));
+      assert.equal(forced.seen.deps[0]?.force, true);
+      assert.deepEqual(forced.seen.asked, ['/home/user'], 'once, for the home of the account');
+      assert.deepEqual(
+        forced.seen.order,
+        ['runDiscordInit', 'close'],
+        'no daemon runs: the conversation is held',
+      );
+    }
+    const plain = await initWith(['--discord'], {
+      daemon: () => assert.fail('a conversation that replaces nothing does not ask about the daemon'),
+    });
+    assert.equal(plain.seen.deps[0]?.force, false);
+  });
+
+  it('--force beside a daemon of the account: says so, names service stop, asks nothing, loads nothing and exits with 1', async () => {
+    const beside = await initWith(['--discord', '--force'], { daemon: async () => 4242 });
+
+    assert.equal(beside.code, 1);
+    assert.deepEqual(beside.err, [
+      '데몬이 실행 중이어서 init --discord --force를 시작하지 않았습니다 (pid 4242).',
+      'service stop으로 데몬을 멈춘 뒤 다시 실행해 주세요.',
+    ]);
+    assert.deepEqual(beside.out, []);
+    assert.deepEqual(beside.seen.streams, [], 'the terminal is not touched');
+    assert.deepEqual(beside.seen.deps, [], 'the conversation is not begun');
+    assert.deepEqual(beside.seen.loaded, [], 'nothing that could ask or connect is loaded');
+
+    const untold = await initWith(['--force', '--discord'], {
+      daemon: () =>
+        Promise.reject(Object.assign(new Error('a lock that cannot be read'), { code: 'EACCES' })),
+    });
+    assert.equal(untold.code, 1);
+    assert.equal(
+      untold.err[0],
+      '데몬이 실행 중인지 확인하지 못해 init --discord --force를 시작하지 않았습니다 (Error, EACCES).',
+    );
+    assert.match(untold.err[1] ?? '', / 경로에 있는 것을 확인해 주세요\.$/);
+    assert.equal(untold.err.length, 2);
+    assert.deepEqual(untold.seen.loaded, []);
+  });
+
+  describe('exits with 0 when the machine is set up, and with 1 when the conversation did not get there', () => {
+    const outcomes: readonly (readonly [InitResult, number])[] = [
+      [{ outcome: 'configured', files: ['discord.env', 'agent.env', 'config.json'] }, 0],
+      [{ outcome: 'already_configured' }, 0],
+      [{ outcome: 'cancelled' }, 1],
+      [{ outcome: 'failed' }, 1],
+    ];
+    for (const [outcome, code] of outcomes) {
+      it(outcome.outcome, async () => {
+        const result = await initWith(['--discord'], { outcome });
+        assert.equal(result.code, code);
+        assert.equal(result.seen.closed, 1);
+        assert.deepEqual([result.out, result.err], [[], []], 'the command adds no line of its own');
+      });
+    }
+  });
+
+  it('closes the terminal and exits with 1 when the conversation breaks off with an error, which it names by its class alone', async () => {
+    const { code, seen, err } = await initWith(['--discord'], {
+      outcome: new RangeError('a-token of a test'),
+    });
+    assert.equal(code, 1);
+    assert.equal(seen.closed, 1);
+    assert.deepEqual(err, ['명령을 끝내지 못했습니다 (RangeError).']);
+  });
+
+  it('keeps the outcome of the conversation when the terminal cannot be let go of', async () => {
+    const result = await initWith(['--discord'], {
+      outcome: { outcome: 'cancelled' },
+      onClose: () => {
+        throw new Error('the terminal is gone');
+      },
+    });
+    assert.equal(result.code, 1);
+    assert.equal(result.seen.closed, 1);
+    assert.deepEqual([result.out, result.err], [[], []]);
+  });
+
+  it('needs HOME and nothing else of the environment', async () => {
+    assert.equal((await initWith(['--discord'], { env: { HOME: '/home/user' } })).code, 0);
+    const without = await initWith(['--discord'], { env: { PATH: '/usr/bin' } });
+    assert.equal(without.code, 1);
+    assert.match(without.err[0] ?? '', /^HOME /);
+    assert.deepEqual(without.seen.streams, [], 'the terminal is not touched');
+    assert.deepEqual(without.seen.loaded, []);
+  });
+
+  it('says that it cannot set Discord up through a wiring that names nothing for it, touches no terminal and exits with 1', async () => {
+    const { code, out, err, seen } = await initWith(['--discord'], { unnamed: true });
+
+    assert.equal(code, 1);
+    assert.deepEqual([out, err], [[], ['이 프로그램으로는 Discord를 설정할 수 없습니다.']]);
+    assert.deepEqual(seen.streams, []);
+    assert.deepEqual(seen.loaded, []);
+  });
+
+  it('the wiring of the program names the conversation for Discord, the questions and the pairing themselves, and loads them when it is called', async () => {
+    const wiring = processWiring();
+    assert.equal(typeof wiring.discordInit, 'function');
+
+    const named = await wiring.discordInit?.();
+
+    assert.equal(named?.init.runDiscordInit, runDiscordInit);
+    assert.equal(named?.init.importClaudeSettings, importClaudeSettings);
+    const check = await import('../../src/adapters/discord-check.ts');
+    assert.equal(named?.check.askBot, check.askBot);
+    assert.equal(named?.check.askApplication, check.askApplication);
+    assert.equal(named?.check.askGuilds, check.askGuilds);
+    assert.equal(named?.pairing.pairInChannel, pairInChannel);
+    assert.equal(named?.pairing.proveChannel, proveChannel);
+    assert.equal(named?.pairing.PAIRING_CODE_DIGITS, PAIRING_CODE_DIGITS);
+    // What plain init loads is what it loaded before: the modules of the wiring are the same seven.
+    assert.deepEqual(Object.keys(wiring.modules).sort(), [
+      'deploy',
+      'doctor',
+      'init',
+      'liveCheck',
+      'project',
+      'slackCheck',
+      'terminal',
+    ]);
   });
 });

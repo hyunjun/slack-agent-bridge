@@ -1,13 +1,19 @@
 /**
  * What the connection of a machine says of itself through `chatOf` (`src/chat.ts`), beside
- * whether it is up: why it is not up yet, and that it has ended for good. The connection of
- * Discord is the real adapter over a stand-in for Discord on 127.0.0.1; the connection of Slack,
- * over a stand-in for Slack, says neither. What `chatOf` makes of a configuration is held by
- * `test/unit/chat.test.ts`, and what the daemon does with what a connection says by
- * `test/unit/app-connection.test.ts`.
+ * whether it is up: why it is not up, that it has ended for good, and that it refuses to start.
+ * The connection of Discord is the real adapter over a stand-in for Discord on 127.0.0.1; the
+ * connection of Slack, over a stand-in for Slack, says none of the three. What `chatOf` makes
+ * of a configuration is held by `test/unit/chat.test.ts`, and what the daemon does with what a
+ * connection says by `test/unit/app-connection.test.ts`.
+ *
+ * The connection of Discord says all of it through the status of its adapter, and nothing of
+ * it is read out of a log. One test holds that as text: no module outside the adapters holds a
+ * sentence the Discord adapter or one of its clients writes into the log.
  */
 
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, posix } from 'node:path';
 import { after, afterEach, describe, it } from 'node:test';
 
 import {
@@ -16,10 +22,9 @@ import {
   type ConnectionEnd,
   type ConnectionWait,
   chatOf,
-  readingDiscordLog,
+  type StartRefusal,
 } from '../../src/chat.ts';
 import { CHAT_SERVICES, parseConfig } from '../../src/config.ts';
-import { ManualClock } from '../fakes/clock.ts';
 import { answers, BOT_TOKEN, FakeDiscord, IDS, ROUTES } from '../fakes/fake-discord.ts';
 import { APP_TOKEN, FakeSlack, IDS as SLACK, BOT_TOKEN as SLACK_BOT_TOKEN } from '../fakes/fake-slack.ts';
 import { blockedConnections, installLoopbackGuard } from '../fakes/loopback-guard.ts';
@@ -61,11 +66,22 @@ function shared(): Record<string, unknown> {
 type Said =
   | { hook: 'connection'; state: string }
   | { hook: 'wait'; wait: ConnectionWait | undefined }
-  | { hook: 'ended'; end: ConnectionEnd };
+  | { hook: 'ended'; end: ConnectionEnd }
+  | { hook: 'refused'; refusal: StartRefusal };
 
 type Line = { level: string; message: string; fields: Record<string, unknown> | undefined };
 
-type Hooks = Pick<ChatHooks, 'logger' | 'onInbound' | 'onConnection' | 'onWait' | 'onEnded'>;
+/**
+ * The lines of a log that name the class of an error, each by its level and what it names. In
+ * which sentence the adapter says that its listener failed is the adapter's to choose.
+ */
+function failuresIn(log: readonly Line[]): Pick<Line, 'level' | 'fields'>[] {
+  return log
+    .filter((line) => line.fields?.error !== undefined)
+    .map(({ level, fields }) => ({ level, fields }));
+}
+
+type Hooks = Pick<ChatHooks, 'logger' | 'onInbound' | 'onConnection' | 'onWait' | 'onEnded' | 'onRefused'>;
 
 /** What a connection said through its hooks, in the order it said it, and the lines it wrote into its log. */
 class Account {
@@ -120,6 +136,7 @@ class Account {
       onConnection: (state) => this.#note({ hook: 'connection', state }),
       onWait: (wait) => this.#note({ hook: 'wait', wait }),
       onEnded: (end) => this.#note({ hook: 'ended', end }),
+      onRefused: (refusal) => this.#note({ hook: 'refused', refusal }),
     };
   }
 }
@@ -140,9 +157,12 @@ afterEach(async () => {
 /**
  * The connection of a machine whose Discord is a stand-in, made and not started.
  * @param change What the connection is made with in place of the hooks of the account.
+ * @param section What the configuration names in place of the server, the machine channel, the
+ *   owner or the application of the stand-in.
  */
 async function discord(
   change: (hooks: Hooks) => Partial<Hooks> = () => ({}),
+  section: Record<string, string> = {},
 ): Promise<{ fake: FakeDiscord; account: Account; connection: ChatConnection }> {
   const fake = await new FakeDiscord({ identifyWindowMs: 0 }).start();
   fakes.push(fake);
@@ -154,6 +174,7 @@ async function discord(
         channelId: IDS.channel,
         ownerUserId: IDS.owner,
         applicationId: IDS.application,
+        ...section,
       },
     },
     { home: HOME },
@@ -256,7 +277,7 @@ describe('the connection of a machine of Discord, when it ends for good', LIMIT,
     assert.deepEqual(account.said, [{ hook: 'ended', end: { reason, sentence } }]);
   });
 
-  it('goes on although the hook for it throws, and writes every line of its log as the adapter said it', async () => {
+  it('goes on although the hook for it throws: the log says so by the class of the error, in one line of the adapter', async () => {
     const { fake, account, connection } = await discord((hooks) => ({
       onEnded: (end) => {
         hooks.onEnded?.(end);
@@ -266,32 +287,33 @@ describe('the connection of a machine of Discord, when it ends for good', LIMIT,
     await connection.start();
 
     fake.closeConnection(4004);
-    await account.until(() =>
-      account.log.some((line) => line.message.endsWith('the callback for the end of the connection failed'))
-        ? true
-        : undefined,
-    );
+    await account.until(() => (failuresIn(account.log).length > 0 ? true : undefined));
 
-    assert.deepEqual(
-      account.log.filter((line) => line.message.startsWith('discord: ')),
-      [
-        {
-          level: 'error',
-          message: 'discord: the connection has ended for good and is not made again',
-          fields: {
-            reason: 'token_refused',
-            closeCode: 4004,
-            repair: 'give the bridge a valid token of the bot and start it again',
-          },
-        },
-        {
-          level: 'error',
-          message: 'discord: the callback for the end of the connection failed',
-          fields: { error: 'RangeError' },
-        },
-      ],
-    );
+    assert.deepEqual(failuresIn(account.log), [{ level: 'error', fields: { error: 'RangeError' } }]);
+    assert.equal(JSON.stringify(account.log).includes('nobody is listening'), false);
     assert.equal(account.said.filter((said) => said.hook === 'ended').length, 1);
+  });
+
+  it('says that it has ended although the hook that hears before it that the connection is gone throws', async () => {
+    const [close, reason, sentence] = TOKEN_REFUSED;
+    const { fake, account, connection } = await discord((hooks) => ({
+      onConnection: (state) => {
+        hooks.onConnection(state);
+        if (state === 'disconnected') throw new Error('the health file is not writable');
+      },
+    }));
+    await connection.start();
+
+    fake.closeConnection(close);
+    await account.reach(3);
+    await fake.barrier();
+
+    assert.deepEqual(account.said, [
+      { hook: 'connection', state: 'connected' },
+      { hook: 'connection', state: 'disconnected' },
+      { hook: 'ended', end: { reason, sentence } },
+    ]);
+    assert.equal(JSON.stringify(account.log).includes('not writable'), false);
   });
 });
 
@@ -384,7 +406,7 @@ describe('the connection of a machine of Discord, while it is not up', LIMIT, ()
     assert.deepEqual(account.said.slice(2), [{ hook: 'connection', state: 'connected' }]);
   });
 
-  it('says that it waits no longer when the wait is over and the gateway client goes on without a connection', async () => {
+  it('says that it waits no longer when the wait is over, and that Discord cannot be reached when the gateway client then goes on without a connection', async () => {
     const { fake, account, connection } = await discord();
     fewSessionStartsOnce(fake, 300);
     const starting = connection.start();
@@ -398,12 +420,13 @@ describe('the connection of a machine of Discord, while it is not up', LIMIT, ()
     assert.ok(first?.hook === 'wait' && first.wait?.kind === 'session_starts');
     assert.deepEqual(rest, [
       { hook: 'wait', wait: undefined },
+      { hook: 'wait', wait: { kind: 'unreachable' } },
       { hook: 'connection', state: 'connected' },
     ]);
     assert.equal(fake.calls(ROUTES.gatewayBot).length, 3);
   });
 
-  it('says once that Discord cannot be reached while a question of its start is not answered, however often it asks', async () => {
+  it('says once that Discord cannot be reached while a question of its start is not answered, however often it asks, and no longer once Discord answers', async () => {
     const { fake, account, connection } = await discord();
     // Discord fails twice before it says who the bot is: the start asks a third time.
     fake.script(ROUTES.currentUser, () => answers.serverError(503));
@@ -414,18 +437,12 @@ describe('the connection of a machine of Discord, while it is not up', LIMIT, ()
     assert.equal(fake.calls(ROUTES.currentUser).length, 3);
     assert.deepEqual(account.said, [
       { hook: 'wait', wait: { kind: 'unreachable' } },
+      { hook: 'wait', wait: undefined },
       { hook: 'connection', state: 'connected' },
     ]);
-    assert.equal(
-      account.log.filter(
-        (line) => line.message === 'discord: Discord could not be asked; the start goes on trying',
-      ).length,
-      2,
-      'the log has a line for each question that failed',
-    );
   });
 
-  it('says what it waits for next when one wait follows another: Discord cannot be reached, and then few session starts are left', async () => {
+  it('says what it waits for next when one wait follows another: Discord cannot be reached, is reached, and then few session starts are left', async () => {
     const { fake, account, connection } = await discord();
     fake.script(ROUTES.currentUser, () => answers.serverError(503));
     fake.setSessionStarts({ remaining: 600, resetAfterMs: 3_600_000 });
@@ -438,10 +455,37 @@ describe('the connection of a machine of Discord, while it is not up', LIMIT, ()
     assert.ok(until !== undefined, 'the connection did not say that it waits for session starts');
     assert.deepEqual(account.said, [
       { hook: 'wait', wait: { kind: 'unreachable' } },
+      { hook: 'wait', wait: undefined },
       { hook: 'wait', wait: { kind: 'session_starts', until } },
     ]);
     await connection.stop();
     await assert.rejects(starting);
+  });
+
+  it('says that Discord cannot be reached after its start as well, once the attempt to have a lost connection again has come to nothing, and nothing of it once it is connected again', async () => {
+    const { fake, account, connection } = await discord();
+    await connection.start();
+
+    // Discord ends the session, and the question for the address of a new one fails once.
+    fake.script(ROUTES.gatewayBot, () => answers.serverError(503));
+    fake.closeConnection(4009);
+    await account.reach(4);
+    await fake.barrier();
+
+    assert.deepEqual(account.said, [
+      { hook: 'connection', state: 'connected' },
+      { hook: 'connection', state: 'disconnected' },
+      { hook: 'wait', wait: { kind: 'unreachable' } },
+      { hook: 'connection', state: 'connected' },
+    ]);
+    assert.equal(fake.calls(ROUTES.gatewayBot).length, 3);
+
+    // A connection that is up waits for nothing: when it drops again it is one that is being
+    // made again, and nothing is said of what kept the one before it.
+    fake.cutConnection();
+    await account.reach(5);
+    await fake.barrier();
+    assert.deepEqual(account.said.slice(4), [{ hook: 'connection', state: 'disconnected' }]);
   });
 
   it('says nothing more once it was stopped while it waits, also when the time it had named has come', async () => {
@@ -476,7 +520,7 @@ describe('the connection of a machine of Discord, while it is not up', LIMIT, ()
     await assert.rejects(starting);
   });
 
-  it('goes on although the hook for it throws, when it says that it waits and when it says that it waits no longer: one fixed line says so each time, the line it read is in the log as it was said, and the connection is made', async () => {
+  it('goes on although the hook for it throws, when it says that it waits and when it says that it waits no longer: the log says so each time by the class of the error, and the connection is made', async () => {
     const { fake, account, connection } = await discord((hooks) => ({
       onWait: (wait) => {
         hooks.onWait?.(wait);
@@ -489,32 +533,17 @@ describe('the connection of a machine of Discord, while it is not up', LIMIT, ()
 
     assert.equal(bot.botUserId, IDS.bot);
     assert.deepEqual(
-      account.said.filter((said) => said.hook === 'wait').map((said) => said.wait?.kind),
-      ['session_starts', undefined],
+      account.said.map((said) => (said.hook === 'wait' ? said.wait?.kind : said.hook)),
+      ['session_starts', undefined, 'connection'],
     );
-    assert.equal(
-      account.log.filter(
-        (line) => line.message === 'discord: the callback for a wait of the connection failed',
-      ).length,
-      2,
+    assert.deepEqual(
+      failuresIn(account.log),
+      [
+        { level: 'error', fields: { error: 'Error' } },
+        { level: 'error', fields: { error: 'Error' } },
+      ],
       'once for the wait, and once for its end',
     );
-    const at = account.log.findIndex((line) => /too few session starts are left/.test(line.message));
-    const [waited, failed] = account.log.slice(at, at + 2);
-    assert.deepEqual(
-      [waited?.level, waited?.message, waited?.fields?.remaining, typeof waited?.fields?.waitMs],
-      [
-        'warn',
-        'discord gateway: too few session starts are left; waiting for the limit to reset',
-        50,
-        'number',
-      ],
-    );
-    assert.deepEqual(failed, {
-      level: 'error',
-      message: 'discord: the callback for a wait of the connection failed',
-      fields: undefined,
-    });
     assert.equal(JSON.stringify(account.log).includes('not writable'), false);
   });
 
@@ -531,6 +560,205 @@ describe('the connection of a machine of Discord, while it is not up', LIMIT, ()
       { hook: 'connection', state: 'connected' },
       { hook: 'connection', state: 'disconnected' },
     ]);
+  });
+});
+
+/** What the connection says when its bot belongs to another application than the configuration names. */
+const OTHER_APPLICATION = 'the Discord bot token belongs to another application than the configuration names';
+
+/** The one sentence each refusal of the adapter of Discord carries: what is wrong, and what a person does about it. */
+const REFUSED = {
+  token_refused:
+    'Discord refused the bot token: give the bridge a valid one; Reset Token on the Bot page of the application in the Developer Portal makes a new one',
+  message_content_off:
+    'the application may not read what a message holds: its Message Content Intent is switched off, so every message would arrive empty; switch it on on the Bot page of the application in the Developer Portal',
+  no_machine_channel:
+    "the machine's channel is not a text channel of the configured server that the bot can see: check the channel id and the server id the bridge was given, and that the bot may view the channel",
+  other_application: `${OTHER_APPLICATION}: give the bridge the token of the application the configuration names, or name the application of the token in the configuration`,
+} as const;
+
+describe('the connection of a machine of Discord, when it refuses to start', LIMIT, () => {
+  /** What makes a start refuse, the word for it, and what the start rejects with behind its sentence. */
+  type Row = readonly [
+    what: string,
+    arrange: (fake: FakeDiscord) => void,
+    section: Record<string, string>,
+    reason: keyof typeof REFUSED,
+    message: string,
+  ];
+
+  /** What Discord answers the question for a channel with that it does not show the bot. */
+  const NOT_SHOWN = 'a channel that is kept from this bot';
+
+  const ROWS: readonly Row[] = [
+    [
+      'Discord takes another token than the machine holds',
+      (fake) => {
+        fake.botToken = 'the token Discord made when it reset the one of this machine';
+      },
+      {},
+      'token_refused',
+      REFUSED.token_refused,
+    ],
+    [
+      'the switch for the content of messages is off',
+      (fake) => {
+        fake.world.privilegedIntents = 0;
+      },
+      {},
+      'message_content_off',
+      REFUSED.message_content_off,
+    ],
+    [
+      'Discord does not show the bot the machine channel',
+      (fake) => fake.script(ROUTES.channel, () => answers.error(403, 50001, NOT_SHOWN)),
+      {},
+      'no_machine_channel',
+      `${REFUSED.no_machine_channel} (GET /channels/:channel: refused with status 403 and code 50001: ${NOT_SHOWN})`,
+    ],
+    [
+      'the configuration names another application than the token belongs to',
+      () => {},
+      { applicationId: IDS.otherApplication },
+      'other_application',
+      OTHER_APPLICATION,
+    ],
+  ];
+
+  it('says why, once, before the start rejects: the word for what is wrong and one sentence that says it and what a person does about it, in which nothing of what Discord wrote stands', async () => {
+    for (const [what, arrange, section, reason, message] of ROWS) {
+      const { fake, account, connection } = await discord(undefined, section);
+      arrange(fake);
+      const heard: Said[][] = [];
+
+      await assert.rejects(
+        connection.start().catch((error: unknown) => {
+          // What the connection had said by the time the start rejected.
+          heard.push([...account.said]);
+          throw error;
+        }),
+        (error: unknown) => {
+          assert.ok(error instanceof Error, what);
+          assert.deepEqual([error.name, error.message], ['Error', message], what);
+          return true;
+        },
+        what,
+      );
+      await fake.barrier();
+
+      const refused: Said = { hook: 'refused', refusal: { reason, sentence: REFUSED[reason] } };
+      assert.deepEqual(heard, [[refused]], what);
+      assert.deepEqual(account.said, [refused], what);
+      assert.equal(REFUSED[reason].includes(NOT_SHOWN), false, what);
+      assert.match(REFUSED[reason], /^[^\n]+: [^\n]+$/, `${what}: what is wrong, and what to do`);
+      assert.doesNotMatch(REFUSED[reason], /\d{17,}/, `${what}: the sentence names no id`);
+      assert.equal(REFUSED[reason].includes(BOT_TOKEN), false, what);
+      assert.equal(fake.identifies.length, 0, `${what}: a session start was spent`);
+    }
+  });
+
+  it('says so after it said that Discord cannot be reached, and that it is reached, as it says it at once', async () => {
+    const { fake, account, connection } = await discord();
+    fake.script(ROUTES.currentUser, () => answers.serverError(503));
+    fake.script(ROUTES.currentUser, () => answers.error(401, 0, '401: Unauthorized'));
+
+    await assert.rejects(connection.start());
+
+    assert.deepEqual(account.said, [
+      { hook: 'wait', wait: { kind: 'unreachable' } },
+      { hook: 'wait', wait: undefined },
+      { hook: 'refused', refusal: { reason: 'token_refused', sentence: REFUSED.token_refused } },
+    ]);
+  });
+
+  it('says nothing of a refusal when its start ends otherwise: when it is stopped while it starts, and when its connection ends for good', async () => {
+    const stopped = await discord();
+    const answer = stopped.fake.hold(ROUTES.currentUser);
+    const starting = stopped.connection.start();
+    starting.catch(() => {});
+    await stopped.fake.waitForCalls(ROUTES.currentUser);
+    const stopping = stopped.connection.stop();
+    answer();
+    await stopping;
+    await assert.rejects(starting, /^Error: the Discord adapter was stopped$/);
+    assert.deepEqual(stopped.account.said, []);
+
+    const [close, reason, sentence] = TOKEN_REFUSED;
+    const ended = await discord();
+    ended.fake.nextIdentify({ close });
+    await assert.rejects(ended.connection.start());
+    assert.deepEqual(ended.account.said, [{ hook: 'ended', end: { reason, sentence } }]);
+  });
+
+  it('rejects the start with its sentence although the hook for it throws, and without that hook', async () => {
+    const throwing = await discord((hooks) => ({
+      onRefused: (refusal) => {
+        hooks.onRefused?.(refusal);
+        throw new Error('the health file is not writable');
+      },
+    }));
+    throwing.fake.world.privilegedIntents = 0;
+    await assert.rejects(throwing.connection.start(), {
+      name: 'Error',
+      message: REFUSED.message_content_off,
+    });
+    assert.equal(throwing.account.said.length, 1);
+    // One fixed line says that the hook failed, and nothing of what it threw.
+    assert.deepEqual(
+      throwing.account.log.filter((line) => line.message.includes('callback')),
+      [{ level: 'error', message: 'discord: the callback for a refused start failed', fields: undefined }],
+    );
+    assert.equal(JSON.stringify(throwing.account.log).includes('not writable'), false);
+
+    const without = await discord(() => ({ onRefused: undefined }));
+    without.fake.world.privilegedIntents = 0;
+    await assert.rejects(without.connection.start(), { name: 'Error', message: REFUSED.message_content_off });
+    assert.deepEqual(without.account.said, []);
+  });
+});
+
+/** Where the modules of the bridge are. */
+const SRC = join(import.meta.dirname, '..', '..', 'src');
+
+/** Every `.ts` file below a directory of `src/`, as a path from `src/`. */
+function modulesBelow(directory: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(join(SRC, directory), { withFileTypes: true })) {
+    const path = posix.join(directory, entry.name);
+    if (entry.isDirectory()) files.push(...modulesBelow(path));
+    else if (entry.name.endsWith('.ts')) files.push(path);
+  }
+  return files.sort();
+}
+
+describe('what the Discord adapter and its clients write into the log', () => {
+  it('is read by no module outside the adapters: none holds a sentence of theirs, nor how the lines of the gateway client begin', () => {
+    const text = (file: string): string => readFileSync(join(SRC, file), 'utf8');
+    /** A sentence of the log as the adapter and its clients write one out: it says who speaks. */
+    const sentence = /'(discord(?: gateway)?: [^'\n]+)'/g;
+    const said = new Set(
+      modulesBelow('adapters')
+        .filter((file) => posix.basename(file).startsWith('discord'))
+        .flatMap((file) => [...text(file).matchAll(sentence)].map(([, line = '']) => line)),
+    );
+    // The adapter, its gateway client and its REST client say what they do in dozens of sentences.
+    assert.ok(said.size >= 30, `${said.size} sentences were found`);
+
+    const others = modulesBelow('.').filter((file) => !file.startsWith('adapters/'));
+    assert.ok(others.includes('chat.ts') && others.includes('app.ts'), others.join(' '));
+    for (const file of others) {
+      const code = text(file);
+      assert.deepEqual(
+        [...said].filter((line) => code.includes(line)),
+        [],
+        `${file} holds a sentence of the log of the Discord adapter`,
+      );
+      assert.equal(
+        code.includes('discord gateway: '),
+        false,
+        `${file} names the lines of the gateway client`,
+      );
+    }
   });
 });
 
@@ -561,334 +789,5 @@ describe('the connection of a machine of Slack', LIMIT, () => {
     } finally {
       await fake.stop();
     }
-  });
-});
-
-// ----------------------------------------------------------------------------- the lines themselves
-
-describe('what is read out of the log of the Discord adapter', () => {
-  const NOT_ASKED = 'discord: Discord could not be asked; the start goes on trying';
-  const ENDED = 'discord: the connection has ended for good and is not made again';
-  const WAITS_FOR_RESET = 'discord gateway: too few session starts are left; waiting for the limit to reset';
-  const WAITS_A_WHILE = 'discord gateway: session starts are running low; waiting before the Identify';
-  const CONNECTED = 'discord gateway: connected';
-
-  type Heard = ConnectionWait | undefined;
-
-  /** A reading of a log into which every line goes, with what the listener for a wait heard, on a clock the test moves. */
-  function reading(listen: (wait: Heard) => void = () => {}): {
-    log: Line[];
-    heard: Heard[];
-    clock: ManualClock;
-    read: ReturnType<typeof readingDiscordLog>;
-  } {
-    const log: Line[] = [];
-    const heard: Heard[] = [];
-    const clock = new ManualClock();
-    const line =
-      (level: string) =>
-      (message: string, fields?: Record<string, unknown>): void => {
-        log.push({ level, message, fields });
-      };
-    const read = readingDiscordLog(
-      { info: line('info'), warn: line('warn'), error: line('error') },
-      (wait) => {
-        heard.push(wait);
-        listen(wait);
-      },
-      clock,
-    );
-    return { log, heard, clock, read };
-  }
-
-  it('hands every line on into the log as it was said, with its level and its fields, whether or not it says anything of a wait', () => {
-    const { log, read } = reading();
-    const fields = { remaining: 50, waitMs: 1300 };
-    read.logger.warn(WAITS_FOR_RESET, fields);
-    read.logger.info(CONNECTED, { resumed: false });
-    read.logger.error(ENDED, { reason: 'token_refused', repair: 'repair it' });
-    read.logger.info('discord: a line without fields');
-    read.logger.warn('a line of somebody else', { a: 1 });
-
-    assert.deepEqual(log, [
-      { level: 'warn', message: WAITS_FOR_RESET, fields },
-      { level: 'info', message: CONNECTED, fields: { resumed: false } },
-      { level: 'error', message: ENDED, fields: { reason: 'token_refused', repair: 'repair it' } },
-      { level: 'info', message: 'discord: a line without fields', fields: undefined },
-      { level: 'warn', message: 'a line of somebody else', fields: { a: 1 } },
-    ]);
-    assert.equal(log[0]?.fields, fields, 'the very fields it was given');
-  });
-
-  it('hears a wait for session starts in either line of the gateway client that says so, until the time the line was said and the time it names', () => {
-    for (const [level, message] of [
-      ['warn', WAITS_FOR_RESET],
-      ['info', WAITS_A_WHILE],
-    ] as const) {
-      for (const waitMs of [0, 1300, 30_000, 3_601_000]) {
-        const { heard, clock, read } = reading();
-        clock.advance(4321);
-        read.logger[level](message, { remaining: 50, waitMs });
-        assert.deepEqual(
-          heard,
-          [{ kind: 'session_starts', until: clock.now() + waitMs }],
-          `${message} ${waitMs}`,
-        );
-      }
-    }
-  });
-
-  it('says that nothing is waited for any more when the time such a wait named has come, once, although no line says so', () => {
-    for (const waitMs of [1300, 30_000, 300_000, 86_401_000, 2 ** 31 + 1000]) {
-      const { heard, clock, read } = reading();
-      const until = clock.now() + waitMs;
-      read.logger.info(WAITS_A_WHILE, { remaining: 600, waitMs });
-      clock.advance(waitMs - 1);
-      assert.deepEqual(heard, [{ kind: 'session_starts', until }], `${waitMs}: a moment before the time`);
-      clock.advance(1);
-      assert.deepEqual(heard, [{ kind: 'session_starts', until }, undefined], `${waitMs}: at the time`);
-      // The wait is over: the next line of the gateway client finds nothing to end, and no timer is left.
-      clock.advance(waitMs);
-      read.logger.warn('discord gateway: the socket did not say Hello in time', { opened: true });
-      assert.equal(heard.length, 2, String(waitMs));
-      assert.equal(clock.pending(), 0, String(waitMs));
-    }
-  });
-
-  it('counts the time of the wait that was said last: a wait that something else has overtaken says nothing when its time comes', () => {
-    // Another wait for session starts: the time of the first one is given up, and that of the second counts.
-    const later = reading();
-    later.read.logger.info(WAITS_A_WHILE, { waitMs: 30_000 });
-    later.clock.advance(10_000);
-    later.read.logger.warn(WAITS_FOR_RESET, { waitMs: 3_600_000 });
-    later.clock.advance(3_599_999);
-    assert.deepEqual(
-      later.heard.map((wait) => wait?.kind),
-      ['session_starts', 'session_starts'],
-    );
-    later.clock.advance(1);
-    assert.deepEqual(
-      later.heard.map((wait) => wait?.kind),
-      ['session_starts', 'session_starts', undefined],
-    );
-
-    // What takes the place of the wait before its time has come, and what was heard by the time it would have come.
-    const overtaken: readonly (readonly [
-      string,
-      (read: ReturnType<typeof readingDiscordLog>) => void,
-      Heard[],
-    ])[] = [
-      [
-        'Discord cannot be reached',
-        (read) => read.logger.warn(NOT_ASKED),
-        [{ kind: 'session_starts', until: 1_700_000_030_000 }, { kind: 'unreachable' }],
-      ],
-      [
-        'the gateway client has gone on',
-        (read) => read.logger.warn('discord gateway: GET /gateway/bot failed', { code: 'unavailable' }),
-        [{ kind: 'session_starts', until: 1_700_000_030_000 }, undefined],
-      ],
-      [
-        'the connection is up',
-        (read) => read.connected(),
-        [{ kind: 'session_starts', until: 1_700_000_030_000 }],
-      ],
-      [
-        'the connection was stopped',
-        (read) => read.stopped(),
-        [{ kind: 'session_starts', until: 1_700_000_030_000 }],
-      ],
-    ];
-    for (const [what, happen, heard] of overtaken) {
-      const reader = reading();
-      reader.read.logger.info(WAITS_A_WHILE, { waitMs: 30_000 });
-      reader.clock.advance(10_000);
-      happen(reader.read);
-      assert.equal(reader.clock.pending(), 0, `${what}: the time of the wait is not counted any more`);
-      reader.clock.advance(60_000);
-      assert.deepEqual(reader.heard, heard, what);
-    }
-  });
-
-  it('says nothing more of a wait once it is told that the connection was stopped: a line that comes afterwards goes into the log, is heard by nobody, and sets no timer', () => {
-    const { log, heard, clock, read } = reading();
-    read.logger.warn(NOT_ASKED);
-    read.stopped();
-    read.logger.info(WAITS_A_WHILE, { waitMs: 30_000 });
-    read.logger.info(CONNECTED, { resumed: false });
-    clock.advance(60_000);
-
-    assert.deepEqual(heard, [{ kind: 'unreachable' }]);
-    assert.deepEqual(
-      log.map((line) => line.message),
-      [NOT_ASKED, WAITS_A_WHILE, CONNECTED],
-    );
-    assert.equal(clock.pending(), 0);
-  });
-
-  it('takes such a line that names no time it can read for a line that says the client has gone on', () => {
-    for (const fields of [
-      undefined,
-      {},
-      { waitMs: '1300' },
-      { waitMs: -1 },
-      { waitMs: Number.NaN },
-      { waitMs: null },
-    ]) {
-      const { heard, read } = reading();
-      read.logger.warn(NOT_ASKED, { failure: 'GET /users/@me: no answer' });
-      read.logger.warn(WAITS_FOR_RESET, fields as Record<string, unknown> | undefined);
-      assert.deepEqual(heard, [{ kind: 'unreachable' }, undefined], JSON.stringify(fields));
-    }
-  });
-
-  it('hears that Discord cannot be reached in the line of the adapter about a question of its start, and in no other line of the adapter', () => {
-    const { heard, read } = reading();
-    read.logger.warn('discord: an event is not acted on', { t: 'MESSAGE_CREATE' });
-    read.logger.error('discord: connection callback failed', { error: 'Error' });
-    read.logger.warn(`${NOT_ASKED} `);
-    read.logger.warn(`x${NOT_ASKED}`);
-    assert.deepEqual(heard, []);
-
-    read.logger.warn(NOT_ASKED, { failure: 'GET /users/@me: no answer' });
-    assert.deepEqual(heard, [{ kind: 'unreachable' }]);
-  });
-
-  it('hears the same thing once, however often it is said, and each thing that is another', () => {
-    const { heard, read } = reading();
-    read.logger.warn(NOT_ASKED);
-    read.logger.warn(NOT_ASKED);
-    read.logger.warn(NOT_ASKED);
-    read.logger.warn(WAITS_FOR_RESET, { waitMs: 3_600_000 });
-    read.logger.warn(NOT_ASKED);
-    assert.deepEqual(
-      heard.map((wait) => wait?.kind),
-      ['unreachable', 'session_starts', 'unreachable'],
-    );
-  });
-
-  it('hears that nothing is waited for any more in every other line of the gateway client, once, and nothing in such a line when nothing was said before', () => {
-    const others: readonly (readonly [level: 'info' | 'warn' | 'error', message: string])[] = [
-      ['info', CONNECTED],
-      ['warn', 'discord gateway: GET /gateway/bot failed'],
-      ['info', 'discord gateway: the connection closed'],
-      ['warn', 'discord gateway: the socket did not say Hello in time'],
-      ['error', 'discord gateway: ended for good'],
-      ['info', 'discord gateway: a line of a later release'],
-    ];
-    for (const [level, message] of others) {
-      const quiet = reading();
-      quiet.read.logger[level](message, { code: 1006 });
-      assert.deepEqual(quiet.heard, [], message);
-
-      for (const first of [NOT_ASKED, WAITS_A_WHILE]) {
-        const { heard, read } = reading();
-        read.logger.warn(first, { waitMs: 30_000 });
-        read.logger[level](message, { code: 1006 });
-        read.logger[level](message, { code: 1006 });
-        assert.deepEqual(
-          heard.map((wait) => wait?.kind),
-          [first === NOT_ASKED ? 'unreachable' : 'session_starts', undefined],
-          `${first}, then ${message}`,
-        );
-      }
-    }
-    // A line that only looks like one of the gateway client is none.
-    const { heard, read } = reading();
-    read.logger.warn(NOT_ASKED);
-    read.logger.info('discord gateway');
-    read.logger.info('the discord gateway: connected');
-    read.logger.info('discord: gateway: connected');
-    assert.deepEqual(heard, [{ kind: 'unreachable' }]);
-  });
-
-  it('says nothing more of a wait once it is told that the connection is up, and hears the same wait again when it is said afterwards', () => {
-    const { heard, read } = reading();
-    read.logger.warn(NOT_ASKED);
-    read.connected();
-    // The line of the gateway client that follows a connection finds nothing to end.
-    read.logger.info(CONNECTED, { resumed: false });
-    assert.deepEqual(heard, [{ kind: 'unreachable' }]);
-
-    read.logger.warn(NOT_ASKED);
-    assert.deepEqual(heard, [{ kind: 'unreachable' }, { kind: 'unreachable' }]);
-  });
-
-  it('says of an end what happened and, behind it, what the adapter told a person to do in its line about the end; and what happened alone while the adapter has said nothing of that', () => {
-    const { heard, read } = reading();
-    const happened = 'Discord refused the bot token (close code 4004)';
-    assert.equal(read.endSentence(happened), happened);
-    for (const fields of [undefined, {}, { repair: '' }, { repair: 7 }, { reason: 'token_refused' }]) {
-      read.logger.error(ENDED, fields as Record<string, unknown> | undefined);
-      assert.equal(read.endSentence(happened), happened, JSON.stringify(fields));
-    }
-
-    read.logger.error(ENDED, {
-      reason: 'token_refused',
-      closeCode: 4004,
-      repair: 'give the bridge a valid token',
-    });
-    assert.equal(read.endSentence(happened), `${happened}: give the bridge a valid token`);
-    // Only the line about the end names it: the same field of another line is nothing.
-    read.logger.error('discord: another line', { repair: 'do something else' });
-    assert.equal(read.endSentence(happened), `${happened}: give the bridge a valid token`);
-    assert.deepEqual(heard, [], 'the line about the end says nothing of a wait');
-  });
-
-  it('says in one fixed line of the log, behind the line it read, that the listener for a wait threw, and goes on reading', () => {
-    const { log, heard, read } = reading(() => {
-      throw new Error('the health file is not writable');
-    });
-    assert.doesNotThrow(() => read.logger.warn(NOT_ASKED, { failure: 'no answer' }));
-    assert.doesNotThrow(() => read.logger.info(WAITS_A_WHILE, { waitMs: 30_000 }));
-
-    assert.deepEqual(
-      log.map((line) => [line.level, line.message, line.fields]),
-      [
-        ['warn', NOT_ASKED, { failure: 'no answer' }],
-        ['error', 'discord: the callback for a wait of the connection failed', undefined],
-        ['info', WAITS_A_WHILE, { waitMs: 30_000 }],
-        ['error', 'discord: the callback for a wait of the connection failed', undefined],
-      ],
-    );
-    assert.equal(heard.length, 2);
-  });
-
-  it('reads on although the log takes no line about a listener that threw', () => {
-    const taken: string[] = [];
-    const read = readingDiscordLog(
-      {
-        info: (message) => taken.push(message),
-        warn: (message) => taken.push(message),
-        error: (message) => {
-          if (message.includes('callback')) throw new Error('the log is full');
-          taken.push(message);
-        },
-      },
-      () => {
-        throw new Error('the health file is not writable');
-      },
-      new ManualClock(),
-    );
-    assert.doesNotThrow(() => read.logger.warn(NOT_ASKED));
-    assert.deepEqual(taken, [NOT_ASKED]);
-  });
-
-  it('reads a line although the log fails to take it: the failure reaches whoever wrote the line, and the wait is heard', () => {
-    const heard: Heard[] = [];
-    const full = (): void => {
-      throw new RangeError('the log is full');
-    };
-    const read = readingDiscordLog(
-      { info: full, warn: full, error: full },
-      (wait) => heard.push(wait),
-      new ManualClock(),
-    );
-
-    assert.throws(() => read.logger.warn(NOT_ASKED), RangeError);
-    assert.throws(() => read.logger.error(ENDED, { repair: 'repair it' }), RangeError);
-
-    assert.deepEqual(heard, [{ kind: 'unreachable' }]);
-    assert.equal(read.endSentence('it ended'), 'it ended: repair it');
   });
 });

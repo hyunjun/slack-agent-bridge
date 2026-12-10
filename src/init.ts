@@ -1,8 +1,11 @@
 /**
- * `init`: sets one machine up for the bridge, in a conversation at the terminal.
+ * `init`: sets one machine up for the bridge, in a conversation at the terminal. There are two
+ * conversations, one for each chat service: `runInit` sets a machine up for Slack, and
+ * `runDiscordInit` sets one up for Discord ("The conversation for Discord", below). The two
+ * share every step that concerns no chat service, and all the rules.
  *
- * It ends with three files in the configuration directory (`bridgePaths(home).configDir`), each
- * readable by the owner only, in a directory only the owner can enter:
+ * `runInit` ends with three files in the configuration directory (`bridgePaths(home).configDir`),
+ * each readable by the owner only, in a directory only the owner can enter:
  *
  * - `slack.env`: `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` of this machine's Slack app.
  * - `agent.env`: what the agent needs to reach Amazon Bedrock (`AWS_BEARER_TOKEN_BEDROCK`).
@@ -11,13 +14,11 @@
  * # The conversation, in order
  *
  * 1. **Already set up? Can it be written?** When `config.json` exists and `force` is not set,
- *    `init` says so, changes nothing and ends as `already_configured`. `init` sets a machine up
- *    for Slack and cannot set one up for Discord yet: a configuration that names Discord
- *    (`chatServiceOfFile`) was written by hand, and of such a machine `init` says that in one
- *    sentence, in the place of the two lines about a machine that is set up, and ends the same
- *    way. The sentence says what to do as well: the setup of such a machine is changed by hand,
- *    in the three files of the configuration directory it names (`config.json`, `discord.env`,
- *    `agent.env`).
+ *    `init` says so in two lines, changes nothing and ends as `already_configured`. The second
+ *    line names the command that starts the machine over: `init --force`. On a machine whose
+ *    configuration names Discord (`chatServiceOfFile`) it says that the machine is one of
+ *    Discord and names `init --discord --force`: `init --force` would start that machine over
+ *    for Slack.
  *    With `force` it starts over, whichever chat service the old configuration names: the
  *    old file is kept beside the new one as `config.json.bak` when the new one is written. The
  *    new configuration holds the one project of the conversation (step 7), whatever the old one
@@ -113,6 +114,72 @@
  *    which makes the release; then `service install`, which registers the service and starts it;
  *    and, for trying things out from the working copy, `service install --dev`.
  *
+ * # The conversation for Discord (`runDiscordInit`)
+ *
+ * It ends with `discord.env` (`DISCORD_BOT_TOKEN` of this machine's bot), `agent.env`, and a
+ * `config.json` that holds the section `discord` in the place of `slack`: the server, the
+ * machine channel, the owner and the application, each by its id. Nothing of Slack is asked,
+ * and `slack.env` is neither read nor written. Steps 1 and 5 to 9 are the ones above, with
+ * `discord.env` in the place of `slack.env`. The order differs in one thing: the machine name
+ * comes first, because step D6 names the machine in the channel.
+ *
+ * - D1. **Already set up? Can it be written?** Step 1. The second line of a machine that is set
+ *   up names `init --discord --force`, whichever chat service its configuration names.
+ * - D2. **Machine name.** Step 5. The name goes to chat in step D6, so a name that is a secret
+ *   which a file of the setup holds now (the bot token of `discord.env`, the credential of
+ *   `agent.env`) ends `init` as `failed` at once.
+ * - D3. **The bot token, and Discord confirms.** The token is asked for without echo. It is held
+ *   to the one form the adapter holds it to, a text a request can carry (`isSendableToken`),
+ *   and to what `discord.env` can hold; anything else is asked for again. When the name of step
+ *   D2 turns out to be the token, `init` ends as `failed`, before the name is sent anywhere.
+ *   Then Discord is asked who the bot is and which application it belongs to (`askBot`,
+ *   `askApplication`). A token Discord refuses, an application whose Message Content Intent is
+ *   off, and an application that has an Interactions Endpoint URL each end the step in two
+ *   lines, what is wrong and where in the Developer Portal it is repaired, and the token is
+ *   asked for again. A bot anybody may add to a server (Public Bot) gets two lines of warning
+ *   and goes on. While Discord gives no answer the person may try again or give up, as in
+ *   step 3.
+ * - D4. **The server.** Discord is asked which servers the bot is in (`askGuilds`). In exactly
+ *   one: that is the server, and a line names it. In none: `init` shows the address that adds
+ *   the bot to a server with the permissions of the bridge (`invitationAddress`), waits for
+ *   Enter and asks Discord again. In several: a line says that the bot belongs in the owner's
+ *   own server alone, the servers are listed by name under numbers, and the person names one by
+ *   its number.
+ * - D5. **The owner and the machine channel.** As step 4, with `deps.pair` in the place of the
+ *   pairing of Slack: the code is a pairing code of Discord (`isPairingCode`), it is shown when
+ *   the pairing says that it listens, and the person writes it at the top of the text channel
+ *   that is to be the channel of the machine. While it waits, the pairing tells of a code that
+ *   came where it makes nobody the owner (`PairingNote`), and `init` says in one line each
+ *   where the code belongs: not in a thread, not in a direct message, in a text channel. The
+ *   time limits are those of step 4. A code that did not come in time is followed by a line
+ *   about the two codes that never come: one in a direct message, which Discord does not send
+ *   to the pairing, and one in a channel the bot cannot see. `deps.pair` resolves, its
+ *   connection closed, with who wrote the code and in which channel. `init` shows the name
+ *   Discord shows for that account, with its user name beside it where the two differ; says so
+ *   when Discord named an owner of the application and that is another account; and asks
+ *   whether the account is the owner. The question has no default: an empty line that was
+ *   typed while the pairing waited confirms nobody. A no ends `init` as `failed`, and a line
+ *   says what to do: to run the command again, named as it was run (with `--force` where it
+ *   replaces a configuration), and to write the new code with the account that is to be the
+ *   owner.
+ * - D6. **The proof.** Before anything is written, the bot shows that it can work in that
+ *   channel (`deps.prove`): it adds the receipt of the bridge to the message with the code,
+ *   starts a thread on it and posts one line there, which says that the channel is the channel
+ *   of this machine from now on. The machine name stands in that line as the chat profile of
+ *   Discord writes inert text (`inertText`), and the line notifies nobody. A step that fails
+ *   ends `init` as `failed`: one line says which step, and one why. For a missing permission
+ *   that line names the permissions as the client of Discord shows them, and a third says where
+ *   they are granted.
+ * - D7. **Bedrock and the project.** Steps 6 and 7. The question for the alias names Discord.
+ * - D8. **Write, and the next steps.** Steps 8 and 9: `discord.env` first, then `agent.env`, and
+ *   `config.json` last, checked as the daemon reads the configuration of a machine of Discord.
+ *   `discord.env` is not written when it holds the token of the conversation already. Where a
+ *   file could not take its place after another had, the line that says to run the command
+ *   again names `init --discord`: `init` alone would set the machine up for Slack.
+ *
+ * `init` writes to Discord in step D6 and nowhere else: the pairing reads, and its connection
+ * is closed before the person is asked who the owner is (`adapters/discord-pairing.ts`).
+ *
  * # Rules
  *
  * - Before step 8 `init` does two things to the disk and no more: in step 1 it makes the
@@ -123,8 +190,19 @@
  * - Secrets never appear in a line `init` shows, in an error, or in `config.json`. A token or key
  *   is never echoed back, not even in part. Identifiers of the workspace and of the owner are
  *   written to `config.json` and are not shown either.
- * - A value taken from a file or from Slack is never trusted to be well-formed: what does not
- *   pass the rules of the configuration is treated as missing.
+ * - The bot token of Discord is held to the same. It is the default of no question, it is
+ *   written to `discord.env` and nowhere else, and neither a line `init` shows nor the line it
+ *   sends to chat holds it. It has no shape to know it by, so it is known from the moment it is
+ *   typed: no later answer may be it, and the name that was typed before it ends the
+ *   conversation when it turns out to be it. Of Discord `init` shows two kinds of names, of a
+ *   server and of an account, each on one line and without a character a terminal acts on, and
+ *   the address that invites the bot, which names the application; no other identifier.
+ * - Of what was typed, the machine name alone goes to chat (step D6). It is none of the secrets
+ *   `init` knows by then: a Slack token by its shape, the bot token, a secret that a file of the
+ *   setup holds. The key of step D7 is typed after it: a name that turns out to be that key is
+ *   not written to `config.json` (step 8), and has been sent by then.
+ * - A value taken from a file, from Slack or from Discord is never trusted to be well-formed:
+ *   what does not pass the rules of the configuration is treated as missing.
  * - What `init` shows is Korean, one fact or question per line.
  * - `runInit` never rejects.
  *
@@ -145,6 +223,10 @@
  * workspace, one in a channel. It rejects when its signal fires, when Slack refuses the tokens,
  * and when the connection cannot be opened; a pairing that ends before its connection is open
  * has not called `listening`. Whatever happens, no connection is left open.
+ *
+ * The pairing of Discord and its proof are `pairInChannel` and `proveChannel` of
+ * `adapters/discord-pairing.ts`, which the command line hands in as `deps.pair` and
+ * `deps.prove`.
  *
  * # The person's own Claude Code setup (`importClaudeSettings`)
  *
@@ -171,13 +253,28 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 
+import type { ApplicationAnswer, BotAnswer, GuildsAnswer } from './adapters/discord-check.ts';
+import type { Paired, PairingNote, PermissionName, Proof, ProofStep } from './adapters/discord-pairing.ts';
+import {
+  PairingError as ChannelPairingError,
+  inertText,
+  invitationAddress,
+  isPairingCode,
+  PAIRING_TRY_LIMIT,
+  PERMISSION_SHOWN,
+  PROOF_NEEDS,
+  SESSION_STARTS_KEPT,
+} from './adapters/discord-pairing.ts';
+import { isDiscordId } from './adapters/discord-place.ts';
+import { isSendableToken } from './adapters/discord-rest-shape.ts';
 import { createProjects, LaunchError } from './adapters/launch.ts';
 import { createPathIo } from './adapters/path-io.ts';
 import type { SlackIdentity } from './adapters/slack.ts';
 import { createSlackAdapter, SLACK_ERROR_CODES } from './adapters/slack.ts';
 import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './adapters/slack-check.ts';
 import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
-import type { Config } from './config.ts';
+import { DISCORD_BOT_TOKEN, SECRETS_FILES } from './chat.ts';
+import type { ChatServiceName, Config } from './config.ts';
 import {
   AMBIGUOUS_ALIASES,
   aliasFromPath,
@@ -256,6 +353,57 @@ export type InitDeps = {
   after(ms: number, fn: () => void): () => void;
 };
 
+/** What the conversation for Discord takes from the machine. */
+export type DiscordInitDeps = {
+  /** Home directory of the account. */
+  home: string;
+  prompter: Prompter;
+  /** The machine's host name, for the default machine name. */
+  hostname: string;
+  /** Replace an existing configuration. */
+  force: boolean;
+  /** The questions to Discord that need no connection (`adapters/discord-check.ts`). */
+  discord: {
+    askBot(token: string): Promise<BotAnswer>;
+    askApplication(token: string): Promise<ApplicationAnswer>;
+    askGuilds(token: string): Promise<GuildsAnswer>;
+  };
+  /** A fresh pairing code of Discord (`isPairingCode`), from a cryptographic source. */
+  pairingCode(): string;
+  /**
+   * Waits for the pairing message (`pairInChannel` of `adapters/discord-pairing.ts`). It calls
+   * `listening` once, when a message in the server would be seen, and not at all when it fails
+   * before that; it calls `note` for a code that came where it makes nobody the owner; and it
+   * resolves once its connection is closed.
+   */
+  pair(
+    token: string,
+    expected: { code: string; guildId: string },
+    signal: AbortSignal,
+    listening: () => void,
+    note: (note: PairingNote) => void,
+  ): Promise<Paired>;
+  /**
+   * Shows that the bot can work in the channel of the pairing message (`proveChannel` of
+   * `adapters/discord-pairing.ts`): the one thing `init` writes to Discord.
+   */
+  prove(
+    token: string,
+    place: { channelId: string; messageId: string },
+    said: { threadName: string; text: string },
+  ): Promise<Proof>;
+  /**
+   * Reads the Bedrock values of the person's own Claude Code setup. Only called after the person
+   * said yes. Whatever it cannot find it leaves out; it never throws.
+   */
+  importClaude?(): { key?: string; region?: string; model?: string };
+  /** Calls `fn` once after `ms` milliseconds; the returned function cancels it. */
+  after(ms: number, fn: () => void): () => void;
+};
+
+/** What both conversations take from the machine. */
+type CommonDeps = Pick<InitDeps, 'home' | 'prompter' | 'hostname' | 'force' | 'importClaude' | 'after'>;
+
 /**
  * How the conversation ended. `files` are the paths of the files that were written, in the order
  * they took their places: a file whose values were kept is not among them (step 8 of the header).
@@ -315,9 +463,6 @@ const SAY = {
 
   alreadyConfigured: '이 머신은 이미 설정되어 있습니다.',
   useForce: '다시 설정하려면 init --force를 실행하세요.',
-  discordConfigured:
-    '이 머신은 Discord로 설정되어 있는데, init은 아직 Discord를 설정하지 못해 아무것도 바꾸지 않았으니 ' +
-    `설정을 바꾸려면 설정 디렉터리(${CONFIG_DIR_SHOWN})의 config.json, discord.env, agent.env를 직접 고쳐 주세요.`,
 
   noAccess: (code: string | undefined): string =>
     `설정 디렉터리(${CONFIG_DIR_SHOWN})에 접근할 수 없습니다${inBrackets(code)}.`,
@@ -382,7 +527,8 @@ const SAY = {
   pathUnseen: '경로에 제어 문자나 보이지 않는 문자가 섞여 있습니다.',
   notCreated: (code: string | undefined): string => `디렉터리를 만들지 못했습니다${inBrackets(code)}.`,
   created: '프로젝트 디렉터리를 만들었습니다.',
-  alias: '첫 프로젝트의 별칭 (Slack에서 이 프로젝트를 부르는 이름):',
+  alias: (service: ChatServiceName): string =>
+    `첫 프로젝트의 별칭 (${service === 'discord' ? 'Discord' : 'Slack'}에서 이 프로젝트를 부르는 이름):`,
   aliasRule:
     '별칭은 영문 소문자나 숫자로 시작하고 영문 소문자, 숫자, -, _만 쓸 수 있습니다. ' +
     `숫자만으로 된 이름과 다음 낱말은 쓸 수 없습니다: ${[...RESERVED_ALIASES, ...AMBIGUOUS_ALIASES].join(', ')}`,
@@ -402,6 +548,100 @@ const SAY = {
   nextDeploy: '그다음: deploy 명령으로 릴리스를 만드세요.',
   nextService: '마지막으로: service install 명령으로 서비스를 등록하고 시작하세요.',
   nextDev: '릴리스 없이 작업 사본의 코드로 시험해 보려면 service install --dev를 실행하세요.',
+} as const;
+
+/**
+ * The lines and questions of the conversation for Discord, beside those of `SAY` that the two
+ * conversations share. Beyond its own words a line names a server or an account by the name
+ * Discord gave it (`shownName`), the address that invites the bot, the pairing code, permissions
+ * as the client of Discord shows them, the status and the code of an answer, and a time in
+ * hours and minutes. None is built from a token, a key or an id, but for that address, which
+ * names the application.
+ *
+ * `threadName` and `channelLine` are not shown at the terminal: they are what the proof sends to
+ * chat. `channelLine` is handed the machine name as inert text.
+ */
+const ON_DISCORD = {
+  useForce: '다시 설정하려면 init --discord --force를 실행하세요.',
+  machineOfDiscord: 'Discord로 설정된 머신이니, 다시 설정하려면 init --discord --force를 실행하세요.',
+
+  token: '봇 토큰 (Developer Portal의 Bot 페이지에서 받은 것, 입력은 화면에 보이지 않습니다):',
+  tokenForm: '토큰에 공백이나 보이지 않는 문자, 또는 토큰에 쓰이지 않는 문자가 섞여 있습니다.',
+  asking: 'Discord에 토큰을 확인합니다.',
+  tokenRefused: 'Discord가 봇 토큰을 거부했습니다.',
+  tokenRepair: 'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 새 토큰을 받아 주세요.',
+  contentOff: '애플리케이션의 Message Content Intent가 꺼져 있어 봇이 메시지 내용을 읽을 수 없습니다.',
+  contentRepair: 'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요.',
+  endpointSet:
+    '애플리케이션에 Interactions Endpoint URL이 설정되어 있어 버튼을 눌러도 브리지에 전해지지 않습니다.',
+  endpointRepair:
+    'Developer Portal에서 애플리케이션의 General Information 페이지에 있는 Interactions Endpoint URL을 비워 주세요.',
+  tokenAgain: '고친 뒤 토큰을 다시 입력해 주세요.',
+  publicBot: '누구나 이 봇을 자기 서버에 추가할 수 있습니다.',
+  publicRepair: 'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Public Bot을 꺼 주세요.',
+  unreachable: 'Discord에서 답을 받지 못했습니다.',
+  gaveUp: 'Discord에 확인하지 못해 설정을 중단합니다.',
+  confirmed: 'Discord가 봇 토큰을 확인했습니다.',
+  notAKey: 'Discord 봇 토큰은 Bedrock 키로 쓸 수 없습니다.',
+
+  server: (name: string): string =>
+    name === '' ? '봇이 서버 한 곳에 들어가 있습니다.' : `봇이 들어가 있는 서버: ${name}`,
+  noServer: '봇이 아직 어느 서버에도 들어가 있지 않습니다.',
+  invite: (address: string): string =>
+    `소유자 혼자 쓰는 서버를 정하고, 브라우저에서 이 주소를 열어 봇을 그 서버에 추가해 주세요: ${address}`,
+  invited: '봇을 서버에 추가한 뒤 Enter를 누르세요:',
+  severalServers: (count: number): string => `봇이 서버 ${count}곳에 들어가 있습니다.`,
+  ownServerAlone: '봇은 소유자 혼자 쓰는 서버 한 곳에만 들어가 있어야 합니다.',
+  listed: (number: number, name: string): string => `${number}번: ${name === '' ? '(이름 없음)' : name}`,
+  whichServer: '이 머신이 쓸 서버의 번호:',
+  serverNumber: (count: number): string => `1부터 ${count}까지의 번호로 답해 주세요.`,
+
+  pairing: '이 머신의 소유자와 채널을 정합니다.',
+  connecting: 'Discord에 연결합니다.',
+  writeCode: (code: string): string =>
+    `이 머신의 채널로 쓸 텍스트 채널에 이 코드를 써 주세요 (스레드나 DM이 아니라 채널에 바로): ${code}`,
+  notes: {
+    in_thread: '스레드 안에 쓴 코드는 받지 않습니다. 채널에 바로 써 주세요.',
+    in_dm: 'DM으로 보낸 코드는 받지 않습니다. 서버의 텍스트 채널에 써 주세요.',
+    elsewhere: '코드가 온 곳은 텍스트 채널이 아닙니다. 서버의 텍스트 채널에 써 주세요.',
+    unchecked: '코드가 온 채널을 Discord에 확인하지 못했습니다. 코드를 한 번 더 써 주세요.',
+  },
+  notSeen:
+    'DM으로 보낸 코드와 봇이 볼 수 없는 채널에 쓴 코드는 오지 않습니다. ' +
+    '서버의 텍스트 채널에 쓰고, 그 채널에서 봇에게 View Channels 권한이 있는지 확인해 주세요.',
+  tries: `받을 수 없는 코드가 ${PAIRING_TRY_LIMIT}번 와서 페어링을 중단했습니다.`,
+  fewStarts: `Discord가 하루에 허용하는 세션 시작 횟수가 ${SESSION_STARTS_KEPT}번 아래로 남아 연결하지 않았습니다.`,
+  startsBack: (after: string | undefined): string =>
+    after === undefined
+      ? '횟수가 다시 채워진 뒤에 다시 실행해 주세요.'
+      : `횟수는 ${after}쯤 뒤에 다시 채워집니다. 그 뒤에 다시 실행해 주세요.`,
+  intentsRefused: 'Discord가 봇이 요청한 인텐트를 허용하지 않았습니다.',
+  notPaired: 'Discord에 연결해 코드를 받지 못했습니다.',
+  writerUnreadable: '코드를 쓴 계정을 Discord의 답에서 읽지 못했습니다.',
+  writer: (name: string): string => `코드를 쓴 계정: ${name}`,
+  notTheMaker: '이 계정은 Developer Portal에서 봇 애플리케이션을 가진 계정이 아닙니다.',
+  isOwner: '이 계정이 이 머신의 소유자입니까? (y/n)',
+  notOwner: '소유자가 아니라고 답해 설정을 중단합니다.',
+  pairAgain: (force: boolean): string =>
+    `init --discord${force ? ' --force' : ''}를 다시 실행하고, 새로 나오는 코드를 소유자가 될 계정으로 써 주세요.`,
+  paired: '이 계정이 이 머신의 소유자이고, 코드를 쓴 채널이 이 머신의 채널입니다.',
+
+  proving: '봇이 그 채널에서 일할 수 있는지 확인합니다.',
+  stepFailed: {
+    react: '봇이 코드를 쓴 메시지에 반응을 달지 못했습니다.',
+    thread: '봇이 코드를 쓴 메시지에 스레드를 시작하지 못했습니다.',
+    post: '봇이 그 스레드에 글을 쓰지 못했습니다.',
+  },
+  lacks: (names: readonly string[]): string => `그 채널에서 봇에게 이 권한이 없습니다: ${names.join(', ')}`,
+  grant:
+    'Discord의 서버 설정 > 역할에서 봇의 역할에 그 권한을 주거나, 그 채널의 채널 편집 > 권한에서 봇에게 허용한 뒤 다시 실행해 주세요.',
+  refused: (numbers: string): string => `Discord가 그 요청을 받아 주지 않았습니다${numbers}.`,
+  proved: '봇이 코드를 쓴 메시지에 반응을 달고, 스레드를 시작하고, 그 스레드에 글을 썼습니다.',
+
+  runAgain: 'init --discord를 다시 실행하세요.',
+
+  threadName: '머신 연결',
+  channelLine: (machine: string): string => `이 채널은 이제 머신 ${machine}의 채널입니다.`,
 } as const;
 
 // ----------------------------------------------------------------------------- steps and questions
@@ -441,20 +681,32 @@ type QuestionId =
   | 'region'
   | 'model'
   | 'project'
-  | 'alias';
+  | 'alias'
+  | 'discord-token'
+  | 'invited'
+  | 'server'
+  | 'owner';
 
-/** The files of a setup. */
-type SetupFiles = { dir: string; slack: string; agent: string; config: string; backup: string };
+/**
+ * The files of a setup. `chat` is the secrets file of the chat service the conversation sets
+ * the machine up for: `slack.env`, or `discord.env`.
+ */
+type SetupFiles = { dir: string; chat: string; agent: string; config: string; backup: string };
 
-/** One run of the conversation. */
-type Talk = {
-  deps: InitDeps;
+/** One run of a conversation, with what that conversation takes from the machine. */
+type Talk<Deps extends CommonDeps = CommonDeps> = {
+  deps: Deps;
+  /** The chat service the conversation sets the machine up for. */
+  service: ChatServiceName;
   /** The home directory, as the daemon hands it to everything that reads the configuration. */
   home: string;
   files: SetupFiles;
   /** How often each question was asked so far. */
   asked: Map<QuestionId, number>;
-  /** The key the conversation holds, typed, imported or kept. A Slack token is known by its shape. */
+  /**
+   * The secrets the conversation holds that no shape tells: the key, typed, imported or kept,
+   * and every bot token of Discord that was typed. A Slack token is known by its shape.
+   */
   keys: Set<string>;
 };
 
@@ -514,18 +766,16 @@ async function question<T>(
 const YES: readonly string[] = ['y', 'yes', '예', '네'];
 const NO: readonly string[] = ['n', 'no', '아니오', '아니요'];
 
+/** What an answer to a question of yes or no stands for. */
+function yesOrNo(answer: string): Verdict<boolean> {
+  const word = answer.toLowerCase();
+  if (YES.includes(word)) return accept(true);
+  if (NO.includes(word)) return accept(false);
+  return refuse(SAY.yesOrNo);
+}
+
 function yesNo(talk: Talk, id: QuestionId, text: string, fallback: boolean): Promise<Step<boolean>> {
-  return question(talk, {
-    id,
-    text,
-    default: fallback ? 'y' : 'n',
-    check: (answer) => {
-      const word = answer.toLowerCase();
-      if (YES.includes(word)) return accept(true);
-      if (NO.includes(word)) return accept(false);
-      return refuse(SAY.yesOrNo);
-    },
-  });
+  return question(talk, { id, text, default: fallback ? 'y' : 'n', check: yesOrNo });
 }
 
 // ----------------------------------------------------------------------------- the configuration's rules
@@ -699,7 +949,7 @@ function writable(talk: Talk): boolean {
     say(talk, SAY.noConfigDir(systemCode(error)));
     return false;
   }
-  const blocked = [files.slack, files.agent, files.config].filter(occupied);
+  const blocked = [files.chat, files.agent, files.config].filter(occupied);
   if (blocked.length > 0) {
     say(talk, SAY.inTheWay(blocked.map(fileName)));
     return false;
@@ -774,7 +1024,7 @@ function refusal(answer: SlackRefusal): SlackSaid<never> {
  * fails: both are read as "no answer", which the person may ask for again.
  */
 async function askAboutBot(
-  talk: Talk,
+  talk: Talk<InitDeps>,
   token: string,
 ): Promise<SlackSaid<{ teamId: string; scopes: string[] }>> {
   let answer: BotTokenAnswer;
@@ -794,7 +1044,7 @@ async function askAboutBot(
   return { is: 'ok', value: { teamId, scopes: carried } };
 }
 
-async function askAboutApp(talk: Talk, token: string): Promise<SlackSaid<true>> {
+async function askAboutApp(talk: Talk<InitDeps>, token: string): Promise<SlackSaid<true>> {
   let answer: AppTokenAnswer;
   try {
     answer = await talk.deps.slack.askAppToken(token);
@@ -838,7 +1088,10 @@ async function confirmed<T>(
   }
 }
 
-async function slackConfirms(talk: Talk, tokens: Tokens): Promise<Step<{ tokens: Tokens; teamId: string }>> {
+async function slackConfirms(
+  talk: Talk<InitDeps>,
+  tokens: Tokens,
+): Promise<Step<{ tokens: Tokens; teamId: string }>> {
   say(talk, SAY.askingSlack);
   const bot = await confirmed(talk, 'bot', tokens.bot, (token) => askAboutBot(talk, token));
   if (!bot.ok) return bot;
@@ -868,16 +1121,33 @@ const PAIRING_CLOSE_MS = 20_000;
 /** What the wait for `pair` comes to when `pair` itself has come to nothing by the end of it. */
 const NOT_SETTLED = Symbol('the pairing did not settle');
 
-async function owner(talk: Talk, tokens: Tokens, teamId: string): Promise<Step<string>> {
-  const code: unknown = talk.deps.pairingCode();
-  // Whoever sends the code becomes the owner, so a code that is no code must never be waited for.
-  if (typeof code !== 'string' || !PAIRING_CODE.test(code)) {
-    say(talk, SAY.noCode);
-    return stop('failed');
-  }
-  say(talk, SAY.pairing);
-  say(talk, SAY.connecting);
-  say(talk, SAY.waiting);
+/** What became of a pairing under its time limit. */
+type Waited =
+  /** The pairing resolved with `owner`. */
+  | { is: 'paired'; owner: unknown }
+  /** The pairing rejected, and `failed` of `underTimeLimit` has said why. */
+  | { is: 'failed' }
+  /**
+   * The pairing had not settled when its time was over, nor in the time it gets to close its
+   * connection after that. `shown` says whether the code was shown.
+   */
+  | { is: 'unsettled'; shown: boolean };
+
+/**
+ * Runs a pairing under the time limits of step 4, for either chat service.
+ *
+ * @param showCode Shows the code. Called at most once.
+ * @param pair Starts the pairing: with the signal that tells it to stop, with what it calls to
+ *   say that it listens, and with what it calls to have a line said while it waits.
+ * @param failed Says why a pairing that rejected did. It is handed what the pairing rejected
+ *   with, whether its time was over by then, and whether the code was shown.
+ */
+async function underTimeLimit(
+  talk: Talk,
+  showCode: () => void,
+  pair: (signal: AbortSignal, listening: () => void, tell: (line: string) => void) => Promise<unknown>,
+  failed: (error: unknown, late: boolean, shown: boolean) => void,
+): Promise<Waited> {
   const waiting = new AbortController();
   let timedOut = false;
   const expire = (): void => {
@@ -891,15 +1161,24 @@ async function owner(talk: Talk, tokens: Tokens, teamId: string): Promise<Step<s
   // What showing the code failed with. The pairing is not handed it: it is told to stop, and the
   // failure is thrown on from here once the pairing has ended.
   let unshown: { error: unknown } | undefined;
-  const listening = (): void => {
-    if (shown || over || waiting.signal.aborted) return;
-    shown = true;
+  const showing = (show: () => void): void => {
     try {
-      say(talk, SAY.sendCode(code));
+      show();
     } catch (error) {
       unshown = { error };
       waiting.abort();
     }
+  };
+  const listening = (): void => {
+    if (shown || over || waiting.signal.aborted) return;
+    shown = true;
+    showing(showCode);
+  };
+  // A line of a pairing that waits is held to what the code is held to: none is said after the
+  // pairing was told to stop, nor after it has ended.
+  const tell = (line: string): void => {
+    if (over || waiting.signal.aborted) return;
+    showing(() => say(talk, line));
   };
   // No answer in time ends `init`, whatever `pair` does: one that has not settled for its signal
   // after the time it gets to close its connection is not waited for any longer.
@@ -918,31 +1197,47 @@ async function owner(talk: Talk, tokens: Tokens, teamId: string): Promise<Step<s
     try {
       // When the time runs out, `pair` rejects for its signal and has closed its connection by
       // then: the wait ends with it, and nothing is left open behind `init`.
-      paired = await Promise.race([
-        talk.deps.pair(
-          { botToken: tokens.bot, appToken: tokens.app },
-          { code, teamId },
-          waiting.signal,
-          listening,
-        ),
-        abandoned,
-      ]);
+      paired = await Promise.race([pair(waiting.signal, listening, tell), abandoned]);
     } catch (error) {
       if (unshown !== undefined) throw unshown.error;
-      const guessing = error instanceof PairingError && error.reason === 'wrong_tries';
-      // Only a code that was shown can have failed to come in time.
-      say(talk, timedOut && shown ? SAY.noMessage : guessing ? SAY.wrongCodes : SAY.notPaired);
-      return stop('failed');
+      failed(error, timedOut, shown);
+      return { is: 'failed' };
     }
   } finally {
     over = true;
     for (const cancel of cancels) cancel();
   }
   if (unshown !== undefined) throw unshown.error;
-  if (paired === NOT_SETTLED) {
-    say(talk, shown ? SAY.noMessage : SAY.notPaired);
+  return paired === NOT_SETTLED ? { is: 'unsettled', shown } : { is: 'paired', owner: paired };
+}
+
+async function owner(talk: Talk<InitDeps>, tokens: Tokens, teamId: string): Promise<Step<string>> {
+  const code: unknown = talk.deps.pairingCode();
+  // Whoever sends the code becomes the owner, so a code that is no code must never be waited for.
+  if (typeof code !== 'string' || !PAIRING_CODE.test(code)) {
+    say(talk, SAY.noCode);
     return stop('failed');
   }
+  say(talk, SAY.pairing);
+  say(talk, SAY.connecting);
+  say(talk, SAY.waiting);
+  const waited = await underTimeLimit(
+    talk,
+    () => say(talk, SAY.sendCode(code)),
+    (signal, listening) =>
+      talk.deps.pair({ botToken: tokens.bot, appToken: tokens.app }, { code, teamId }, signal, listening),
+    (error, late, shown) => {
+      const guessing = error instanceof PairingError && error.reason === 'wrong_tries';
+      // Only a code that was shown can have failed to come in time.
+      say(talk, late && shown ? SAY.noMessage : guessing ? SAY.wrongCodes : SAY.notPaired);
+    },
+  );
+  if (waited.is === 'failed') return stop('failed');
+  if (waited.is === 'unsettled') {
+    say(talk, waited.shown ? SAY.noMessage : SAY.notPaired);
+    return stop('failed');
+  }
+  const paired = waited.owner;
   const userId: unknown =
     typeof paired === 'object' && paired !== null ? (paired as { userId?: unknown }).userId : undefined;
   if (typeof userId !== 'string' || refuses(talk.home, 'ownerUserId', userId)) {
@@ -1039,7 +1334,8 @@ function importedValues(talk: Talk): { key?: string; region?: string; model?: st
   const usable = (field: 'region' | 'model', value: unknown): value is string =>
     typeof value === 'string' && !isSecret(talk, value) && !refuses(talk.home, field, value);
   const values: { key?: string; region?: string; model?: string } = {};
-  if (isKey(key)) {
+  // A secret the conversation holds already is no key: a bot token of Discord has no shape to know it by.
+  if (isKey(key) && !talk.keys.has(key)) {
     values.key = key;
     // Known before the other two are looked at, so that neither of them can be the key again.
     talk.keys.add(key);
@@ -1088,6 +1384,8 @@ async function bedrock(talk: Talk): Promise<Step<Bedrock>> {
       check: (answer) => {
         if (answer === '') return refuse(SAY.empty);
         if (tokenShape(answer) !== 'other') return refuse(SAY.notAKey);
+        // What `agent.env` holds reaches every agent process: no bot token of Discord may stand in it.
+        if (talk.keys.has(answer)) return refuse(ON_DISCORD.notAKey);
         if (NOT_IN_A_KEY.test(answer)) return refuse(SAY.notInAKey);
         return isKey(answer) ? accept(answer) : refuse(SAY.unstorable);
       },
@@ -1289,7 +1587,7 @@ function projectAlias(talk: Talk, path: string): Promise<Step<string>> {
   const suggested = suggestedAlias(talk, path);
   return question(talk, {
     id: 'alias',
-    text: SAY.alias,
+    text: SAY.alias(talk.service),
     ...(suggested === undefined ? {} : { default: suggested }),
     check: (answer) => {
       if (isSecret(talk, answer)) return refuse(SAY.secretHere);
@@ -1361,13 +1659,21 @@ function flushDirectory(directory: string): void {
   }
 }
 
-/** Everything the conversation decided. */
+/** Everything a conversation decided, as step 8 writes it. */
 type Answers = {
-  /** The tokens `slack.env` is to hold; undefined when the file holds them already and stays. */
-  tokens: Tokens | undefined;
+  /**
+   * What the secrets file of the chat service is to hold, each value under its name; undefined
+   * when the file holds it already and stays.
+   */
+  tokens: readonly (readonly [name: string, value: string])[] | undefined;
   /** The key `agent.env` is to hold; undefined when the credential of the file is kept and it stays. */
   key: string | undefined;
-  values: ConfigValues;
+  /** `config.json`, as the JSON that is written. */
+  config: unknown;
+  /** Every value of that configuration that the person or the chat service gave. */
+  values: readonly string[];
+  /** The alias of the one project the configuration holds. */
+  alias: string;
 };
 
 /**
@@ -1403,18 +1709,16 @@ function holdsAnotherProject(file: string, home: string, alias: string): boolean
 
 /**
  * What `init` says of a machine that is set up already, and how it ends: nothing was asked for
- * and nothing is changed. Of a configuration that names Discord it says one sentence of its
- * own: that `init` cannot set Discord up yet and has changed nothing, and which files a person
- * edits by hand to change the setup. It does not name `--force`: that would start over, with a
- * configuration for Slack.
+ * and nothing is changed. The second line names the command that starts the machine over for
+ * the chat service of the conversation. The conversation for Slack does not send the owner of a
+ * machine of Discord to `init --force`, which would start that machine over for Slack: it says
+ * that the machine is one of Discord, and names the command of that chat service.
  */
 function alreadySetUp(talk: Talk): InitResult {
-  if (chatServiceOfFile(talk.files.config) === 'discord') {
-    say(talk, SAY.discordConfigured);
-  } else {
-    say(talk, SAY.alreadyConfigured);
-    say(talk, SAY.useForce);
-  }
+  say(talk, SAY.alreadyConfigured);
+  if (talk.service === 'discord') say(talk, ON_DISCORD.useForce);
+  else if (chatServiceOfFile(talk.files.config) === 'discord') say(talk, ON_DISCORD.machineOfDiscord);
+  else say(talk, SAY.useForce);
   return { outcome: 'already_configured' };
 }
 
@@ -1433,14 +1737,14 @@ function alreadySetUp(talk: Talk): InitResult {
 function write(talk: Talk, answers: Answers): InitResult {
   const { files } = talk;
   // A name that was typed before the key was known can still turn out to be that key.
-  if (Object.values(answers.values).some((value) => isSecret(talk, value))) {
+  if (answers.values.some((value) => isSecret(talk, value))) {
     say(talk, SAY.secretInConfig);
     say(talk, SAY.nothingWritten);
     return { outcome: 'failed' };
   }
-  const configText = `${JSON.stringify(configJson(answers.values), null, 2)}\n`;
+  const configText = `${JSON.stringify(answers.config, null, 2)}\n`;
   try {
-    parseConfig(JSON.parse(configText), { home: talk.home });
+    parseConfig(JSON.parse(configText), { home: talk.home }, [talk.service]);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     say(talk, SAY.invalid(error.issues.map((issue) => issue.key)));
@@ -1451,12 +1755,7 @@ function write(talk: Talk, answers: Answers): InitResult {
   // The files to write, in the order they take their places.
   const contents: { file: string; text: string }[] = [];
   if (answers.tokens !== undefined) {
-    const { bot, app } = answers.tokens;
-    const text = secretsText([
-      [SLACK_BOT_TOKEN, bot],
-      [SLACK_APP_TOKEN, app],
-    ]);
-    contents.push({ file: files.slack, text });
+    contents.push({ file: files.chat, text: secretsText(answers.tokens) });
   }
   if (answers.key !== undefined) {
     contents.push({ file: files.agent, text: secretsText([[BEDROCK_KEY, answers.key]]) });
@@ -1497,7 +1796,8 @@ function write(talk: Talk, answers: Answers): InitResult {
     }
     say(talk, SAY.notWritten(systemCode(error)));
     say(talk, untouched ? SAY.nothingWritten : SAY.halfWritten);
-    if (!untouched) say(talk, SAY.runAgain);
+    // There is no `config.json` now: the command of the conversation finishes the setup without --force.
+    if (!untouched) say(talk, talk.service === 'discord' ? ON_DISCORD.runAgain : SAY.runAgain);
     return { outcome: 'failed' };
   }
   flushDirectory(files.dir);
@@ -1507,7 +1807,7 @@ function write(talk: Talk, answers: Answers): InitResult {
   if (backedUp) {
     say(talk, SAY.backedUp);
     // The new configuration holds the one project of the conversation, whatever the old one held.
-    if (holdsAnotherProject(files.backup, talk.home, answers.values.alias)) say(talk, SAY.otherProjects);
+    if (holdsAnotherProject(files.backup, talk.home, answers.alias)) say(talk, SAY.otherProjects);
   }
   say(talk, SAY.nextDoctor);
   say(talk, SAY.nextDeploy);
@@ -1519,8 +1819,8 @@ function write(talk: Talk, answers: Answers): InitResult {
 // ----------------------------------------------------------------------------- the conversation
 
 /** Steps 2 to 7: everything that is asked. Nothing is written here but the project directory. */
-async function ask(talk: Talk): Promise<Step<Answers>> {
-  const stored = storedTokens(talk.files.slack);
+async function ask(talk: Talk<InitDeps>): Promise<Step<Answers>> {
+  const stored = storedTokens(talk.files.chat);
   const first = await slackTokens(talk, stored);
   if (!first.ok) return first;
   const slack = await slackConfirms(talk, first.value);
@@ -1539,21 +1839,569 @@ async function ask(talk: Talk): Promise<Step<Answers>> {
   const alias = await projectAlias(talk, path.value);
   if (!alias.ok) return alias;
   const unchanged = stored !== undefined && stored.bot === tokens.bot && stored.app === tokens.app;
+  const written: ConfigValues = { ...values, alias: alias.value, path: path.value };
   return got({
-    tokens: unchanged ? undefined : tokens,
+    tokens: unchanged
+      ? undefined
+      : [
+          [SLACK_BOT_TOKEN, tokens.bot],
+          [SLACK_APP_TOKEN, tokens.app],
+        ],
     key,
-    values: { ...values, alias: alias.value, path: path.value },
+    config: configJson(written),
+    values: Object.values(written),
+    alias: alias.value,
   });
 }
 
-async function converse(deps: InitDeps): Promise<InitResult> {
+// ----------------------------------------------------------------------------- the conversation for Discord
+
+/** The longest name of a server or of an account that a line shows; a longer one is cut and ends in `…`. */
+const NAME_SHOWN = 100;
+
+/** A secret shorter than this is not looked for inside a name: it would turn up inside ordinary ones. */
+const SHORTEST_SECRET_SOUGHT = 8;
+
+/**
+ * A name Discord gave, of a server or of an account, as a line may show it: on one line, without
+ * a character a terminal acts on or nobody sees, and cut to `NAME_SHOWN` characters. The empty
+ * text for what is no text, and for a name that holds a secret of the conversation.
+ */
+function shownName(talk: Talk, value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const line = value
+    .toWellFormed()
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // Never half of a pair: the cut falls between two characters.
+  const name =
+    line.length <= NAME_SHOWN ? line : `${line.slice(0, NAME_SHOWN - 1).replace(/[\ud800-\udbff]$/, '')}…`;
+  const secret = [...talk.keys].some((key) => key.length >= SHORTEST_SECRET_SOUGHT && value.includes(key));
+  return secret ? '' : name;
+}
+
+/** What Discord said to a question of `init`, as far as `init` relies on it. */
+type DiscordSaid<T> = { is: 'ok'; value: T } | { is: 'token_refused' } | { is: 'unreachable' };
+
+/**
+ * Asks Discord one thing and reads the answer. An answer in which Discord says yes and that
+ * `read` cannot make anything of is not Discord as the bridge knows it, and neither is a call
+ * that fails, nor an answer that says neither yes nor that the token will not do: all of them
+ * are read as "no answer", which the person may ask for again.
+ */
+async function saidByDiscord<T>(
+  ask: () => Promise<unknown>,
+  read: (answer: Record<string, unknown>) => T | undefined,
+): Promise<DiscordSaid<T>> {
+  let answer: unknown;
+  try {
+    answer = await ask();
+  } catch {
+    return { is: 'unreachable' };
+  }
+  if (!isRecord(answer)) return { is: 'unreachable' };
+  if (answer.ok === true) {
+    const value = read(answer);
+    return value === undefined ? { is: 'unreachable' } : { is: 'ok', value };
+  }
+  const refused =
+    answer.ok === false && (answer.problem === 'token_refused' || answer.problem === 'no_token');
+  return refused ? { is: 'token_refused' } : { is: 'unreachable' };
+}
+
+/**
+ * Has Discord answer one question. While it gives no answer the person decides whether to try
+ * again: that is the question of step 3, and counts with it. A person who gives up has not
+ * ended the input: `init` has failed.
+ *
+ * @returns What Discord said; undefined when it refused the token, which two lines have said.
+ */
+async function answeredByDiscord<T>(
+  talk: Talk,
+  ask: () => Promise<DiscordSaid<T>>,
+): Promise<Step<T | undefined>> {
+  for (;;) {
+    const said = await ask();
+    if (said.is === 'ok') return got(said.value);
+    if (said.is === 'token_refused') {
+      say(talk, ON_DISCORD.tokenRefused);
+      say(talk, ON_DISCORD.tokenRepair);
+      return got(undefined);
+    }
+    say(talk, ON_DISCORD.unreachable);
+    const again = await yesNo(talk, 'retry', SAY.retry, true);
+    if (!again.ok) return again;
+    if (!again.value) {
+      say(talk, ON_DISCORD.gaveUp);
+      return stop('failed');
+    }
+  }
+}
+
+/** The application of the bot, as far as the conversation goes on with it. */
+type Application = {
+  applicationId: string;
+  /** The account that owns the application, where Discord named one. */
+  ownerUserId: string | undefined;
+};
+
+/** What `askApplication` said, read as untrusted: undefined for what is no such answer. */
+function readApplication(
+  answer: Record<string, unknown>,
+):
+  | (Application & { messageContent: boolean; interactionsEndpoint: boolean; publicBot: boolean })
+  | undefined {
+  const { applicationId, messageContent, interactionsEndpoint, publicBot, ownerUserId } = answer;
+  if (!isDiscordId(applicationId)) return undefined;
+  if (typeof messageContent !== 'boolean' || typeof interactionsEndpoint !== 'boolean') return undefined;
+  return {
+    applicationId,
+    ownerUserId: isDiscordId(ownerUserId) ? ownerUserId : undefined,
+    messageContent,
+    interactionsEndpoint,
+    // Only a plain yes says that anybody may add the bot.
+    publicBot: publicBot === true,
+  };
+}
+
+function discordToken(talk: Talk): Promise<Step<string>> {
+  return question(talk, {
+    id: 'discord-token',
+    text: ON_DISCORD.token,
+    secret: true,
+    check: (answer) => {
+      if (answer === '') return refuse(SAY.empty);
+      // The one form the adapter holds a token to: a text a request can carry.
+      if (!isSendableToken(answer)) return refuse(ON_DISCORD.tokenForm);
+      return secretLine(DISCORD_BOT_TOKEN, answer) === undefined ? refuse(SAY.unstorable) : accept(answer);
+    },
+  });
+}
+
+/**
+ * Step D3: the bot token, and what Discord says of it and of its application. Each round asks
+ * for the token and ends in one of three ways: Discord confirms it, the conversation ends, or
+ * something has to be repaired first and the token is asked for again. The question is bounded
+ * like every other, so the rounds are.
+ *
+ * @param machine The machine name of step D2, which was typed before any token was known.
+ */
+async function discordBot(
+  talk: Talk<DiscordInitDeps>,
+  machine: string,
+): Promise<Step<{ token: string; application: Application }>> {
+  const { discord } = talk.deps;
+  for (;;) {
+    const typed = await discordToken(talk);
+    if (!typed.ok) return typed;
+    const token = typed.value;
+    // Known from here on: no later answer may be it, whether Discord takes it or not.
+    talk.keys.add(token);
+    // The name turns out to be the token: it must not be sent to chat, as step D6 would.
+    if (isSecret(talk, machine)) {
+      say(talk, SAY.secretInConfig);
+      return stop('failed');
+    }
+    say(talk, ON_DISCORD.asking);
+    const bot = await answeredByDiscord(talk, () =>
+      saidByDiscord(
+        () => discord.askBot(token),
+        (answer) => (isDiscordId(answer.botUserId) ? true : undefined),
+      ),
+    );
+    if (!bot.ok) return bot;
+    if (bot.value === undefined) continue;
+    const application = await answeredByDiscord(talk, () =>
+      saidByDiscord(() => discord.askApplication(token), readApplication),
+    );
+    if (!application.ok) return application;
+    if (application.value === undefined) continue;
+    const { applicationId, ownerUserId, messageContent, interactionsEndpoint, publicBot } = application.value;
+    if (!messageContent) {
+      say(talk, ON_DISCORD.contentOff);
+      say(talk, ON_DISCORD.contentRepair);
+    }
+    if (interactionsEndpoint) {
+      say(talk, ON_DISCORD.endpointSet);
+      say(talk, ON_DISCORD.endpointRepair);
+    }
+    if (!messageContent || interactionsEndpoint) {
+      say(talk, ON_DISCORD.tokenAgain);
+      continue;
+    }
+    if (publicBot) {
+      say(talk, ON_DISCORD.publicBot);
+      say(talk, ON_DISCORD.publicRepair);
+    }
+    say(talk, ON_DISCORD.confirmed);
+    return got({ token, application: { applicationId, ownerUserId } });
+  }
+}
+
+/** The servers `askGuilds` listed, read as untrusted: each under an id of Discord, once, with a name that can be shown. */
+function readServers(
+  talk: Talk,
+  answer: Record<string, unknown>,
+): { id: string; name: string }[] | undefined {
+  const { guilds } = answer;
+  if (!Array.isArray(guilds)) return undefined;
+  const servers: { id: string; name: string }[] = [];
+  for (const guild of guilds as unknown[]) {
+    const id: unknown = isRecord(guild) ? guild.id : undefined;
+    if (!isDiscordId(id) || servers.some((listed) => listed.id === id)) continue;
+    servers.push({ id, name: shownName(talk, isRecord(guild) ? guild.name : undefined) });
+  }
+  return servers;
+}
+
+/**
+ * Step D4: the server of the machine. One server is the server. With none, the person adds the
+ * bot by the address that is shown, and Discord is asked again. With several, the person names
+ * one by its number.
+ */
+async function server(
+  talk: Talk<DiscordInitDeps>,
+  token: string,
+  applicationId: string,
+): Promise<Step<string>> {
+  for (;;) {
+    const listed = await answeredByDiscord(talk, () =>
+      saidByDiscord(
+        () => talk.deps.discord.askGuilds(token),
+        (answer) => readServers(talk, answer),
+      ),
+    );
+    if (!listed.ok) return listed;
+    // Discord took this token a moment ago: without it there is nothing to go on with.
+    if (listed.value === undefined) return stop('failed');
+    const servers = listed.value;
+    const [only] = servers;
+    if (only === undefined) {
+      const address = invitationAddress(applicationId);
+      if (address === undefined) throw new TypeError('the application has no id an address can name');
+      say(talk, ON_DISCORD.noServer);
+      say(talk, ON_DISCORD.invite(address));
+      const added = await question(talk, {
+        id: 'invited',
+        text: ON_DISCORD.invited,
+        check: () => accept(true),
+      });
+      if (!added.ok) return added;
+      continue;
+    }
+    if (servers.length === 1) {
+      say(talk, ON_DISCORD.server(only.name));
+      return got(only.id);
+    }
+    say(talk, ON_DISCORD.severalServers(servers.length));
+    say(talk, ON_DISCORD.ownServerAlone);
+    for (const [index, each] of servers.entries()) say(talk, ON_DISCORD.listed(index + 1, each.name));
+    return question(talk, {
+      id: 'server',
+      text: ON_DISCORD.whichServer,
+      check: (answer) => {
+        const chosen = /^[0-9]{1,3}$/.test(answer) ? servers[Number(answer) - 1] : undefined;
+        return chosen === undefined ? refuse(ON_DISCORD.serverNumber(servers.length)) : accept(chosen.id);
+      },
+    });
+  }
+}
+
+/** After how long something comes, as a line says it: in hours and minutes, a day at the most. */
+function durationShown(ms: unknown): string | undefined {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return undefined;
+  const minutes = Math.min(Math.max(1, Math.ceil(ms / 60_000)), 24 * 60);
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  if (hours === 0) return `${rest}분`;
+  return rest === 0 ? `${hours}시간` : `${hours}시간 ${rest}분`;
+}
+
+/** Why a pairing of Discord that rejected did, as the lines that say it. */
+function whyNotPaired(error: unknown, late: boolean, shown: boolean): string[] {
+  // Only a code that was shown can have failed to come in time.
+  if (late && shown) return [SAY.noMessage, ON_DISCORD.notSeen];
+  if (!(error instanceof ChannelPairingError)) return [ON_DISCORD.notPaired];
+  switch (error.reason) {
+    case 'tries':
+      return [ON_DISCORD.tries];
+    case 'few_starts':
+      return [ON_DISCORD.fewStarts, ON_DISCORD.startsBack(durationShown(error.resetAfterMs))];
+    case 'token_refused':
+      return [ON_DISCORD.tokenRefused, ON_DISCORD.tokenRepair];
+    case 'intents':
+      return [ON_DISCORD.intentsRefused, ON_DISCORD.contentRepair];
+    default:
+      return [ON_DISCORD.notPaired];
+  }
+}
+
+/** The line for what a pairing tells of a code that made nobody the owner; undefined for what is no such note. */
+function noteLine(note: unknown): string | undefined {
+  const notes: Readonly<Record<string, string>> = ON_DISCORD.notes;
+  return typeof note === 'string' && Object.hasOwn(notes, note) ? notes[note] : undefined;
+}
+
+/**
+ * The account that wrote the code, as a line names it: the name Discord shows for it, and its
+ * user name beside it where the two differ. Undefined when neither can be shown.
+ */
+function shownAccount(talk: Talk, name: unknown, username: unknown): string | undefined {
+  const shown = shownName(talk, name);
+  const user = shownName(talk, username);
+  if (shown === '') return user === '' ? undefined : user;
+  return user === '' || user === shown ? shown : `${shown} (${user})`;
+}
+
+/** Who wrote the pairing message, and where: the owner, the machine channel, and the message itself. */
+type PairedPlace = { userId: string; channelId: string; messageId: string };
+
+/**
+ * Step D5: the owner and the machine channel. The pairing runs under the time limits of step 4.
+ * Whoever wrote the code is shown by name, and becomes the owner only when the person at the
+ * terminal says so in a word: the question has no default.
+ */
+async function channelOwner(
+  talk: Talk<DiscordInitDeps>,
+  token: string,
+  guildId: string,
+  application: Application,
+): Promise<Step<PairedPlace>> {
+  const code: unknown = talk.deps.pairingCode();
+  // Whoever writes the code becomes the owner, so a code that is no code must never be waited for.
+  if (!isPairingCode(code)) {
+    say(talk, SAY.noCode);
+    return stop('failed');
+  }
+  say(talk, ON_DISCORD.pairing);
+  say(talk, ON_DISCORD.connecting);
+  say(talk, SAY.waiting);
+  const waited = await underTimeLimit(
+    talk,
+    () => say(talk, ON_DISCORD.writeCode(code)),
+    (signal, listening, tell) =>
+      talk.deps.pair(token, { code, guildId }, signal, listening, (note) => {
+        const line = noteLine(note);
+        if (line !== undefined) tell(line);
+      }),
+    (error, late, shown) => {
+      for (const line of whyNotPaired(error, late, shown)) say(talk, line);
+    },
+  );
+  if (waited.is === 'failed') return stop('failed');
+  if (waited.is === 'unsettled') {
+    for (const line of waited.shown ? [SAY.noMessage, ON_DISCORD.notSeen] : [ON_DISCORD.notPaired]) {
+      say(talk, line);
+    }
+    return stop('failed');
+  }
+  const paired: Record<string, unknown> = isRecord(waited.owner) ? waited.owner : {};
+  const { userId, channelId, messageId } = paired;
+  const account = shownAccount(talk, paired.name, paired.username);
+  if (!isDiscordId(userId) || !isDiscordId(channelId) || !isDiscordId(messageId) || account === undefined) {
+    say(talk, ON_DISCORD.writerUnreadable);
+    return stop('failed');
+  }
+  say(talk, ON_DISCORD.writer(account));
+  if (application.ownerUserId !== undefined && application.ownerUserId !== userId) {
+    say(talk, ON_DISCORD.notTheMaker);
+  }
+  // No default: an empty line that was typed while the pairing waited confirms nobody.
+  const confirmed = await question(talk, { id: 'owner', text: ON_DISCORD.isOwner, check: yesOrNo });
+  if (!confirmed.ok) return confirmed;
+  if (!confirmed.value) {
+    say(talk, ON_DISCORD.notOwner);
+    // Nothing was written, so the command is run again as it was run: with --force where it replaces a configuration.
+    say(talk, ON_DISCORD.pairAgain(talk.deps.force));
+    return stop('failed');
+  }
+  say(talk, ON_DISCORD.paired);
+  return got({ userId, channelId, messageId });
+}
+
+/** The largest status and the largest JSON error code of an answer that a line shows. */
+const LARGEST_STATUS = 999;
+const LARGEST_CODE = 9_999_999;
+
+/** The status and the code of an answer of Discord, in brackets, as far as they are numbers of their kind. */
+function numbersShown(answer: Record<string, unknown>): string {
+  const whole = (value: unknown, from: number, to: number): number | undefined =>
+    typeof value === 'number' && Number.isInteger(value) && value >= from && value <= to ? value : undefined;
+  const status = whole(answer.status, 100, LARGEST_STATUS);
+  const code = whole(answer.code, 1, LARGEST_CODE);
+  const parts = [
+    ...(status === undefined ? [] : [`HTTP ${status}`]),
+    ...(code === undefined ? [] : [`코드 ${code}`]),
+  ];
+  return parts.length === 0 ? '' : ` (${parts.join(', ')})`;
+}
+
+function isProofStep(step: unknown): step is ProofStep {
+  return typeof step === 'string' && Object.hasOwn(PROOF_NEEDS, step);
+}
+
+function isPermissionName(name: unknown): name is PermissionName {
+  return typeof name === 'string' && Object.hasOwn(PERMISSION_SHOWN, name);
+}
+
+/** Why a proof that did not pass did not, as the lines that say it: which step, and why. */
+function whyNotProved(result: unknown): string[] {
+  const failed: Record<string, unknown> = isRecord(result) ? result : {};
+  const step = isProofStep(failed.step) ? failed.step : undefined;
+  const lines: string[] = step === undefined ? [] : [ON_DISCORD.stepFailed[step]];
+  if (failed.problem === 'permission' && step !== undefined) {
+    const named = (Array.isArray(failed.needs) ? (failed.needs as unknown[]) : []).filter(isPermissionName);
+    const needs = named.length > 0 ? named : PROOF_NEEDS[step];
+    return [...lines, ON_DISCORD.lacks(needs.map((name) => PERMISSION_SHOWN[name])), ON_DISCORD.grant];
+  }
+  if (failed.problem === 'token_refused') return [...lines, ON_DISCORD.tokenRefused, ON_DISCORD.tokenRepair];
+  if (failed.problem === 'refused') return [...lines, ON_DISCORD.refused(numbersShown(failed))];
+  return [...lines, ON_DISCORD.unreachable];
+}
+
+/**
+ * Step D6: the proof. The one line it posts names the machine, as the chat profile of Discord
+ * writes inert text: whatever the name holds, it is text there.
+ */
+async function proof(
+  talk: Talk<DiscordInitDeps>,
+  token: string,
+  machine: string,
+  place: PairedPlace,
+): Promise<Step<true>> {
+  say(talk, ON_DISCORD.proving);
+  let result: unknown;
+  try {
+    result = await talk.deps.prove(
+      token,
+      { channelId: place.channelId, messageId: place.messageId },
+      {
+        threadName: ON_DISCORD.threadName,
+        text: ON_DISCORD.channelLine(inertText(machine)),
+      },
+    );
+  } catch {
+    // What it failed with is not shown: an error of unknown origin may quote what it was given.
+    result = undefined;
+  }
+  if (isRecord(result) && result.ok === true) {
+    say(talk, ON_DISCORD.proved);
+    return got(true);
+  }
+  for (const line of whyNotProved(result)) say(talk, line);
+  return stop('failed');
+}
+
+/** What the conversation for Discord puts into `config.json`. */
+type DiscordValues = {
+  machine: string;
+  guildId: string;
+  channelId: string;
+  ownerUserId: string;
+  applicationId: string;
+  model: string;
+  region: string;
+  alias: string;
+  path: string;
+};
+
+/** `config.json` as `init` writes it for Discord: one machine, its server, channel, owner and application, one project, the Claude agent. */
+function discordConfigJson(values: DiscordValues): unknown {
+  const { guildId, channelId, ownerUserId, applicationId } = values;
+  return {
+    machine: { name: values.machine },
+    discord: { guildId, channelId, ownerUserId, applicationId },
+    defaults: { agent: 'claude', project: values.alias },
+    projects: { [values.alias]: { path: values.path } },
+    agents: { claude: { model: values.model, region: values.region } },
+  };
+}
+
+/** The bot token `discord.env` holds, when the file can be read and holds one. */
+function storedDiscordToken(file: string): string | undefined {
+  const secrets = readSecrets(file);
+  return secrets === undefined ? undefined : held(secrets, DISCORD_BOT_TOKEN);
+}
+
+/**
+ * The secrets the files of the setup hold now, as far as the files can be read: the bot token of
+ * `discord.env` and the credential of `agent.env`.
+ */
+function storedSecrets(talk: Talk): string[] {
+  const token = storedDiscordToken(talk.files.chat);
+  return [...(token === undefined ? [] : [token]), ...(storedCredential(talk.files.agent) ?? [])];
+}
+
+/** Steps D2 to D7: everything that is asked. Nothing is written to the disk here but the project directory. */
+async function askForDiscord(talk: Talk<DiscordInitDeps>): Promise<Step<Answers>> {
+  const machine = await machineName(talk);
+  if (!machine.ok) return machine;
+  // The name goes to chat in step D6, before step D7 looks into `agent.env`: a secret that a file
+  // of the setup holds must not be it.
+  if (storedSecrets(talk).includes(machine.value)) {
+    say(talk, SAY.secretInConfig);
+    return stop('failed');
+  }
+  const bot = await discordBot(talk, machine.value);
+  if (!bot.ok) return bot;
+  const { token, application } = bot.value;
+  const guildId = await server(talk, token, application.applicationId);
+  if (!guildId.ok) return guildId;
+  const paired = await channelOwner(talk, token, guildId.value, application);
+  if (!paired.ok) return paired;
+  const proved = await proof(talk, token, machine.value, paired.value);
+  if (!proved.ok) return proved;
+  const agent = await bedrock(talk);
+  if (!agent.ok) return agent;
+  const { key, region, model } = agent.value;
+  // A directory is judged the same for either chat service: here the machine stands in a workspace the configuration accepts.
+  const { teamId, ownerUserId } = ACCEPTED;
+  const path = await projectDirectory(talk, { machine: machine.value, teamId, ownerUserId, model, region });
+  if (!path.ok) return path;
+  const alias = await projectAlias(talk, path.value);
+  if (!alias.ok) return alias;
+  const written: DiscordValues = {
+    machine: machine.value,
+    guildId: guildId.value,
+    channelId: paired.value.channelId,
+    ownerUserId: paired.value.userId,
+    applicationId: application.applicationId,
+    model,
+    region,
+    alias: alias.value,
+    path: path.value,
+  };
+  return got({
+    tokens: storedDiscordToken(talk.files.chat) === token ? undefined : [[DISCORD_BOT_TOKEN, token]],
+    key,
+    config: discordConfigJson(written),
+    values: Object.values(written),
+    alias: alias.value,
+  });
+}
+
+// ----------------------------------------------------------------------------- running a conversation
+
+/**
+ * Step 1, the questions of one conversation, and steps 8 and 9.
+ *
+ * @param service The chat service the conversation sets the machine up for.
+ * @param ask Everything that conversation asks.
+ */
+async function converse<Deps extends CommonDeps>(
+  deps: Deps,
+  service: ChatServiceName,
+  ask: (talk: Talk<Deps>) => Promise<Step<Answers>>,
+): Promise<InitResult> {
   const paths = bridgePaths(deps.home);
-  const talk: Talk = {
+  const talk: Talk<Deps> = {
     deps,
+    service,
     home: deps.home,
     files: {
       dir: paths.configDir,
-      slack: join(paths.configDir, 'slack.env'),
+      chat: join(paths.configDir, SECRETS_FILES[service]),
       agent: join(paths.configDir, 'agent.env'),
       config: join(paths.configDir, 'config.json'),
       backup: join(paths.configDir, 'config.json.bak'),
@@ -1583,10 +2431,28 @@ async function converse(deps: InitDeps): Promise<InitResult> {
   return write(talk, answers.value);
 }
 
-/** Run the conversation. See the header. */
+/** Run the conversation for Slack. See the header. */
 export async function runInit(deps: InitDeps): Promise<InitResult> {
   try {
-    return await converse(deps);
+    return await converse(deps, 'slack', ask);
+  } catch {
+    // Whatever failed is not shown: an error of unknown origin may quote what it was given.
+    try {
+      deps.prompter.say(SAY.unexpected);
+    } catch {
+      // Nothing can be shown either; the outcome still says it.
+    }
+    return { outcome: 'failed' };
+  }
+}
+
+/**
+ * Run the conversation for Discord. See "The conversation for Discord" in the header. Like
+ * `runInit`, it never rejects.
+ */
+export async function runDiscordInit(deps: DiscordInitDeps): Promise<InitResult> {
+  try {
+    return await converse(deps, 'discord', askForDiscord);
   } catch {
     // Whatever failed is not shown: an error of unknown origin may quote what it was given.
     try {

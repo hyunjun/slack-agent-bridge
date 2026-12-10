@@ -8,19 +8,15 @@ import type { TestContext } from 'node:test';
 import { after, before, describe, it } from 'node:test';
 import { inspect, isDeepStrictEqual } from 'node:util';
 
-import type {
-  ConnectionState,
-  DiscordAdapter,
-  DiscordAdapterOptions,
-  DiscordEnd,
-} from '../../src/adapters/discord.ts';
+import type { DiscordAdapter, DiscordAdapterOptions, DiscordStatus } from '../../src/adapters/discord.ts';
 import {
   createDiscordAdapter,
   DISCORD_INTENTS,
   LOOKUPS_AT_A_TIME,
+  StartRefusedError,
   WAITING_PER_LOOKUP,
 } from '../../src/adapters/discord.ts';
-import type { GatewayTiming } from '../../src/adapters/discord-gateway.ts';
+import type { GatewayEndReason, GatewayTiming } from '../../src/adapters/discord-gateway.ts';
 import { GatewayEndedError } from '../../src/adapters/discord-gateway.ts';
 import { MEMORY_LIMITS, UNNAMED_THREAD } from '../../src/adapters/discord-known.ts';
 import {
@@ -309,15 +305,26 @@ function sentByTheAdapter(fake: FakeDiscord): string {
   });
 }
 
+/** Whether a session of the gateway runs, as a status of the adapter says it. */
+type Session = 'connected' | 'disconnected';
+
+/** How a connection ended for good, as the status of the end says it: without the sentence about it. */
+type Ended = { reason: GatewayEndReason; closeCode?: number };
+
 type Harness = {
   fake: FakeDiscord;
   adapter: DiscordAdapter;
   /** What the adapter handed on, in order. */
   inbound: Watched<Inbound>;
-  /** What it said about the connection, in order. */
-  states: Watched<ConnectionState>;
-  /** The ends for good it reported. */
-  ends: Watched<DiscordEnd>;
+  /** What it said of its connection, in order: every status its one listener heard. */
+  statuses: Watched<DiscordStatus>;
+  /**
+   * Whether a session ran, as those statuses say it, each change once: `connected` for the
+   * status of that name, `disconnected` for every other. An adapter starts out as disconnected.
+   */
+  states: Watched<Session>;
+  /** The ends for good among those statuses, each by its reason and its close code. */
+  ends: Watched<Ended>;
   log: ReturnType<typeof logBook>;
   /** How often the clients asked for the token. */
   tokenAsked(): number;
@@ -385,8 +392,10 @@ async function setup(t: TestContext, options: SetupOptions = {}): Promise<Harnes
   if (options.threadsUnsaid === true) leaveThreadsUnsaid(fake);
   const log = logBook();
   const inbound = watched<Inbound>();
-  const states = watched<ConnectionState>();
-  const ends = watched<DiscordEnd>();
+  const statuses = watched<DiscordStatus>();
+  const states = watched<Session>();
+  const ends = watched<Ended>();
+  let session: Session = 'disconnected';
   const outcomes: Harness['outcomes'] = [];
   const silenced: number[] = [];
   let asked = 0;
@@ -402,8 +411,17 @@ async function setup(t: TestContext, options: SetupOptions = {}): Promise<Harnes
     onInbound: async (event) => {
       inbound.add(event);
     },
-    onConnection: (state) => states.add(state),
-    onEnded: (end) => ends.add(end),
+    onStatus: (status) => {
+      statuses.add(status);
+      const now: Session = status.state === 'connected' ? 'connected' : 'disconnected';
+      if (now !== session) {
+        session = now;
+        states.add(now);
+      }
+      if (status.state !== 'ended') return;
+      const { reason, closeCode } = status;
+      ends.add(closeCode === undefined ? { reason } : { reason, closeCode });
+    },
     restBaseUrl: fake.apiUrl,
     timing: QUICK,
     ...options.adapter,
@@ -418,13 +436,18 @@ async function setup(t: TestContext, options: SetupOptions = {}): Promise<Harnes
     await fake.stop();
     assert.equal(closed, true, 'a socket was still open after stop()');
     assert.deepEqual(fake.failures, [], 'the stand-in itself failed');
+    // Whatever a test made the adapter go through, it said nothing of its connection twice in a row.
+    for (const [index, status] of statuses.items.entries()) {
+      if (index > 0)
+        assert.notDeepEqual(status, statuses.items[index - 1], 'a status was said twice in a row');
+    }
     assert.equal(
-      holdsToken(everything([log.lines, inbound.items, states.items, ends.items, outcomes])),
+      holdsToken(everything([log.lines, inbound.items, statuses.items, outcomes])),
       false,
       'the token, or a part of it, was logged, handed on, said or thrown',
     );
     // The token of a click is nowhere but in the address of the request that answers that click.
-    const said = everything([log.lines, inbound.items, states.items, ends.items, outcomes]);
+    const said = everything([log.lines, inbound.items, statuses.items, outcomes]);
     const sent = sentByTheAdapter(fake);
     for (const token of tokensOfClicks(fake)) {
       assert.equal(said.includes(token), false, 'the token of a click was logged, handed on, said or thrown');
@@ -437,12 +460,13 @@ async function setup(t: TestContext, options: SetupOptions = {}): Promise<Harnes
     const read = [
       ...log.lines.map((line) => JSON.stringify(line)),
       ...outcomes.map((outcome) => ('error' in outcome ? String(outcome.error) : '')),
+      ...statuses.items.map((status) => JSON.stringify(status)),
     ].join('\n');
-    assert.doesNotMatch(read, /\d{17,}/, 'a log line or an error holds an id');
+    assert.doesNotMatch(read, /\d{17,}/, 'a log line, an error or a status holds an id');
     assert.deepEqual(
       writtenIn(fake).filter((text) => read.includes(text)),
       [],
-      'a log line or an error holds the text of a message',
+      'a log line, an error or a status holds the text of a message',
     );
     if (options.sendsTheTokenBack === true) return;
     assert.equal(holdsToken(transcript), false, 'the token was sent where it does not belong');
@@ -451,6 +475,7 @@ async function setup(t: TestContext, options: SetupOptions = {}): Promise<Harnes
     fake,
     adapter: recording(adapter, outcomes),
     inbound,
+    statuses,
     states,
     ends,
     log,
@@ -1261,6 +1286,155 @@ describe('Discord adapter: connecting', () => {
         assert.equal(fake.connections.length, 0, what);
         assert.equal(fake.calls(ROUTES.gatewayBot).length, 0, what);
       }
+    },
+  );
+
+  it(
+    'rejects a start it refuses itself with an error that carries the word for what is wrong and the one sentence about it: the sentence is of the adapter alone, also where the message holds what Discord wrote',
+    LIMIT,
+    async (t) => {
+      const LIMITED = APPLICATION_FLAG.GATEWAY_MESSAGE_CONTENT_LIMITED;
+      /** What makes a start refuse, the word for it, its sentence, and what the message holds behind the sentence. */
+      const rows: [
+        what: string,
+        arrange: (fake: FakeDiscord) => void,
+        reason: string,
+        sentence: string,
+        behind: string,
+      ][] = [
+        [
+          'Discord refuses the token',
+          (fake) => fake.script(ROUTES.currentUser, () => answers.error(401, 0, 'not the token of this bot')),
+          'token_refused',
+          SAID.token,
+          '',
+        ],
+        [
+          'an answer does not say who the bot is',
+          (fake) => fake.script(ROUTES.currentUser, () => answers.json(200, { id: '123' })),
+          'no_bot',
+          SAID.bot,
+          '',
+        ],
+        [
+          'Discord refuses to say who the bot is',
+          (fake) => fake.script(ROUTES.currentUser, () => answers.error(404, 0, '404: Not Found')),
+          'no_bot',
+          SAID.bot,
+          ' (GET /users/@me: refused with status 404 and code 0: 404: Not Found)',
+        ],
+        [
+          'an answer does not say which application the bot belongs to',
+          (fake) =>
+            fake.script(ROUTES.currentApplication, () => answers.json(200, { id: '0', flags: LIMITED })),
+          'no_application',
+          SAID.application,
+          '',
+        ],
+        [
+          'Discord refuses to say which application the bot belongs to',
+          (fake) => fake.script(ROUTES.currentApplication, () => answers.error(403, 50001)),
+          'no_application',
+          SAID.application,
+          ' (GET /applications/@me: refused with status 403 and code 50001: Missing access)',
+        ],
+        [
+          'the switch for the content of messages is off',
+          (fake) => {
+            fake.world.privilegedIntents = 0;
+          },
+          'message_content_off',
+          SAID.content,
+          '',
+        ],
+        [
+          'the machine channel is no text channel',
+          (fake) =>
+            fake.script(ROUTES.channel, async (_request, next) => {
+              const answer = await next();
+              return { ...answer, json: { ...(answer.json as Json), type: CHANNEL_TYPE.GUILD_FORUM } };
+            }),
+          'no_machine_channel',
+          SAID.channel,
+          '',
+        ],
+        [
+          'Discord does not show the bot the machine channel',
+          (fake) => fake.script(ROUTES.channel, () => answers.error(404, 10003, 'Unknown Channel')),
+          'no_machine_channel',
+          SAID.channel,
+          ' (GET /channels/:channel: refused with status 404 and code 10003: Unknown Channel)',
+        ],
+      ];
+
+      for (const [what, arrange, reason, sentence, behind] of rows) {
+        const { fake, adapter, statuses } = await setup(t);
+        arrange(fake);
+
+        const error = await rejection(adapter.start());
+        await fake.barrier();
+
+        assert.ok(error instanceof StartRefusedError, `${what}: ${String(error)}`);
+        assert.deepEqual(
+          [error.reason, error.sentence, error.message, error.name],
+          [reason, sentence, `${sentence}${behind}`, 'Error'],
+          what,
+        );
+        // A start that is refused is no connection that ended: nothing is said of one.
+        assert.deepEqual(statuses.items, [], what);
+        assert.equal(fake.connections.length, 0, what);
+      }
+
+      // Without a token to send, nothing is asked at all.
+      const without = await setup(t, { adapter: { token: () => '' } });
+      const none = await rejection(without.adapter.start());
+      assert.ok(none instanceof StartRefusedError);
+      assert.deepEqual([none.reason, none.sentence, none.message], ['no_token', SAID.noToken, SAID.noToken]);
+
+      // A READY that names another bot than the HTTP API did comes over a connection that was made.
+      const other = await setup(t);
+      other.fake.onFrame((frame, socket, next) => {
+        if (frame.op !== OP.IDENTIFY) {
+          next();
+          return;
+        }
+        const ready = readyOf(other.fake);
+        socket.send({
+          op: OP.DISPATCH,
+          t: 'READY',
+          s: 1,
+          d: { ...ready, user: { ...(ready.user as Json), id: IDS.otherBot } },
+        });
+      });
+      const another = await rejection(other.adapter.start());
+      assert.ok(another instanceof StartRefusedError);
+      assert.deepEqual(
+        [another.reason, another.sentence, another.message],
+        ['other_bot', SAID.otherBot, SAID.otherBot],
+      );
+      assert.deepEqual(other.statuses.items, [{ state: 'connected' }]);
+    },
+  );
+
+  it(
+    'rejects a start with what its caller threw about the bot, and with what the gateway client ended over, as errors that are no refusal of its own',
+    LIMIT,
+    async (t) => {
+      const notTaken = new Error('this bot is not the one of the configuration');
+      const judged = await setup(t, {
+        adapter: {
+          judgeBot: () => {
+            throw notTaken;
+          },
+        },
+      });
+      assert.equal(await rejection(judged.adapter.start()), notTaken);
+
+      const ended = await setup(t);
+      ended.fake.nextIdentify({ close: 4004 });
+      const error = await rejection(ended.adapter.start());
+      assert.ok(error instanceof Error && error.cause instanceof GatewayEndedError);
+      assert.equal(error instanceof StartRefusedError, false);
     },
   );
 
@@ -6127,7 +6301,7 @@ describe('Discord adapter: lifecycle', () => {
   it('rejects a start that is stopped at the moment the gateway is connected', LIMIT, async (t) => {
     const stopper: { stop?: () => Promise<void> } = {};
     // The listener stops the adapter when it hears of the connection, which is before the start has resolved.
-    const { fake, adapter } = await setup(t, { adapter: { onConnection: () => void stopper.stop?.() } });
+    const { fake, adapter } = await setup(t, { adapter: { onStatus: () => void stopper.stop?.() } });
     stopper.stop = adapter.stop;
 
     const error = await rejection(adapter.start());
@@ -6439,38 +6613,31 @@ describe('Discord adapter: lifecycle', () => {
   it('logs a listener that throws by the class of its error, and goes on', LIMIT, async (t) => {
     const { fake, adapter, log } = await setup(t, {
       adapter: {
-        onConnection: () => {
+        onStatus: (status) => {
+          if (status.state === 'ended') throw new RangeError('nobody is listening');
           throw new Error('the health file is not writable');
-        },
-        onEnded: () => {
-          throw new RangeError('nobody is listening');
         },
       },
     });
 
     const identity = await adapter.start();
     fake.closeConnection(4004);
-    const ended = await log.next(/the callback for the end of the connection failed/);
+    const ended = await log.reach(/connection callback failed/, 2);
 
     assert.equal(identity.botUserId, IDS.bot);
     assert.deepEqual(
       log.lines.filter((line) => line.message.startsWith('discord: ')),
       [
         { level: 'error', message: 'discord: connection callback failed', fields: { error: 'Error' } },
-        { level: 'error', message: 'discord: connection callback failed', fields: { error: 'Error' } },
         {
           level: 'error',
           message: ENDED,
           fields: { reason: 'token_refused', closeCode: 4004, repair: REPAIRS.token_refused },
         },
-        {
-          level: 'error',
-          message: 'discord: the callback for the end of the connection failed',
-          fields: { error: 'RangeError' },
-        },
+        { level: 'error', message: 'discord: connection callback failed', fields: { error: 'RangeError' } },
       ],
     );
-    assert.ok(ended !== undefined);
+    assert.equal(ended, true);
     assert.equal(JSON.stringify(log.lines).includes('not writable'), false);
   });
 
@@ -6490,8 +6657,8 @@ describe('Discord adapter: lifecycle', () => {
           if (isMessage(event) && event.text.startsWith('the core fails'))
             throw new Error('the state file is not writable');
         },
-        onConnection: () => {
-          throw new Error('the health file is not writable');
+        onStatus: (status) => {
+          if (status.state === 'connected') throw new Error('the health file is not writable');
         },
       },
     });
@@ -6971,6 +7138,427 @@ describe('Discord adapter: lifecycle', () => {
   );
 });
 
+// ----------------------------------------------------------------------------- what it says of its connection
+
+/** The three statuses that say nothing but what they are. */
+const CONNECTING: DiscordStatus = { state: 'connecting' };
+const UNREACHABLE: DiscordStatus = { state: 'unreachable' };
+const CONNECTED: DiscordStatus = { state: 'connected' };
+
+/** A close code that ends the connection for good, the reason it stands for, and what the gateway client says of it. */
+const CLOSES_FOR_GOOD: [close: number, reason: keyof typeof REPAIRS, said: string][] = [
+  [4004, 'token_refused', 'Discord refused the bot token (close code 4004)'],
+  [
+    4014,
+    'intents_not_allowed',
+    'Discord does not allow an intent the bot asks for: it is not switched on for the application (close code 4014)',
+  ],
+  ...[4010, 4011, 4012, 4013].map((close): [number, keyof typeof REPAIRS, string] => [
+    close,
+    'close_code',
+    `Discord closed the gateway connection with a code that forbids a reconnect (close code ${close})`,
+  ]),
+];
+
+/** The status that says that the connection has ended for good, once the adapter has said it. */
+function endOf(harness: Harness): Promise<DiscordStatus | undefined> {
+  return harness.statuses.next((status) => status.state === 'ended');
+}
+
+describe('Discord adapter: what it says of its connection', () => {
+  it(
+    'starts out as connecting, so a start that has nothing to wait for says that it is connected, and nothing before',
+    LIMIT,
+    async (t) => {
+      const { adapter, statuses } = await setup(t);
+
+      await adapter.start();
+
+      assert.deepEqual(statuses.items, [CONNECTED]);
+    },
+  );
+
+  it(
+    'says that Discord cannot be reached while a question of its start gets no answer, once however often it asks, and that it is connecting again when Discord answers',
+    LIMIT,
+    async (t) => {
+      // Every kind of answer after which the start asks again.
+      const none: [what: string, answer: () => FakeResponse][] = [
+        ['a connection that is reset', () => answers.reset()],
+        ['a failure of the server', () => answers.serverError(503)],
+        ['a page that is no JSON', () => answers.notJson(502)],
+        ['a rate limit', () => answers.rateLimited({ retryAfter: 0.02, header: 0.02 })],
+      ];
+
+      for (const [what, answer] of none) {
+        const { fake, adapter, statuses } = await setup(t);
+        for (let times = 0; times < 3; times += 1) fake.script(ROUTES.currentUser, answer);
+
+        await adapter.start();
+
+        assert.equal(fake.calls(ROUTES.currentUser).length, 4, what);
+        assert.deepEqual(statuses.items, [UNREACHABLE, CONNECTING, CONNECTED], what);
+      }
+    },
+  );
+
+  it(
+    'says so for each of its three questions that gets no answer, and that it is connecting whenever one is answered',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter, statuses } = await setup(t);
+      fake.script(ROUTES.currentUser, () => answers.serverError(503));
+      fake.script(ROUTES.currentApplication, () => answers.reset());
+      fake.script(ROUTES.channel, () => answers.notJson(502));
+
+      await adapter.start();
+
+      assert.deepEqual(statuses.items, [
+        UNREACHABLE,
+        CONNECTING,
+        UNREACHABLE,
+        CONNECTING,
+        UNREACHABLE,
+        CONNECTING,
+        CONNECTED,
+      ]);
+    },
+  );
+
+  it(
+    'says that it is connecting, and no longer that Discord cannot be reached, when Discord answers a question by refusing it: the start is over then, and nothing more is said',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter, statuses } = await setup(t);
+      fake.script(ROUTES.currentUser, () => answers.serverError(503));
+      fake.script(ROUTES.currentUser, () => answers.error(401, 0, '401: Unauthorized'));
+
+      assert.equal(String(await rejection(adapter.start())), `Error: ${SAID.token}`);
+      await fake.barrier();
+
+      assert.deepEqual(statuses.items, [UNREACHABLE, CONNECTING]);
+    },
+  );
+
+  it(
+    'says that it waits for session starts, with how many are left and until when, and that it is connecting when that time has come',
+    LIMIT,
+    async (t) => {
+      const { fake, adapter, statuses } = await setup(t);
+      // The limit resets in a moment: the client waits for that and a margin, asks again and identifies.
+      fake.setSessionStarts({ remaining: 99, resetAfterMs: 300 });
+      const before = Date.now();
+
+      await adapter.start();
+
+      const after = Date.now();
+      const [waiting, ...rest] = statuses.items;
+      assert.ok(waiting?.state === 'waiting', `the adapter said ${JSON.stringify(waiting)}`);
+      assert.equal(waiting.remaining, 99);
+      assert.ok(
+        waiting.until >= before + 290 && waiting.until <= after,
+        `it said that it waits until ${waiting.until - before} ms after its start`,
+      );
+      assert.deepEqual(Object.keys(waiting), ['state', 'until', 'remaining']);
+      assert.deepEqual(rest, [CONNECTING, CONNECTED]);
+      assert.equal(fake.calls(ROUTES.gatewayBot).length, 2);
+    },
+  );
+
+  it(
+    'says the same of the waits of its own pace, and nothing more while it waits, nor when it is stopped then',
+    LIMIT,
+    async (t) => {
+      // How many session starts are left, and how long the gateway client waits with them.
+      const rows: [left: number, waitMs: number][] = [
+        [899, 30_000],
+        [499, 300_000],
+      ];
+
+      for (const [left, waitMs] of rows) {
+        const { fake, adapter, statuses } = await setup(t);
+        fake.setSessionStarts({ remaining: left, resetAfterMs: 3_600_000 });
+        const before = Date.now();
+        const starting = settled(adapter.start());
+
+        assert.equal(await statuses.reach(1), true, `${left} left: the adapter said nothing`);
+        const after = Date.now();
+        await fake.barrier();
+        const [waiting] = statuses.items;
+        assert.ok(waiting?.state === 'waiting', `${left} left: the adapter said ${JSON.stringify(waiting)}`);
+        assert.equal(waiting.remaining, left);
+        assert.ok(
+          waiting.until >= before + waitMs && waiting.until <= after + waitMs,
+          `${left} left: it waits until ${waiting.until - before} ms after its start`,
+        );
+        assert.equal(fake.identifies.length, 0, `${left} left: a session start was spent`);
+
+        await adapter.stop();
+        assert.ok('error' in (await starting), `${left} left: the start went on`);
+        assert.deepEqual(statuses.items, [waiting], `${left} left`);
+      }
+    },
+  );
+
+  it(
+    'says that Discord cannot be reached when an attempt of its gateway client has come to nothing, while it starts and after its start, once, until it is connected',
+    LIMIT,
+    async (t) => {
+      // While it starts: the question for the gateway address fails twice.
+      const starting = await setup(t);
+      starting.fake.script(ROUTES.gatewayBot, () => answers.serverError(503));
+      starting.fake.script(ROUTES.gatewayBot, () => answers.reset());
+      await starting.adapter.start();
+      assert.equal(starting.fake.calls(ROUTES.gatewayBot).length, 3);
+      assert.deepEqual(starting.statuses.items, [UNREACHABLE, CONNECTED]);
+
+      // After its start: the session is over, and the question for the address of a new one fails twice.
+      const asking = await setup(t);
+      await asking.adapter.start();
+      asking.fake.script(ROUTES.gatewayBot, () => answers.serverError(503));
+      asking.fake.script(ROUTES.gatewayBot, () => answers.notJson(502));
+      asking.fake.sendInvalidSession(false);
+      assert.equal(await asking.statuses.reach(4), true, 'the adapter did not connect again');
+      assert.deepEqual(asking.statuses.items, [CONNECTED, CONNECTING, UNREACHABLE, CONNECTED]);
+      assert.equal(asking.fake.calls(ROUTES.gatewayBot).length, 4);
+
+      // After its start: the connection is cut, and no socket can be opened twice to resume the session.
+      const opening = await setup(t);
+      await opening.adapter.start();
+      opening.fake.nextUpgrade({ status: 503 });
+      opening.fake.nextUpgrade('reset');
+      opening.fake.cutConnection();
+      assert.equal(await opening.statuses.reach(4), true, 'the adapter did not connect again');
+      assert.deepEqual(opening.statuses.items, [CONNECTED, CONNECTING, UNREACHABLE, CONNECTED]);
+      assert.deepEqual(
+        opening.fake.resumes.map((resume) => resume.outcome),
+        ['resumed'],
+      );
+    },
+  );
+
+  it(
+    'says that it is connecting, and not that Discord cannot be reached, when a connection is lost and made again, however it was lost',
+    LIMIT,
+    async (t) => {
+      const losses: [what: string, lose: (fake: FakeDiscord) => void][] = [
+        ['the connection is cut', (fake) => fake.cutConnection()],
+        ['the connection is reset', (fake) => fake.cutConnection({ reset: true })],
+        ['Discord asks for a reconnect', (fake) => fake.sendReconnect()],
+        ['Discord calls the session invalid and lets it be resumed', (fake) => fake.sendInvalidSession(true)],
+        ['Discord calls the session invalid', (fake) => fake.sendInvalidSession(false)],
+        [
+          'Discord closes the connection with a code that allows a resume',
+          (fake) => fake.closeConnection(4000),
+        ],
+        [
+          'Discord closes the connection with a code that ends the session',
+          (fake) => fake.closeConnection(4009),
+        ],
+      ];
+
+      for (const [what, lose] of losses) {
+        const { fake, adapter, statuses } = await setup(t);
+        await adapter.start();
+
+        lose(fake);
+        assert.equal(await statuses.reach(3), true, `${what}: the adapter did not connect again`);
+        await fake.barrier();
+
+        assert.deepEqual(statuses.items, [CONNECTED, CONNECTING, CONNECTED], what);
+      }
+    },
+  );
+
+  it(
+    'says that it waits for session starts after its start as well, when a session is over and too few are left for a new one',
+    LIMIT,
+    async (t) => {
+      const harness = await setup(t);
+      const { fake, adapter, statuses } = harness;
+      await adapter.start();
+
+      fake.setSessionStarts({ remaining: 0, resetAfterMs: 300 });
+      const before = Date.now();
+      fake.sendInvalidSession(false);
+      assert.equal(await statuses.reach(5), true, 'the adapter did not connect again');
+      const after = Date.now();
+
+      const [, , waiting] = statuses.items;
+      assert.ok(waiting?.state === 'waiting', `the adapter said ${JSON.stringify(waiting)}`);
+      assert.equal(waiting.remaining, 0);
+      assert.ok(waiting.until >= before + 290 && waiting.until <= after);
+      assert.deepEqual(statuses.items, [CONNECTED, CONNECTING, waiting, CONNECTING, CONNECTED]);
+    },
+  );
+
+  it(
+    'says once that its connection has ended for good, with the reason, the close code and one sentence: what the gateway client says of the end and, behind it, what a person does about it',
+    LIMIT,
+    async (t) => {
+      for (const [close, reason, said] of CLOSES_FOR_GOOD) {
+        const harness = await setup(t);
+        const { fake, adapter, statuses } = harness;
+        await adapter.start();
+
+        fake.closeConnection(close);
+        assert.ok(
+          (await endOf(harness)) !== undefined,
+          `close ${close}: the adapter did not say that it has ended`,
+        );
+        await fake.barrier();
+
+        assert.deepEqual(
+          statuses.items,
+          [CONNECTED, { state: 'ended', reason, closeCode: close, sentence: `${said}: ${REPAIRS[reason]}` }],
+          `close ${close}`,
+        );
+        assert.deepEqual(
+          Object.keys(statuses.items[1] ?? {}),
+          ['state', 'reason', 'closeCode', 'sentence'],
+          `close ${close}`,
+        );
+      }
+    },
+  );
+
+  it(
+    'says so without a close code where none ended the connection: no token is left for a Resume, or Discord refuses the token where the gateway address is asked for',
+    LIMIT,
+    async (t) => {
+      let withheld = false;
+      const resuming = await setup(t, { adapter: { token: () => (withheld ? '' : BOT_TOKEN) } });
+      await resuming.adapter.start();
+      withheld = true;
+      resuming.fake.cutConnection();
+      assert.ok((await endOf(resuming)) !== undefined, 'the adapter did not say that it has ended');
+      assert.deepEqual(resuming.statuses.items, [
+        CONNECTED,
+        CONNECTING,
+        {
+          state: 'ended',
+          reason: 'no_token',
+          sentence: `the bot token could not be put into a gateway payload: ${REPAIRS.no_token}`,
+        },
+      ]);
+
+      const asking = await setup(t);
+      await asking.adapter.start();
+      asking.fake.script(ROUTES.gatewayBot, () => answers.error(401, 0, '401: Unauthorized'));
+      asking.fake.sendInvalidSession(false);
+      assert.ok((await endOf(asking)) !== undefined, 'the adapter did not say that it has ended');
+      await asking.fake.barrier();
+      assert.deepEqual(asking.statuses.items, [
+        CONNECTED,
+        CONNECTING,
+        {
+          state: 'ended',
+          reason: 'token_refused',
+          sentence: `Discord refused the bot token: ${REPAIRS.token_refused}`,
+        },
+      ]);
+    },
+  );
+
+  it(
+    'says that its connection has ended for good while it starts as well, and rejects the start with the sentence it has said',
+    LIMIT,
+    async (t) => {
+      for (const [close, reason, said] of CLOSES_FOR_GOOD) {
+        const { fake, adapter, statuses } = await setup(t);
+        fake.nextIdentify({ close });
+
+        const error = await rejection(adapter.start());
+
+        const sentence = `${said}: ${REPAIRS[reason]}`;
+        assert.deepEqual(
+          statuses.items,
+          [{ state: 'ended', reason, closeCode: close, sentence }],
+          `close ${close}`,
+        );
+        assert.ok(error instanceof Error && !(error instanceof StartRefusedError), `close ${close}`);
+        assert.equal(error.message, sentence, `close ${close}`);
+      }
+    },
+  );
+
+  it(
+    'says an end after Discord could not be reached, and after a wait for session starts, as it says every end',
+    LIMIT,
+    async (t) => {
+      const [close, reason, said] = CLOSES_FOR_GOOD[0] ?? [0, 'close_code', ''];
+      const ended: DiscordStatus = {
+        state: 'ended',
+        reason,
+        closeCode: close,
+        sentence: `${said}: ${REPAIRS[reason]}`,
+      };
+
+      const unreachable = await setup(t);
+      unreachable.fake.script(ROUTES.gatewayBot, () => answers.serverError(503));
+      unreachable.fake.nextIdentify({ close });
+      await rejection(unreachable.adapter.start());
+      assert.deepEqual(unreachable.statuses.items, [UNREACHABLE, ended]);
+
+      const waited = await setup(t);
+      waited.fake.setSessionStarts({ remaining: 99, resetAfterMs: 200 });
+      waited.fake.nextIdentify({ close });
+      await rejection(waited.adapter.start());
+      const [waiting, ...rest] = waited.statuses.items;
+      assert.equal(waiting?.state, 'waiting');
+      assert.deepEqual(rest, [CONNECTING, ended]);
+    },
+  );
+
+  it(
+    'says nothing of its own stop, and nothing once it was stopped, whatever a question that was under way comes to',
+    LIMIT,
+    async (t) => {
+      const running = await setup(t);
+      await running.adapter.start();
+      await running.adapter.stop();
+      await running.fake.barrier();
+      assert.deepEqual(running.statuses.items, [CONNECTED]);
+
+      // Stopped while it asks again after a question that got no answer: the answer comes afterwards.
+      const asking = await setup(t);
+      asking.fake.script(ROUTES.currentUser, () => answers.serverError(503));
+      const start = settled(asking.adapter.start());
+      assert.equal(
+        await asking.statuses.reach(1),
+        true,
+        'the adapter did not say that Discord cannot be reached',
+      );
+      const answer = asking.fake.hold(ROUTES.currentUser);
+      assert.ok(await asking.fake.waitForCalls(ROUTES.currentUser, 2), 'the start did not ask again');
+      const stopping = asking.adapter.stop();
+      answer();
+      await stopping;
+      await asking.fake.barrier();
+
+      assert.ok('error' in (await start), 'the start went on');
+      assert.deepEqual(
+        asking.fake.calls(ROUTES.currentUser).map((request) => request.responded),
+        [503, 200],
+      );
+      assert.deepEqual(asking.statuses.items, [UNREACHABLE]);
+    },
+  );
+
+  it('is made, started and ended without a listener for it', LIMIT, async (t) => {
+    const { fake, adapter, statuses, log } = await setup(t, { adapter: { onStatus: undefined } });
+
+    const identity = await adapter.start();
+    fake.closeConnection(4004);
+    const ended = await log.next(/the connection has ended for good/);
+
+    assert.equal(identity.botUserId, IDS.bot);
+    assert.ok(ended !== undefined);
+    assert.deepEqual(statuses.items, []);
+    assert.equal(log.count(/callback failed/), 0);
+  });
+});
+
 // ----------------------------------------------------------------------------- a process
 
 // A real process that starts the adapter, does what its part says, stops the adapter and then
@@ -7186,7 +7774,8 @@ describe('Discord adapter: a process that stopped it while it waited to ask Disc
     const report = reportOf(run);
     assert.ok(report.stopMs < 2000, `stop() took ${report.stopMs} ms`);
     assert.deepEqual(report.started, { error: 'the Discord adapter was stopped' });
-    assert.deepEqual(report.states, []);
+    // It had said that Discord cannot be reached, and said nothing of its stop.
+    assert.deepEqual(report.states, ['unreachable']);
     assert.deepEqual(paths(fake), ['GET /users/@me']);
     assert.equal(fake.connections.length, 0);
   });
@@ -7595,10 +8184,10 @@ const GATEWAY_AND_LISTENERS: Played[] = [
     met: logged(/a message was not processed/),
   },
   {
-    name: 'the listener for the connection throws an error that holds the token',
+    name: 'the listener for the status throws an error that holds the token',
     setup: {
       adapter: {
-        onConnection: () => {
+        onStatus: () => {
           throw new Error(`the listener fell over ${BOT_TOKEN}`);
         },
       },
@@ -7606,16 +8195,16 @@ const GATEWAY_AND_LISTENERS: Played[] = [
     met: logged(/connection callback failed/),
   },
   {
-    name: 'the listener for the end throws an error that holds the token',
+    name: 'the listener for the status throws an error that holds the token when the connection has ended',
     setup: {
       adapter: {
-        onEnded: () => {
-          throw new Error(`the listener fell over ${BOT_TOKEN}`);
+        onStatus: (status) => {
+          if (status.state === 'ended') throw new Error(`the listener fell over ${BOT_TOKEN}`);
         },
       },
     },
     act: ({ fake }) => fake.closeConnection(4004),
-    met: logged(/the callback for the end of the connection failed/),
+    met: logged(/connection callback failed/),
   },
 ];
 
@@ -9865,7 +10454,7 @@ describe('Discord adapter: what it is made of', () => {
     assert.doesNotMatch(code, /\brequire\s*\(|\bimport\s*\(/);
   });
 
-  it('says nothing in the log but ten sentences of its own, each written out where it is said', () => {
+  it('says nothing in the log but nine sentences of its own, each written out where it is said', () => {
     const said = [...code.matchAll(/\bsay\(\s*'(warn|error)',\s*'([^']*)'/g)].map(
       ([, level, message]) => `${level}: ${message}`,
     );
@@ -9873,7 +10462,6 @@ describe('Discord adapter: what it is made of', () => {
       [...said].sort(),
       [
         'error: discord: connection callback failed',
-        'error: discord: the callback for the end of the connection failed',
         `error: ${ENDED}`,
         `error: ${LOST.message}`,
         `error: ${LOST.click}`,

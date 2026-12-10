@@ -1,12 +1,14 @@
 /**
  * What `startApp` does with what the connection of its chat service says of itself beside
- * whether it is up (`src/chat.ts`): its health file says why the daemon is not connected yet,
- * and when the connection ends for good while the bridge runs, the health file says that the
- * bridge failed and why, the log holds the one sentence about it, and `App.ended` hands that
- * sentence to whoever runs the bridge. The connection is the real adapter of Discord over a
- * stand-in on 127.0.0.1, and the agent a fake driver. The one test of a machine of Slack holds
- * that such a machine writes no reason and hears of no end. What the file says beside each
- * state is one decision (`healthWhy`), held first, by its table.
+ * whether it is up (`src/chat.ts`): its health file says why the daemon is not connected, at
+ * its start and after it; when the connection ends for good while the bridge runs, the health
+ * file says that the bridge failed and why, the log holds the one sentence about it, and
+ * `App.ended` hands that sentence to whoever runs the bridge; and when the connection refuses
+ * to start, the health file says that the start failed and holds the sentence about it. The
+ * connection is the real adapter of Discord over a stand-in on 127.0.0.1, and the agent a fake
+ * driver. The tests of a machine of Slack hold that such a machine writes no reason, whatever
+ * becomes of it, and hears of no end. What the file says beside each state is one decision
+ * (`healthWhy`), held first, by its table.
  */
 
 import assert from 'node:assert/strict';
@@ -167,8 +169,15 @@ function machineOf(
   };
 }
 
-/** A machine whose Discord is a stand-in. */
-async function discordMachine(): Promise<Machine & { fake: FakeDiscord }> {
+/**
+ * A machine whose Discord is a stand-in.
+ * @param other What the configuration names in place of the server, the machine channel, the
+ *   owner or the application of the stand-in, and what `discord.env` holds in place of the
+ *   token the stand-in takes.
+ */
+async function discordMachine(
+  other: { section?: Record<string, string>; env?: string } = {},
+): Promise<Machine & { fake: FakeDiscord }> {
   const fake = await new FakeDiscord({ identifyWindowMs: 0 }).start();
   discords.push(fake);
   const section = {
@@ -177,9 +186,10 @@ async function discordMachine(): Promise<Machine & { fake: FakeDiscord }> {
       channelId: IDS.channel,
       ownerUserId: IDS.owner,
       applicationId: IDS.application,
+      ...other.section,
     },
   };
-  const machine = machineOf(section, ['discord.env', `DISCORD_BOT_TOKEN=${BOT_TOKEN}\n`], {
+  const machine = machineOf(section, ['discord.env', other.env ?? `DISCORD_BOT_TOKEN=${BOT_TOKEN}\n`], {
     discordRestBaseUrl: fake.apiUrl,
   });
   return { ...machine, fake };
@@ -288,6 +298,36 @@ describe('healthWhy', () => {
     assert.deepEqual(healthWhy('failed', undefined, OVER), { kind: 'ended', reason: 'token_refused' });
   });
 
+  it('says beside failed why the connection refused to start, with its word and its sentence, where it did; of a connection that ended as well it says the end, and beside every other state nothing of a refusal', () => {
+    const REFUSED = { reason: 'message_content_off', sentence: 'the switch is off: switch it on' };
+    type Row = readonly [
+      state: Parameters<typeof healthWhy>[0],
+      wait: Parameters<typeof healthWhy>[1],
+      over: Parameters<typeof healthWhy>[2],
+      why: ReturnType<typeof healthWhy>,
+    ];
+    const refused = { kind: 'refused', ...REFUSED } as const;
+    const rows: readonly Row[] = [
+      ['failed', undefined, undefined, refused],
+      ['failed', STARTS, undefined, refused],
+      ['failed', UNREACHABLE, undefined, refused],
+      ['failed', undefined, OVER, { kind: 'ended', reason: 'token_refused' }],
+      ['starting', undefined, undefined, undefined],
+      ['starting', UNREACHABLE, undefined, UNREACHABLE],
+      ['disconnected', undefined, undefined, undefined],
+      ['connected', undefined, undefined, undefined],
+      ['stopping', undefined, undefined, undefined],
+    ];
+    for (const [state, wait, over, why] of rows) {
+      assert.deepEqual(healthWhy(state, wait, over, REFUSED), why, JSON.stringify([state, wait, over]));
+    }
+    assert.deepEqual(Object.keys(healthWhy('failed', undefined, undefined, REFUSED) ?? {}), [
+      'kind',
+      'reason',
+      'sentence',
+    ]);
+  });
+
   it('names no time that no date holds, and says nothing of such a wait', () => {
     for (const until of [Number.NaN, Number.POSITIVE_INFINITY, 1e300, -1e300, 8.64e15 + 1]) {
       assert.equal(
@@ -351,7 +391,7 @@ describe('startApp, while the connection of its machine is not up', LIMIT, () =>
     assert.deepEqual(told(written).slice(4), [{ state: 'disconnected' }]);
   });
 
-  it('says in its health file that the chat service cannot be reached, once, however often the start asks, and nothing of it once it is connected, nor when that connection drops', async () => {
+  it('says in its health file that the chat service cannot be reached, once, however often the start asks, and nothing of it once Discord answers, once it is connected, nor when that connection drops', async () => {
     const { fake, stateDir, written, reach, start } = await discordMachine();
     // Discord fails twice before it says who the bot is: the start asks a third time.
     fake.script(ROUTES.currentUser, () => answers.serverError(503));
@@ -363,14 +403,16 @@ describe('startApp, while the connection of its machine is not up', LIMIT, () =>
     assert.deepEqual(told(written), [
       { state: 'starting' },
       { state: 'starting', why: { kind: 'unreachable' } },
+      // Discord has answered: the start goes on, and waits for nothing it knows of.
+      { state: 'starting' },
       { state: 'connected' },
     ]);
     assert.equal(readHealth(healthFile(stateDir))?.why, undefined);
 
     // What kept the start waiting is over for good: a connection that drops later says nothing of it.
     fake.cutConnection();
-    await reach(4);
-    assert.deepEqual(told(written).slice(3), [{ state: 'disconnected' }]);
+    await reach(5);
+    assert.deepEqual(told(written).slice(4), [{ state: 'disconnected' }]);
   });
 
   it('says what it waits for next when one wait follows another', async () => {
@@ -380,13 +422,14 @@ describe('startApp, while the connection of its machine is not up', LIMIT, () =>
     const app = await start();
     app.ready.catch(() => {});
 
-    await reach(3);
+    await reach(4);
     await fake.barrier();
 
-    const until = untilOf(written[2]);
+    const until = untilOf(written[3]);
     assert.deepEqual(told(written), [
       { state: 'starting' },
       { state: 'starting', why: { kind: 'unreachable' } },
+      { state: 'starting' },
       { state: 'starting', why: { kind: 'session_starts', until: new Date(until).toISOString() } },
     ]);
     assert.equal(await app.stop(), 0);
@@ -437,6 +480,54 @@ describe('startApp, while the connection of its machine is not up', LIMIT, () =>
     ]);
     assert.deepEqual(readHealth(healthFile(stateDir))?.why, written[3]?.why);
     assert.equal(await soon(app.ended, 50), 'pending', 'a wait is no end');
+  });
+
+  it('says beside the word that it is disconnected that the chat service cannot be reached, once the attempt to have a lost connection again has come to nothing, and nothing of it once it is connected again, nor when that connection drops in its turn', async () => {
+    const { fake, stateDir, written, reach, start } = await discordMachine();
+    const app = await start();
+    await app.ready;
+
+    // Discord ends the session, and the question for the address of a new one fails once.
+    fake.script(ROUTES.gatewayBot, () => answers.serverError(503));
+    fake.closeConnection(4009);
+    await reach(4);
+    const meanwhile = readHealth(healthFile(stateDir));
+    await reach(5);
+
+    assert.deepEqual(told(written), [
+      { state: 'starting' },
+      { state: 'connected' },
+      // The connection is lost, and is being made again.
+      { state: 'disconnected' },
+      // The attempt came to nothing, and the next one follows.
+      { state: 'disconnected', why: { kind: 'unreachable' } },
+      { state: 'connected' },
+    ]);
+    assert.deepEqual([meanwhile?.state, meanwhile?.why], ['disconnected', { kind: 'unreachable' }]);
+    assert.deepEqual(Object.keys(written[3] ?? {}), [
+      'pid',
+      'version',
+      'startedAt',
+      'state',
+      'updatedAt',
+      'why',
+    ]);
+    assert.equal(readHealth(healthFile(stateDir))?.why, undefined);
+    assert.equal(fake.calls(ROUTES.gatewayBot).length, 3);
+    assert.equal(await soon(app.ended, 50), 'pending', 'a connection that is made again has not ended');
+    assert.deepEqual(saidInLog(stateDir), [
+      ['discord connection changed', { state: 'connected' }],
+      ['the bridge is ready', { version: VERSION }],
+      ['discord connection changed', { state: 'disconnected' }],
+      ['discord connection changed', { state: 'connected' }],
+    ]);
+
+    // A connection that is up waits for nothing. It came up without a word that Discord is
+    // reached again: when it drops, the file says nothing of what kept the one before it away.
+    fake.cutConnection();
+    await reach(6);
+    assert.deepEqual(told(written).slice(5), [{ state: 'disconnected' }]);
+    assert.equal(readHealth(healthFile(stateDir))?.why, undefined);
   });
 });
 
@@ -569,13 +660,186 @@ describe('startApp, when the connection of its machine ends for good', LIMIT, ()
     assert.deepEqual(readHealth(healthFile(stateDir))?.why, { kind: 'ended', reason });
   });
 
-  it('says nothing of an end in the health file of a start that failed for another reason', async () => {
+  it('says nothing of an end in the health file of a start that the connection refused: it says that the start was refused, which is no end', async () => {
     const { fake, stateDir, written, start } = await discordMachine();
     // As after a reset of the token: Discord takes another one than `discord.env` holds.
     fake.botToken = 'the token Discord made when it reset the one of this machine';
     const app = await start();
 
     await assert.rejects(app.ready, /^Error: Discord refused the bot token: /);
+
+    assert.deepEqual(
+      told(written).map((record) => [record.state, record.why?.kind]),
+      [
+        ['starting', undefined],
+        ['failed', 'refused'],
+      ],
+    );
+    assert.equal(readHealth(healthFile(stateDir))?.why?.kind, 'refused');
+    assert.equal(await soon(app.ended, 50), 'pending');
+  });
+});
+
+// ----------------------------------------------------------------------------- a start that is refused
+
+/** What the connection says when its bot belongs to another application than the configuration names. */
+const OTHER_APPLICATION = 'the Discord bot token belongs to another application than the configuration names';
+
+/** The one sentence of each refusal: what is wrong, and behind it what a person does about it. */
+const SENTENCES = {
+  token_refused:
+    'Discord refused the bot token: give the bridge a valid one; Reset Token on the Bot page of the application in the Developer Portal makes a new one',
+  no_token:
+    'there is no bot token that can be sent to Discord: the bridge was given none, or one with a character no token holds; give it the token as the Developer Portal showed it',
+  message_content_off:
+    'the application may not read what a message holds: its Message Content Intent is switched off, so every message would arrive empty; switch it on on the Bot page of the application in the Developer Portal',
+  no_machine_channel:
+    "the machine's channel is not a text channel of the configured server that the bot can see: check the channel id and the server id the bridge was given, and that the bot may view the channel",
+  other_application: `${OTHER_APPLICATION}: give the bridge the token of the application the configuration names, or name the application of the token in the configuration`,
+} as const;
+
+/** What the owner wrote in the machine channel, which nothing but chat may hold. */
+const WRITTEN = 'a line only the owner wrote, heron-9911';
+
+describe('startApp, when the connection of its machine refuses to start', LIMIT, () => {
+  /**
+   * What makes a start refuse: how the machine differs from one that starts, what the stand-in
+   * is made to do, the word for the reason, and how the sentence of the log about it begins.
+   */
+  type Row = readonly [
+    what: string,
+    other: Parameters<typeof discordMachine>[0],
+    arrange: (fake: FakeDiscord) => void,
+    reason: keyof typeof SENTENCES,
+  ];
+
+  /** Discord refuses a question in words of its own: an id, the token and a line of the channel. */
+  const IN_WORDS_OF_DISCORD: Row = [
+    'Discord does not show the bot the machine channel, and says so with an id, the token and what somebody wrote',
+    {},
+    (fake) => {
+      fake.owner.post(IDS.channel, WRITTEN);
+      fake.script(ROUTES.channel, () =>
+        answers.error(403, 50001, `not for ${IDS.owner} with ${BOT_TOKEN}: ${WRITTEN}`),
+      );
+    },
+    'no_machine_channel',
+  ];
+
+  const ROWS: readonly Row[] = [
+    [
+      'Discord takes another token than discord.env holds',
+      {},
+      (fake) => {
+        fake.botToken = 'the token Discord made when it reset the one of this machine';
+      },
+      'token_refused',
+    ],
+    [
+      'discord.env holds a token no header can carry',
+      { env: `DISCORD_BOT_TOKEN="${BOT_TOKEN} again"\n` },
+      () => {},
+      'no_token',
+    ],
+    [
+      'the switch for the content of messages is off',
+      {},
+      (fake) => {
+        fake.world.privilegedIntents = 0;
+      },
+      'message_content_off',
+    ],
+    IN_WORDS_OF_DISCORD,
+    [
+      'the configuration names another application than the token belongs to',
+      { section: { applicationId: IDS.otherApplication } },
+      () => {},
+      'other_application',
+    ],
+  ];
+
+  it('says in its health file that the start failed and why: the word of the connection for what is wrong and its one sentence about it, which holds no id, no token and nothing anybody wrote, whatever Discord refused the question with; stopped then, it leaves the file as it is', async () => {
+    for (const [what, other, arrange, reason] of ROWS) {
+      const { fake, stateDir, written, start } = await discordMachine(other);
+      arrange(fake);
+      const app = await start();
+
+      const error = await app.ready.then(
+        () => undefined,
+        (thrown: unknown) => thrown,
+      );
+
+      assert.ok(error instanceof Error, what);
+      const why = { kind: 'refused', reason, sentence: SENTENCES[reason] };
+      assert.deepEqual(told(written), [{ state: 'starting' }, { state: 'failed', why }], what);
+      const record = written.at(-1);
+      assert.deepEqual(
+        Object.keys(record ?? {}),
+        ['pid', 'version', 'startedAt', 'state', 'updatedAt', 'why'],
+        what,
+      );
+      const bytes = readFileSync(healthFile(stateDir), 'utf8');
+      assert.equal(bytes, `${JSON.stringify(record)}\n`, what);
+      assert.doesNotMatch(bytes, /\d{17,}/, `${what}: the file holds an id`);
+      assert.equal(bytes.includes(BOT_TOKEN), false, `${what}: the file holds the token`);
+      assert.equal(bytes.includes(WRITTEN), false, `${what}: the file holds what somebody wrote`);
+      assert.match(SENTENCES[reason], /^[^\n]+: [^\n]+$/, `${what}: what is wrong, and what to do`);
+      // The log holds the sentence the start ended with, as before.
+      assert.deepEqual(
+        saidInLog(stateDir).map(([msg, fields]) => [msg, fields?.error]),
+        [['the bridge could not start', 'Error']],
+        what,
+      );
+      const [[, said]] = saidInLog(stateDir) as [[string, Record<string, unknown>]];
+      assert.equal(said.message, error.message, what);
+      assert.ok(
+        error.message.startsWith(reason === 'other_application' ? OTHER_APPLICATION : SENTENCES[reason]),
+        what,
+      );
+      // Whoever runs the bridge hears of it through the start that failed, and through nothing else.
+      assert.equal(await soon(app.ended, 50), 'pending', what);
+
+      assert.equal(await app.stop(), 0, what);
+
+      assert.equal(written.length, 2, `${what}: the stop writes nothing over it`);
+      assert.deepEqual(readHealth(healthFile(stateDir))?.why, why, `${what}: the file stays, and says why`);
+      assert.equal(fake.identifies.length, 0, `${what}: a session start was spent`);
+    }
+  });
+
+  it('holds what Discord wrote in the error of such a start and in its log, and in the health file the sentence alone', async () => {
+    const [, other, arrange, reason] = IN_WORDS_OF_DISCORD;
+    const { fake, stateDir, start } = await discordMachine(other);
+    arrange(fake);
+    const app = await start();
+
+    await assert.rejects(app.ready, (error: unknown) => {
+      assert.ok(error instanceof Error);
+      // The token is struck out of what the REST client passes on; the rest of the answer is there.
+      assert.ok(error.message.includes(WRITTEN) && error.message.includes(IDS.owner), error.message);
+      assert.equal(error.message.includes(BOT_TOKEN), false);
+      return true;
+    });
+
+    const log = readFileSync(join(stateDir, 'logs', 'bridge.log'), 'utf8');
+    assert.ok(log.includes(WRITTEN), 'the log holds the answer of Discord');
+    assert.equal(log.includes(BOT_TOKEN), false);
+    assert.deepEqual(readHealth(healthFile(stateDir))?.why, {
+      kind: 'refused',
+      reason,
+      sentence: SENTENCES[reason],
+    });
+  });
+
+  it('says nothing of a refusal in the health file of a start that fails over something the connection has no sentence for: a state file it cannot start from', async () => {
+    const { fake, stateDir, written, start } = await discordMachine();
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(stateDir, 'state.json'), '{');
+
+    await assert.rejects(
+      start(),
+      (error: unknown) => error instanceof Error && error.name === 'StateFileError',
+    );
 
     assert.deepEqual(told(written), [{ state: 'starting' }, { state: 'failed' }]);
     assert.deepEqual(Object.keys(readHealth(healthFile(stateDir)) ?? {}), [
@@ -585,7 +849,24 @@ describe('startApp, when the connection of its machine ends for good', LIMIT, ()
       'state',
       'updatedAt',
     ]);
-    assert.equal(await soon(app.ended, 50), 'pending');
+    await fake.barrier();
+    assert.deepEqual(fake.requests, [], 'nothing was asked of Discord');
+  });
+
+  it('says nothing of a refusal when it is stopped while it starts: its file says that it is stopping, and is then removed', async () => {
+    const { fake, stateDir, written, start } = await discordMachine();
+    const answer = fake.hold(ROUTES.currentUser);
+    const app = await start();
+    app.ready.catch(() => {});
+    await fake.waitForCalls(ROUTES.currentUser);
+
+    const stopping = app.stop();
+    answer();
+
+    assert.equal(await stopping, 0);
+    await assert.rejects(app.ready);
+    assert.deepEqual(told(written), [{ state: 'starting' }, { state: 'stopping' }]);
+    assert.equal(readHealth(healthFile(stateDir)), undefined);
   });
 });
 
@@ -630,6 +911,48 @@ describe('startApp on a machine of Slack', LIMIT, () => {
         ['the bridge has stopped', { killed: 0 }],
       ]);
       assert.equal(await soon(app.ended, 50), 'pending');
+    } finally {
+      await fake.stop();
+    }
+  });
+
+  it('writes the five members of a record and no reason when its start fails, whatever it fails over: tokens of another workspace, a state file it cannot start from', async () => {
+    const fake = await new FakeSlack().start();
+    try {
+      /** A machine of Slack, and what makes its start fail. */
+      const failing: readonly (readonly [what: string, team: string, arrange: (stateDir: string) => void])[] =
+        [
+          ['tokens of another workspace than the configuration names', 'T0000000999', () => {}],
+          [
+            'a state file it cannot start from',
+            SLACK.team,
+            (stateDir) => {
+              mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+              writeFileSync(join(stateDir, 'state.json'), '{');
+            },
+          ],
+        ];
+      for (const [what, teamId, arrange] of failing) {
+        const { stateDir, written, start } = machineOf(
+          { slack: { teamId, ownerUserId: SLACK.owner } },
+          ['slack.env', `SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN}\nSLACK_APP_TOKEN=${APP_TOKEN}\n`],
+          { slackApiUrl: fake.apiUrl },
+        );
+        arrange(stateDir);
+        const app = await start().catch(() => undefined);
+        if (app !== undefined) {
+          await assert.rejects(app.ready, /another workspace/, what);
+          assert.equal(await app.stop(), 0, what);
+          assert.equal(await fake.waitForNoConnections(), true, what);
+        }
+
+        assert.deepEqual(told(written), [{ state: 'starting' }, { state: 'failed' }], what);
+        for (const record of written) {
+          assert.deepEqual(Object.keys(record), ['pid', 'version', 'startedAt', 'state', 'updatedAt'], what);
+        }
+        // The bytes of the file are the record and a line break.
+        assert.equal(readFileSync(healthFile(stateDir), 'utf8'), `${JSON.stringify(written.at(-1))}\n`, what);
+      }
     } finally {
       await fake.stop();
     }

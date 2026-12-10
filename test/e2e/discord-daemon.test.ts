@@ -1278,22 +1278,74 @@ describe('The daemon on a machine of Discord when it is killed in the middle of 
 // ----------------------------------------------------------------------------- the start of a daemon
 
 /**
- * A configuration, an application or a token with which a bridge cannot start: what is wrong,
- * how a scenario makes it so, what the daemon asks of Discord before it gives up, and what the
- * one sentence of its log says.
+ * A start the connection of Discord refuses, by the word of the connection for the reason: the
+ * one sentence the health file of such a daemon holds, which says what is wrong and what a
+ * person does about it, and what doctor says of the daemon behind its words about a start that
+ * failed, with what to do.
  */
-const UNFIT: readonly [what: string, arrange: (machine: Machine) => void, asks: string[], says: RegExp][] = [
+const REFUSALS = {
+  other_application: {
+    sentence:
+      'the Discord bot token belongs to another application than the configuration names: give the bridge the token of the application the configuration names, or name the application of the token in the configuration',
+    doctor: [
+      '봇 토큰이 설정에 적힌 애플리케이션의 것이 아닙니다.',
+      '~/.config/slack-agent-bridge/discord.env 파일의 DISCORD_BOT_TOKEN과 ~/.config/slack-agent-bridge/config.json 파일의 discord.applicationId가 같은 애플리케이션을 가리키는지 확인해 주세요. 고친 뒤 데몬이 다시 시작되면 연결됩니다.',
+    ],
+  },
+  no_machine_channel: {
+    sentence:
+      "the machine's channel is not a text channel of the configured server that the bot can see: check the channel id and the server id the bridge was given, and that the bot may view the channel",
+    doctor: [
+      '설정에 적힌 머신 채널이 설정에 적힌 서버의 텍스트 채널이 아니거나 봇이 볼 수 없는 채널입니다.',
+      '~/.config/slack-agent-bridge/config.json 파일의 discord.channelId와 discord.guildId를 확인하고, 봇이 그 채널을 볼 수 있게 해 주세요. 고친 뒤 데몬이 다시 시작되면 연결됩니다.',
+    ],
+  },
+  message_content_off: {
+    sentence:
+      'the application may not read what a message holds: its Message Content Intent is switched off, so every message would arrive empty; switch it on on the Bot page of the application in the Developer Portal',
+    doctor: [
+      '애플리케이션의 Message Content Intent가 꺼져 있어 봇이 메시지 내용을 읽을 수 없습니다.',
+      'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요. 고친 뒤 데몬이 다시 시작되면 연결됩니다.',
+    ],
+  },
+  token_refused: {
+    sentence:
+      'Discord refused the bot token: give the bridge a valid one; Reset Token on the Bot page of the application in the Developer Portal makes a new one',
+    doctor: [
+      'Discord가 봇 토큰을 거부했습니다.',
+      '~/.config/slack-agent-bridge/discord.env 파일의 DISCORD_BOT_TOKEN에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다. 고친 뒤 데몬이 다시 시작되면 연결됩니다.',
+    ],
+  },
+} as const;
+
+/** What doctor says of a start that failed where no service manager is asked, before it says why. */
+const LAST_START_FAILED = '데몬의 마지막 시작이 실패했습니다.';
+
+/**
+ * A configuration, an application or a token with which a bridge cannot start: what is wrong,
+ * how a scenario makes it so, what the daemon asks of Discord before it gives up, what the one
+ * sentence of its log says, and the word of the connection for why it refuses the start.
+ */
+const UNFIT: readonly [
+  what: string,
+  arrange: (machine: Machine) => void,
+  asks: string[],
+  says: RegExp,
+  reason: keyof typeof REFUSALS,
+][] = [
   [
     'With a configuration that names another application than the token of the bot belongs to',
     (machine) => machine.writeConfig({ applicationId: IDS.otherApplication }),
     [ROUTES.currentUser, ROUTES.currentApplication],
     /^the Discord bot token belongs to another application than the configuration names$/,
+    'other_application',
   ],
   [
     'With a configuration that names another server than the one the machine channel is in',
     (machine) => machine.writeConfig({ guildId: machine.chat.fake.world.nextId() }),
     [ROUTES.currentUser, ROUTES.currentApplication, ROUTES.channel],
     /^the machine's channel is not a text channel of the configured server that the bot can see: /,
+    'no_machine_channel',
   ],
   [
     // What Discord answers about a channel of a server the bot is no member of: it knows none.
@@ -1301,12 +1353,14 @@ const UNFIT: readonly [what: string, arrange: (machine: Machine) => void, asks: 
     (machine) => machine.writeConfig({ channelId: machine.chat.fake.world.nextId() }),
     [ROUTES.currentUser, ROUTES.currentApplication, ROUTES.channel],
     /^the machine's channel is not a text channel of the configured server that the bot can see: /,
+    'no_machine_channel',
   ],
   [
     'With a configuration whose machine channel is a forum and no text channel',
     (machine) => machine.writeConfig({ channelId: IDS.forum }),
     [ROUTES.currentUser, ROUTES.currentApplication, ROUTES.channel],
     /^the machine's channel is not a text channel of the configured server that the bot can see: /,
+    'no_machine_channel',
   ],
   [
     'With an application whose switch for the content of messages is off',
@@ -1315,6 +1369,7 @@ const UNFIT: readonly [what: string, arrange: (machine: Machine) => void, asks: 
     },
     [ROUTES.currentUser, ROUTES.currentApplication],
     /^the application may not read what a message holds: its Message Content Intent is switched off, /,
+    'message_content_off',
   ],
   [
     // As after a reset of the token: Discord takes another one than `discord.env` holds.
@@ -1324,6 +1379,7 @@ const UNFIT: readonly [what: string, arrange: (machine: Machine) => void, asks: 
     },
     [ROUTES.currentUser],
     /^Discord refused the bot token: /,
+    'token_refused',
   ],
 ];
 
@@ -1331,15 +1387,16 @@ const UNFIT: readonly [what: string, arrange: (machine: Machine) => void, asks: 
 const STARTS = 3;
 
 describe('The daemon on a machine of Discord at its start', () => {
-  for (const [what, arrange, asks, says] of UNFIT) {
+  for (const [what, arrange, asks, says, reason] of UNFIT) {
     it(
-      `${what} the daemon exits with 1, says where the reason is and writes the reason into its log as one sentence, and has asked Discord for nothing but who and where it is: it spends no session start and says nothing in the server, however often it is started.`,
+      `${what} the daemon exits with 1, says where the reason is and writes the reason into its log as one sentence, and has asked Discord for nothing but who and where it is: it spends no session start and says nothing in the server, however often it is started; its health file says that the start failed and holds the word and the one sentence of the connection about it, which names nobody, and doctor says behind its words about a start that failed what is wrong and what to do.`,
       NO_AGENT,
       async (t) => {
         const machine = await bench.machine(t);
         const { fake } = machine.chat;
         const sessionStarts = fake.sessionStartLimit.remaining;
         arrange(machine);
+        const refused = REFUSALS[reason];
 
         for (let start = 1; start <= STARTS; start += 1) {
           const daemon = machine.launch();
@@ -1353,11 +1410,29 @@ describe('The daemon on a machine of Discord at its start', () => {
           assert.deepEqual([daemon.stdout, daemon.stderr], ['', COULD_NOT_START]);
           const health = machine.health();
           assert.deepEqual(
-            { pid: health?.pid, version: health?.version, state: health?.state },
-            { pid: daemon.pid, version: VERSION, state: 'failed' },
+            { pid: health?.pid, version: health?.version, state: health?.state, why: health?.why },
+            {
+              pid: daemon.pid,
+              version: VERSION,
+              state: 'failed',
+              why: { kind: 'refused', reason, sentence: refused.sentence },
+            },
           );
           assert.equal(existsSync(machine.files.lock), false);
         }
+
+        // The file stays when the daemon is gone, and whoever looks later reads in it why nothing
+        // runs: it holds no id, no token, and nothing of what Discord answered.
+        const record = readFileSync(machine.files.health, 'utf8');
+        assert.doesNotMatch(record, /\d{17,}/, 'the health file holds an id');
+        assert.deepEqual(tokenIn(record), [], 'the health file holds the token of the bot');
+        assert.doesNotMatch(record, /refused with status|Unknown Channel|Missing Access/i);
+        // No service manager is asked here, so the row warns where it fails beside a service that runs.
+        const row = await machine.doctorOnDaemon();
+        assert.deepEqual(
+          [row.status, row.detail, row.hint],
+          ['warn', `${LAST_START_FAILED} ${refused.doctor[0]}`, refused.doctor[1]],
+        );
 
         // Each start says why it failed, in one sentence that names nobody.
         const reasons = failedStarts(machine);
@@ -1808,6 +1883,91 @@ describe('The daemon on a machine of Discord whose connection is not up', () => 
   );
 
   it(
+    'When the connection is lost while the daemon runs and Discord cannot be reached to make it again, the health file of the daemon says so beside the word that it is disconnected, and doctor says that the daemon keeps trying and what to look at, for as long as that lasts; the daemon runs on, says nothing on its error output and nothing of an end, connects again by itself once Discord answers, and neither says anything of it any more.',
+    NO_AGENT,
+    async (t) => {
+      // The scenario is about a daemon that connects again, and not about how soon Discord takes
+      // a second Identify: the stand-in takes one at once.
+      const machine = await bench.machine(t, { discord: { identifyWindowMs: 0 } });
+      const { fake } = machine.chat;
+      const daemon = await machine.start();
+      const asked = fake.calls(ROUTES.gatewayBot).length;
+
+      // Discord ends the session, and from now on fails where it is asked for the address of
+      // its gateway: the daemon cannot begin a new session until that is over.
+      const reachable = fake.handle(ROUTES.gatewayBot, () => answers.serverError(503));
+      fake.closeConnection(4009);
+
+      const trying = await machine.until(() => {
+        const now = machine.health();
+        assert.equal(daemon.exit, undefined, `the daemon ended\n${machine.report()}`);
+        return now?.pid === daemon.pid && now.why !== undefined ? now : undefined;
+      }, 'the health file to say why the daemon is not connected');
+      assert.deepEqual(
+        { state: trying.state, why: trying.why },
+        { state: 'disconnected', why: { kind: 'unreachable' } },
+      );
+      assert.deepEqual(Object.keys(trying), ['pid', 'version', 'startedAt', 'state', 'updatedAt', 'why']);
+      const row = await machine.doctorOnDaemon();
+      assert.deepEqual(
+        [row.status, row.detail, row.hint],
+        [
+          'warn',
+          '데몬이 Discord와 연결이 끊긴 상태입니다. Discord에 연결하지 못해 계속 다시 시도하고 있습니다.',
+          '데몬이 스스로 다시 시도하니 네트워크를 확인해 주세요.',
+        ],
+      );
+
+      // Nobody starts it again: it asks once more, after a longer wait, and its file says the
+      // same while it does.
+      await machine.until(() => {
+        assert.equal(daemon.exit, undefined, `the daemon ended\n${machine.report()}`);
+        return fake.calls(ROUTES.gatewayBot).length >= asked + 2;
+      }, 'the daemon to ask Discord again');
+      const still = machine.health();
+      assert.deepEqual(
+        { pid: still?.pid, state: still?.state, why: still?.why },
+        { pid: daemon.pid, state: 'disconnected', why: { kind: 'unreachable' } },
+      );
+      assert.deepEqual([fake.connections.length, fake.identifies.length], [1, 1]);
+
+      // Discord answers again. The daemon identifies and is connected, and nothing says that
+      // anything was wrong.
+      reachable();
+      const connected = await machine.connected(daemon);
+      assert.equal(connected.why, undefined, 'a daemon that is connected waits for nothing');
+      await fake.barrier();
+      assert.deepEqual(
+        fake.identifies.map((identify) => identify.outcome),
+        ['ready', 'ready'],
+      );
+      assert.deepEqual(
+        machine
+          .log()
+          .filter((line) => line.msg === 'discord connection changed')
+          .map((line) => line.fields?.state),
+        ['connected', 'disconnected', 'connected'],
+      );
+      assert.deepEqual(endsInLog(machine), []);
+      const up = await machine.doctorOnDaemon();
+      assert.deepEqual(
+        [up.status, up.detail, up.hint],
+        ['ok', `Discord에 연결되어 있습니다 (pid ${daemon.pid}, 버전 ${VERSION}).`, undefined],
+      );
+
+      assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
+      assert.deepEqual(machine.stateEntries(), ['logs', 'state.json']);
+      assert.deepEqual(tokenIn(machine.logText()), [], 'the log holds the token of the bot');
+      await machine.until(
+        () => machine.running().length === 0,
+        'every process of the machine to be gone',
+        PROCESSES_EVERY_MS,
+      );
+    },
+  );
+
+  it(
     'A connection that only drops and comes back does not end the daemon: cut without a word, and then closed with a code after which a new session is started, the daemon says each time that it is disconnected and then that it is connected again, runs on, says nothing on its error output and nothing of an end, and stops in order when it is told to.',
     NO_AGENT,
     async (t) => {
@@ -1896,8 +2056,14 @@ type Ending = {
   spends: 0 | 1;
   /** How the one sentence in the log of such a start begins. */
   says: RegExp;
-  /** Whether such a start is one whose connection ended, which its health file then says. */
-  endsAgain: boolean;
+  /**
+   * What the health file of such a start says of it, and what doctor says then: that its
+   * connection ended again, or that the connection refused to start, with the sentence about it.
+   */
+  again: {
+    why: NonNullable<Health['why']>;
+    doctor: readonly [detail: string, hint: string];
+  };
 };
 
 /** What the adapter tells a person to do about a code that says Discord no longer takes the way the bridge connects. */
@@ -1911,14 +2077,15 @@ const UPDATE_THE_BRIDGE = 'update the bridge: Discord no longer takes the way it
  */
 function closeCode(code: number, closes: 'the Identify' | 'the connection'): Ending {
   const sentence = `Discord closed the gateway connection with a code that forbids a reconnect (close code ${code}): ${UPDATE_THE_BRIDGE}`;
+  const doctor = [
+    'Discord가 다시 연결할 수 없다는 코드로 연결을 닫아 데몬이 멈췄습니다.',
+    '브리지를 새 버전으로 업데이트해 주세요. Discord가 이 버전의 연결 방식을 더는 받지 않습니다.',
+  ] as const;
   return {
     code,
     reason: 'close_code',
     sentence,
-    doctor: [
-      'Discord가 다시 연결할 수 없다는 코드로 연결을 닫아 데몬이 멈췄습니다.',
-      '브리지를 새 버전으로 업데이트해 주세요. Discord가 이 버전의 연결 방식을 더는 받지 않습니다.',
-    ],
+    doctor,
     arrange(machine) {
       const { fake } = machine.chat;
       // Discord takes the way the bridge connects again once this is undone.
@@ -1932,7 +2099,8 @@ function closeCode(code: number, closes: 'the Identify' | 'the connection'): End
     says: new RegExp(
       `^Discord closed the gateway connection .* \\(close code ${code}\\): update the bridge: `,
     ),
-    endsAgain: true,
+    // The connection of such a start ends as the one before it did: the file names the reason again.
+    again: { why: { kind: 'ended', reason: 'close_code' }, doctor },
   };
 }
 
@@ -1957,7 +2125,11 @@ const TOKEN_REFUSED: Ending = {
   asks: [ROUTES.currentUser],
   spends: 0,
   says: /^Discord refused the bot token: /,
-  endsAgain: false,
+  // Discord refuses the first question of such a start over HTTP: no connection is made that could end.
+  again: {
+    why: { kind: 'refused', reason: 'token_refused', sentence: REFUSALS.token_refused.sentence },
+    doctor: [`${LAST_START_FAILED} ${REFUSALS.token_refused.doctor[0]}`, REFUSALS.token_refused.doctor[1]],
+  },
 };
 
 /** The switch for the content of messages was turned off for the application. */
@@ -1981,7 +2153,18 @@ const INTENT_SWITCHED_OFF: Ending = {
   asks: [ROUTES.currentUser, ROUTES.currentApplication],
   spends: 0,
   says: /^the application may not read what a message holds: its Message Content Intent is switched off, /,
-  endsAgain: false,
+  // The application shows that the switch is off before anything is connected: the start is refused.
+  again: {
+    why: {
+      kind: 'refused',
+      reason: 'message_content_off',
+      sentence: REFUSALS.message_content_off.sentence,
+    },
+    doctor: [
+      `${LAST_START_FAILED} ${REFUSALS.message_content_off.doctor[0]}`,
+      REFUSALS.message_content_off.doctor[1],
+    ],
+  },
 };
 
 /** Every close code after which the gateway client does not connect again. */
@@ -1998,7 +2181,7 @@ describe('The daemon on a machine of Discord whose connection ends for good', ()
   for (const ending of ENDINGS) {
     const { code, reason, sentence } = ending;
     it(
-      `When Discord closes the gateway with ${code} while the daemon runs and has no task, the daemon ends in order with 1 within ten seconds: the one sentence that says what happened and what to do is its error output and stands in its log, it has asked Discord for nothing more, its health file says that it failed and why, and doctor says that it stopped for that reason and what to do, and not that it connects again by itself; started again three times, as a service manager starts it in half a minute, it fails each time and spends ${ending.spends === 0 ? 'no session start' : 'one session start each time and no more'}; and once that is repaired, the next start comes up by itself.`,
+      `When Discord closes the gateway with ${code} while the daemon runs and has no task, the daemon ends in order with 1 within ten seconds: the one sentence that says what happened and what to do is its error output and stands in its log, it has asked Discord for nothing more, its health file says that it failed and why, and doctor says that it stopped for that reason and what to do, and not that it connects again by itself; started again three times, as a service manager starts it in half a minute, it fails each time and spends ${ending.spends === 0 ? 'no session start' : 'one session start each time and no more'}, and its health file and doctor go on saying why nothing runs and what to do, ${ending.again.why.kind === 'ended' ? 'as of a connection that ended once more' : 'now as of a start that Discord refused'}; and once that is repaired, the next start comes up by itself.`,
       NO_AGENT,
       async (t) => {
         // The scenario is about a connection that ends, and not about how soon Discord takes a
@@ -2058,19 +2241,22 @@ describe('The daemon on a machine of Discord whose connection ends for good', ()
           );
           const health = machine.health();
           // A start that Discord refused over HTTP is no connection that ended: the file says
-          // that the start failed, and the log why. A start whose Identify is closed with the
-          // code is one, and its file names the reason again.
+          // that the start failed, and holds the sentence of the refusal. A start whose Identify
+          // is closed with the code is a connection that ended, and its file names the reason again.
           assert.deepEqual(
             { pid: health?.pid, state: health?.state, why: health?.why },
-            {
-              pid: again.pid,
-              state: 'failed',
-              why: ending.endsAgain ? { kind: 'ended', reason } : undefined,
-            },
+            { pid: again.pid, state: 'failed', why: ending.again.why },
             `start ${start}`,
           );
           assert.equal(existsSync(machine.files.lock), false, `start ${start}`);
         }
+        // Whoever asks doctor now, long after the daemon that was connected is gone, is still told
+        // what is wrong and what to do, and not to read the log.
+        const failedAgain = await machine.doctorOnDaemon();
+        assert.deepEqual(
+          [failedAgain.status, failedAgain.detail, failedAgain.hint],
+          ['warn', ...ending.again.doctor],
+        );
         await fake.barrier();
         assert.deepEqual(
           fake.requests.slice(mark.requests).map((request) => request.route),
