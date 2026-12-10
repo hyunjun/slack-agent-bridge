@@ -16,7 +16,9 @@
  *   sent and uses rate budget.
  * - `gone`: the place the call names is not there. That is a thread whose first message does not
  *   exist or was deleted, a message that does not exist or was deleted and, for an update, a
- *   message the bridge did not post. A place that went away (`deleteMessage`) stays away.
+ *   message the bridge did not post. A place that went away (`deleteMessage`) stays away. A fake
+ *   for a chat service whose threads stay is told so: see "A thread whose first message was
+ *   deleted".
  * - `rate_limited`: the call went beyond a budget set with `rateLimit`.
  * - `unauthorized` and `unavailable` do not arise by themselves. `failNext` injects an error of
  *   any code, for a call that never reached the service. `loseNextAnswer` plays the other way a
@@ -73,17 +75,35 @@
  * under every chat profile.
  *
  * The shape of a place, the names of reactions and the timestamps of messages are Slack's under
- * every chat profile. The core reads no place and no name of a reaction. It reads the timestamp
- * of a message in one place, the rule of the bridge about late messages, and only under a chat
- * profile that says the id of a message is a time (`ChatProfile.messageIdIsTime`), which is
- * Slack's: there a message that does not say when it was sent is read by its timestamp. Under
- * any other chat profile no timestamp is read, and a test says when each message was sent
- * (`InboundMessage.sentAt`).
+ * every chat profile, unless the fake is told otherwise. The core reads no place and no name of
+ * a reaction. It reads the timestamp of a message in one place, the rule of the bridge about
+ * late messages, and only under a chat profile that says the id of a message is a time
+ * (`ChatProfile.messageIdIsTime`), which is Slack's: there a message that does not say when it
+ * was sent is read by its timestamp. Under any other chat profile no timestamp is read, and a
+ * test says when each message was sent (`InboundMessage.sentAt`).
  *
  * One place does not come to the bridge from the fake: the conversation of the owner that the
  * configuration of a machine names, which has the shape its chat service gives a place. A fake
  * for such a machine is told what a place of that chat service is (`isPlace`), and takes those
  * places and no others.
+ *
+ * ## The name of a message
+ *
+ * A message is named by its timestamp, as Slack names one: seconds of the clock, a dot and six
+ * digits, later for every later message. A fake for a chat service that names its messages in
+ * another way is told how (`nameMessage`). It is then asked for the name of every message it
+ * makes, with the place the message goes to, and a message a person wrote can be planted under
+ * the name the chat service gave it (`userMessage`). The fake reads nothing out of a name. It
+ * holds two things about one: no two messages of a conversation have the same, and the thread
+ * a message at the top starts is named by the name of that message, under every way of naming.
+ *
+ * ## A thread whose first message was deleted
+ *
+ * On Slack the thread is gone with it: a post and an upload into it answer `gone`. A fake for a
+ * chat service whose threads stay is told so (`threadsOutliveFirstMessage`). There a thread that
+ * holds something (a message of the bridge or of a person, deleted or not, or a file) goes on
+ * taking posts and files after its first message was deleted. A thread that holds nothing was
+ * never begun, and cannot begin on a message that is deleted: that is `gone` under both.
  */
 
 import assert from 'node:assert/strict';
@@ -94,6 +114,14 @@ import type { ChatLimits, ChatProfile } from '../../src/core/profile.ts';
 import { slackProfile } from '../../src/core/profile.ts';
 import type { Button, MessageRef, Outgoing, ThreadRef } from '../../src/core/types.ts';
 import { ChatError, type ChatPort, type Clock, type PostTarget } from '../../src/ports.ts';
+
+/**
+ * How a chat service names a message: what stands in `MessageRef.ts` for the next message of the
+ * conversation `to.channel`, at its top or in its thread `to.threadTs`. Slack answers with a
+ * timestamp. The adapter of Discord answers with the id of the message at the top, and with the
+ * id of the thread, a colon and the id of the message in a thread.
+ */
+export type MessageNamer = (to: PostTarget) => string;
 
 /** The four operations of `ChatPort`. */
 export type ChatMethod = 'post' | 'update' | 'react' | 'upload';
@@ -448,6 +476,12 @@ export class FakeChat implements ChatPort {
   latencyMs = 0;
 
   /**
+   * Whether a thread that holds something outlives its first message: see "A thread whose first
+   * message was deleted" at the top of this file. False, as on Slack, unless a test sets it.
+   */
+  threadsOutliveFirstMessage = false;
+
+  /**
    * The user the bridge may mention: the owner of the bridge under test. Every other mention is a
    * problem.
    */
@@ -464,6 +498,7 @@ export class FakeChat implements ChatPort {
 
   readonly #safety: SafetyJudge;
   readonly #isPlace: (channel: string) => boolean;
+  readonly #nameMessage: MessageNamer;
   readonly #clock: Clock;
   readonly #calls: ChatCall[] = [];
   readonly #messages = new Map<string, Stored>();
@@ -485,6 +520,8 @@ export class FakeChat implements ChatPort {
    *   throws when none is.
    * @param isPlace Whether a text is the id of a conversation of the chat service. Slack's shape
    *   when none is named: a channel (C), a direct message (D) or a group (G).
+   * @param nameMessage How the chat service names a message. Slack's timestamps when none is
+   *   named.
    */
   constructor(
     clock: Clock,
@@ -492,6 +529,7 @@ export class FakeChat implements ChatPort {
     profile: ChatProfile = slackProfile,
     safety?: SafetyJudge,
     isPlace: (channel: string) => boolean = isSlackPlace,
+    nameMessage?: MessageNamer,
   ) {
     if (typeof ownerUserId !== 'string' || !profile.mention.isUserId(ownerUserId)) {
       throw new TypeError('FakeChat: ownerUserId must be a chat user id such as U0000000001');
@@ -506,6 +544,7 @@ export class FakeChat implements ChatPort {
     this.profile = profile;
     this.#safety = safety ?? slackSafety;
     this.#isPlace = isPlace;
+    this.#nameMessage = nameMessage ?? (() => this.#mintTs());
   }
 
   /**
@@ -522,7 +561,8 @@ export class FakeChat implements ChatPort {
   // --------------------------------------------------------------------------- ChatPort
 
   /**
-   * Post a message and return its reference. Timestamps are strictly increasing across the fake.
+   * Post a message and return its reference. Timestamps are strictly increasing across the fake;
+   * a fake that is told how messages are named gives the message the name it is told.
    * A message that does not fit is `rejected`, and so is a `to.channel` that is not a conversation
    * id. A reply must name a top-level message that exists in the same channel; otherwise the call
    * fails as `gone`.
@@ -541,7 +581,7 @@ export class FakeChat implements ChatPort {
         checkOutgoing(message, this.profile.limits);
       },
       service: () => {
-        this.#checkTarget(to);
+        this.#checkTarget(to, call.seq);
         const stored = this.#store(to, call.message, 'bridge');
         call.ref = snapshot(stored.ref);
         // The message is there before the caller knows where: an update of it has to wait for this call.
@@ -629,7 +669,7 @@ export class FakeChat implements ChatPort {
         this.#checkPlace(to.channel);
         checkFile(file, this.profile.limits);
       },
-      service: () => this.#checkTarget(to),
+      service: () => this.#checkTarget(to, call.seq),
     });
   }
 
@@ -639,14 +679,21 @@ export class FakeChat implements ChatPort {
    * Plant a message written by a person, such as the prompt that starts a thread.
    * The bridge can reply to it and react to it, but cannot update it. A person may write
    * anything: the standing rules are for what the bridge sends.
+   *
+   * @param name The name the chat service gave the message, for a test that knows it: the
+   *   message stands under that name. Without one the message is named like every other.
+   *   Throws for a name that is no text or is empty, and for one that is taken.
    */
-  userMessage(to: PostTarget, text = 'message from a person'): MessageRef {
+  userMessage(to: PostTarget, text = 'message from a person', name?: string): MessageRef {
+    if (name !== undefined && (typeof name !== 'string' || name === '')) {
+      throw new TypeError('FakeChat.userMessage: the name of a message is a text that is not empty');
+    }
     try {
-      this.#checkTarget(to);
+      this.#checkTarget(to, this.#calls.length + 1);
     } catch (error) {
       throw new Error(`FakeChat.userMessage: ${error instanceof Error ? error.message : String(error)}`);
     }
-    return { ...this.#store(to, snapshot<Outgoing>({ kind: 'markdown', text }), 'user').ref };
+    return { ...this.#store(to, snapshot<Outgoing>({ kind: 'markdown', text }), 'user', name).ref };
   }
 
   /**
@@ -654,7 +701,9 @@ export class FakeChat implements ChatPort {
    * every call that names it answers `gone`: an update of it, a reaction to it and, when it was
    * the first message of a thread, every post and every upload into that thread. The replies of
    * such a thread stay where they are and can still be updated: only the place for new ones is
-   * gone. `message(ref)` still tells what the message showed; the lists leave it out.
+   * gone. Where threads outlive their first message (`threadsOutliveFirstMessage`), a thread
+   * that holds something stays a place for new ones as well.
+   * `message(ref)` still tells what the message showed; the lists leave it out.
    *
    * Throws when there is no such message.
    */
@@ -942,14 +991,37 @@ export class FakeChat implements ChatPort {
     });
   }
 
-  #checkTarget(to: PostTarget): void {
+  /**
+   * Refuse what is meant for a thread that is not there.
+   * @param before The position among all calls of the call that asks: what an earlier call
+   *   shared into the thread is held by it.
+   */
+  #checkTarget(to: PostTarget, before: number): void {
     if (to.threadTs === undefined) return;
     const root = this.#messages.get(messageKey({ channel: to.channel, ts: to.threadTs }));
     if (root === undefined) notThere(`thread_not_found: no message ${to.threadTs} in ${to.channel}`);
-    if (root.deleted) notThere(`thread_not_found: message ${to.threadTs} in ${to.channel} was deleted`);
+    if (root.deleted && !(this.threadsOutliveFirstMessage && this.#holdsSomething(to, before))) {
+      notThere(`thread_not_found: message ${to.threadTs} in ${to.channel} was deleted`);
+    }
     if (root.threadTs !== undefined) {
       notThere(`thread_not_found: ${to.threadTs} is a reply, not a thread root`);
     }
+  }
+
+  /** Whether a thread holds a message, deleted or not, or a file that a call before `before` shared. */
+  #holdsSomething(to: PostTarget, before: number): boolean {
+    const here = (channel: string, threadTs: string | undefined): boolean =>
+      channel === to.channel && threadTs === to.threadTs;
+    return (
+      this.#ordered.some((stored) => here(stored.ref.channel, stored.threadTs)) ||
+      this.#calls.some(
+        (call) =>
+          call.method === 'upload' &&
+          call.seq < before &&
+          (call.error === undefined || call.answerLost) &&
+          here(call.to.channel, call.to.threadTs),
+      )
+    );
   }
 
   #find(ref: MessageRef): Stored {
@@ -971,9 +1043,18 @@ export class FakeChat implements ChatPort {
     return this.#ordered.filter((stored) => stored.author === 'bridge' && !stored.deleted);
   }
 
-  #store(to: PostTarget, content: Outgoing, author: Stored['author']): Stored {
+  /**
+   * Put a new message in its place, under `name` or under the name the chat service gives it.
+   * Throws for a name that a message of the conversation has already: a mistake of the test, or
+   * of what it told the fake about names, and no error of the chat.
+   */
+  #store(to: PostTarget, content: Outgoing, author: Stored['author'], name?: string): Stored {
+    const ts = name ?? this.#nameMessage(to);
+    if (this.#messages.has(messageKey({ channel: to.channel, ts }))) {
+      throw new Error(`FakeChat: a message of ${to.channel} is named ${ts} already`);
+    }
     const stored: Stored = {
-      ref: { channel: to.channel, ts: this.#mintTs() },
+      ref: { channel: to.channel, ts },
       threadTs: to.threadTs,
       author,
       content,

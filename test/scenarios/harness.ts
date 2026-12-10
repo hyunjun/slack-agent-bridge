@@ -6,11 +6,11 @@
  * (`createRuntime` of `src/runtime.ts`, which `startApp` calls): the real outbox, session runner
  * and bridge, the real policy, the real projects and launch over a configuration made by
  * `parseConfig`, the real path judgement (`createPathIo`) and the real digest, started and
- * stopped in the daemon's order. Only what touches the outside is replaced: the Slack adapter by `FakeChat` and
- * events handed straight to `Bridge.handle`, the Claude driver by `FakeDriver`, the clock by
- * `ManualClock`, the store by `MemoryStore`, processes and the awake hold by `FakeProcesses` and
- * `FakeAwake`, the ids by `CounterIds`, and the log by a list of lines. The health file is not
- * written.
+ * stopped in the daemon's order. Only what touches the outside is replaced: the chat adapter by
+ * `FakeChat` and events handed straight to `Bridge.handle`, the Claude driver by `FakeDriver`,
+ * the clock by `ManualClock`, the store by `MemoryStore`, processes and the awake hold by
+ * `FakeProcesses` and `FakeAwake`, the ids by `CounterIds`, and the log by a list of lines. The
+ * health file is not written.
  *
  * ## A scenario file
  *
@@ -34,24 +34,60 @@
  * `createWorld` before the first world was ended throws, and a file that ends with a world still
  * open fails when its process exits.
  *
+ * ## The chat service
+ *
+ * A world is a machine of one chat service: of Slack, unless the scenario says
+ * `createWorld({ chat: 'discord' })`. The machine, the people, time, restarts, faults and the end
+ * of a scenario are the same under both, and so is everything this file says without naming one
+ * of the two. What belongs to the chat service is its dialect: how something a person does
+ * becomes an event for the bridge, what places and ids look like, which chat profile the bridge
+ * writes under and which rules the fake chat holds it to. `world.chatService` names the chat
+ * service, and `world.renderer` gives the builders of its chat profile, which a scenario that
+ * runs under both compares its cards and texts with (`render.ts` is the renderer of Slack's).
+ *
+ * |                               | Slack                                              | Discord (`dialect-discord.ts`)                                   |
+ * | ----------------------------- | -------------------------------------------------- | ---------------------------------------------------------------- |
+ * | the configuration             | the section `slack`                                | the section `discord`, read as the daemon reads it               |
+ * | something a person does       | the payload of Slack's event for it                | the dispatch the stand-in's model of Discord makes of it         |
+ * | is read by                    | the conversions of `slack-text.ts`                 | `readDispatch` of `discord-text.ts`, with what an adapter knows  |
+ * | a task is written             | in the owner's direct messages with the bot        | at the top of the machine's channel                              |
+ * | a message is named            | by its conversation and its timestamp              | as `discord-place.ts` names it, by ids of the stand-in           |
+ * | the time a message was sent   | is its timestamp                                   | is said by the event (`sentAt`): an id is no time                |
+ * | the bridge writes under       | Slack's chat profile, judged by `slackSafety`      | Discord's chat profile, judged by `discordSafety`                |
+ * | and what it sends is          | held by the fake chat                              | also laid out by `discord-body.ts` and sent to the stand-in      |
+ * | the bridge says that it is up | in the owner's direct messages, once it knows them | in the machine's channel, from its first start on                |
+ * | a mention that an edit adds   | notifies the owner, as one in a new message does   | is taken to notify nobody: only a new message counts             |
+ * | a thread of a deleted message | is gone: a post into it fails                      | stays, once it holds something: the bridge goes on posting there |
+ * | a deed the adapter keeps      | there is none: every event is handed on            | throws, unless the scenario says `world.unheard(...)`            |
+ * | `clickStale`                  | a click on a button the message has lost           | throws: the stand-in makes no such click                         |
+ *
+ * A world of Discord has more to show than its fake chat: `world.discord` holds the stand-in's
+ * model of the server, the body Discord was sent for each message, and what the conversion or the
+ * model held against something the bridge sent, which makes the scenario end unclean.
+ * `dialect-discord.ts` says how such a world is put together and what of the adapter it leaves
+ * out.
+ *
  * ## The machine
  *
- * A temporary home directory (below `os.tmpdir()`, removed by `dispose()`) holds a directory
- * `work/<alias>` for every project; by default one project, `scratch`, which is the default
- * project. `world.files` names four files that exist: `inside` (in the default project), `secret`
- * (a `.env` in it), `protected` (below `~/.ssh`) and `outside` (in the home directory, in no
- * project). `world.project(alias)` gives the canonical directory of a project, and `world.file`
- * creates another file.
+ * A temporary home directory (below `os.tmpdir()`, removed by `dispose()`, and by a
+ * `createWorld` that fails) holds a directory `work/<alias>` for every project; by default one
+ * project, `scratch`, which is the default project. `world.files` names four files that exist:
+ * `inside` (in the default project), `secret` (a `.env` in it), `protected` (below `~/.ssh`) and
+ * `outside` (in the home directory, in no project). `world.project(alias)` gives the canonical
+ * directory of a project, and `world.file` creates another file.
  *
  * The configuration is read when the bridge starts, as a daemon reads it. While the bridge is
  * down, `world.removeProject(alias)` and `world.renameProject(alias, to)` change it the way the
  * commands `project remove` and `project rename` leave `config.json`: the next `start()` reads
  * what is registered then, and `world.config` and `world.project` follow. The directories stay.
  *
- * The identities are synthetic (`IDS`): workspace `T0000000001`, owner `U0000000001`, the bot
- * `U0000000002` of app `A0000000001`. The limits are those of the configuration and are given in
- * its units (`limits: { idleCloseSec: 30, turnTimeoutMin: 5, mentionAfterSec: 0 }`);
- * `world.limits` holds what the runner was handed, in milliseconds.
+ * The identities are synthetic. Under Slack (`IDS`): workspace `T0000000001`, owner
+ * `U0000000001`, the bot `U0000000002` of app `A0000000001`. Under Discord they are those of
+ * the stand-in's server (`IDS` of `fake-discord-protocol.ts`), and a scenario that runs under both
+ * asks its world: `world.owner.userId`, `world.owner.dmChannel`, `world.botMention`. The limits
+ * are those of the configuration and are given in its units
+ * (`limits: { idleCloseSec: 30, turnTimeoutMin: 5, mentionAfterSec: 0 }`); `world.limits` holds
+ * what the runner was handed, in milliseconds.
  *
  * `autoAvailable: false` plays a machine whose sandbox check failed, wired as `src/app.ts` wires
  * it: automatic mode is refused, AND no agent can be launched (every open fails with the
@@ -62,14 +98,24 @@
  * `world.owner`, `world.stranger` (another user of the workspace), `world.outsider` (the owner's
  * user id in another workspace) and `world.bot` (an app that posts with the owner's user id) each
  * have `dm`, `post`, `reply`, `edit`, `preview`, `delete`, `click` and `clickStale`.
- * `world.person` makes another one. Every action builds the Slack payload of that event (shaped
- * as docs/probes.md and the documentation of the service describe it), turns it into the
- * normalised event with the adapter's own `toInboundMessage` or `toInboundAction`, hands it to
- * the bridge the way `startApp` does, and then lets everything come to rest (`settle`). A written
- * message is planted in the fake chat first, so its timestamp is the chat's own.
+ * `world.person` makes another one. Every action does the deed in the chat, builds what the chat
+ * service sends for it, turns that into the normalised event with the adapter's own conversion,
+ * hands it to the bridge the way `startApp` does, and then lets everything come to rest
+ * (`settle`). Under Slack it builds the payload of that event, shaped as docs/probes.md and the
+ * documentation of the service describe it, and a written message is planted in the fake chat
+ * first, so its timestamp is the chat's own. Under Discord the deed is done in the stand-in's
+ * model of the server, which answers with the dispatch, and the message is planted in the fake
+ * chat under the id the model gave it.
  *
- * - `<@U0000000002>` in a text is a mention, as the chat client makes one of a picked name
- *   (`world.botMention` is that token for the bot).
+ * Under Discord the people are members of one server: `world.stranger` is another member,
+ * `world.bot` another bot, and `world.outsider` the owner in the channel of another machine,
+ * who does nothing in the machine's own channel. `dm` writes at the top of the machine's channel,
+ * and a reply is written in the thread of the message it answers, which the person starts when
+ * the message has none.
+ *
+ * - `<@U0000000002>` in a text is a mention, as the chat client makes one of a picked name;
+ *   under Discord the token holds the id of a member of the server. `world.botMention` is that
+ *   token for the bot.
  * - `click` finds the button on the message as the chat shows it NOW, by its action id or its
  *   label, and throws when it is not there. `clickStale` is for a screen that still shows an
  *   earlier state of the message: the button must have been on it once and be gone now. A button
@@ -79,12 +125,23 @@
  *   any event a scenario built by hand, and `world.handed` lists every event the bridge got.
  * - When the bridge leaves an event unacknowledged (`Bridge.handle` rejects), the action throws.
  *   A scenario that expects that says so: `await world.unacknowledged(owner.dm('...'))`.
+ * - When the adapter keeps a deed to itself and hands the bridge no event for it, the action
+ *   throws as well, once what the chat service sent beside it has come to rest. A scenario that
+ *   expects that says so: `await world.unheard(owner.dm('...'))`, which resolves with where the
+ *   message stands and with the word of the conversion for why. The Slack adapter hands every
+ *   event on. The Discord adapter keeps a line outside the machine's channel and its threads
+ *   (`other_channel`), a line at the top of that channel whose first mention is somebody else
+ *   (`addressed_to_other`), the preview of a link (`not_an_edit`), and the deletion of a message
+ *   that its process did not hand on (`not_remembered`).
  * - Two actions that are not awaited in between reach the bridge back to back, before anything
  *   the first one started has run: `await Promise.all([owner.reply(t, 'a'), owner.reply(t, 'b')])`.
  * - Every message, edit and file of the bridge comes back to it as an event, as it does from the
  *   real service (`Handed.echo`). The bridge has to drop them; a scenario has nothing to do.
+ *   Under Discord the thread the bridge started comes back as well, with the notice of it, and
+ *   what the bridge says at the top with a mention of the owner does not: the adapter keeps it.
  * - While the bridge is down nobody can act: an action throws. `world.chat.userMessage` plants a
  *   message that no event tells of, and `world.chat.deleteMessage` removes one the same way.
+ *   Under Discord such a message is in the fake chat alone and not on the stand-in's server.
  *
  * ## What the agent does
  *
@@ -130,7 +187,9 @@
  * mentions the owner. `world.transcript(place)` is the same as text, one line a message, for
  * assertion messages and for comparing: `@owner` behind the author marks a mention, and
  * `(@owner before)` a message that mentioned the owner before it was replaced.
- * `world.mentions(place)` counts the messages of the bridge that notified the owner.
+ * `world.mentions(place)` counts the messages of the bridge that notified the owner
+ * (`Seen.notifiedOwner`): under Slack every message that ever mentioned the owner, under Discord
+ * every message that was posted with the mention.
  * `world.session(place)` is the record of the session that lives in a thread.
  *
  * ## Restarts
@@ -169,6 +228,8 @@
  * `assertClean()` fails when
  * - the fake chat, the fake driver or the fake processes recorded a problem, or a failure that
  *   was injected into the chat never met a call;
+ * - under Discord, the conversion of the adapter or the stand-in's model held something against
+ *   what the bridge sent (`world.discord.problems`);
  * - the log holds a line of level `error` that the scenario did not announce with
  *   `expectLogError`, or an announced one never came;
  * - a log line of any level holds text that a person typed or the agent wrote (a prompt, an
@@ -185,13 +246,16 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
+import type { Body } from '../../src/adapters/discord-body.ts';
 import type { BaseEnv } from '../../src/adapters/env.ts';
 import { createPathIo } from '../../src/adapters/path-io.ts';
 import type { SandboxCheck } from '../../src/adapters/sandbox-probe.ts';
 import { toInboundAction, toInboundMessage } from '../../src/adapters/slack-text.ts';
-import { type Config, parseConfig } from '../../src/config.ts';
+import type { ConnectedBot } from '../../src/chat.ts';
+import { type ChatServiceName, type Config, parseConfig } from '../../src/config.ts';
 import type { Bridge } from '../../src/core/bridge.ts';
 import { DEFAULT_OUTBOX_OPTIONS, type Outbox } from '../../src/core/outbox.ts';
+import { createRenderer, type Renderer } from '../../src/core/renderer.ts';
 import type { Sessions, SessionsDeps } from '../../src/core/sessions.ts';
 import type {
   Button,
@@ -228,6 +292,7 @@ import {
 } from '../../src/runtime.ts';
 import { ManualClock, type SleepMode, settle as settleClock } from '../fakes/clock.ts';
 import { type ChatFile, type ChatMessage, FakeChat } from '../fakes/fake-chat.ts';
+import type { DiscordWorld } from '../fakes/fake-discord-world.ts';
 import {
   eachSend,
   endTurn,
@@ -243,7 +308,11 @@ import { MemoryStore } from '../fakes/memory-store.ts';
 
 // ----------------------------------------------------------------------------- what a world is made of
 
-/** The synthetic identities of every world. */
+/**
+ * The synthetic identities of every world whose chat service is Slack. A world of Discord has
+ * those of the stand-in's server (`IDS` of `fake-discord-protocol.ts`); a scenario for both asks
+ * the people of its world who they are.
+ */
 export const IDS = {
   team: 'T0000000001',
   otherTeam: 'T0000000002',
@@ -311,6 +380,11 @@ export type LimitOptions = {
 };
 
 export type WorldOptions = {
+  /**
+   * The chat service of the machine, by the name of its section of `config.json`: `slack` unless
+   * the scenario says `discord`. See "The chat service" at the top of this file.
+   */
+  chat?: ChatServiceName;
   /** The name of the machine. `test-machine` by default. */
   machine?: string;
   /**
@@ -325,9 +399,17 @@ export type WorldOptions = {
    * mode is not available, no agent can be launched, and the start logs an error.
    */
   autoAvailable?: boolean;
-  /** The bot's own identity; `IDS.botUser` of `IDS.app` by default. */
+  /**
+   * The bot's own identity; `IDS.botUser` of `IDS.app` by default. Under Discord the bot is the
+   * one of the stand-in's server, so no other user can be named, and `appId` is the application
+   * the connection reports: another one than the configured one makes the start fail, as in
+   * `startApp`.
+   */
   bot?: { userId?: string; appId?: string };
-  /** The workspace the connection reports. Another one than `IDS.team` makes the start fail, as in `startApp`. */
+  /**
+   * The workspace the connection reports. Another one than `IDS.team` makes the start fail, as in
+   * `startApp`. Slack only: the connection of Discord reports the server it was told.
+   */
   connectedTeamId?: string;
   /** The version of the bridge, for `!version`. */
   version?: string;
@@ -346,7 +428,15 @@ export type WorldOptions = {
   start?: boolean;
 };
 
-/** Who somebody is, as far as an event says it. */
+/**
+ * Who somebody is, as far as an event says it.
+ *
+ * Under Discord a person is a member of the stand-in's one server. A user id it does not know
+ * yet becomes a member, a bot when `botId` is there; `teamId` is that server and no other;
+ * `dmChannel` is the channel of the server at whose top they write, the machine's channel unless
+ * another is named; and `botAppId` and `clickAppId` cannot be played: Discord sends a click to
+ * the application whose bot wrote the message.
+ */
 export type Identity = {
   userId: string;
   teamId: string;
@@ -387,6 +477,17 @@ export type Clicked = {
   event: InboundAction;
 };
 
+/**
+ * Something a person did that the adapter of the chat service kept to itself: the bridge was
+ * handed no event for it.
+ */
+export type Kept = {
+  /** The message that was written, changed, deleted or clicked on. */
+  ref: MessageRef;
+  /** Why nothing was handed on, in the word of the adapter's conversion, such as `other_channel`. */
+  reason: string;
+};
+
 /** One message of a thread as the chat shows it now. */
 export type Seen = {
   /** `bridge`, or the name of the person who wrote it. */
@@ -407,7 +508,11 @@ export type Seen = {
   reactions: string[];
   /** The message mentions the owner as it stands. */
   mentionsOwner: boolean;
-  /** The message mentions the owner, or did before it was replaced: the owner was notified. */
+  /**
+   * The owner was notified of the message: it mentions the owner, or did before it was replaced.
+   * Under Discord only a message that was posted with the mention counts: a mention that an edit
+   * added is taken to notify nobody.
+   */
   notifiedOwner: boolean;
   /** How many times the message was replaced or edited. */
   updates: number;
@@ -436,10 +541,17 @@ export type LogLine = {
 export interface Person {
   readonly name: string;
   readonly userId: string;
+  /** The workspace they write in. Under Discord: the server. */
   readonly teamId: string;
-  /** The conversation of their direct messages with the bot. */
+  /**
+   * The conversation of their direct messages with the bot. Under Discord: the channel at whose
+   * top they write, which is the machine's channel for everybody but `world.outsider`.
+   */
   readonly dmChannel: string;
-  /** Write a message at the top level of the direct-message conversation with the bot. */
+  /**
+   * Write a message where a task is started: at the top level of the direct-message conversation
+   * with the bot, and under Discord at the top of `dmChannel`.
+   */
   dm(text: string, extras?: Extras): Promise<Sent>;
   /** Write a message at the top level of a channel. */
   post(channel: string, text: string, extras?: Extras): Promise<Sent>;
@@ -456,9 +568,33 @@ export interface Person {
   delete(message: Sent): Promise<Sent>;
   /** Click a button the message shows now, named by its action id or its label. Throws when there is none. */
   click(message: Seen | MessageRef, button: string): Promise<Clicked>;
-  /** Click a button the message showed earlier and does not show any more, on a screen that was not redrawn. */
+  /**
+   * Click a button the message showed earlier and does not show any more, on a screen that was
+   * not redrawn. Slack only: under Discord it throws, because the stand-in makes no click on a
+   * button a message does not show.
+   */
   clickStale(message: Seen | MessageRef, button: string): Promise<Clicked>;
 }
+
+/** What a world of Discord holds beside its fake chat. */
+export type DiscordSide = {
+  /**
+   * The stand-in's model of the owner's server: every message as Discord holds it, with the body
+   * of every request of the bot that made it what it is, the threads, the reactions and the
+   * clicks.
+   */
+  readonly model: DiscordWorld;
+  /**
+   * The body the outbound conversion built for a message of the bridge as it stands now: that of
+   * the request that posted it, or of its last edit. Throws for a message Discord was never sent.
+   */
+  body(message: Seen | MessageRef): Body;
+  /**
+   * What the conversion or the model held against something the bridge sent, one sentence each,
+   * oldest first. A clean run leaves this empty, and `assertClean()` fails for every entry.
+   */
+  readonly problems: readonly string[];
+};
 
 /** Everything a scenario works with. */
 export interface World {
@@ -487,6 +623,17 @@ export interface World {
    */
   renameProject(alias: string, to: string): void;
 
+  // ---- the chat service
+  /** The chat service of the machine: `slack` unless the scenario asked for `discord`. */
+  readonly chatService: ChatServiceName;
+  /**
+   * The builders of the chat profile the bridge writes under: what a scenario for both chat
+   * services compares the cards and texts of a thread with.
+   */
+  readonly renderer: Renderer;
+  /** What a world of Discord holds beside its fake chat; undefined under Slack. */
+  readonly discord: DiscordSide | undefined;
+
   // ---- the fakes
   readonly clock: ManualClock;
   readonly chat: FakeChat;
@@ -507,11 +654,19 @@ export interface World {
 
   // ---- people
   readonly owner: Person;
-  /** Another user of the owner's workspace. */
+  /** Another user of the owner's workspace. Under Discord: another member of the server. */
   readonly stranger: Person;
-  /** The owner's user id in another workspace: only the workspace tells them apart. */
+  /**
+   * The owner's user id in another workspace: only the workspace tells them apart. Under Discord:
+   * the owner in the channel of another machine of the same server, where this machine is told
+   * nothing; in the machine's own channel the same user is `owner`, so the outsider does nothing
+   * there.
+   */
   readonly outsider: Person;
-  /** An app that posts with the owner's user id: only the bot id tells its messages from typed ones. */
+  /**
+   * An app that posts with the owner's user id: only the bot id tells its messages from typed
+   * ones. Under Discord, where no app writes under the id of a person: another bot of the server.
+   */
   readonly bot: Person;
   person(name: string, identity: Identity): Person;
   /** Hand an event to the bridge once more, as the chat service does when it delivers again. */
@@ -520,6 +675,11 @@ export interface World {
   deliver(inbound: Inbound): Promise<boolean>;
   /** The action must be left unacknowledged by the bridge; resolves with what was sent. */
   unacknowledged<T>(action: Promise<T>): Promise<T>;
+  /**
+   * The action must be kept by the adapter, which hands the bridge no event for it; resolves with
+   * where the message stands and why. Under Slack no action is kept.
+   */
+  unheard(action: Promise<unknown>): Promise<Kept>;
   /** Every event the bridge was handed, oldest first, over all runs. */
   readonly handed: readonly Handed[];
 
@@ -535,7 +695,11 @@ export interface World {
 
   // ---- what the owner sees
   thread(place: Place): Seen[];
-  /** The top-level messages of a conversation; the owner's direct messages by default. */
+  /**
+   * The top-level messages of a conversation; by default the one in which the owner starts a
+   * task and the bridge speaks to the owner outside one: the owner's direct messages, and under
+   * Discord the machine's channel.
+   */
   topLevel(channel?: string): Seen[];
   transcript(place: Place): string;
   /** How many messages of the bridge in the thread notified the owner. */
@@ -555,6 +719,112 @@ export interface World {
   assertClean(): void;
   dispose(): Promise<void>;
 }
+
+// ----------------------------------------------------------------------------- the dialect of a chat service
+
+/** A message a person wrote, as the world keeps it. */
+export type Written = {
+  by: string;
+  ref: MessageRef;
+  threadTs: string | undefined;
+  text: string;
+  edits: number;
+  /** Where it stands among everything in chat: how many calls of the bridge came before it, and its turn among the messages of people. */
+  after: number;
+  turn: number;
+};
+
+/**
+ * What the adapter of a chat service makes of something a person did: the event it hands to the
+ * bridge for it, or the word of its conversion for why it keeps the deed to itself. `beside`
+ * holds what the chat service sends for the same deed and the adapter hands on as well, in its
+ * order: it reaches the bridge in front of the event.
+ */
+export type Heard<Event extends Inbound> =
+  | { event: Event; beside?: readonly Inbound[] }
+  | { event?: undefined; kept: string; beside?: readonly Inbound[] };
+
+/**
+ * One person as a dialect plays them. Each function does the deed in the chat, so that it is
+ * done when the function returns, and answers with what the adapter makes of it.
+ */
+export type Actor = {
+  readonly userId: string;
+  readonly teamId: string;
+  /** Where they write a message that starts a task. */
+  readonly dmChannel: string;
+  /** Write a message with `files` files; `ref` is where it stands in the fake chat. */
+  write(where: PostTarget, text: string, files: number): Heard<InboundMessage> & { ref: MessageRef };
+  edit(note: Written, text: string): Heard<InboundMessage>;
+  /** The chat service adds the preview of a link to the message. */
+  preview(note: Written): Heard<InboundMessage>;
+  delete(note: Written): Heard<InboundMessage>;
+  /** Click `button` of the message at `on`. `stale` says that the message does not show the button any more. */
+  press(on: MessageRef, button: Button, stale: boolean): Heard<InboundAction>;
+};
+
+/** What a dialect is handed of the world it plays in. */
+export type Backstage = {
+  /** Whether a process of the bridge is up. Without one the chat service has nobody to send an event to. */
+  up(): boolean;
+  /** Hand the bridge the event of something it did itself, as the chat service does. Whatever becomes of it is the bridge's. */
+  echo(inbound: Inbound): void;
+  /** Something went wrong inside the harness itself: the scenario does not end clean. */
+  mishap(text: string): void;
+  /** Whether a message of the bridge is written to mention the owner, as `Seen.mentionsOwner` says it. */
+  mentionsOwner(content: Outgoing): boolean;
+};
+
+/**
+ * The part of a dialect that moves: the fake chat of one world, what the chat service sends the
+ * bridge about what the bridge did, and the people.
+ */
+export type Play = {
+  readonly chat: FakeChat;
+  /**
+   * Each of the four is called right after the fake chat took the call of that name, with the
+   * arguments of the call. It answers with what happens when the answer to the call is back: the
+   * chat service tells the bridge of what the bridge did.
+   */
+  post(to: PostTarget, message: Outgoing): () => void;
+  update(ref: MessageRef, message: Outgoing): () => void;
+  react(ref: MessageRef, emoji: string): () => void;
+  upload(to: PostTarget, shared: ChatFile): () => void;
+  /** A process of the bridge connects: what its adapter knows begins anew. */
+  connected(): void;
+  /** One more person. */
+  actor(name: string, who: Identity): Actor;
+  /** What the dialect itself holds against what the bridge sent, one sentence each. */
+  problems(): string[];
+  /** What a world of Discord shows of itself. */
+  readonly discord?: DiscordSide;
+};
+
+/**
+ * Everything of a world that belongs to its chat service: see "The chat service" at the top of
+ * this file. Slack's stands below; Discord's is `dialect-discord.ts`.
+ */
+export type Dialect = {
+  readonly name: ChatServiceName;
+  /** The section of `config.json` that names the chat service, under its key. */
+  readonly section: Readonly<Record<string, unknown>>;
+  /** Read a configuration as the daemon of such a machine reads its `config.json`. */
+  parse(json: unknown, home: string): Config;
+  /** Who the bot is, as the connection says it once it is up. */
+  readonly bot: ConnectedBot;
+  /** The conversation in which the owner starts a task, and in which the bridge speaks to the owner outside one. */
+  readonly ownerChannel: string;
+  /**
+   * Whether a mention that an edit adds to a message notifies whom it names, as a mention in a
+   * new message does. Where it does not, only a message that was posted with the mention of the
+   * owner counts as one the owner was notified of (`Seen.notifiedOwner`).
+   */
+  readonly editsNotify: boolean;
+  /** Who the four people of every world are. */
+  readonly cast: Readonly<Record<'owner' | 'stranger' | 'outsider' | 'bot', Identity>>;
+  /** Make the fake chat of a world and everything of the dialect that moves, on the clock of that world. */
+  stage(clock: ManualClock, config: Config, backstage: Backstage): Play;
+};
 
 // ----------------------------------------------------------------------------- requests and scripts
 
@@ -821,6 +1091,263 @@ function envelopeOf(event: Payload, teamId: string, appId: string): Payload {
   return { type: 'event_callback', team_id: teamId, api_app_id: appId, event };
 }
 
+// ----------------------------------------------------------------------------- Slack's dialect
+
+/**
+ * The dialect of Slack: a deed of a person is the payload of Slack's event for it, read by the
+ * conversions of the Slack adapter (`slack-text.ts`); a place is a conversation and a timestamp,
+ * which is the time a message was sent; and the fake chat holds the bridge to Slack's chat
+ * profile and its rules. The adapter hands every event on, so no deed is kept.
+ */
+function slackDialect(options: WorldOptions): Dialect {
+  const self = { userId: options.bot?.userId ?? IDS.botUser, appId: options.bot?.appId ?? IDS.app };
+  return {
+    name: 'slack',
+    section: { slack: { teamId: IDS.team, ownerUserId: IDS.owner } },
+    parse: (json, home) => parseConfig(json, { home }),
+    bot: { teamId: options.connectedTeamId ?? IDS.team, appId: self.appId, botUserId: self.userId },
+    ownerChannel: IDS.dm,
+    editsNotify: true,
+    cast: {
+      owner: { userId: IDS.owner, teamId: IDS.team, dmChannel: IDS.dm },
+      stranger: { userId: IDS.stranger, teamId: IDS.team },
+      outsider: { userId: IDS.owner, teamId: IDS.otherTeam },
+      bot: { userId: IDS.owner, teamId: IDS.team, botId: IDS.otherBot, botAppId: IDS.otherApp },
+    },
+
+    stage(clock, _config, backstage) {
+      const chat = new FakeChat(clock, IDS.owner);
+      /** The message of every person as the service holds it now, by its place. */
+      const held = new Map<string, Payload>();
+      let lastStamp = 0;
+      let people = 0;
+
+      /**
+       * A timestamp of the service for something that is no message of the fake chat: the time of a
+       * click, an event around a message. Seconds and microseconds of the clock, never twice the same
+       * and never going back; odd, so that none equals a timestamp the fake chat gave a message.
+       */
+      function stamp(): string {
+        let micros = clock.now() * 1000 + 1;
+        if (micros <= lastStamp) micros = lastStamp + 2;
+        lastStamp = micros;
+        return `${Math.floor(micros / 1_000_000)}.${String(micros % 1_000_000).padStart(6, '0')}`;
+      }
+
+      /** Hand the bridge the event of something it did itself, as the service does. */
+      function echo(event: Payload): void {
+        if (!backstage.up()) return;
+        const inbound = toInboundMessage(event, envelopeOf(event, IDS.team, self.appId));
+        if (inbound === undefined) {
+          backstage.mishap('harness: the event of a message of the bridge could not be read as one');
+          return;
+        }
+        backstage.echo(inbound);
+      }
+
+      /** A message of the bridge as the service holds it: its user is the bot, and it names the bot and its app. */
+      function bridgeWritten(
+        ts: string,
+        threadTs: string | undefined,
+        content: Outgoing | undefined,
+      ): Payload {
+        const text =
+          content === undefined ? '' : content.kind === 'markdown' ? content.text : content.card.fallback;
+        return {
+          type: 'message',
+          user: self.userId,
+          bot_id: IDS.bot,
+          app_id: self.appId,
+          team: IDS.team,
+          ts,
+          text,
+          ...(threadTs === undefined ? {} : { thread_ts: threadTs }),
+        };
+      }
+
+      const placeOf = (ref: MessageRef): string => `${ref.channel} ${ref.ts}`;
+
+      /** The message of a person as the service holds it now. */
+      function heldAt(ref: MessageRef): Payload {
+        const payload = held.get(placeOf(ref));
+        if (payload === undefined) throw new Error('harness: the service holds no such message of a person');
+        return payload;
+      }
+
+      return {
+        chat,
+
+        post(to, message) {
+          // The fake has made the message, or refused the call, by the time the call returns.
+          const made = chat.calls('post').at(-1)?.ref;
+          return () => {
+            if (made === undefined) return;
+            const profile = {
+              id: IDS.bot,
+              app_id: self.appId,
+              team_id: IDS.team,
+              name: 'bridge',
+              deleted: false,
+            };
+            const event = { ...bridgeWritten(made.ts, to.threadTs, message), bot_profile: profile };
+            echo(messageEvent(event, made.channel));
+          };
+        },
+
+        update(ref, message) {
+          const call = chat.calls('update').at(-1);
+          const applied = call !== undefined && (call.error === undefined || call.answerLost);
+          const shown = applied ? chat.message(ref) : undefined;
+          return () => {
+            if (shown === undefined) return;
+            const before = bridgeWritten(ref.ts, shown.threadTs, shown.versions.at(-2));
+            const after = bridgeWritten(ref.ts, shown.threadTs, message);
+            echo(changedEvent(before, after, ref.channel, stamp()));
+          };
+        },
+
+        // The service tells the bridge nothing of a reaction of its own.
+        react: () => () => {},
+
+        upload(to, shared) {
+          const call = chat.calls('upload').at(-1);
+          const there = call !== undefined && (call.error === undefined || call.answerLost);
+          return () => {
+            if (!there) return;
+            // A file of the bot comes back with the bot and its app, and without the profile of a bot.
+            const event = {
+              ...bridgeWritten(stamp(), to.threadTs, undefined),
+              subtype: 'file_share',
+              files: [{ id: 'F0000000000', name: shared.name, user: self.userId }],
+            };
+            echo(messageEvent(event, to.channel));
+          };
+        },
+
+        // The Slack adapter keeps nothing from one event to the next.
+        connected() {},
+
+        actor(_name, who) {
+          people += 1;
+          const dmChannel = who.dmChannel ?? `D${String(100 + people).padStart(10, '0')}`;
+
+          /** The event of a message, an edit or a deletion as the adapter hands it over. */
+          function eventOf(event: Payload): InboundMessage {
+            const inbound = toInboundMessage(event, envelopeOf(event, who.teamId, self.appId));
+            if (inbound === undefined) {
+              throw new Error('harness: a payload it built could not be read as an event');
+            }
+            return inbound;
+          }
+
+          return {
+            userId: who.userId,
+            teamId: who.teamId,
+            dmChannel,
+
+            write(where, text, files) {
+              // Planted first, so that the timestamp of the message is the chat's own.
+              const ref = chat.userMessage(where, text);
+              const payload = writtenMessage(who, ref.ts, where, text, files);
+              held.set(placeOf(ref), payload);
+              return { ref, event: eventOf(messageEvent(payload, ref.channel)) };
+            },
+
+            edit(note, text) {
+              const before = heldAt(note.ref);
+              const eventTs = stamp();
+              const { text: _text, blocks: _blocks, ...rest } = before;
+              const after: Payload = {
+                ...rest,
+                ...typedWords(text),
+                edited: { user: who.userId, ts: eventTs },
+              };
+              held.set(placeOf(note.ref), after);
+              return { event: eventOf(changedEvent(before, after, note.ref.channel, eventTs)) };
+            },
+
+            preview(note) {
+              const before = heldAt(note.ref);
+              // The message as it was, with what the service found behind a link: nobody edited it.
+              const found = {
+                id: 1,
+                from_url: 'https://example.invalid/page',
+                original_url: 'https://example.invalid/page',
+                fallback: 'A page',
+                title: 'A page',
+                service_name: 'example.invalid',
+              };
+              const after: Payload = { ...before, attachments: [found] };
+              held.set(placeOf(note.ref), after);
+              return { event: eventOf(changedEvent(before, after, note.ref.channel, stamp())) };
+            },
+
+            delete(note) {
+              chat.deleteMessage(note.ref);
+              return { event: eventOf(deletedEvent(heldAt(note.ref), note.ref.channel, stamp())) };
+            },
+
+            // A screen that was not redrawn sends the click of a button the message has lost like any other.
+            press(on, button) {
+              const shown = chat.message(on);
+              const thread = shown.threadTs === undefined ? {} : { thread_ts: shown.threadTs };
+              const body: Payload = {
+                type: 'block_actions',
+                user: { id: who.userId, team_id: who.teamId },
+                api_app_id: who.clickAppId ?? self.appId,
+                team: { id: who.teamId },
+                container: {
+                  type: 'message',
+                  message_ts: on.ts,
+                  channel_id: on.channel,
+                  is_ephemeral: false,
+                  ...thread,
+                },
+                channel: { id: on.channel },
+                message: {
+                  type: 'message',
+                  user: self.userId,
+                  bot_id: IDS.bot,
+                  app_id: self.appId,
+                  ts: on.ts,
+                  ...thread,
+                },
+                trigger_id: `${stamp()}.scenario`,
+                actions: [
+                  {
+                    type: 'button',
+                    action_id: button.actionId,
+                    block_id: 'actions',
+                    text: { type: 'plain_text', text: button.label },
+                    value: button.value,
+                    action_ts: stamp(),
+                  },
+                ],
+              };
+              const event = toInboundAction(body);
+              if (event === undefined) {
+                throw new Error('harness: a click it built could not be read as an event');
+              }
+              return { event };
+            },
+          };
+        },
+
+        problems: () => [],
+      };
+    },
+  };
+}
+
+/**
+ * The dialect of Discord. Its module is loaded for a world of Discord and for no other, as the
+ * daemon loads the adapter of the chat service its machine is configured for.
+ */
+async function discordDialect(options: WorldOptions): Promise<Dialect> {
+  const { discordDialect: make } = await import('./dialect-discord.ts');
+  return make(options);
+}
+
 // ----------------------------------------------------------------------------- small things
 
 /** A promise that never settles: what a process that died is left with. */
@@ -899,6 +1426,19 @@ class Unacknowledged extends Error {
   }
 }
 
+/** The adapter kept something a person did to itself: the bridge was handed no event for it. */
+class Unheard extends Error {
+  readonly kept: Kept;
+
+  constructor(what: string, kept: Kept) {
+    super(
+      `${what}: the adapter handed the bridge no event for it (${kept.reason}). A scenario that expects that wraps the action in world.unheard(...).`,
+    );
+    this.name = 'Unheard';
+    this.kept = kept;
+  }
+}
+
 // ----------------------------------------------------------------------------- one run of the bridge
 
 /** Whether a process of the bridge lives, and what it has in flight. Its ports look here before they do anything. */
@@ -928,20 +1468,6 @@ type Run = {
   onTheWay: Map<string, number>;
   /** Ends what only the process held: its timers and its hold on the machine. */
   bury(): void;
-};
-
-/** A message a person wrote. */
-type Written = {
-  by: string;
-  ref: MessageRef;
-  threadTs: string | undefined;
-  text: string;
-  /** The message as the service holds it now. */
-  payload: Payload;
-  edits: number;
-  /** Where it stands among everything in chat: how many calls of the bridge came before it, and its turn among the messages of people. */
-  after: number;
-  turn: number;
 };
 
 /** The world of the scenario that is running, until `endScenario` ended it. */
@@ -974,7 +1500,8 @@ export async function endScenario(): Promise<void> {
 
 /**
  * Build the world of one scenario and, unless `options.start` is false, start its bridge.
- * @throws when the world of an earlier scenario is still open.
+ * @throws when the world of an earlier scenario is still open, and when the world cannot be made
+ *   or started: nothing of it is left then, its temporary home included.
  */
 export async function createWorld(options: WorldOptions = {}): Promise<World> {
   if (openWorld !== undefined) {
@@ -982,6 +1509,10 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       'createWorld: the world of an earlier scenario is still open. Every scenario file needs `afterEach(endScenario)`, and a scenario has one world.',
     );
   }
+
+  // --------------------------------------------------------------------------- the chat service
+
+  const dialect = options.chat === 'discord' ? await discordDialect(options) : slackDialect(options);
 
   // --------------------------------------------------------------------------- the machine
 
@@ -1024,10 +1555,10 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
   let defaultProject = defaultAlias;
   /** The configuration of the machine as a daemon that starts now reads it. */
   const configured = (): Config =>
-    parseConfig(
+    dialect.parse(
       {
         machine: { name: options.machine ?? 'test-machine' },
-        slack: { teamId: IDS.team, ownerUserId: IDS.owner },
+        ...dialect.section,
         defaults: { agent: 'claude', project: defaultProject },
         projects: Object.fromEntries(registered),
         agents: { claude: { model: MODEL, region: REGION } },
@@ -1041,7 +1572,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
         },
         notify: { mentionAfterSec: options.limits?.mentionAfterSec },
       },
-      { home },
+      home,
     );
   let config: Config;
   let files: World['files'];
@@ -1067,8 +1598,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     options.autoAvailable === false
       ? { ok: false, reason: 'the scenario plays a machine whose sandbox does not work' }
       : { ok: true };
-  const self = { userId: options.bot?.userId ?? IDS.botUser, appId: options.bot?.appId ?? IDS.app };
-  const identity = { teamId: options.connectedTeamId ?? IDS.team, appId: self.appId, botUserId: self.userId };
+  const identity = dialect.bot;
   const base: BaseEnv = { path: '/usr/bin:/bin', home, tmpdir: join(home, 'tmp') };
   const agentSecrets: Readonly<Record<string, string>> = { AWS_BEARER_TOKEN_BEDROCK: AGENT_CREDENTIAL };
   const limits: SessionsDeps['limits'] = limitsOf(config, totalMemoryBytes);
@@ -1076,13 +1606,36 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
   // --------------------------------------------------------------------------- what outlives a process
 
   const clock = new ManualClock(options.startAt);
-  const chat = new FakeChat(clock, IDS.owner);
-  const driver = new FakeDriver({ ...options.driver, agent: 'claude' });
+  let play: Play;
+  let driver: FakeDriver;
+  let cast: Record<keyof Dialect['cast'], Person>;
+  try {
+    play = dialect.stage(clock, config, {
+      up: () => current !== undefined,
+      echo,
+      mishap: (text) => {
+        mishaps.push(text);
+      },
+      mentionsOwner: (content) => startsWithMention(content, ownerMention),
+    });
+    driver = new FakeDriver({ ...options.driver, agent: 'claude' });
+    cast = {
+      owner: person('owner', dialect.cast.owner),
+      stranger: person('stranger', dialect.cast.stranger),
+      outsider: person('outsider', dialect.cast.outsider),
+      bot: person('bot', dialect.cast.bot),
+    };
+  } catch (error) {
+    // A world whose chat, driver or people cannot be made leaves no home behind.
+    removeHome();
+    throw error;
+  }
+  const { chat } = play;
   const processes = new FakeProcesses();
   const awake = new FakeAwake();
   const counter = new CounterIds();
   const log: LogLine[] = [];
-  const ownerMention = `<@${IDS.owner}>`;
+  const ownerMention = chat.profile.mention.write(chat.ownerUserId);
 
   /** What the next start finds, and while a run is up the store of that run. */
   let store = new MemoryStore(clock);
@@ -1099,19 +1652,6 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
   const written: Written[] = [];
   /** Every event the bridge was handed. */
   const handed: Handed[] = [];
-  let lastStamp = 0;
-
-  /**
-   * A timestamp of the service for something that is no message of the fake chat: the time of a
-   * click, an event around a message. Seconds and microseconds of the clock, never twice the same
-   * and never going back; odd, so that none equals a timestamp the fake chat gave a message.
-   */
-  function stamp(): string {
-    let micros = clock.now() * 1000 + 1;
-    if (micros <= lastStamp) micros = lastStamp + 2;
-    lastStamp = micros;
-    return `${Math.floor(micros / 1_000_000)}.${String(micros % 1_000_000).padStart(6, '0')}`;
-  }
 
   // --------------------------------------------------------------------------- the ports of one process
 
@@ -1199,35 +1739,18 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
   }
 
   /** Hand the bridge the event of something it did itself, as the service does. Whatever becomes of it is the bridge's. */
-  function echo(event: Payload): void {
+  function echo(inbound: Inbound): void {
     const run = current;
     if (run === undefined) return;
-    const inbound = toInboundMessage(event, envelopeOf(event, IDS.team, self.appId));
-    if (inbound === undefined) {
-      mishaps.push('harness: the event of a message of the bridge could not be read as one');
-      return;
-    }
     handed.push({ event: inbound, echo: true });
     run.bridgeReady.then((bridge) => bridge.handle(inbound)).catch(() => {});
   }
 
-  /** A message of the bridge as the service holds it: its user is the bot, and it names the bot and its app. */
-  function bridgeWritten(ts: string, threadTs: string | undefined, content: Outgoing | undefined): Payload {
-    const text =
-      content === undefined ? '' : content.kind === 'markdown' ? content.text : content.card.fallback;
-    return {
-      type: 'message',
-      user: self.userId,
-      bot_id: IDS.bot,
-      app_id: self.appId,
-      team: IDS.team,
-      ts,
-      text,
-      ...(threadTs === undefined ? {} : { thread_ts: threadTs }),
-    };
-  }
-
-  /** The chat as one process reaches it. A request of a process that died never comes back. */
+  /**
+   * The chat as one process reaches it. A request of a process that died never comes back. What
+   * the chat service tells the bridge of a call is the dialect's to say: it is asked when the fake
+   * has taken the call, and what it answers with is done when the answer to the call is back.
+   */
   function chatOf(life: Life): ChatPort {
     const flight = <T>(request: Promise<T>, arrived: () => void): Promise<T> => {
       life.chatInFlight += 1;
@@ -1245,53 +1768,22 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       post(to, message) {
         if (!life.alive) return never();
         const request = chat.post(to, message);
-        // The fake has made the message, or refused the call, by the time the call returns.
-        const made = chat.calls('post').at(-1)?.ref;
-        return flight(request, () => {
-          if (made === undefined) return;
-          const profile = {
-            id: IDS.bot,
-            app_id: self.appId,
-            team_id: IDS.team,
-            name: 'bridge',
-            deleted: false,
-          };
-          const event = { ...bridgeWritten(made.ts, to.threadTs, message), bot_profile: profile };
-          echo(messageEvent(event, made.channel));
-        });
+        return flight(request, play.post(to, message));
       },
       update(ref, message) {
         if (!life.alive) return never();
         const request = chat.update(ref, message);
-        const call = chat.calls('update').at(-1);
-        const applied = call !== undefined && (call.error === undefined || call.answerLost);
-        const shown = applied ? chat.message(ref) : undefined;
-        return flight(request, () => {
-          if (shown === undefined) return;
-          const before = bridgeWritten(ref.ts, shown.threadTs, shown.versions.at(-2));
-          const after = bridgeWritten(ref.ts, shown.threadTs, message);
-          echo(changedEvent(before, after, ref.channel, stamp()));
-        });
+        return flight(request, play.update(ref, message));
       },
       react(ref, emoji) {
         if (!life.alive) return never();
-        return flight(chat.react(ref, emoji), () => {});
+        const request = chat.react(ref, emoji);
+        return flight(request, play.react(ref, emoji));
       },
       upload(to, shared) {
         if (!life.alive) return never();
         const request = chat.upload(to, shared);
-        const call = chat.calls('upload').at(-1);
-        const there = call !== undefined && (call.error === undefined || call.answerLost);
-        return flight(request, () => {
-          if (!there) return;
-          // A file of the bot comes back with the bot and its app, and without the profile of a bot.
-          const event = {
-            ...bridgeWritten(stamp(), to.threadTs, undefined),
-            subtype: 'file_share',
-            files: [{ id: 'F0000000000', name: shared.name, user: self.userId }],
-          };
-          echo(messageEvent(event, to.channel));
-        });
+        return flight(request, play.upload(to, shared));
       },
     };
   }
@@ -1401,6 +1893,8 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     const ids = idsOf(life);
     const onTheWay = new Map<string, number>();
     const runStore = store;
+    // A new process knows nothing of what the adapter of the one before it had learned.
+    play.connected();
 
     let announceBridge: (value: Bridge) => void = () => {};
     let refuseBridge: (reason: unknown) => void = () => {};
@@ -1630,12 +2124,46 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     }
   }
 
-  /** Hand over the event of an action and let everything come to rest. */
-  async function act<T>(what: string, inbound: Inbound, sent: T): Promise<T> {
+  /**
+   * Hand over the event of an action and let everything come to rest. What the chat service sends
+   * beside that event (`beside`) reaches the bridge in front of it, back to back.
+   */
+  async function act<T>(
+    what: string,
+    inbound: Inbound,
+    sent: T,
+    beside: readonly Inbound[] = [],
+  ): Promise<T> {
+    const others = beside.map((event) => hand(event, what));
     const acknowledged = await hand(inbound, what);
+    if (others.length > 0) await Promise.all(others);
     await settle();
     if (!acknowledged) throw new Unacknowledged(what, sent);
     return sent;
+  }
+
+  /** The adapter kept a deed to itself: hand over what came beside it, come to rest, and say so. */
+  async function keptBack(what: string, kept: Kept, beside: readonly Inbound[]): Promise<never> {
+    await Promise.all(beside.map((event) => hand(event, what)));
+    await settle();
+    throw new Unheard(what, kept);
+  }
+
+  /**
+   * What becomes of a deed: its event is handed over, with `sent` of that event as what the
+   * action returns, or the action throws because the adapter kept the deed at `at` to itself.
+   */
+  function heard<Event extends Inbound, T>(
+    what: string,
+    deed: Heard<Event>,
+    at: MessageRef,
+    sent: (event: Event) => T,
+  ): Promise<T> {
+    const beside = deed.beside ?? [];
+    if ('kept' in deed) {
+      return keptBack(what, { ref: { channel: at.channel, ts: at.ts }, reason: deed.kept }, beside);
+    }
+    return act(what, deed.event, sent(deed.event), beside);
   }
 
   async function unacknowledged<T>(action: Promise<T>): Promise<T> {
@@ -1646,6 +2174,16 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       throw error;
     }
     return assert.fail('the bridge acknowledged the event, and the scenario said it would not');
+  }
+
+  async function unheard(action: Promise<unknown>): Promise<Kept> {
+    try {
+      await action;
+    } catch (error) {
+      if (error instanceof Unheard) return error.kept;
+      throw error;
+    }
+    return assert.fail('the adapter handed the event on, and the scenario said it would keep it');
   }
 
   async function deliver(inbound: Inbound): Promise<boolean> {
@@ -1681,18 +2219,8 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
   // --------------------------------------------------------------------------- people
 
-  let people = 0;
-
   function person(name: string, who: Identity): Person {
-    people += 1;
-    const dmChannel = who.dmChannel ?? `D${String(100 + people).padStart(10, '0')}`;
-
-    /** The event of a message, an edit or a deletion as the adapter hands it over. */
-    function eventOf(event: Payload): InboundMessage {
-      const inbound = toInboundMessage(event, envelopeOf(event, who.teamId, self.appId));
-      if (inbound === undefined) throw new Error('harness: a payload it built could not be read as an event');
-      return inbound;
-    }
+    const actor = play.actor(name, who);
 
     function sentOf(note: Written, event: InboundMessage): Sent {
       return {
@@ -1707,21 +2235,19 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     async function write(where: PostTarget, text: string, extras: Extras | undefined): Promise<Sent> {
       const what = `${name} writes`;
       up(what);
-      const ref = chat.userMessage(where, text);
+      const deed = actor.write(where, text, extras?.files ?? 0);
       const note: Written = {
         by: name,
-        ref,
+        ref: deed.ref,
         threadTs: where.threadTs,
         text,
-        payload: writtenMessage(who, ref.ts, where, text, extras?.files ?? 0),
         edits: 0,
         after: chat.calls().length,
         turn: written.length,
       };
       written.push(note);
       typed.push(text);
-      const event = eventOf(messageEvent(note.payload, ref.channel));
-      return act(what, event, sentOf(note, event));
+      return heard<InboundMessage, Sent>(what, deed, note.ref, (event) => sentOf(note, event));
     }
 
     /** The message of this person that `sent` names, as it is now. */
@@ -1747,54 +2273,18 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       return buttons.map((each) => `"${each.label}" (${each.actionId})`).join(', ');
     }
 
-    async function press(what: string, on: MessageRef, button: Button): Promise<Clicked> {
+    async function press(what: string, on: MessageRef, button: Button, stale: boolean): Promise<Clicked> {
       up(what);
-      const shown = chat.message(on);
-      const thread = shown.threadTs === undefined ? {} : { thread_ts: shown.threadTs };
-      const body: Payload = {
-        type: 'block_actions',
-        user: { id: who.userId, team_id: who.teamId },
-        api_app_id: who.clickAppId ?? self.appId,
-        team: { id: who.teamId },
-        container: {
-          type: 'message',
-          message_ts: on.ts,
-          channel_id: on.channel,
-          is_ephemeral: false,
-          ...thread,
-        },
-        channel: { id: on.channel },
-        message: {
-          type: 'message',
-          user: self.userId,
-          bot_id: IDS.bot,
-          app_id: self.appId,
-          ts: on.ts,
-          ...thread,
-        },
-        trigger_id: `${stamp()}.scenario`,
-        actions: [
-          {
-            type: 'button',
-            action_id: button.actionId,
-            block_id: 'actions',
-            text: { type: 'plain_text', text: button.label },
-            value: button.value,
-            action_ts: stamp(),
-          },
-        ],
-      };
-      const event = toInboundAction(body);
-      if (event === undefined) throw new Error('harness: a click it built could not be read as an event');
-      return act(what, event, { by: name, on, button, event });
+      const deed = actor.press(on, button, stale);
+      return heard(what, deed, on, (event) => ({ by: name, on, button, event }));
     }
 
     return {
       name,
-      userId: who.userId,
-      teamId: who.teamId,
-      dmChannel,
-      dm: (text, extras) => write({ channel: dmChannel }, text, extras),
+      userId: actor.userId,
+      teamId: actor.teamId,
+      dmChannel: actor.dmChannel,
+      dm: (text, extras) => write({ channel: actor.dmChannel }, text, extras),
       post: (channel, text, extras) => write({ channel }, text, extras),
       reply: (to, text, extras) => write(threadTarget(to), text, extras),
 
@@ -1802,45 +2292,27 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
         const what = `${name} edits`;
         up(what);
         const note = own(message, what);
-        const before = note.payload;
-        const eventTs = stamp();
-        const { text: _text, blocks: _blocks, ...rest } = before;
-        const after: Payload = { ...rest, ...typedWords(text), edited: { user: who.userId, ts: eventTs } };
-        note.payload = after;
+        const deed = actor.edit(note, text);
         note.text = text;
         note.edits += 1;
         typed.push(text);
-        const event = eventOf(changedEvent(before, after, note.ref.channel, eventTs));
-        return act(what, event, sentOf(note, event));
+        return heard(what, deed, note.ref, (event) => sentOf(note, event));
       },
 
       async preview(message) {
         const what = `the chat service adds a preview to a message of ${name}`;
         up(what);
         const note = own(message, what);
-        const before = note.payload;
-        // The message as it was, with what the service found behind a link: nobody edited it.
-        const found = {
-          id: 1,
-          from_url: 'https://example.invalid/page',
-          original_url: 'https://example.invalid/page',
-          fallback: 'A page',
-          title: 'A page',
-          service_name: 'example.invalid',
-        };
-        const after: Payload = { ...before, attachments: [found] };
-        note.payload = after;
-        const event = eventOf(changedEvent(before, after, note.ref.channel, stamp()));
-        return act(what, event, sentOf(note, event));
+        const deed = actor.preview(note);
+        return heard(what, deed, note.ref, (event) => sentOf(note, event));
       },
 
       async delete(message) {
         const what = `${name} deletes`;
         up(what);
         const note = own(message, what);
-        chat.deleteMessage(note.ref);
-        const event = eventOf(deletedEvent(note.payload, note.ref.channel, stamp()));
-        return act(what, event, sentOf(note, event));
+        const deed = actor.delete(note);
+        return heard(what, deed, note.ref, (event) => sentOf(note, event));
       },
 
       async click(message, button) {
@@ -1856,7 +2328,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
             `${what}: the message at ${on.ts} has no such button now. It shows ${names(buttons)}.`,
           );
         }
-        return press(what, on, found);
+        return press(what, on, found, false);
       },
 
       async clickStale(message, button) {
@@ -1873,7 +2345,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
         if (earlier === undefined) {
           throw new Error(`${what}: the message at ${on.ts} never showed such a button`);
         }
-        return press(what, on, earlier);
+        return press(what, on, earlier, true);
       },
     };
   }
@@ -1896,7 +2368,10 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       buttons: content.kind === 'card' ? [...(content.card.buttons ?? [])] : [],
       reactions: [...message.reactions],
       mentionsOwner: startsWithMention(content, ownerMention),
-      notifiedOwner: message.versions.some((version) => startsWithMention(version, ownerMention)),
+      // Where an edit notifies nobody, the owner heard of the message only as it was posted.
+      notifiedOwner: (dialect.editsNotify ? message.versions : message.versions.slice(0, 1)).some((version) =>
+        startsWithMention(version, ownerMention),
+      ),
       updates: message.updates,
     };
     if (content.kind === 'card') seen.card = content.card;
@@ -1966,7 +2441,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     return seenWhere(channel, (ts, inThread) => ts === threadTs || inThread === threadTs);
   }
 
-  function topLevel(channel: string = IDS.dm): Seen[] {
+  function topLevel(channel: string = dialect.ownerChannel): Seen[] {
     return seenWhere(channel, (ts, inThread) => ts !== undefined && inThread === undefined);
   }
 
@@ -2036,6 +2511,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     attempt(() => chat.assertClean());
     attempt(() => driver.assertClean());
     attempt(() => processes.assertClean());
+    found.push(...play.problems());
     if (chat.pendingFailures() > 0) {
       found.push(
         `${chat.pendingFailures()} failure(s) that the scenario injected into the chat never met a call: the fault it was about did not happen`,
@@ -2165,7 +2641,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     },
     limits,
     files,
-    botMention: `<@${self.userId}>`,
+    botMention: `<@${identity.botUserId}>`,
     project(alias = defaultProject) {
       const entry = registered.find(([known]) => known === alias);
       if (entry === undefined) throw new Error(`project(): this world has no project ${alias}`);
@@ -2174,6 +2650,10 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     file,
     removeProject,
     renameProject,
+
+    chatService: dialect.name,
+    renderer: createRenderer(chat.profile),
+    discord: play.discord,
 
     clock,
     chat,
@@ -2200,14 +2680,15 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       return current !== undefined;
     },
 
-    owner: person('owner', { userId: IDS.owner, teamId: IDS.team, dmChannel: IDS.dm }),
-    stranger: person('stranger', { userId: IDS.stranger, teamId: IDS.team }),
-    outsider: person('outsider', { userId: IDS.owner, teamId: IDS.otherTeam }),
-    bot: person('bot', { userId: IDS.owner, teamId: IDS.team, botId: IDS.otherBot, botAppId: IDS.otherApp }),
+    owner: cast.owner,
+    stranger: cast.stranger,
+    outsider: cast.outsider,
+    bot: cast.bot,
     person,
     redeliver,
     deliver,
     unacknowledged,
+    unheard,
     handed,
 
     settle,

@@ -1,9 +1,12 @@
 /**
  * The fake chat made for another chat profile than Slack's, the toy's and Discord's: it holds
  * what it is sent to that chat profile's limits and to the judge of its rules. And the fake chat
- * that is told what a place of its chat service is: it takes those places and no others. What
- * the fake does for Slack, which is what it does when it is handed no chat profile and told no
- * place, is held by `test/unit/fakes.test.ts`.
+ * that is told what a place of its chat service is: it takes those places and no others. And the
+ * fake chat that is told how its chat service names a message: every message stands under the
+ * name it is told. And the fake chat that is told that a thread outlives its first message: a
+ * thread that holds something stays a place for more. What the fake does for Slack, which is
+ * what it does when it is handed no chat profile and told none of these, is held by
+ * `test/unit/fakes.test.ts`.
  */
 
 import assert from 'node:assert/strict';
@@ -548,5 +551,214 @@ describe('a fake chat that is told what a place of its chat service is', () => {
       chat.post({ channel: MACHINE_CHANNEL }, md('x')),
       'channel is not the id of a conversation',
     );
+  });
+});
+
+describe('a fake chat that is told how its chat service names a message', () => {
+  /** The machine channel of a machine of Discord, and ids as the service makes them: they hold no time. */
+  const MACHINE_CHANNEL = '100000000000000009';
+  const idOf = (n: number): string => String(100_000_000_000_001_000n + BigInt(n));
+
+  /**
+   * A fake that names a message as the adapter of Discord names one: by its id at the top of the
+   * machine channel, and by the id of its thread, a colon and its own id in a thread.
+   */
+  function named(): FakeChat {
+    let made = 0;
+    return new FakeChat(
+      new ManualClock(),
+      DISCORD_OWNER,
+      discordProfile,
+      discordSafety,
+      (channel) => channel === MACHINE_CHANNEL,
+      (to) => {
+        made += 1;
+        return to.threadTs === undefined ? idOf(made) : `${to.threadTs}:${idOf(made)}`;
+      },
+    );
+  }
+
+  it('names every message the bridge posts as it is told, at the top and in a thread, and finds each under that name', async () => {
+    const chat = named();
+    const top = await chat.post({ channel: MACHINE_CHANNEL }, md('the bridge is up'));
+    assert.deepEqual(top, { channel: MACHINE_CHANNEL, ts: idOf(1) });
+    const thread = { channel: MACHINE_CHANNEL, threadTs: top.ts };
+    const reply = await chat.post(thread, card());
+    assert.deepEqual(reply, { channel: MACHINE_CHANNEL, ts: `${idOf(1)}:${idOf(2)}` });
+
+    // A name is all the fake needs to find a message again.
+    await chat.update(reply, card({ lines: ['another line'] }));
+    await chat.react(reply, 'eyes');
+    await chat.upload(thread, { name: 'notes.md', content: 'x' });
+    assert.equal(chat.message(reply).threadTs, top.ts);
+    assert.deepEqual(
+      chat.thread(thread).map((message) => message.ref.ts),
+      [reply.ts],
+    );
+    assert.deepEqual(
+      chat.topLevel(MACHINE_CHANNEL).map((message) => message.ref.ts),
+      [top.ts],
+    );
+    assert.deepEqual(chat.reactions(reply), ['eyes']);
+    assert.deepEqual(
+      chat.calls().map((call) => call.error),
+      [undefined, undefined, undefined, undefined, undefined],
+    );
+    chat.assertClean();
+  });
+
+  it('plants a message of a person under the name the chat service gave it, and takes the thread that message starts', async () => {
+    const chat = named();
+    const task = chat.userMessage({ channel: MACHINE_CHANNEL }, 'a task', idOf(700));
+    assert.deepEqual(task, { channel: MACHINE_CHANNEL, ts: idOf(700) });
+    const answer = await chat.post({ channel: MACHINE_CHANNEL, threadTs: task.ts }, md('an answer'));
+    assert.equal(answer.ts, `${idOf(700)}:${idOf(1)}`);
+    const reply = chat.userMessage(
+      { channel: MACHINE_CHANNEL, threadTs: task.ts },
+      'a reply',
+      `${idOf(700)}:${idOf(701)}`,
+    );
+    assert.equal(chat.message(reply).threadTs, task.ts);
+    assert.equal(chat.message(reply).author, 'user');
+  });
+
+  it('names a message of a person as it is told when the test hands it no name', () => {
+    const chat = named();
+    const first = chat.userMessage({ channel: MACHINE_CHANNEL }, 'a task');
+    const second = chat.userMessage({ channel: MACHINE_CHANNEL, threadTs: first.ts }, 'a reply');
+    assert.deepEqual([first.ts, second.ts], [idOf(1), `${idOf(1)}:${idOf(2)}`]);
+  });
+
+  it('fails for a name that a message of the conversation has already, whoever gave it', async () => {
+    const chat = named();
+    const task = chat.userMessage({ channel: MACHINE_CHANNEL }, 'a task', idOf(1));
+    assert.throws(
+      () => chat.userMessage({ channel: MACHINE_CHANNEL }, 'another', task.ts),
+      /FakeChat: a message of 100000000000000009 is named 100000000000001001 already/,
+    );
+    // The first name the fake is told is the one the person's message has.
+    await assert.rejects(
+      chat.post({ channel: MACHINE_CHANNEL }, md('the bridge is up')),
+      /FakeChat: a message of 100000000000000009 is named 100000000000001001 already/,
+    );
+    assert.deepEqual(chat.topLevel(MACHINE_CHANNEL), [], 'a message without a name of its own is not there');
+  });
+
+  it('takes no name for a message of a person that is no text, or is empty', () => {
+    const chat = named();
+    for (const name of ['', 7 as unknown as string]) {
+      assert.throws(() => chat.userMessage({ channel: MACHINE_CHANNEL }, 'a task', name), TypeError);
+    }
+  });
+
+  it('names a message by its timestamp, as Slack names one, when it is told nothing: under every chat profile', async () => {
+    const TIMESTAMP = /^\d{10}\.\d{6}$/;
+    for (const chat of [
+      slackChat(),
+      new FakeChat(new ManualClock(), DISCORD_OWNER, discordProfile, discordSafety),
+    ]) {
+      const task = chat.userMessage({ channel: CHANNEL }, 'a task');
+      const answer = await chat.post({ channel: CHANNEL, threadTs: task.ts }, md('an answer'));
+      assert.match(task.ts, TIMESTAMP);
+      assert.match(answer.ts, TIMESTAMP);
+      assert.ok(answer.ts > task.ts, 'a later message has a later timestamp');
+    }
+  });
+});
+
+describe('a fake chat that is told that a thread outlives its first message', () => {
+  /** A fake for Discord's chat profile whose threads stay when their first message is deleted. */
+  function staying(): FakeChat {
+    const chat = new FakeChat(new ManualClock(), DISCORD_OWNER, discordProfile, discordSafety);
+    chat.threadsOutliveFirstMessage = true;
+    return chat;
+  }
+
+  /** Assert that a call finds its thread gone. */
+  async function assertGone(call: Promise<unknown>): Promise<void> {
+    await assert.rejects(call, (error) => {
+      assert.ok(error instanceof ChatError, `expected a ChatError, got ${String(error)}`);
+      assert.equal(error.code, 'gone');
+      assert.match(error.message, /^thread_not_found: message \S+ in \S+ was deleted$/);
+      return true;
+    });
+  }
+
+  it('takes posts, files and messages of a person into a thread that holds a message of the bridge, after the first message was deleted', async () => {
+    const chat = staying();
+    const root = chat.userMessage({ channel: CHANNEL }, 'a task');
+    const thread = { channel: CHANNEL, threadTs: root.ts };
+    const before = await chat.post(thread, md('the task has begun'));
+    chat.deleteMessage(root);
+
+    const after = await chat.post(thread, md('an answer'));
+    await chat.upload(thread, { name: 'answer.md', content: 'a long answer' });
+    const reply = chat.userMessage(thread, 'a reply');
+    assert.equal(chat.message(reply).threadTs, root.ts);
+    assert.deepEqual(
+      chat.thread(thread).map((message) => message.ref.ts),
+      [before.ts, after.ts],
+    );
+    assert.equal(chat.uploads().length, 1);
+    assert.deepEqual(
+      chat.calls().map((call) => call.error),
+      [undefined, undefined, undefined],
+    );
+    // The message itself stays away: nothing reacts to it any more.
+    await assert.rejects(chat.react(root, 'eyes'), /message_not_found/);
+    chat.assertClean();
+  });
+
+  it('keeps a thread that holds nothing but a file, a message of a person, or a message that was deleted since', async () => {
+    const chat = staying();
+    const begin: ((thread: { channel: string; threadTs: string }) => Promise<void>)[] = [
+      (thread) => chat.upload(thread, { name: 'notes.md', content: 'x' }),
+      async (thread) => {
+        chat.userMessage(thread, 'a reply of a person');
+      },
+      async (thread) => {
+        chat.deleteMessage(await chat.post(thread, md('a word that is taken back')));
+      },
+    ];
+    for (const [index, held] of begin.entries()) {
+      const root = chat.userMessage({ channel: CHANNEL }, `task ${index + 1}`);
+      const thread = { channel: CHANNEL, threadTs: root.ts };
+      await held(thread);
+      chat.deleteMessage(root);
+      const answer = await chat.post(thread, md('an answer'));
+      assert.equal(chat.message(answer).threadTs, root.ts, `thread ${index + 1}`);
+    }
+  });
+
+  it('answers gone for a thread that holds nothing: one that never began cannot begin on a message that was deleted', async () => {
+    const chat = staying();
+    const root = chat.userMessage({ channel: CHANNEL }, 'a task');
+    const thread = { channel: CHANNEL, threadTs: root.ts };
+    // A reaction to the first message is nothing the thread holds.
+    await chat.react(root, 'eyes');
+    chat.deleteMessage(root);
+
+    await assertGone(chat.upload(thread, { name: 'answer.md', content: 'a long answer' }));
+    // The file that found the thread gone is not in it either.
+    await assertGone(chat.post(thread, md('an answer')));
+    await assertGone(chat.upload(thread, { name: 'answer.md', content: 'a long answer' }));
+    assert.throws(() => chat.userMessage(thread, 'a reply'), /FakeChat\.userMessage: thread_not_found/);
+    assert.deepEqual(chat.thread(thread), []);
+    assert.deepEqual(chat.uploads(), []);
+  });
+
+  it('loses the thread with its first message when it is told nothing, as on Slack, under every chat profile', async () => {
+    for (const chat of [
+      slackChat(),
+      new FakeChat(new ManualClock(), DISCORD_OWNER, discordProfile, discordSafety),
+    ]) {
+      assert.equal(chat.threadsOutliveFirstMessage, false);
+      const root = chat.userMessage({ channel: CHANNEL }, 'a task');
+      const thread = { channel: CHANNEL, threadTs: root.ts };
+      await chat.post(thread, md('the task has begun'));
+      chat.deleteMessage(root);
+      await assertGone(chat.post(thread, md('an answer')));
+      await assertGone(chat.upload(thread, { name: 'answer.md', content: 'a long answer' }));
+    }
   });
 });
