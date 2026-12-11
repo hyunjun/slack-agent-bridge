@@ -34,6 +34,7 @@ import {
   type Machine,
   PLANTED_KEY,
   PROCESSES_EVERY_MS,
+  QUICK_TRIES,
   type ShownOnDiscord,
   type ShownOnSlack,
   said,
@@ -63,6 +64,13 @@ import {
 // when the last one is lost, what a session start of Discord is spent on while Slack fails, and
 // what a stop and a kill in the middle of a turn of each leave behind, also for a daemon that
 // is started without one of the two.
+//
+// A scenario that waits for a try of the daemon names short waits for it (`QUICK_TRIES`), and
+// then goes by nothing that depends on how long its own steps take: the tries that failed are
+// counted by what a stand-in refused, when each was to come is read from the log, which keeps
+// every one, and a row of `doctor` about a try to come is read while the record of the daemon
+// stands still. A daemon that is named no such wait names its first try thirty seconds on, as
+// in production: the scenario that looks at that waits for no try.
 installLoopbackGuard();
 
 const bench = new Bench();
@@ -90,21 +98,15 @@ const needsSandbox = skipUnless(sandboxedNoOpRuns(), 'the OS sandbox');
 const TWO_TASKS = { timeout: 150_000, skip: needsSandbox } as const;
 /** A scenario in which no agent is started. */
 const NO_AGENT = { timeout: 60_000 } as const;
-/**
- * A scenario that waits for a try of the daemon: a daemon tries a chat service again thirty
- * seconds after it failed, and these daemons wait as in production.
- */
-const WITH_A_TRY = { timeout: 150_000 } as const;
-/** The same with two tasks, each with an agent. */
-const TWO_TASKS_AND_A_TRY = { timeout: 240_000, skip: needsSandbox } as const;
 
 /**
- * How long a daemon waits before it tries a chat service again that it goes on without, the
- * first time, and how near that a time it names for a try lies. The number is written out here:
- * it is what an owner waits by.
+ * How long a daemon that is named no other wait lets pass before it tries a chat service again
+ * that it goes on without, the first time, and how near that a time it names for a try lies.
+ * The number is written out here: it is what an owner waits by.
  */
 const FIRST_TRY_MS = 30_000;
 const NEAR_MS = 2000;
+
 /**
  * A scenario in which a turn of each chat service is at work when the daemon is stopped or
  * killed: it has room for a stop that takes all the time the daemon gives one.
@@ -272,6 +274,97 @@ function triesInLog(machine: Machine): string[] {
     .log()
     .map((line) => line.msg)
     .filter((msg) => /will be tried again$|will not be tried again$|could not come back|is back$/.test(msg));
+}
+
+/**
+ * What the log holds about a chat service that was tried again until it was back, where so many
+ * tries failed before the one that worked.
+ */
+function triedUntilBack(chat: 'slack' | 'discord', failed: number): string[] {
+  return [
+    `${chat} will be tried again`,
+    ...Array.from({ length: failed }, () => [
+      `${chat} could not come back; the bridge goes on without it`,
+      `${chat} will be tried again`,
+    ]).flat(),
+    `${chat} is back`,
+  ];
+}
+
+/**
+ * Whether a wait the daemon wrote down is the wait of the rule. The daemon reads its clock for
+ * the time of a try and again for the line that names it, a moment apart: what it wrote is no
+ * longer than the wait, and nearer to it than to the wait half as long, which is the one before.
+ */
+function isWait(written: number, wait: number): boolean {
+  return written <= wait && written > wait * 0.6;
+}
+
+/**
+ * Holds the daemon of a machine to the times of its tries, as its log has them, try by try:
+ * the daemon named each try the wait of the rule ahead (the first wait, then twice the wait
+ * before, the longest at the most), and made no try before the time it had named for it. The
+ * log keeps every line, so this is so whenever it is read.
+ */
+function assertTriesOnTime(
+  machine: Machine,
+  chat: 'slack' | 'discord',
+  waits: { tryFirstMs: number; tryLongestMs: number },
+): void {
+  const lines = machine
+    .log()
+    .filter((line) =>
+      new RegExp(`^${chat} (will be tried again|could not come back|is back)`).test(line.msg),
+    );
+  /** The time the daemon named last for a try, and how many tries have failed since the chat service took events. */
+  let named: number | undefined;
+  let failures = 0;
+  for (const line of lines) {
+    const written = Date.parse(line.t);
+    if (!line.msg.endsWith('will be tried again')) {
+      assert.ok(
+        named !== undefined && written >= named,
+        `${line.msg} at ${line.t}, before the time the daemon had named for that try`,
+      );
+      named = undefined;
+      if (line.msg.endsWith('is back')) failures = 0;
+      continue;
+    }
+    const wait = Math.min(waits.tryLongestMs, waits.tryFirstMs * 2 ** failures);
+    named = Date.parse(String(line.fields?.at));
+    const ahead = named - written;
+    assert.ok(
+      isWait(ahead, wait),
+      `try ${failures + 1} of ${chat} was named ${ahead} ms ahead, and the wait of the rule is ${wait} ms`,
+    );
+    failures += 1;
+  }
+}
+
+/**
+ * What a look at the daemon gives while its record names a try of a chat service that is still
+ * to come. The daemon writes its record again when a try begins and when one has failed, so a
+ * look that the record changed under is taken again: what is returned was seen of one record.
+ */
+async function whileATryIsToCome<T>(
+  machine: Machine,
+  chat: 'slack' | 'discord',
+  look: () => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + WAIT_MS;
+  for (;;) {
+    const before = await machine.until(() => {
+      const record = machine.health();
+      return record !== undefined && triedAfter(record, chat) > 0 ? record : undefined;
+    }, `the record of the daemon to name a try of ${chat} that is to come`);
+    const seen = await look();
+    const after = machine.health();
+    const same =
+      after?.updatedAt === before.updatedAt &&
+      after.services?.[chat]?.retryAt === before.services?.[chat]?.retryAt;
+    if (same) return seen;
+    assert.ok(Date.now() < deadline, `the record of the daemon never stood still\n${machine.report()}`);
+  }
 }
 
 /** The rows of `processes` that are in the process table now, each as a process id and a command. */
@@ -578,8 +671,8 @@ describe('The daemon on a machine of both chat services', () => {
 
 describe('The daemon on a machine of both chat services when one of them is lost', () => {
   it(
-    'When Discord no longer takes the token of its bot while a task of Slack waits for its owner and a task of Discord runs, the daemon goes on with Slack: the health file names Discord as failed with the reason and with when the daemon tries it again, and the whole as not connected, doctor says so, the task of Discord is stopped and its agent is gone, what it had to say stays in the state file, Slack hears nothing of it, the owner approves on Slack and is answered there; thirty seconds after the end the daemon tries Discord again by itself, is refused where it asks who the bot is, starts no session and makes no connection, and names its next try a minute on; told to stop, the daemon ends in order, without sitting out the time it gives what is still to be sent for what Discord will not take, and leaves no health file.',
-    TWO_TASKS_AND_A_TRY,
+    'When Discord no longer takes the token of its bot while a task of Slack waits for its owner and a task of Discord runs, the daemon goes on with Slack: the health file names Discord as failed with the reason and with when the daemon tries it again, thirty seconds on for a daemon that is named no other wait, and the whole as not connected, doctor says so and names the time of that try, the task of Discord is stopped and its agent is gone, what it had to say stays in the state file, Slack hears nothing of it, the owner approves on Slack and is answered there, and Discord is asked for nothing but what the stopped task has to say and is spent no session start; told to stop while a try is still to come, the daemon ends in order, without sitting out the time it gives what is still to be sent for what Discord will not take and without waiting for the try, and leaves no health file.',
+    TWO_TASKS,
     async (t) => {
       const promptOnSlack = 'Please write the notes of this project, finch-9201.';
       const promptOnDiscord = 'Please think about this project for a long time, lark-9202.';
@@ -686,26 +779,14 @@ describe('The daemon on a machine of both chat services when one of them is lost
       assert.equal(fake.transcript().includes('finch-9201'), false, 'Discord was told of the task of Slack');
       assert.equal(daemon.exit, undefined, 'the daemon still runs');
 
-      // Thirty seconds after the end the daemon tries Discord again by itself. Discord still
-      // takes another token: the try asks who the bot is, is refused, and goes no further. No
-      // session is started and no connection is made. The file says why the try failed, and
-      // names the next one, a minute on.
-      const refused = await machine.says(
-        daemon,
-        'disconnected {slack: connected, discord: failed (refused: token_refused)}',
-        TRY_WAIT_MS,
-      );
+      // The try the daemon named is still to come: the log told of it once, at the time the file
+      // names. All the daemon asked of Discord since the end is what the stopped task has to
+      // say, with the token Discord takes no longer (and, where this scenario took longer than
+      // the thirty seconds to the try, who the bot is): no session was started and no connection
+      // made. What a try does when its time has come is held by the scenario about coming back.
       await fake.barrier();
       assert.deepEqual([fake.connections.length, fake.identifies.length, fake.resumes.length], [1, 1, 0]);
-      const since = fake.requests.slice(askedOfDiscord);
-      assert.deepEqual(
-        since.filter((request) => request.route === ROUTES.currentUser).length,
-        1,
-        'the one try asked who the bot is, once',
-      );
-      // All else the daemon asked of Discord since is what the stopped task has to say, with the
-      // token Discord takes no longer.
-      for (const request of since) {
+      for (const request of fake.requests.slice(askedOfDiscord)) {
         assert.ok(
           request.route === ROUTES.currentUser ||
             request.route === ROUTES.createMessage ||
@@ -714,24 +795,14 @@ describe('The daemon on a machine of both chat services when one of them is lost
         );
         assert.equal(request.responded, 401, 'Discord took something of a token it had reset');
       }
-      assert.deepEqual(triesInLog(machine), [
-        'discord will be tried again',
-        'discord could not come back; the bridge goes on without it',
-        'discord will be tried again',
-      ]);
-      const failedTry = machine.log().find((line) => /could not come back/.test(line.msg));
-      assert.ok(
-        Date.parse(failedTry?.t ?? '') >= Date.parse(firstTry ?? ''),
-        'the try was not made before the time the file had named for it',
-      );
-      assert.ok(
-        Math.abs(triedAfter(refused, 'discord') - 2 * FIRST_TRY_MS) < NEAR_MS,
-        `the next try comes ${triedAfter(refused, 'discord')} ms after the first`,
-      );
+      const told = machine.log().find((line) => line.msg === 'discord will be tried again');
+      assert.equal(triesInLog(machine)[0], 'discord will be tried again');
+      assert.equal(told?.fields?.at, firstTry, 'the log names the time of the try that the file names');
       assert.deepEqual(machine.discord.messages(), stoodOnDiscord, 'Discord shows what it showed');
       assert.equal(daemon.exit, undefined, 'the daemon still runs');
 
-      // What waits for Discord cannot leave: Discord refuses the app. The stop does not wait for it.
+      // What waits for Discord cannot leave: Discord refuses the app. The stop does not wait for
+      // it, and not for the try that was to come.
       const stopBegan = Date.now();
       assert.deepEqual(await machine.stop(daemon), STOPPED_IN_ORDER);
       const stopTook = Date.now() - stopBegan;
@@ -758,7 +829,12 @@ describe('The daemon on a machine of both chat services when one of them is lost
       machine.writeConfig({ workspace: OTHER_WORKSPACE });
 
       const daemon = machine.launch();
-      await machine.says(daemon, 'disconnected {slack: failed, discord: connected}');
+      const without = await machine.says(daemon, 'disconnected {slack: failed, discord: connected}');
+      // A daemon that is named no other wait tries Slack again thirty seconds on, as in production.
+      assert.ok(
+        Math.abs(triedAfter(without, 'slack') - FIRST_TRY_MS) < NEAR_MS,
+        `the first try comes ${triedAfter(without, 'slack')} ms after the start that failed`,
+      );
 
       assert.deepEqual(linesAbout(machine, /could not start/), [
         [
@@ -852,11 +928,15 @@ describe('The daemon on a machine of both chat services when one of them is lost
 
 describe('The daemon on a machine of both chat services when a chat service that was lost comes back', () => {
   it(
-    'After Discord took its token no longer and its owner has written the new one into discord.env, the daemon has Discord back by itself, without a restart: the try it makes thirty seconds after the end reads the file again, passes the questions of a start and identifies once; the health file says that the daemon is connected, the log says that Discord is back and holds nothing of the new token, the owner is obeyed on Discord again, and what the task that was stopped still has to say there is kept; Slack was never touched, and the daemon is the process it was.',
-    TWO_TASKS_AND_A_TRY,
+    'After Discord took its token no longer, the daemon has Discord back by itself, without a restart, through a try that fails and a try that works: the try it makes after the wait it was named reads discord.env, asks who the bot is and is refused, starts no session and makes no connection, the health file says why that try failed, and the daemon names the next try twice that wait on; once its owner has written the new token into discord.env, the next try reads the file again, passes the questions of a start and identifies once; no try is made before the time the daemon named for it, and each try that failed is one question Discord refused; the health file says that the daemon is connected, the log says that Discord is back and holds nothing of the new token, the owner is obeyed on Discord again, and what the task that was stopped still has to say there is kept; Slack was never touched, and the daemon is the process it was.',
+    TWO_TASKS,
     async (t) => {
       const promptOnDiscord = 'Please think about this project for a long time, plover-9501.';
-      const machine = await bench.machine(t);
+      // The daemon of this machine tries again after half a second, where production waits
+      // thirty. So the try that works identifies sooner after the Identify of the start than
+      // Discord takes a second one, which the thirty seconds keep a daemon from: the stand-in
+      // takes an Identify at once, and the scenario holds the daemon to how many it sends.
+      const machine = await bench.machine(t, { waits: QUICK_TRIES, discord: { identifyWindowMs: 0 } });
       const { fake } = machine.discord;
       const sessionStarts = fake.sessionStartLimit.remaining;
       // The model takes its time over the task of Discord: that turn runs until somebody ends it.
@@ -875,15 +955,68 @@ describe('The daemon on a machine of both chat services when a chat service that
       );
       await machine.slack.fake.barrier();
       const connectionsOfSlack = machine.slack.fake.connections.length;
+      await fake.barrier();
+      const askedOfDiscord = fake.requests.length;
+      /** The questions of tries that Discord refused since: who the bot is, asked with a token it takes no longer. */
+      const refusedTries = (): number =>
+        fake.requests
+          .slice(askedOfDiscord)
+          .filter((request) => request.route === ROUTES.currentUser && request.responded === 401).length;
 
       // Discord resets the token, and closes the gateway for good.
       fake.botToken = REPAIRED_TOKEN;
       fake.closeConnection(4004);
-      const ended = await machine.says(
+
+      // The daemon tries Discord again by itself. discord.env holds the token Discord takes no
+      // longer: the try asks who the bot is, is refused, and goes no further. The file says why
+      // that try failed, and names the next one.
+      const refused = await machine.says(
         daemon,
-        'disconnected {slack: connected, discord: failed (ended: token_refused)}',
+        'disconnected {slack: connected, discord: failed (refused: token_refused)}',
+        TRY_WAIT_MS,
       );
-      assert.ok(Math.abs(triedAfter(ended, 'discord') - FIRST_TRY_MS) < NEAR_MS);
+      assert.equal(daemon.exit, undefined, 'the daemon goes on');
+      assert.deepEqual(linesAbout(machine, /connection ended for good$/), [
+        ['discord connection ended for good', { reason: 'token_refused', message: TOKEN_ENDED }],
+      ]);
+      // What the file and doctor say of the try that failed while the next one is to come, of
+      // one record of the daemon: why it failed, and the time of the next try, which is a time
+      // the log told of.
+      const toCome = await whileATryIsToCome(machine, 'discord', async () => ({
+        record: machine.health(),
+        ofDiscord: await machine.doctorOnDaemon('health.discord'),
+      }));
+      assert.equal(said(toCome.record), said(refused));
+      const nextTry = toCome.record?.services?.discord?.retryAt;
+      assert.ok(
+        machine
+          .log()
+          .some((line) => line.msg === 'discord will be tried again' && line.fields?.at === nextTry),
+        'the file names the time of a try that the log told of',
+      );
+      assert.deepEqual(
+        [toCome.ofDiscord.status, toCome.ofDiscord.detail],
+        [
+          'warn',
+          '데몬이 Discord 연결을 시작하지 못해 Discord 없이 돌고 있습니다. Discord가 봇 토큰을 거부했습니다.',
+        ],
+      );
+      assert.match(toCome.ofDiscord.hint ?? '', NEXT_TRY);
+      // No session is started and no connection is made by a try that is refused there. All the
+      // daemon asked of Discord since the end is who the bot is, try by try, and what the stopped
+      // task has to say, with the token Discord takes no longer.
+      await fake.barrier();
+      assert.ok(refusedTries() >= 1, 'a try asked who the bot is');
+      assert.deepEqual([fake.connections.length, fake.identifies.length, fake.resumes.length], [1, 1, 0]);
+      for (const request of fake.requests.slice(askedOfDiscord)) {
+        assert.ok(
+          request.route === ROUTES.currentUser ||
+            request.route === ROUTES.createMessage ||
+            request.route === ROUTES.editMessage,
+          `the daemon asked Discord ${request.route}`,
+        );
+        assert.equal(request.responded, 401, 'Discord took something of a token it had reset');
+      }
       // The task of Discord is stopped, and what it has to say there waits in the state file.
       const waiting = (): unknown[] =>
         (machine.state()?.pendingPosts ?? []).filter((post) =>
@@ -897,6 +1030,7 @@ describe('The daemon on a machine of both chat services when a chat service that
       );
 
       // Its owner writes the token Discord takes now into the secrets file, and starts nothing.
+      // The next try reads the file again, and has Discord back.
       writeFileSync(machine.files.discordEnv, `DISCORD_BOT_TOKEN=${REPAIRED_TOKEN}\n`, { mode: 0o600 });
 
       await machine.says(daemon, 'connected {slack: connected, discord: connected}', TRY_WAIT_MS);
@@ -906,7 +1040,8 @@ describe('The daemon on a machine of both chat services when a chat service that
         slack: { state: 'connected' },
         discord: { state: 'connected' },
       });
-      // One session start for the start of the daemon, and one for the try that brought Discord back.
+      // One session start for the start of the daemon, and one for the try that brought Discord
+      // back: the tries that failed spent none.
       await fake.barrier();
       assert.deepEqual(
         fake.identifies.map((identify) => [identify.outcome, identify.sessionStartsLeft]),
@@ -915,13 +1050,14 @@ describe('The daemon on a machine of both chat services when a chat service that
           ['ready', sessionStarts - 2],
         ],
       );
-      assert.deepEqual(triesInLog(machine), ['discord will be tried again', 'discord is back']);
-      const back = machine.log().find((line) => line.msg === 'discord is back');
-      const told = machine.log().find((line) => line.msg === 'discord will be tried again');
-      assert.ok(
-        Date.parse(back?.t ?? '') >= Date.parse(String(told?.fields?.at)),
-        'the try was not made before the time the file had named for it',
-      );
+      // Every try that failed is one question Discord refused, and the try that followed the
+      // last of them is the one that has Discord back: a try that fails, and then one that works.
+      const failed = refusedTries();
+      assert.ok(failed >= 1, 'a try failed before the one that worked');
+      assert.deepEqual(triesInLog(machine), triedUntilBack('discord', failed));
+      // The first try came half a second after the end, each further one twice the wait of the
+      // one before after the failure before it, and none before the time the daemon had named.
+      assertTriesOnTime(machine, 'discord', QUICK_TRIES);
       const up = await machine.doctorOnDaemon();
       assert.deepEqual(
         [up.status, up.detail],
@@ -957,12 +1093,13 @@ describe('The daemon on a machine of both chat services when a chat service that
   );
 
   it(
-    'When Slack refuses the app-level token as the daemon makes its connection to Slack again, while a task of Discord waits for its owner, the daemon goes on: it ends over no error, the health file names Slack as failed with the reason and with when the daemon tries it again, the log holds the sentence of the end, doctor says so, and Discord is not touched: its task waits as before, its owner approves and it is answered there, on the connection it had, and no session start is spent; once Slack takes the token again, the next try has Slack back, and Slack obeys its owner.',
-    TWO_TASKS_AND_A_TRY,
+    'When Slack refuses the app-level token as the daemon makes its connection to Slack again, while a task of Discord waits for its owner, the daemon goes on: it ends over no error, the health file names Slack as failed with the reason and with when the daemon tries it again, the log holds the sentence of the end, doctor says so and names the time of the next try, and Discord is not touched: its task waits as before, its owner approves and it is answered there, on the connection it had, and no session start is spent; the tries the daemon makes meanwhile, each after the wait of the rule and none before its time, fail for as long as Slack refuses the token, one for each refusal; once Slack takes the token again, the next try has Slack back, and Slack obeys its owner.',
+    TWO_TASKS,
     async (t) => {
       const promptOnDiscord = 'Please write the list of this project, curlew-9601.';
       const doneOnDiscord = 'The list is written, godwit-9602.';
-      const machine = await bench.machine(t);
+      // The daemon of this machine tries again after half a second, where production waits thirty.
+      const machine = await bench.machine(t, { waits: QUICK_TRIES });
       const { fake } = machine.discord;
       const slack = machine.slack.fake;
       const list = join(machine.project, 'list.txt');
@@ -981,33 +1118,48 @@ describe('The daemon on a machine of both chat services when a chat service that
       );
 
       // As after the app-level token was revoked: Slack refuses it where a connection is asked
-      // for, and the connection the daemon has is lost.
-      slack.handle('apps.connections.open', () => ({ json: { ok: false, error: 'invalid_auth' } }));
+      // for, and the connection the daemon has is lost. The stand-in counts what it refuses.
+      let refusals = 0;
+      slack.handle('apps.connections.open', () => {
+        refusals += 1;
+        return { json: { ok: false, error: 'invalid_auth' } };
+      });
       slack.terminateConnection();
 
-      const ended = await machine.says(
+      // A try that fails has no word of its own for the file, which goes on saying over which
+      // end Slack is set aside: the line stands for as long as Slack refuses the token.
+      await machine.says(
         daemon,
         'disconnected {slack: failed (ended: app_token_refused), discord: connected}',
       );
       assert.equal(daemon.exit, undefined, 'the daemon goes on');
       assert.deepEqual([daemon.stdout, daemon.stderr], ['', '']);
-      assert.ok(Math.abs(triedAfter(ended, 'slack') - FIRST_TRY_MS) < NEAR_MS);
       assert.deepEqual(linesAbout(machine, /connection ended for good$/), [
         ['slack connection ended for good', { reason: 'app_token_refused', message: APP_TOKEN_ENDED }],
       ]);
       assert.deepEqual(linesAbout(machine, /^an error/), [], 'the daemon ended over no error');
-      const row = await machine.doctorOnDaemon();
+      // What the file and doctor say while a try is to come, of one record of the daemon.
+      const toCome = await whileATryIsToCome(machine, 'slack', async () => ({
+        record: machine.health(),
+        row: await machine.doctorOnDaemon(),
+        ofSlack: await machine.doctorOnDaemon('health.slack'),
+      }));
+      const { retryAt, ...ofIt } = toCome.record?.services?.slack ?? {};
+      assert.deepEqual(ofIt, { state: 'failed', why: { kind: 'ended', reason: 'app_token_refused' } });
+      assert.ok(
+        machine.log().some((line) => line.msg === 'slack will be tried again' && line.fields?.at === retryAt),
+        'the file names the time of a try that the log told of',
+      );
       assert.deepEqual(
-        [row.status, row.detail, row.hint],
+        [toCome.row.status, toCome.row.detail, toCome.row.hint],
         ['warn', `${NOT_ALL} Slack: 실패 (app_token_refused).`, TRIES_AGAIN],
       );
-      const ofSlack = await machine.doctorOnDaemon('health.slack');
       assert.deepEqual(
-        [ofSlack.status, ofSlack.detail],
+        [toCome.ofSlack.status, toCome.ofSlack.detail],
         ['warn', 'Slack이 앱 토큰을 거부해 데몬이 Slack 없이 돌고 있습니다.'],
       );
-      assert.match(ofSlack.hint ?? '', NEXT_TRY);
-      assert.ok(ofSlack.hint?.includes('slack.env 파일의 SLACK_APP_TOKEN'), ofSlack.hint);
+      assert.match(toCome.ofSlack.hint ?? '', NEXT_TRY);
+      assert.ok(toCome.ofSlack.hint?.includes('slack.env 파일의 SLACK_APP_TOKEN'), toCome.ofSlack.hint);
 
       // Discord is not touched: its task waits for its owner as before, and its agent runs on.
       // The owner approves, and the task writes its file and is answered in its thread.
@@ -1024,12 +1176,23 @@ describe('The daemon on a machine of both chat services when a chat service that
         'the connection to Discord is the one the daemon had, and no session start was spent',
       );
 
-      // Slack takes the token again. The try the daemon makes thirty seconds after the end asks
-      // Slack over HTTP, opens a connection, and has Slack back.
+      // Slack takes the token again. The next try asks Slack over HTTP, opens a connection, and
+      // has Slack back.
       const address = `${slack.apiUrl.replace(/^http/, 'ws').replace(/\/api\/$/, '')}/link?ticket=again`;
       slack.handle('apps.connections.open', () => ({ json: { ok: true, url: address } }));
       await machine.says(daemon, 'connected {slack: connected, discord: connected}', TRY_WAIT_MS);
-      assert.deepEqual(triesInLog(machine), ['slack will be tried again', 'slack is back']);
+      // The first refusal ended the connection, and every further one was the try of the daemon
+      // that failed over it: no try failed once Slack took the token again.
+      assert.deepEqual(triesInLog(machine), triedUntilBack('slack', refusals - 1));
+      for (const line of machine.log().filter((entry) => /^slack could not come back/.test(entry.msg))) {
+        assert.deepEqual(line.fields, {
+          error: 'WebAPIPlatformError',
+          message: 'An API error occurred: invalid_auth',
+        });
+      }
+      // The first try came half a second after the end, each further one twice the wait of the
+      // one before after the failure before it, and none before the time the daemon had named.
+      assertTriesOnTime(machine, 'slack', QUICK_TRIES);
       assert.equal(daemon.exit, undefined, 'the daemon is the process it was');
       const askedOnSlack = await machine.onSlack.owner.dm('!version');
       await machine.until(
@@ -1056,8 +1219,8 @@ describe('The daemon on a machine of both chat services when a chat service that
 
 describe('The daemon on a machine of both chat services, and what a session start of Discord is spent on', () => {
   it(
-    'A session start of Discord is spent where a daemon starts and Discord takes its bot, and on nothing else: with Slack set aside at the start the daemon identifies once; started again by its owner once Slack is repaired, it identifies once more; while the connection to Slack is lost and made again the health file names Slack as disconnected, Discord obeys its owner, and nothing is asked of its gateway; once Discord is set aside over a token it takes no longer, Slack obeys its owner, and the try the daemon makes thirty seconds later asks Discord who its bot is, is refused, and neither identifies nor connects; while that try is under way the health file names the time it began and doctor says that the daemon is trying at this moment, and names no time that has passed as the next try; and a daemon that is started again and again while Discord refuses the token, with Slack at work and with Slack failing as well, asks Discord who its bot is and never identifies.',
-    WITH_A_TRY,
+    'A session start of Discord is spent where a daemon starts and Discord takes its bot, and on nothing else: with Slack set aside at the start the daemon identifies once; started again by its owner once Slack is repaired, it identifies once more; while the connection to Slack is lost and made again the health file names Slack as disconnected, Discord obeys its owner, and nothing is asked of its gateway; once Discord is set aside over a token it takes no longer, Slack obeys its owner, and the try the daemon makes after the wait it was named asks Discord who its bot is, is refused, and neither identifies nor connects; while that try is under way the health file names the time it began and doctor says that the daemon is trying at this moment, and names no time that has passed as the next try; and a daemon that is started again and again while Discord refuses the token, with Slack at work and with Slack failing as well, asks Discord who its bot is and never identifies.',
+    NO_AGENT,
     async (t) => {
       // The scenario is about what is spent, and not about how soon Discord takes a second
       // Identify: the stand-in takes one at once.
@@ -1077,11 +1240,12 @@ describe('The daemon on a machine of both chat services, and what a session star
       assert.deepEqual(spent(), [1, 0, 1]);
 
       // The owner repairs the configuration and starts the service again: that is a new daemon,
-      // and a new session of Discord.
+      // and a new session of Discord. This daemon is the one that is to try a chat service
+      // again: it does so after half a second, where production waits thirty.
       machine.writeConfig();
       assert.deepEqual(await machine.stop(first), STOPPED_IN_ORDER);
       assert.deepEqual(spent(), [1, 0, 1], 'the daemon that went on without Slack spent no more');
-      const second = await machine.start();
+      const second = await machine.start(QUICK_TRIES);
       await fake.barrier();
       assert.deepEqual(
         fake.identifies.map((identify) => [identify.outcome, identify.sessionStartsLeft]),
@@ -1116,9 +1280,13 @@ describe('The daemon on a machine of both chat services, and what a session star
       assert.deepEqual(spent(), [2, 0, 2], 'what the connection to Slack went through cost Discord nothing');
       assert.equal(second.exit, undefined, 'the daemon ran on');
 
-      // Discord takes the token no longer: it is set aside, and tried again thirty seconds later.
+      // Discord takes the token no longer: it is set aside, and tried again half a second later.
+      // Discord takes its time over the question of that try: the stand-in holds its answer back
+      // from before the end on, whenever the try comes.
       await fake.barrier();
       const before = fake.requests.length;
+      const questions = fake.calls(ROUTES.currentUser).length;
+      const answerTheTry = fake.hold(ROUTES.currentUser);
       fake.botToken = 'the token Discord made when it reset the one of this machine';
       fake.closeConnection(4004);
       await machine.says(second, 'disconnected {slack: connected, discord: failed (ended: token_refused)}');
@@ -1129,11 +1297,8 @@ describe('The daemon on a machine of both chat services, and what a session star
         () => machine.slack.thread(askedOnSlack).find((message) => message.text.includes(VERSION)),
         'the answer on Slack while Discord is set aside',
       );
-      // Discord takes its time over the question of the try the daemon makes thirty seconds
-      // later. While the try is under way the file names the time it began, which is not after
-      // the time of the record, and doctor says that the daemon is trying at this moment.
-      const questions = fake.calls(ROUTES.currentUser).length;
-      const answerTheTry = fake.hold(ROUTES.currentUser);
+      // While the try is under way the file names the time it began, which is not after the
+      // time of the record, and doctor says that the daemon is trying at this moment.
       await machine.until(
         () => fake.calls(ROUTES.currentUser).length > questions,
         'the try to ask who the bot is',
@@ -1149,7 +1314,11 @@ describe('The daemon on a machine of both chat services, and what a session star
         ['warn', 'Discord가 봇 토큰을 거부해 데몬이 Discord 없이 돌고 있습니다.'],
       );
       assert.ok(tried.hint?.endsWith(` ${TRYING_NOW}`), tried.hint);
+      // The answer comes, and the stand-in holds back the answer to the question of the try
+      // that follows: what Discord has answered the daemon is one question, however long this
+      // scenario takes to look.
       answerTheTry();
+      const answerTheNextTry = fake.hold(ROUTES.currentUser);
       // The try costs Discord nothing it counts: one question over HTTP, which is refused.
       await machine.says(
         second,
@@ -1158,12 +1327,21 @@ describe('The daemon on a machine of both chat services, and what a session star
       );
       await fake.barrier();
       assert.deepEqual(spent(), [2, 0, 2]);
+      const since = fake.requests.slice(before);
       assert.deepEqual(
-        fake.requests.slice(before).map((request) => [request.route, request.responded]),
-        [[ROUTES.currentUser, 401]],
+        [...new Set(since.map((request) => request.route))],
+        [ROUTES.currentUser],
         'what the daemon asked Discord once it had set it aside',
       );
+      assert.deepEqual(
+        since.flatMap((request) => (request.responded === undefined ? [] : [request.responded])),
+        [401],
+        'what Discord answered the one try',
+      );
       assert.equal(second.exit, undefined, 'the daemon ran on');
+      // The daemon made its try when the time it had named for it had come, and not before.
+      assertTriesOnTime(machine, 'discord', QUICK_TRIES);
+      answerTheNextTry();
       assert.deepEqual(await machine.stop(second), STOPPED_IN_ORDER);
       assert.deepEqual([second.stdout, second.stderr], ['', '']);
       await fake.barrier();
@@ -1448,7 +1626,7 @@ describe('The daemon on a machine of both chat services when it is stopped or ki
 
 describe('The program the scenarios start, behind its door for both', () => {
   it(
-    'It refuses to start unless the Slack API, the REST API of Discord and the model are all three on 127.0.0.1, and unless the waits it is named for the daemon are whole milliseconds under names it knows: it says which in one line, exits with the code for a command line that was not understood, and has asked nobody.',
+    'It refuses to start unless the Slack API, the REST API of Discord and the model are all three on 127.0.0.1, and unless the waits it is named for the daemon are whole milliseconds under names it knows, the two waits of a try among them, which it knows behind this door alone: it says which in one line, exits with the code for a command line that was not understood, and has asked nobody.',
     NO_AGENT,
     async (t) => {
       const machine = await bench.machine(t);
@@ -1456,6 +1634,10 @@ describe('The program the scenarios start, behind its door for both', () => {
       const needsAddresses =
         'e2e entry: needs the address of a Slack API, of a Discord REST API and of a model, all three on 127.0.0.1\n';
       const needsWaits =
+        'e2e entry: the waits of the daemon are whole milliseconds under postIntervalMs, shutdownSendMs, reconnectMinMs, reconnectMaxMs, identifySpacingMs, tryFirstMs, tryLongestMs\n';
+      // Behind the door for Discord alone the entry knows no wait of a try: a daemon of one chat
+      // service makes none.
+      const needsWaitsOfDiscord =
         'e2e entry: the waits of the daemon are whole milliseconds under postIntervalMs, shutdownSendMs, reconnectMinMs, reconnectMaxMs, identifySpacingMs\n';
       // A name that ends in `.invalid` names no host, whoever asks for it.
       const refused: [what: string, given: string[], says: string][] = [
@@ -1493,6 +1675,31 @@ describe('The program the scenarios start, behind its door for both', () => {
           'a wait under a name the entry does not know',
           [door, slack, discord, additions, JSON.stringify({ heartbeatMs: 10 })],
           needsWaits,
+        ],
+        [
+          'a wait of a try under a name the entry does not know',
+          [door, slack, discord, additions, JSON.stringify({ tryFirstMs: 10, tryAfterMs: 10 })],
+          needsWaits,
+        ],
+        [
+          'a wait of a try of half a millisecond',
+          [door, slack, discord, additions, JSON.stringify({ tryFirstMs: 0.5 })],
+          needsWaits,
+        ],
+        [
+          'a longest wait of a try below zero',
+          [door, slack, discord, additions, JSON.stringify({ tryFirstMs: 10, tryLongestMs: -1 })],
+          needsWaits,
+        ],
+        [
+          'a wait of a try that is a text',
+          [door, slack, discord, additions, JSON.stringify({ tryFirstMs: '10' })],
+          needsWaits,
+        ],
+        [
+          'a wait of a try behind the door for Discord alone',
+          ['discord', discord, additions, JSON.stringify({ tryFirstMs: 10 })],
+          needsWaitsOfDiscord,
         ],
       ];
 

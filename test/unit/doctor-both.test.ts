@@ -919,7 +919,7 @@ describe('the rows about the connection of a daemon of both with each chat servi
         [
           ended('no_identity'),
           `Discord가 봇이 누구인지 알려 주지 않아 ${WITHOUT_DISCORD}`,
-          `${TRIES} 같은 이유로 또 멈추면 브리지를 새 버전으로 업데이트해야 합니다.`,
+          `${TRIES} 같은 이유로 또 실패하면 브리지를 새 버전으로 업데이트해야 합니다.`,
         ],
         [
           ended('a_reason_of_a_later_release'),
@@ -1004,7 +1004,7 @@ describe('the rows about the connection of a daemon of both with each chat servi
       [
         ended('no_identity'),
         `Discord가 봇이 누구인지 알려 주지 않아 ${WITHOUT_DISCORD}`,
-        `${NO_TRY} 같은 이유로 또 멈추면 브리지를 새 버전으로 업데이트해야 합니다.`,
+        `${NO_TRY} 같은 이유로 또 실패하면 브리지를 새 버전으로 업데이트해야 합니다.`,
       ],
       [ended('close_code'), `Discord가 다시 연결할 수 없다는 코드로 연결을 닫아 ${WITHOUT_DISCORD}`, UPDATE],
       [
@@ -1174,6 +1174,84 @@ describe('the rows about the connection of a daemon of both with each chat servi
         `${NEW_TOKEN} 데몬이 스스로 다시 연결을 시도합니다.`,
       );
       assert.equal(await hintAt('discord', tokenRefused, 'a while ago'), `${NEW_TOKEN} ${TRIES}`);
+    });
+  });
+
+  it('say of a chat service the daemon goes on without that it may fail again, and of no daemon that it stops again: where Discord did not say who the bot is, the hint ends as the hints of the refusals end, whatever comes next, and no row of a daemon that runs holds a word of a daemon that stopped', async () => {
+    await inUtc(async () => {
+      const NOW = '데몬이 지금 다시 연결을 시도하고 있으니, 잠시 뒤 다시 실행해 주세요.';
+      const OR_UPDATE = '같은 이유로 또 실패하면 브리지를 새 버전으로 업데이트해야 합니다.';
+      const noIdentity = { kind: 'ended', reason: 'no_identity' } as const;
+      const up: ServiceHealth = { state: 'connected' };
+      /** The row of Discord for a record that says this of it, written at a time. */
+      const rowAt = async (of: ServiceHealth, updatedAt?: string): Promise<CheckResult | undefined> => {
+        const record = updatedAt === undefined ? recordOf(up, of) : recordOf(up, of, { updatedAt });
+        return (await rowsOf(record))[1];
+      };
+      const rows: readonly (readonly [what: string, row: CheckResult | undefined, next: string])[] = [
+        ['a try to come', await rowAt({ state: 'failed', why: noIdentity, retryAt: AT }), TRIES],
+        ['a try under way', await rowAt({ state: 'failed', why: noIdentity, retryAt: AT }, AT), NOW],
+        ['no try', await rowAt({ state: 'failed', why: noIdentity }), NO_TRY],
+      ];
+      for (const [what, row, next] of rows) {
+        assert.deepEqual(
+          [row?.status, row?.detail, row?.hint],
+          ['warn', `Discord가 봇이 누구인지 알려 주지 않아 ${WITHOUT_DISCORD}`, `${next} ${OR_UPDATE}`],
+          what,
+        );
+      }
+
+      // A daemon of both that stopped over the same end, because no chat service was left, is one
+      // that may stop again: the row about the daemon says so, as on a machine of Discord alone.
+      const stopped = recordOf(
+        { state: 'failed' },
+        { state: 'failed', why: noIdentity },
+        { why: noIdentity },
+      );
+      const ofTheDaemon = await check(recorded(stopped), 'health');
+      assert.deepEqual(
+        [ofTheDaemon.status, ofTheDaemon.detail, ofTheDaemon.hint],
+        [
+          'fail',
+          'Discord가 봇이 누구인지 알려 주지 않아 데몬이 멈췄습니다.',
+          '데몬을 다시 시작해 주세요. 같은 이유로 또 멈추면 브리지를 새 버전으로 업데이트해야 합니다.',
+        ],
+      );
+
+      // Every reason a connection of either chat service can give, with a try and without one:
+      // the daemon of these rows runs, and none of them says that it stopped or may stop.
+      const reasons = [
+        'token_refused',
+        'intents_not_allowed',
+        'close_code',
+        'no_token',
+        'no_identity',
+        'app_token_refused',
+        'no_bot',
+        'no_application',
+        'message_content_off',
+        'no_machine_channel',
+        'other_bot',
+        'other_application',
+        'secrets_unusable',
+        'a_word_of_a_later_release',
+      ];
+      for (const chat of ['slack', 'discord'] as const) {
+        for (const reason of reasons) {
+          for (const why of [
+            { kind: 'ended', reason } as const,
+            { kind: 'refused', reason, sentence: 'what is wrong: what to do' } as const,
+          ]) {
+            for (const retryAt of [AT, undefined]) {
+              const of: ServiceHealth =
+                retryAt === undefined ? { state: 'failed', why } : { state: 'failed', why, retryAt };
+              const [status, detail, hint] = await said(chat, of);
+              assert.equal(status, 'warn', `${chat} ${why.kind} ${reason}`);
+              assert.doesNotMatch(`${detail} ${hint}`, /멈추|멈췄/, `${chat} ${why.kind} ${reason}`);
+            }
+          }
+        }
+      }
     });
   });
 

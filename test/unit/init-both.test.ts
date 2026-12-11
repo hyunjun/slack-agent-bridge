@@ -4,7 +4,10 @@
  * there; with `force` on a machine of both it starts its own chat service over and leaves the
  * other; and `removeChatService` takes one of the two away. What each asks and says, what it
  * writes and what it leaves byte for byte, what it does when a file cannot take its place, and
- * what it refuses. Slack, Discord, the pairings and the proof are stand-ins here; the real ones
+ * what it refuses: among that, that none of the three changes a configuration that names both
+ * chat services, as JSON or in a text that is no JSON, and cannot be read, with `force` as
+ * without, at the start of a run and when the run comes to write. Slack, Discord, the pairings
+ * and the proof are stand-ins here; the real ones
  * are held by `test/contract/init-pairing.test.ts` and
  * `test/contract/discord-init-pairing.test.ts`. A machine without a configuration and a machine
  * of the conversation's own chat service are held by `test/unit/init.test.ts` and
@@ -37,7 +40,13 @@ import type { Paired } from '../../src/adapters/discord-pairing.ts';
 import { inertText } from '../../src/adapters/discord-pairing.ts';
 import type { AppTokenAnswer, BotTokenAnswer } from '../../src/adapters/slack-check.ts';
 import type { ChatServiceName } from '../../src/config.ts';
-import { CHAT_SERVICES, loadSecrets, readConfigFile } from '../../src/config.ts';
+import {
+  CHAT_SERVICES,
+  ConfigError,
+  chatServicesOfFile,
+  loadSecrets,
+  readConfigFile,
+} from '../../src/config.ts';
 import { SESSION_RETENTION_MS } from '../../src/core/sessions.ts';
 import type { DiscordInitDeps, InitDeps, InitResult, Prompter, RemoveResult } from '../../src/init.ts';
 import {
@@ -128,8 +137,8 @@ const LINES = {
     'Slack과 Discord를 함께 쓰는 머신입니다. Slack 설정만 다시 하려면 init --force를, Slack을 빼려면 init --remove를 실행하세요.',
   bothForDiscord:
     'Slack과 Discord를 함께 쓰는 머신입니다. Discord 설정만 다시 하려면 init --discord --force를, Discord를 빼려면 init --discord --remove를 실행하세요.',
-  bothByHand:
-    'Slack과 Discord를 함께 쓰는 머신입니다. 이 버전에서는 두 서비스의 설정을 config.json에서 직접 고쳐 주세요.',
+  bothUnreadable:
+    'Slack과 Discord 항목이 함께 있는 이 머신의 config.json을 설정으로 읽을 수 없어 아무것도 바꾸지 않았습니다. doctor 명령으로 원인을 확인해 고친 뒤 다시 실행해 주세요.',
 
   keepTokens: 'slack.env에 있는 Slack 토큰을 그대로 쓸까요? (y/n)',
   botToken: '봇 토큰 (xoxb-로 시작, 입력은 화면에 보이지 않습니다):',
@@ -1419,20 +1428,407 @@ describe('a machine of both, without force: either conversation says that it is 
     assert.match(LINES.bothForDiscord, /init --discord --remove를/);
     assert.doesNotMatch(LINES.bothForDiscord.replaceAll('init --discord', ''), /init|\n/);
   });
+});
+
+// ----------------------------------------------------------------------------- a configuration of both that cannot be read
+
+describe('a configuration that names both chat services and cannot be read as one: no form of init changes it', () => {
+  /** Such a file that is JSON, broken in the ways an owner breaks one by hand: its object holds both sections. */
+  const BROKEN: readonly (readonly [what: string, text: string])[] = [
+    ['a slip in the path of one project', OF_BOTH.replace('"path": "~/site"', '"path": "site"')],
+    ['a key the bridge does not know', configOf({ slack: OLD_SLACK, discord: OLD_DISCORD, colour: 'blue' })],
+    [
+      'a section that breaks a rule',
+      configOf({ slack: OLD_SLACK, discord: { ...OLD_DISCORD, channelId: 'general' } }),
+    ],
+    ['a default project that is not registered', OF_BOTH.replace('"project": "notes"', '"project": "gone"')],
+    [
+      'the sections in an order of their own, one of which names nothing',
+      configOf({ discord: OLD_DISCORD, slack: {} }),
+    ],
+    ['nothing but the two sections', '{ "slack": {}, "discord": {} }\n'],
+    [
+      'a byte order mark before it',
+      `${String.fromCodePoint(0xfeff)}${configOf({ slack: OLD_SLACK, discord: OLD_DISCORD, colour: 'blue' })}`,
+    ],
+  ];
+
+  /**
+   * Such a file that is no JSON, after the slips a hand makes in one: its text holds the names
+   * of both sections, each as the name of a member.
+   */
+  const NO_JSON: readonly (readonly [what: string, text: string])[] = [
+    [
+      'a comma missing between two projects',
+      OF_BOTH.replace('{ "path": "~/notes" },', '{ "path": "~/notes" }'),
+    ],
+    [
+      'a comma too many behind the last key',
+      OF_BOTH.replace('"mentionAfterSec": 30 }', '"mentionAfterSec": 30 },'),
+    ],
+    ['half a file, cut behind the two sections', OF_BOTH.slice(0, -30)],
+    ['a line behind two slashes', OF_BOTH.replace('    "defaults"', '    // the projects\n    "defaults"')],
+    [
+      'a brace missing behind the section of Slack',
+      OF_BOTH.replace(`"logChannelId":"${LOG_CHANNEL}"},`, `"logChannelId":"${LOG_CHANNEL}",`),
+    ],
+    ['a quote missing behind the name of the machine', OF_BOTH.replace('"studio"', '"studio')],
+    [
+      'a word without quotes in the place of a value',
+      OF_BOTH.replace('"instructions": false', '"instructions": no'),
+    ],
+    [
+      'a byte order mark before it and a comma missing between its two sections',
+      `${String.fromCodePoint(0xfeff)}${OF_BOTH.replace(/\},\n {4}"discord"/, '}\n    "discord"')}`,
+    ],
+    ['the two sections alone, one written behind the other', '{ "slack": {} "discord": {} }\n'],
+    ['a space between the name of a section and its colon', '{ "slack" : {}, "discord"\n: {}, }\n'],
+  ];
+
+  /** Every such file. */
+  const UNREADABLE: readonly (readonly [what: string, text: string])[] = [...BROKEN, ...NO_JSON];
+
+  /** What keeps the credential of `agent.env`, and takes the region, the directory and the alias that are offered. */
+  const THE_REST: readonly string[] = ['', '', 'a-model', '', ''];
+
+  /**
+   * What a person types to set a machine up from the first question to the last. `kept` says
+   * which files of an earlier setup are there: Enter keeps the tokens of `slack.env` and the
+   * credential of `agent.env`, and where there is no such file the person types what it would hold.
+   */
+  function typed(service: ChatServiceName, kept: { tokens: boolean; credential: boolean }): string[] {
+    const rest = kept.credential ? THE_REST : [KEY, ...THE_REST.slice(1)];
+    // Slack is asked first and the name after it; the conversation for Discord begins with the name.
+    if (service === 'discord') return ['', TOKEN, NUMBER, ...rest];
+    return [...(kept.tokens ? [''] : [BOT, APP]), '', ...rest];
+  }
+
+  /** The conversation of one chat service on a machine, still to be held. */
+  type Run = {
+    /** The command of that conversation, as a person runs it. */
+    command: string;
+    /** The machine, the person at its terminal, and what the conversation asks of its chat service. */
+    m: SlackRun | DiscordRun;
+    /** Holds the conversation. `meanwhile` happens while the pairing waits: step 1 has looked at the machine by then. */
+    start(meanwhile?: () => void): Promise<InitResult>;
+  };
+
+  /**
+   * The conversation of a chat service on a home, with a person who answers every question it
+   * could ask there.
+   */
+  function conversation(service: ChatServiceName, home: string, force: boolean): Run {
+    const files = filesOf(home);
+    const answers = typed(service, { tokens: existsSync(files.slack), credential: existsSync(files.agent) });
+    const command = `${service === 'slack' ? 'init' : 'init --discord'}${force ? ' --force' : ''}`;
+    if (service === 'slack') {
+      const m = slackRun(home, { answers, force });
+      // Where `agent.env` holds no credential the conversation offers the import: here there is none to take.
+      delete m.deps.importClaude;
+      return {
+        command,
+        m,
+        start(meanwhile = () => {}) {
+          m.deps.pair = async (_tokens, _expected, _signal, listening) => {
+            listening();
+            meanwhile();
+            return { userId: SLACK_OWNER };
+          };
+          return runInit(m.deps);
+        },
+      };
+    }
+    const m = discordRun(home, { answers, force });
+    delete m.deps.importClaude;
+    return {
+      command,
+      m,
+      start(meanwhile = () => {}) {
+        m.deps.pair = async (_token, _expected, _signal, listening) => {
+          listening();
+          meanwhile();
+          return theOwner;
+        };
+        return runDiscordInit(m.deps);
+      },
+    };
+  }
+
+  it('the files of these tests name the sections of both, as JSON or in a text that is no JSON, and the daemon starts with none of them', () => {
+    assert.equal(new Set(UNREADABLE.map(([, text]) => text)).size, UNREADABLE.length);
+    for (const [what, text] of BROKEN) {
+      const home = machineOfBoth(text);
+      const { config } = filesOf(home);
+      assert.deepEqual(chatServicesOfFile(config), ['slack', 'discord'], what);
+      assert.throws(() => readConfigFile(config, { home }, CHAT_SERVICES), ConfigError, what);
+    }
+    for (const [what, text] of NO_JSON) {
+      const home = machineOfBoth(text);
+      const { config } = filesOf(home);
+      // What is no JSON holds no section a reader of JSON could tell: its text names them.
+      assert.deepEqual(chatServicesOfFile(config), [], what);
+      assert.throws(() => JSON.parse(text.replace(/^\uFEFF/, '')), SyntaxError, what);
+      assert.match(text, /"slack"\s*:/, what);
+      assert.match(text, /"discord"\s*:/, what);
+      assert.throws(
+        () => readConfigFile(config, { home }, CHAT_SERVICES),
+        (error: unknown) => error instanceof ConfigError && /is not valid JSON/.test(error.message),
+        what,
+      );
+    }
+  });
 
   it(
-    'says of a configuration of both that breaks a rule that it is changed by hand, and names no command: neither of the two works on it',
+    'either conversation, with force as without, says the one line, asks nothing of the person and nothing of its chat service, changes nothing, not even the mode of the configuration directory, and ends as failed',
     LIMIT,
     async () => {
-      const text = configOf({ slack: OLD_SLACK, discord: { ...OLD_DISCORD, channelId: 'general' } });
-      const slack = slackRun(machineOfBoth(text), { answers: FOR_SLACK });
-      const discord = discordRun(machineOfBoth(text), { answers: FOR_DISCORD });
+      for (const [what, text] of UNREADABLE) {
+        for (const service of CHAT_SERVICES) {
+          for (const force of [false, true]) {
+            const { command, m, start } = conversation(service, machineOfBoth(text), force);
+            // A directory others can enter, as a hand left it: a run that goes on closes it.
+            chmodSync(m.files.dir, 0o755);
+            const before = snapshot(m.home);
 
-      assert.deepEqual(await runInit(slack.deps), { outcome: 'already_configured' });
-      assert.deepEqual(await runDiscordInit(discord.deps), { outcome: 'already_configured' });
+            const result = await start();
 
-      assert.deepEqual(slack.shown, [LINES.configured, LINES.bothByHand]);
-      assert.deepEqual(discord.shown, [LINES.configured, LINES.bothByHand]);
+            assert.deepEqual(result, { outcome: 'failed' }, `${what}: ${command}`);
+            assert.deepEqual(m.shown, [LINES.bothUnreadable], `${what}: ${command}`);
+            assert.deepEqual([m.asked, m.calls, m.timers], [[], [], []], `${what}: ${command}`);
+            assert.deepEqual(snapshot(m.home), before, `${what}: ${command}`);
+            assert.equal(before['/.config/slack-agent-bridge'], 'directory 755', `${what}: ${command}`);
+          }
+        }
+      }
+    },
+  );
+
+  it(
+    'removeChatService refuses with the same line, whichever chat service it is to take away, and changes nothing',
+    LIMIT,
+    () => {
+      for (const [what, text] of UNREADABLE) {
+        for (const service of CHAT_SERVICES) {
+          const home = machineOfBoth(text);
+          const before = snapshot(home);
+
+          const result = removeChatService(home, service);
+
+          assert.deepEqual(
+            result,
+            { outcome: 'refused', lines: [LINES.bothUnreadable] },
+            `${what}: ${service}`,
+          );
+          assert.deepEqual(snapshot(home), before, `${what}: ${service}`);
+        }
+      }
+    },
+  );
+
+  it('the line says that the config.json of this machine holds the entries of both and cannot be read as a configuration, and that nothing was changed, names doctor for what is wrong, and says to run again once that is repaired: one line, and no command of init in it', () => {
+    const line = LINES.bothUnreadable;
+    assertNothingSecret([line]);
+    // It speaks of what the file holds, which is so of every such file, and not of what the
+    // machine is used for, which a file that is no JSON lets nobody know.
+    assert.match(line, /^Slack과 Discord 항목이 함께 있는 이 머신의 config\.json을 설정으로 읽을 수 없어 /);
+    assert.doesNotMatch(line, /함께 쓰는/);
+    assert.match(line, /아무것도 바꾸지 않았습니다\. /);
+    assert.match(line, /doctor 명령으로 원인을 확인해 고친 뒤 다시 실행해 주세요\.$/);
+    // It names no command that would start the machine over, and none of either conversation:
+    // the command to run again is the one that was run.
+    assert.doesNotMatch(line, /init|--force|--remove|--discord/);
+  });
+
+  it(
+    'such a file that came to stand there while the person was answering is not replaced, with force as without: the same line, said once, and no file is written',
+    LIMIT,
+    async () => {
+      const [, broken = ''] = BROKEN[0] ?? [];
+      const [, noJson = ''] = NO_JSON[0] ?? [];
+      for (const text of [broken, noJson]) {
+        for (const service of CHAT_SERVICES) {
+          for (const force of [false, true]) {
+            const { command, m, start } = conversation(service, machineOf(undefined), force);
+
+            const result = await start(() => place(m.files.config, text, 0o644));
+
+            assert.deepEqual(result, { outcome: 'failed' }, command);
+            assert.equal(m.unasked(), 0, `${command}: the whole conversation was held`);
+            assert.equal(m.shown.at(-1), LINES.bothUnreadable, command);
+            assert.equal(m.shown.filter((line) => line === LINES.bothUnreadable).length, 1, command);
+            assert.deepEqual(readdirSync(m.files.dir), ['config.json'], command);
+            assert.equal(readFileSync(m.files.config, 'utf8'), text, command);
+            assert.equal(modeOf(m.files.config), '644', command);
+          }
+        }
+      }
+    },
+  );
+
+  it(
+    'with force, a configuration of both that the daemon starts with and that came to stand there while the person was answering is not replaced either: the run says that the configuration has changed, and writes no file',
+    LIMIT,
+    async () => {
+      for (const service of CHAT_SERVICES) {
+        // What the run found at its start: no configuration, and one of its own chat service alone.
+        const found: readonly (() => string)[] = [
+          () => machineOf(undefined),
+          service === 'slack' ? slackMachine : discordMachine,
+        ];
+        for (const home of found) {
+          const { command, m, start } = conversation(service, home(), true);
+          let before: Record<string, string> = {};
+
+          const result = await start(() => {
+            place(m.files.config, OF_BOTH, 0o644);
+            before = snapshot(m.home);
+          });
+
+          assert.deepEqual(result, { outcome: 'failed' }, command);
+          assert.equal(m.unasked(), 0, `${command}: the whole conversation was held`);
+          assert.deepEqual(m.shown.slice(-2), [LINES.changed, LINES.nothingWritten], command);
+          // But for the directory of the project, which the conversation makes when it is named,
+          // the machine is as it was when the configuration came to stand there.
+          const { '/agent-scratch': made, ...after } = snapshot(m.home);
+          assert.equal(made, 'directory 700', command);
+          assert.deepEqual(after, before, command);
+          assert.equal(readFileSync(m.files.config, 'utf8'), OF_BOTH, command);
+        }
+      }
+    },
+  );
+
+  it(
+    'a configuration that names one chat service and cannot be read is no such file, also where it names the other inside a text and where it is no JSON: without force the machine is set up, with force it is started over as on every machine, and the removal refuses in its own words',
+    LIMIT,
+    async () => {
+      /** Takes a comma out of a configuration, behind its first project: what is left is no JSON. */
+      const withoutAComma = (text: string): string =>
+        text.replace('{ "path": "~/notes" },', '{ "path": "~/notes" }');
+      const ONE: readonly (readonly [what: string, text: string, services: readonly ChatServiceName[]])[] = [
+        [
+          'Slack and a key the bridge does not know',
+          configOf({ slack: OLD_SLACK, colour: 'blue' }),
+          ['slack'],
+        ],
+        [
+          'Discord and a slip in the path of one project',
+          OF_DISCORD.replace('"path": "~/site"', '"path": "site"'),
+          ['discord'],
+        ],
+        [
+          'Slack, and a key the bridge does not know whose text holds a section of Discord',
+          configOf({ slack: OLD_SLACK, note: `"discord": ${JSON.stringify(OLD_DISCORD)}` }),
+          ['slack'],
+        ],
+        [
+          'Discord, a project under the alias slack, and a key the bridge does not know',
+          configOf({ discord: OLD_DISCORD, colour: 'blue' }).replaceAll('"notes"', '"slack"'),
+          ['discord'],
+        ],
+        ['Slack and a missing comma', withoutAComma(OF_SLACK), ['slack']],
+        [
+          'half a file of both, cut before it names Discord',
+          OF_BOTH.slice(0, OF_BOTH.indexOf('"discord"')),
+          CHAT_SERVICES,
+        ],
+        [
+          'Slack, a missing comma, and a machine that is named discord',
+          withoutAComma(configOf({ slack: OLD_SLACK }, 'discord')),
+          ['slack'],
+        ],
+        [
+          'Discord, a missing comma, and a key whose text holds a section of Slack',
+          withoutAComma(configOf({ discord: OLD_DISCORD, note: `"slack": ${JSON.stringify(OLD_SLACK)}` })),
+          ['discord'],
+        ],
+        [
+          'Slack, a missing comma, and a line behind two slashes that speaks of Discord',
+          withoutAComma(OF_SLACK).replace('    "defaults"', '    // discord: later\n    "defaults"'),
+          ['slack'],
+        ],
+      ];
+      for (const [what, text, services] of ONE) {
+        const looked = machineOf(text, services);
+        assert.ok(chatServicesOfFile(filesOf(looked).config).length < 2, what);
+        assert.throws(
+          () => readConfigFile(filesOf(looked).config, { home: looked }, CHAT_SERVICES),
+          ConfigError,
+          what,
+        );
+        for (const service of CHAT_SERVICES) {
+          const without = conversation(service, machineOf(text, services), false);
+          const before = snapshot(without.m.home);
+          assert.deepEqual(
+            await without.start(),
+            { outcome: 'already_configured' },
+            `${what}: ${without.command}`,
+          );
+          assert.equal(without.m.shown.length, 2, `${what}: ${without.command}`);
+          assert.equal(without.m.shown[0], LINES.configured, `${what}: ${without.command}`);
+          assert.match(without.m.shown[1] ?? '', /--force를 실행하세요\.$/, `${what}: ${without.command}`);
+          assert.deepEqual(snapshot(without.m.home), before, `${what}: ${without.command}`);
+
+          const forced = conversation(service, machineOf(text, services), true);
+          const result = await forced.start();
+          assert.equal(result.outcome, 'configured', `${what}: ${forced.command}`);
+          assert.equal(forced.m.unasked(), 0, `${what}: ${forced.command}`);
+          assert.equal(forced.m.shown.includes(LINES.bothUnreadable), false, `${what}: ${forced.command}`);
+          assert.equal(readFileSync(forced.m.files.backup, 'utf8'), text, `${what}: ${forced.command}`);
+          assert.deepEqual(
+            Object.keys(JSON.parse(readFileSync(forced.m.files.config, 'utf8'))),
+            ['machine', service, 'defaults', 'projects', 'agents'],
+            `${what}: ${forced.command}`,
+          );
+
+          assert.deepEqual(
+            removeChatService(machineOf(text, services), service),
+            { outcome: 'refused', lines: [LINES.unreadable] },
+            `${what}: the removal of ${service}`,
+          );
+        }
+      }
+    },
+  );
+
+  it(
+    'a file that is no JSON names a section wherever its text holds the name of that section as the name of a member: a configuration of Slack alone that holds a project under the alias discord and lost a comma is left as it is as well, and is started over as every machine of one once it is JSON again',
+    LIMIT,
+    async () => {
+      const ofSlack = OF_SLACK.replaceAll('"notes"', '"discord"');
+      const withoutItsComma = ofSlack.replace('{ "path": "~/notes" },', '{ "path": "~/notes" }');
+      {
+        const home = machineOf(ofSlack, ['slack']);
+        const read = readConfigFile(filesOf(home).config, { home }, CHAT_SERVICES);
+        assert.deepEqual(
+          [Object.hasOwn(read, 'discord'), Object.keys(read.projects)],
+          [false, ['discord', 'site']],
+        );
+        assert.throws(() => JSON.parse(withoutItsComma), SyntaxError);
+      }
+      for (const service of CHAT_SERVICES) {
+        for (const force of [false, true]) {
+          const { command, m, start } = conversation(service, machineOf(withoutItsComma, ['slack']), force);
+          const before = snapshot(m.home);
+
+          assert.deepEqual(await start(), { outcome: 'failed' }, command);
+
+          assert.deepEqual(m.shown, [LINES.bothUnreadable], command);
+          assert.deepEqual([m.asked, m.calls], [[], []], command);
+          assert.deepEqual(snapshot(m.home), before, command);
+        }
+        assert.deepEqual(
+          removeChatService(machineOf(withoutItsComma, ['slack']), service),
+          { outcome: 'refused', lines: [LINES.bothUnreadable] },
+          `the removal of ${service}`,
+        );
+      }
+
+      // With its comma the file is JSON, and names what its object holds: Slack alone.
+      const forced = conversation('slack', machineOf(ofSlack, ['slack']), true);
+      assert.equal((await forced.start()).outcome, 'configured');
+      assert.equal(readFileSync(forced.m.files.backup, 'utf8'), ofSlack);
+      assert.equal(forced.m.shown.includes(LINES.bothUnreadable), false);
     },
   );
 });
@@ -1590,27 +1986,24 @@ describe('runDiscordInit with force on a machine of both: starts Discord over an
   );
 
   it(
-    'with force a configuration of both that breaks a rule is started over as every machine is: for the one chat service of the conversation, with every question',
+    'with force a configuration of both that breaks a rule is not started over for the one chat service of the conversation: no question is asked, and the section of Slack, the name, the projects and the limits stay in config.json, which no backup stands beside',
     LIMIT,
     async () => {
       const text = configOf({ slack: OLD_SLACK, discord: OLD_DISCORD, colour: 'blue' });
+      // A person who would answer every question of a machine that is started over.
       const m = discordRun(machineOfBoth(text), {
         answers: ['', TOKEN, NUMBER, '', '', 'a-model', '', ''],
         force: true,
       });
+      const before = snapshot(m.home);
 
-      assert.equal((await runDiscordInit(m.deps)).outcome, 'configured');
+      assert.deepEqual(await runDiscordInit(m.deps), { outcome: 'failed' });
 
-      assert.equal(m.shown.includes(LINES.discordOver), false);
-      assert.match(m.shown[0] ?? '', /^이 머신의 이름:/);
-      assert.deepEqual(Object.keys(JSON.parse(readFileSync(m.files.config, 'utf8'))), [
-        'machine',
-        'discord',
-        'defaults',
-        'projects',
-        'agents',
-      ]);
-      assert.equal(readFileSync(m.files.backup, 'utf8'), text);
+      assert.deepEqual(m.shown, [LINES.bothUnreadable]);
+      assert.deepEqual([m.asked, m.calls], [[], []]);
+      assert.equal(readFileSync(m.files.config, 'utf8'), text);
+      assert.equal(existsSync(m.files.backup), false);
+      assert.deepEqual(snapshot(m.home), before);
     },
   );
 });
@@ -2034,26 +2427,44 @@ describe('removeChatService: takes one chat service away from a machine of both'
     });
 
     it(
-      `${service}: refuses where config.json cannot be read as a configuration, names doctor, and changes nothing`,
+      `${service}: refuses where config.json cannot be read as a configuration, names doctor, and changes nothing: in the line every form of init has for such a file where it names the sections of both, and in a line of its own where it does not`,
       LIMIT,
       () => {
-        const unreadable: readonly (readonly [what: string, make: (files: Files) => void])[] = [
-          ['what is no JSON', (files) => place(files.config, OF_BOTH.slice(0, -30))],
+        const unreadable: readonly (readonly [what: string, make: (files: Files) => void, says: string])[] = [
+          [
+            'what is no JSON, and names both sections in its text',
+            (files) => place(files.config, OF_BOTH.slice(0, -30)),
+            LINES.bothUnreadable,
+          ],
+          [
+            'what is no JSON, and names the section of this chat service alone in its text',
+            (files) => place(files.config, configOf({ [service]: sections[service] }).slice(0, -30)),
+            LINES.unreadable,
+          ],
+          ['a file that holds nothing', (files) => place(files.config, ''), LINES.unreadable],
           [
             'both sections and a key the bridge does not know',
             (files) => place(files.config, configOf({ ...sections, colour: 'blue' })),
+            LINES.bothUnreadable,
           ],
           [
             'both sections, one of which names nothing',
             (files) => place(files.config, configOf({ ...sections, [service]: {} })),
+            LINES.bothUnreadable,
           ],
-          ['neither section', (files) => place(files.config, configOf({}))],
+          [
+            'the section of this chat service alone, and a key the bridge does not know',
+            (files) => place(files.config, configOf({ [service]: sections[service], colour: 'blue' })),
+            LINES.unreadable,
+          ],
+          ['neither section', (files) => place(files.config, configOf({})), LINES.unreadable],
           [
             'a directory',
             (files) => {
               rmSync(files.config);
               mkdirSync(files.config);
             },
+            LINES.unreadable,
           ],
           [
             'a link that leads nowhere',
@@ -2061,16 +2472,18 @@ describe('removeChatService: takes one chat service away from a machine of both'
               rmSync(files.config);
               symlinkSync(join(files.dir, 'nowhere'), files.config);
             },
+            LINES.unreadable,
           ],
         ];
-        for (const [what, make] of unreadable) {
+        for (const [what, make, says] of unreadable) {
           const home = machineOfBoth();
           make(filesOf(home));
           const before = snapshot(home);
 
           const result = removeChatService(home, service);
 
-          assert.deepEqual(result, { outcome: 'refused', lines: [LINES.unreadable] }, what);
+          assert.deepEqual(result, { outcome: 'refused', lines: [says] }, what);
+          assert.match(says, /doctor 명령으로 원인을 확인해 /, what);
           assert.deepEqual(snapshot(home), before, what);
         }
       },

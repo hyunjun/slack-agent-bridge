@@ -75,11 +75,13 @@
  * Two more things hold of a machine with Discord. Whether the value of its token is one the
  * daemon can use, the row `secrets.discord` asks the judge the Discord adapter sends a token
  * by (`isSendableToken`), and has no judgement of its own: what the row passes, the daemon does
- * not refuse as no token. And no hint names `init`, which without an option sets a machine up
- * for Slack (`init.ts`): the two hints of `secrets.agent` that name it on a machine of Slack
- * alone say only what to do with the file there, and so does the hint of `secrets.slack` about
- * a file that is not there on a machine of both, because `init` changes nothing on such a
- * machine and `init --force` would start it over for Slack alone.
+ * not refuse as no token. And no hint names `init`, which without an option is the
+ * conversation for Slack (`init.ts`): on a machine of Discord alone it adds Slack, and `init
+ * --force` starts that machine over for Slack alone; on a machine of both it changes nothing,
+ * and `init --force` starts Slack over, which pairs its owner anew and writes no `agent.env`.
+ * So the two hints of `secrets.agent` that name it on a machine of Slack alone say only what
+ * to do with the file there, and so does the hint of `secrets.slack` about a file that is not
+ * there on a machine of both.
  *
  * The clock: the bridge does not carry out a message that reaches it more than 30 seconds after
  * it was sent, judged by this machine's clock (`LATE_MS` in `core/bridge.ts`). A clock that runs
@@ -227,7 +229,9 @@
  * the words the row `health` has on a machine of that chat service alone, with one change. A
  * daemon of both goes on without a chat service that failed, so where those words say that the
  * daemon stopped, or that its start failed, these say that the daemon runs on without that
- * chat service. Of a chat service that is connected the row passes. Of one that starts, is
+ * chat service, and where they speak of the daemon stopping again for the same reason, these
+ * speak of the chat service failing again: no row of a daemon that runs says that it stopped
+ * or may stop. Of a chat service that is connected the row passes. Of one that starts, is
  * disconnected or stops it warns, and says what the daemon waits for where the record says so.
  * Of one that failed it warns, says why where the record says why, and the hint says what to
  * repair and what comes next: that the daemon tries again by itself, and when, as the date and
@@ -627,9 +631,11 @@ function servicesOf(machine: Machine): Chats {
 }
 
 /**
- * Whether a hint may name `init`, the command without an option: it sets a machine up for
- * Slack. On a machine with any other chat service it changes nothing, and `init --force` would
- * start the machine over for Slack alone (`init.ts`).
+ * Whether a hint may name `init`, the command without an option, and `init --force`: on a
+ * machine of Slack alone they set the machine up and start it over, `agent.env` with it. On a
+ * machine of Discord alone `init` adds Slack and `init --force` starts the machine over for
+ * Slack alone, and on a machine of both `init` changes nothing and `init --force` starts
+ * Slack over and writes no `agent.env` (`init.ts`).
  */
 function initSetsUp(machine: Machine): boolean {
   const chats = servicesOf(machine);
@@ -1356,9 +1362,18 @@ type Sequel = {
   mendedInConfig: string;
   /** Said where nothing is to be repaired and another start may work: what makes one. */
   again: string;
+  /**
+   * How the sentence begins that says what it means when the connection ends for the same
+   * reason once more: what becomes of the daemon over it then, as a condition. A daemon that
+   * goes on without the chat service does not stop over it a second time either.
+   */
+  ifAgain: string;
   /** Said behind a hint that only points to the log: what comes next, or nothing. */
   beside: string;
 };
+
+/** The condition of a chat service, or of a start, that fails once more for the reason it failed for. */
+const IF_IT_FAILS_AGAIN = '같은 이유로 또 실패하면';
 
 /** The daemon stopped over it, or could not start: it is started again, by the service manager or by a person. */
 const DAEMON_STOPPED: Sequel = {
@@ -1366,6 +1381,7 @@ const DAEMON_STOPPED: Sequel = {
   mended: THEN_IT_CONNECTS,
   mendedInConfig: THEN_IT_CONNECTS,
   again: '데몬을 다시 시작해 주세요.',
+  ifAgain: '같은 이유로 또 멈추면',
   beside: '',
 };
 
@@ -1393,7 +1409,7 @@ function goesOnWithout(chat: ChatServiceName, retryAt: string | undefined, writt
   if (retryAt === undefined) {
     const mended = '데몬은 스스로 다시 시도하지 않으니, 고친 뒤 service restart로 데몬을 다시 시작해 주세요.';
     const again = '데몬은 스스로 다시 시도하지 않으니, service restart로 데몬을 다시 시작해 주세요.';
-    return { became, mended, mendedInConfig: mended, again, beside: ` ${again}` };
+    return { became, mended, mendedInConfig: mended, again, ifAgain: IF_IT_FAILS_AGAIN, beside: ` ${again}` };
   }
   const at = shownTime(retryAt);
   const underWay = Date.parse(retryAt) <= Date.parse(writtenAt);
@@ -1404,6 +1420,7 @@ function goesOnWithout(chat: ChatServiceName, retryAt: string | undefined, writt
     mended: tries,
     mendedInConfig: `${tries} ${CONFIG_NEEDS_RESTART}`,
     again: tries,
+    ifAgain: IF_IT_FAILS_AGAIN,
     beside: ` ${tries}`,
   };
 }
@@ -1432,9 +1449,9 @@ const DISCORD_ENDED: Readonly<
     `봇 토큰을 Discord에 보낼 수 없어 ${became}.`,
     `${file} 파일의 ${DISCORD_BOT_TOKEN} 값을 확인해 주세요. ${mended}`,
   ],
-  no_identity: (_file, { became, again }) => [
+  no_identity: (_file, { became, again, ifAgain }) => [
     `Discord가 봇이 누구인지 알려 주지 않아 ${became}.`,
-    `${again} 같은 이유로 또 멈추면 브리지를 새 버전으로 업데이트해야 합니다.`,
+    `${again} ${ifAgain} 브리지를 새 버전으로 업데이트해야 합니다.`,
   ],
 };
 
@@ -1510,7 +1527,7 @@ function endedOf(
 
 /** Said where a start may work the next time, and the bridge is too old for Discord where it does not. */
 const againOrUpdate = ({ again }: Sequel): string =>
-  `${again} 같은 이유로 또 실패하면 브리지를 새 버전으로 업데이트해야 합니다.`;
+  `${again} ${IF_IT_FAILS_AGAIN} 브리지를 새 버전으로 업데이트해야 합니다.`;
 
 /**
  * What each reason for which the connection of Discord refuses a start means for the owner: what

@@ -29,10 +29,9 @@
  *    of either conversation says that the machine has both and names the two commands of the
  *    conversation's own chat service: the one that starts that chat service over and the one
  *    that takes it away (`init --force` and `init --remove`, `init --discord --force` and
- *    `init --discord --remove`). Where a configuration that holds the sections of both
- *    (`chatServicesOfFile`) breaks a rule, neither of the two works on it: the line says that
- *    the configuration of both is changed by hand, and names no command, because with
- *    `--force` either conversation starts such a machine over for its one chat service alone.
+ *    `init --discord --remove`). Where `config.json` names the sections of both and cannot be
+ *    read as a configuration, no run changes anything, with `force` as without: it says so in
+ *    one line and ends as `failed` ("A configuration of both that cannot be read", below).
  *    With `force` it starts the machine over, whichever one chat service the old
  *    configuration names; on a machine of both it starts the conversation's own chat service
  *    over and keeps the rest, as the section about such a machine says. Where it starts the
@@ -141,8 +140,8 @@
  *
  * - D1. **Already set up? Can it be written?** Step 1. The second line of a machine that is set
  *   up names `init --discord --force`, whichever one chat service its configuration names; of
- *   a machine of both, and of a configuration of both that breaks a rule, it is the line of
- *   step 1 about such a machine.
+ *   a machine of both it is the line of step 1 about such a machine, and a configuration of
+ *   both that cannot be read gets the one line of step 1 about such a file.
  * - D2. **Machine name.** Step 5. The name goes to chat in step D6, so a name that is a secret
  *   which a file of the setup holds now (the bot token of `discord.env`, the credential of
  *   `agent.env`) ends `init` as `failed` at once.
@@ -240,17 +239,52 @@
  * What a run does is decided in step 1, by what `config.json` holds. "This" is the chat service
  * of the conversation and "the other" the other one. A configuration holds one of them alone,
  * or both, when it can be read as the daemon reads it (`parseConfig` for both chat services)
- * and holds those sections; what cannot be read so is the last row, whatever sections it names.
+ * and holds those sections; what cannot be read so is one of the last two rows, by whether it
+ * names the sections of both.
  *
- * | `config.json`         | without `force`                       | with `force`                            | `removeChatService`            |
- * | --------------------- | ------------------------------------- | --------------------------------------- | ------------------------------ |
- * | is not there          | sets the machine up                   | sets the machine up                     | refuses: nothing is set up     |
- * | holds this alone      | says that the machine is set up       | starts the machine over                 | refuses: the only chat service |
- * | holds the other alone | **adds this beside the other**        | starts the machine over, for this alone | refuses: not set up for this   |
- * | holds both            | says so, and names the two commands   | **starts this over, leaves the other**  | **takes this away**            |
- * | cannot be read as one | says that the machine is set up       | starts the machine over                 | refuses                        |
+ * | `config.json`                     | without `force`                     | with `force`                            | `removeChatService`              |
+ * | --------------------------------- | ----------------------------------- | --------------------------------------- | -------------------------------- |
+ * | is not there                      | sets the machine up                 | sets the machine up                     | refuses: nothing is set up       |
+ * | holds this alone                  | says that the machine is set up     | starts the machine over                 | refuses: the only chat service   |
+ * | holds the other alone             | **adds this beside the other**      | starts the machine over, for this alone | refuses: not set up for this     |
+ * | holds both                        | says so, and names the two commands | **starts this over, leaves the other**  | **takes this away**              |
+ * | cannot be read as one, names both | **changes nothing, and says so**    | **changes nothing, and says so**        | **changes nothing, and says so** |
+ * | cannot be read as one, otherwise  | says that the machine is set up     | starts the machine over                 | refuses                          |
  *
  * The rows and columns that are not in bold are the steps above, unchanged.
+ *
+ * **A configuration of both that cannot be read.** A slip of the hand is enough for one: in
+ * the path of one project, in the name of a key, a comma that is missing. A conversation that
+ * started such a machine over would set it up for its one chat service alone, and the section
+ * of the other chat service, the name of the machine, its projects and its limits would be in
+ * `config.json.bak` and nowhere else. So where `config.json` is there, names the sections of
+ * both and cannot be read as a configuration, a run changes nothing, not even the mode of the
+ * configuration directory, and says one line, the same with `force`, without it and for a
+ * removal: that the `config.json` of this machine holds the entries of both and cannot be read
+ * as a configuration, that nothing was changed, that `doctor` says what is wrong with it, and
+ * to run the command again once that is repaired. The line speaks of what the file holds, and
+ * not of what the machine is used for. A conversation ends as `failed`, and a removal as
+ * `refused`.
+ *
+ * Which sections a file names is told in two ways (`isBrokenBoth`). A file that is JSON names
+ * the sections its object holds (`chatServicesOf`): a text in it, or a project of it, that
+ * is called like a chat service names none. A file that is no JSON has no object to ask, and
+ * what it was before the slip can only be guessed: it names a section where its text holds
+ * the name of that section as the name of a member, in quotes and with a colon behind it
+ * (`"slack":`, `"discord":`), wherever in the text that stands. The guess errs to the side on
+ * which nothing is changed. A file of both that lost a comma or a brace, or that was cut off
+ * behind its two sections, is left as it is, and so is a file of one chat service that is no
+ * JSON and holds a project under the name of the other one, until it is JSON again. A name
+ * inside a text, where JSON writes the quotes with a backslash, and a name without quotes
+ * name nothing. A file that cannot be read at all (the account may not open it, or it is no
+ * regular file) names nothing either, and nothing in it could: such a file is the last row.
+ *
+ * A conversation that set a machine up from its first question on looks again when it comes
+ * to write (step 8), at what has come to stand at `config.json` since step 1. A configuration
+ * of both that cannot be read is left as it is there too, in the same line. And with `force`,
+ * a configuration of both that the daemon reads, which step 1 would have kept, is not written
+ * over either: the run says that the configuration has changed, as a run that keeps the
+ * machine says it, and ends as `failed` with no file written.
  *
  * **Adding, and starting one over.** Such a run keeps the machine: its name, the agent, the
  * projects, the limits and the section of the other chat service stay what `config.json` has,
@@ -309,8 +343,9 @@
  * there; and `doctor` and `service start`. It refuses in one line, and changes nothing, on a
  * machine without a configuration, on a machine that is not set up for that chat service, on
  * a machine that has no other one, where `config.json` cannot be read as a configuration, for
- * which the line names `doctor`, and where the configuration directory cannot be looked
- * into. A file that cannot take its place is said as above. It never throws.
+ * which the line names `doctor` (the line of every run where the file names the sections of
+ * both, and a line of its own where it does not), and where the configuration directory
+ * cannot be looked into. A file that cannot take its place is said as above. It never throws.
  *
  * None of the three is for a machine whose daemon runs: a daemon reads its configuration when
  * it starts, and one that holds the chat service of the conversation would be handed the
@@ -421,6 +456,7 @@ import {
   CHAT_SERVICES,
   ConfigError,
   chatServiceOfFile,
+  chatServicesOf,
   chatServicesOfFile,
   isCredentialText,
   loadSecrets,
@@ -667,8 +703,9 @@ const SAY = {
 
   alreadyConfigured: '이 머신은 이미 설정되어 있습니다.',
   useForce: '다시 설정하려면 init --force를 실행하세요.',
-  machineOfBoth:
-    'Slack과 Discord를 함께 쓰는 머신입니다. 이 버전에서는 두 서비스의 설정을 config.json에서 직접 고쳐 주세요.',
+  bothUnreadable:
+    'Slack과 Discord 항목이 함께 있는 이 머신의 config.json을 설정으로 읽을 수 없어 아무것도 바꾸지 않았습니다. ' +
+    'doctor 명령으로 원인을 확인해 고친 뒤 다시 실행해 주세요.',
   bothForms: (service: ChatServiceName): string => {
     const { name, object, command } = SHOWN[service];
     return (
@@ -1981,23 +2018,67 @@ function holdsAnotherProject(file: string, home: string, alias: string): boolean
 }
 
 /**
+ * Whether the text of a `config.json` that is no JSON names the section of a chat service: it
+ * holds the name of the section as the name of a member, in quotes and with a colon behind it,
+ * wherever in the text.
+ */
+function namedInText(text: string, service: ChatServiceName): boolean {
+  return new RegExp(`"${service}"\\s*:`).test(text);
+}
+
+/**
+ * Whether `config.json` names the sections of both chat services and cannot be read as a
+ * configuration ("A configuration of both that cannot be read" in the header): the file no run
+ * changes. A file that is JSON names the sections its object holds, and one that is no JSON
+ * the sections its text names. What is not there or cannot be read at all is no such file.
+ */
+function isBrokenBoth(file: string, home: string): boolean {
+  let text: string;
+  try {
+    text = readRegularFile(file);
+  } catch {
+    return false;
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    return CHAT_SERVICES.every((service) => namedInText(text, service));
+  }
+  if (chatServicesOf(json).length < 2) return false;
+  try {
+    parseConfig(json, { home }, CHAT_SERVICES);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * What a conversation says of such a file, and how it ends: the one line every run has for it,
+ * and `failed`. The configuration is as it was, and the line says so.
+ */
+function leftAsItIs(talk: Talk): InitResult {
+  say(talk, SAY.bothUnreadable);
+  return { outcome: 'failed' };
+}
+
+/**
  * What `init` says of a machine that is set up already, and how it ends: nothing was asked for
  * and nothing is changed. The second line names the command that starts the machine over for
  * the chat service of the conversation. The conversation for Slack does not send the owner of a
  * machine of Discord to `init --force`, which would start that machine over for Slack: it says
  * that the machine is one of Discord, and names the command of that chat service. On a machine
  * of both, either conversation names the two commands of its own chat service: the one that
- * starts that chat service over, and the one that takes it away. Neither works on a
- * configuration of both that breaks a rule, which either conversation would start over for
- * one chat service alone: of such a file the line says that the configuration of both is
- * changed by hand, and names no command.
+ * starts that chat service over, and the one that takes it away. A configuration of both that
+ * cannot be read is no machine those two commands work on: it gets the line of such a file,
+ * and the run ends as `failed` (`leftAsItIs`).
  */
 function alreadySetUp(talk: Talk): InitResult {
+  if (isBrokenBoth(talk.files.config, talk.home)) return leftAsItIs(talk);
   say(talk, SAY.alreadyConfigured);
-  if (chatServicesOfFile(talk.files.config).length > 1) {
-    const read = machineAt(talk.files.config, talk.home) !== undefined;
-    say(talk, read ? SAY.bothForms(talk.service) : SAY.machineOfBoth);
-  } else if (talk.service === 'discord') say(talk, ON_DISCORD.useForce);
+  if (chatServicesOfFile(talk.files.config).length > 1) say(talk, SAY.bothForms(talk.service));
+  else if (talk.service === 'discord') say(talk, ON_DISCORD.useForce);
   else if (chatServiceOfFile(talk.files.config) === 'discord') say(talk, ON_DISCORD.machineOfDiscord);
   else say(talk, SAY.useForce);
   return { outcome: 'already_configured' };
@@ -2047,6 +2128,15 @@ function write(talk: Talk, answers: Answers): InitResult {
   // unasked either.
   const replaces = exists(files.config);
   if (replaces && !talk.deps.force) return alreadySetUp(talk);
+  // And with `force`, one that names the sections of both by now is replaced by no run that set
+  // a machine up for one chat service: not the one that cannot be read, and not the one the
+  // daemon reads, which step 1 would have kept.
+  if (replaces && isBrokenBoth(files.config, talk.home)) return leftAsItIs(talk);
+  if (replaces && chatServicesOfFile(files.config).length > 1) {
+    say(talk, SAY.changed);
+    say(talk, SAY.nothingWritten);
+    return { outcome: 'failed' };
+  }
 
   const staged: Staged[] = [];
   let placed = 0;
@@ -3169,6 +3259,9 @@ async function converse<Deps extends CommonDeps>(
   const machine = configured ? machineAt(files.config, talk.home) : undefined;
   const kept = machine !== undefined && keeps(machine, service, deps.force) ? machine : undefined;
   if (configured && !deps.force && kept === undefined) return alreadySetUp(talk);
+  // With `force` a machine is started over, but for a configuration of both that cannot be
+  // read: that one is left as it is, as it is without `force`, before anything is touched.
+  if (configured && isBrokenBoth(files.config, talk.home)) return leftAsItIs(talk);
   // A run that keeps the machine writes no `agent.env`.
   const written = kept === undefined ? [files.chat, files.agent, files.config] : [files.chat, files.config];
   if (!writable(talk, written)) {
@@ -3258,7 +3351,10 @@ function takeAway(home: string, service: ChatServiceName): RemoveResult {
   }
   if (!configured) return refused(ON_REMOVAL.notSetUp);
   const machine = machineAt(files.config, home);
-  if (machine === undefined) return refused(ON_REMOVAL.unreadable);
+  if (machine === undefined) {
+    // The line of every run where the file names the sections of both, and the removal's own elsewhere.
+    return refused(isBrokenBoth(files.config, home) ? SAY.bothUnreadable : ON_REMOVAL.unreadable);
+  }
   if (!Object.hasOwn(machine.config, service)) return refused(ON_REMOVAL.notConfigured(service));
   if (!Object.hasOwn(machine.config, otherThan(service))) return refused(ON_REMOVAL.onlyService(service));
   // What is left is a configuration of the other chat service: no rule relates the two sections.

@@ -24,15 +24,20 @@
  * as the owner's two accounts are.
  *
  * A daemon here waits by the times of production but for the waits its machine names
- * (`DaemonWaits` of `discord-bridge.ts`), which go through the door `entry.ts` has for them.
- * The waits before the tries that bring a chat service back are none of them: a daemon here
- * tries a chat service again thirty seconds after it failed, as in production, and a scenario
- * that waits for such a try says how long it waits (`TRY_WAIT_MS`).
- * Every machine names the pace of the outbox, as on a machine of Discord, and how long what is
- * still to be sent gets to leave at a stop: a chat service that takes nothing any more keeps
- * what was to be said there, and a stop would sit that time out although its length shows
- * nothing. A scenario about how long a stop takes names the time of production in its place.
- * What these times are in production is held by `test/unit/app-waits.test.ts`.
+ * (`DaemonWaits`), which go through the door `entry.ts` has for them. Every machine names the
+ * pace of the outbox, as on a machine of Discord, and how long what is still to be sent gets
+ * to leave at a stop: a chat service that takes nothing any more keeps what was to be said
+ * there, and a stop would sit that time out although its length shows nothing. A scenario
+ * about how long a stop takes names the time of production in its place. What these times are
+ * in production is held by `test/unit/app-waits.test.ts`.
+ *
+ * The waits before the tries that bring a chat service back are named by the scenario that
+ * waits for such a try (`QUICK_TRIES`), for the daemon that makes it: the thirty seconds a
+ * daemon lets pass in production show nothing there but that the scenario sat them out. A
+ * daemon that is named none tries a chat service again thirty seconds after it failed, and a
+ * scenario that looks at when such a daemon says it tries again, and waits for no try, holds
+ * it to that. What these waits are in production, how they grow, and that a bridge which is
+ * named none waits by them is held by `test/unit/app-both.test.ts`.
  *
  * Nothing stays behind, as in the other two files: `Bench.machine` ties the end of a machine
  * to the end of its scenario, what is still there afterwards is a finding, and so are a daemon
@@ -105,10 +110,10 @@ import {
   WAIT_MS,
 } from './bridge.ts';
 import {
-  type DaemonWaits,
   Chat as DiscordChat,
   PACE_MS,
   type Shown as ShownOnDiscord,
+  type DaemonWaits as WaitsOfDiscord,
   type Written,
 } from './discord-bridge.ts';
 
@@ -126,7 +131,7 @@ export {
   VERSION,
   WAIT_MS,
 } from './bridge.ts';
-export type { DaemonWaits, Shown as ShownOnDiscord, Written } from './discord-bridge.ts';
+export type { Shown as ShownOnDiscord, Written } from './discord-bridge.ts';
 export {
   contentShown as contentOnDiscord,
   shownAs as shownOnDiscord,
@@ -147,11 +152,38 @@ const STOP_SENDS_MS = 500;
 const LOOK_EVERY_MS = 10;
 
 /**
- * How long a scenario waits for what the try of a chat service brings: the thirty seconds a
- * daemon lets pass before it tries a chat service again that it goes on without, and the
- * patience of every other wait on top.
+ * Waits of a daemon that a machine of both names in place of the times the daemon waits by in
+ * production: those of a machine of Discord, and the waits before the tries that bring back a
+ * chat service the daemon goes on without, which only a daemon of both makes. In milliseconds,
+ * under the names `entry.ts` takes them by.
  */
-export const TRY_WAIT_MS = 30_000 + WAIT_MS;
+export type DaemonWaits = WaitsOfDiscord & {
+  /** The wait before the first try. Thirty seconds in production. */
+  tryFirstMs?: number;
+  /** The longest wait before a try: the wait doubles with each try that fails, up to this. Five minutes in production. */
+  tryLongestMs?: number;
+};
+
+/**
+ * The waits a scenario names whose daemon is to try a chat service again while the scenario
+ * waits for it: half a second before the first try and twice the wait before each further one,
+ * two seconds at the most, where production waits thirty seconds and up to five minutes. The
+ * waits are long enough to tell one from twice itself by what the daemon writes down, and what
+ * a scenario does meanwhile may take longer than any of them: a scenario counts the tries that
+ * failed by what the stand-in refused, and reads when each was to come from the log.
+ *
+ * A try of such a daemon can identify sooner after the Identify before it than Discord takes a
+ * second one (five seconds), which the thirty seconds of production keep a daemon from: a
+ * scenario whose try identifies names a stand-in that takes an Identify at once
+ * (`identifyWindowMs`), and holds the daemon to how many it sends.
+ */
+export const QUICK_TRIES = { tryFirstMs: 500, tryLongestMs: 2000 } as const satisfies DaemonWaits;
+
+/**
+ * How long a scenario waits for what a try of such a daemon brings: the longest wait the
+ * daemon lets pass before a try, and the patience of every other wait on top.
+ */
+export const TRY_WAIT_MS = QUICK_TRIES.tryLongestMs + WAIT_MS;
 
 const ENTRY = join(import.meta.dirname, 'entry.ts');
 
@@ -578,15 +610,18 @@ export class Machine {
    * stand-in chat service, what the agents get on top of the base environment (what points them
    * at the fake model, and the place for the scratch files of Claude Code inside the root), and
    * the waits the machine names for its daemons.
+   * @param more Waits a scenario names for this one daemon, beside those of the machine.
    */
-  entryArguments(): [door: string, slack: string, discord: string, additions: string, waits: string] {
+  entryArguments(
+    more: DaemonWaits = {},
+  ): [door: string, slack: string, discord: string, additions: string, waits: string] {
     const additions = { ...this.model.env(), CLAUDE_CODE_TMPDIR: this.tmp };
     return [
       BOTH_DOOR,
       this.slack.fake.apiUrl,
       this.discord.fake.apiUrl,
       JSON.stringify(additions),
-      JSON.stringify(this.#waits),
+      JSON.stringify({ ...this.#waits, ...more }),
     ];
   }
 
@@ -614,9 +649,12 @@ export class Machine {
     return daemon;
   }
 
-  /** Start a daemon and wait until its health file says that it is connected: to both chat services. */
-  async start(): Promise<Daemon> {
-    const daemon = this.launch();
+  /**
+   * Start a daemon and wait until its health file says that it is connected: to both chat services.
+   * @param more Waits a scenario names for this one daemon, beside those of the machine.
+   */
+  async start(more: DaemonWaits = {}): Promise<Daemon> {
+    const daemon = this.launch(this.entryArguments(more));
     await this.says(daemon, 'connected {slack: connected, discord: connected}');
     return daemon;
   }

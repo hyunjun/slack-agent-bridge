@@ -5,10 +5,11 @@
  * token may never stand. And the conversation for Slack (`runInit`) on a machine whose
  * configuration names Discord: it adds Slack where the daemon starts with that configuration,
  * and where the configuration breaks a rule it says that the machine is set up, and which
- * command starts it over. Discord, the pairing and the proof are stand-ins here; the real ones
- * are held by `test/contract/discord-init-pairing.test.ts`. What a conversation that adds asks,
- * writes and keeps is held by `test/unit/init-both.test.ts`, and everything else about `init`
- * by `test/unit/init.test.ts`.
+ * command starts it over. A configuration that names both chat services and breaks a rule is
+ * changed by neither conversation, with `force` as without. Discord, the pairing and the proof
+ * are stand-ins here; the real ones are held by `test/contract/discord-init-pairing.test.ts`.
+ * What a conversation that adds asks, writes and keeps is held by
+ * `test/unit/init-both.test.ts`, and everything else about `init` by `test/unit/init.test.ts`.
  */
 
 import assert from 'node:assert/strict';
@@ -109,8 +110,8 @@ const LINES = {
   useForce: '다시 설정하려면 init --force를 실행하세요.',
   useDiscordForce: '다시 설정하려면 init --discord --force를 실행하세요.',
   machineOfDiscord: 'Discord로 설정된 머신이니, 다시 설정하려면 init --discord --force를 실행하세요.',
-  machineOfBoth:
-    'Slack과 Discord를 함께 쓰는 머신입니다. 이 버전에서는 두 서비스의 설정을 config.json에서 직접 고쳐 주세요.',
+  bothUnreadable:
+    'Slack과 Discord 항목이 함께 있는 이 머신의 config.json을 설정으로 읽을 수 없어 아무것도 바꾸지 않았습니다. doctor 명령으로 원인을 확인해 고친 뒤 다시 실행해 주세요.',
   bothForSlack:
     'Slack과 Discord를 함께 쓰는 머신입니다. Slack 설정만 다시 하려면 init --force를, Slack을 빼려면 init --remove를 실행하세요.',
   bothForDiscord:
@@ -939,32 +940,35 @@ describe('runInit, the conversation for Slack, on a machine whose configuration 
   );
 
   it(
-    'says of a configuration that holds both sections and breaks a rule that it has both chat services and that their configuration is changed by hand, names no command, asks nothing and changes nothing',
+    'says of a configuration that holds both sections and breaks a rule, with force as without, that the config.json of this machine holds the entries of both and cannot be read as a configuration, and that doctor says what is wrong with it, in one line; it ends as failed, asks nothing and changes nothing',
     LIMIT,
     async () => {
       for (const [what, text] of OF_BOTH_BREAKING_A_RULE) {
-        const m = slackMachine({ answers: SLACK_FRESH });
-        place(m.files.config, text, 0o644);
-        place(m.files.discord, `DISCORD_BOT_TOKEN=${TOKEN}\n`);
-        const before = snapshot(m.home);
+        for (const force of [false, true]) {
+          const m = slackMachine({ answers: SLACK_FRESH, force });
+          place(m.files.config, text, 0o644);
+          place(m.files.discord, `DISCORD_BOT_TOKEN=${TOKEN}\n`);
+          const before = snapshot(m.home);
 
-        const result = await runInit(m.deps);
+          const result = await runInit(m.deps);
 
-        assert.deepEqual(result, { outcome: 'already_configured' }, what);
-        assert.deepEqual(m.shown, [LINES.configured, LINES.machineOfBoth], what);
-        assert.deepEqual(m.asked, [], what);
-        assert.deepEqual(m.calls, [], `${what}: nothing was asked of Slack`);
-        assert.deepEqual(snapshot(m.home), before, what);
+          assert.deepEqual(result, { outcome: 'failed' }, `${what}, force=${force}`);
+          assert.deepEqual(m.shown, [LINES.bothUnreadable], `${what}, force=${force}`);
+          assert.deepEqual(m.asked, [], `${what}, force=${force}`);
+          assert.deepEqual(m.calls, [], `${what}, force=${force}: nothing was asked of Slack`);
+          assert.deepEqual(snapshot(m.home), before, `${what}, force=${force}`);
+        }
       }
     },
   );
 
-  it('names neither init --force nor init --discord --force there: either would start that machine over for one chat service alone', () => {
-    assert.match(LINES.machineOfBoth, /[가-힣]/);
-    assert.match(LINES.machineOfBoth, /Slack/);
-    assert.match(LINES.machineOfBoth, /Discord/);
-    assert.match(LINES.machineOfBoth, /config\.json/);
-    assert.doesNotMatch(LINES.machineOfBoth, /--force|init|\n/);
+  it('names doctor there, and neither init --force nor init --discord --force: no command starts that machine over for one chat service alone', () => {
+    assert.match(LINES.bothUnreadable, /[가-힣]/);
+    assert.match(LINES.bothUnreadable, /Slack/);
+    assert.match(LINES.bothUnreadable, /Discord/);
+    assert.match(LINES.bothUnreadable, /config\.json/);
+    assert.match(LINES.bothUnreadable, /doctor/);
+    assert.doesNotMatch(LINES.bothUnreadable, /--force|init|\n/);
   });
 
   it(
@@ -1060,22 +1064,24 @@ describe('runDiscordInit: step D1, already set up, and whether it can be written
   );
 
   it(
-    'says of a configuration that holds both sections and breaks a rule what the conversation for Slack says of it: that it has both and that their configuration is changed by hand, with no command, and asks nothing and changes nothing',
+    'says of a configuration that holds both sections and breaks a rule what the conversation for Slack says of it, with force as without: the one line about a configuration of both that cannot be read; it ends as failed, asks nothing and changes nothing',
     LIMIT,
     async () => {
       for (const [what, text] of OF_BOTH_BREAKING_A_RULE) {
-        const m = machine({ answers: FRESH });
-        place(m.files.config, text, 0o644);
-        place(m.files.discord, `DISCORD_BOT_TOKEN=${OTHER_TOKEN}\n`);
-        const before = snapshot(m.home);
+        for (const force of [false, true]) {
+          const m = machine({ answers: FRESH, force });
+          place(m.files.config, text, 0o644);
+          place(m.files.discord, `DISCORD_BOT_TOKEN=${OTHER_TOKEN}\n`);
+          const before = snapshot(m.home);
 
-        const result = await runDiscordInit(m.deps);
+          const result = await runDiscordInit(m.deps);
 
-        assert.deepEqual(result, { outcome: 'already_configured' }, what);
-        assert.deepEqual(m.shown, [LINES.configured, LINES.machineOfBoth], what);
-        assert.deepEqual(m.asked, [], what);
-        assert.deepEqual(m.calls, [], `${what}: nothing was asked of Discord`);
-        assert.deepEqual(snapshot(m.home), before, what);
+          assert.deepEqual(result, { outcome: 'failed' }, `${what}, force=${force}`);
+          assert.deepEqual(m.shown, [LINES.bothUnreadable], `${what}, force=${force}`);
+          assert.deepEqual(m.asked, [], `${what}, force=${force}`);
+          assert.deepEqual(m.calls, [], `${what}, force=${force}: nothing was asked of Discord`);
+          assert.deepEqual(snapshot(m.home), before, `${what}, force=${force}`);
+        }
       }
     },
   );

@@ -36,6 +36,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, describe, it } from 'node:test';
 import { INTENT } from '../../src/adapters/discord-gateway.ts';
+import { DEFAULT_TIMING } from '../../src/adapters/discord-gateway-state.ts';
 import {
   type App,
   NO_CHAT_SERVICE_LEFT,
@@ -1510,8 +1511,23 @@ describe('startApp on a machine of both chat services, started again', LIMIT, ()
 
 // ----------------------------------------------------------------------------- coming back
 
-/** Waits of the tries that a test can sit out: the first after a moment, the longest after four of them. */
-const QUICK_TRIES: TryWaits = { firstMs: 150, longestMs: 600 };
+/**
+ * Waits of the tries that a test sits out: the first after a moment, twice that before the
+ * second, and the longest from the third on, where the bridge waits thirty seconds to five
+ * minutes. The first is no shorter for a reason: the bridge names a try and writes its record
+ * a moment apart, on a busy machine some milliseconds, and a record that was written later than
+ * the try it names would read as that of a try under way.
+ */
+const QUICK_TRIES = { firstMs: 60, longestMs: 240 } as const satisfies TryWaits;
+
+/** What a bridge of such waits lets pass before its tries, failure by failure. */
+const QUICK_WAITS: readonly number[] = [60, 120, 240, 240, 240];
+
+/**
+ * How long a test looks on to see that a bridge of such waits tries no more: four times its
+ * longest wait. A try that was to come would have come by then, and the one after it.
+ */
+const NO_TRY_COMES_MS = 4 * QUICK_TRIES.longestMs;
 
 /** The token Discord makes when it resets the one of a machine, as its owner then writes it into `discord.env`. Assembled at run time. */
 const REPAIRED_TOKEN = ['the', 'token', 'made', 'by', 'a', 'reset', '0456'].join('.');
@@ -1581,22 +1597,41 @@ function underWay(record: Health | undefined, name: 'slack' | 'discord'): boolea
 }
 
 /**
- * How long after each failure of a chat service the daemon said it tries that chat service again,
- * and nothing where it said that it does not: read off the first record that names each try,
- * as the time of the try less the time of the record. A record that is not older than the time
- * it names is that of a try under way (`underWay`), and names no try to come.
+ * How long ahead the daemon named each try of a chat service after a failure of it, and nothing
+ * where it said that it tries no more, as its health file names the tries: each is read off
+ * the first record that names its time. A record that is not older than the time it names is
+ * that of a try under way (`underWay`), and names no try to come.
+ *
+ * The time a record names is the time a line of the log tells of, word for word, and the wait
+ * is that time less the time of that line: the daemon writes the line at the moment it names
+ * the try, with nothing between the two, and the record only once the line is in the file.
+ *
+ * @param m The machine: the records its daemon wrote, and its log.
+ * @param from The first record to read, where a test looks at what follows a moment of its own.
  */
-function waitsOf(written: readonly Health[], name: 'slack' | 'discord'): (number | undefined)[] {
+function waitsOf(
+  m: Pick<Machine, 'written' | 'stateDir'>,
+  name: 'slack' | 'discord',
+  from = 0,
+): (number | undefined)[] {
+  const told = triesInLog(m.stateDir).filter((entry) => entry.msg === `${name} will be tried again`);
   const waits: (number | undefined)[] = [];
   /** The try the record before named, as text; a failure that names none has a text of its own. */
   let named = 'no failure';
-  for (const record of written) {
+  for (const record of m.written.slice(from)) {
     if (underWay(record, name)) continue;
     const said = record.services?.[name];
     const now = said?.state === 'failed' ? (said.retryAt ?? 'no try') : 'no failure';
     if (now !== named && said?.state === 'failed') {
+      const line = told.find((entry) => entry.fields?.at === said.retryAt);
+      assert.ok(
+        said.retryAt === undefined || line !== undefined,
+        `the file names a try of ${name} at ${said.retryAt}, of which the log does not tell`,
+      );
       waits.push(
-        said.retryAt === undefined ? undefined : Date.parse(said.retryAt) - Date.parse(record.updatedAt),
+        said.retryAt === undefined || line === undefined
+          ? undefined
+          : Date.parse(said.retryAt) - Date.parse(line.t),
       );
     }
     named = now;
@@ -1605,12 +1640,12 @@ function waitsOf(written: readonly Health[], name: 'slack' | 'discord'): (number
 }
 
 /**
- * Whether a wait the daemon wrote down is the wait of the rule. The daemon reads its clock
- * twice, once for the time of the try and once for the time of the record, a moment apart: what
- * it wrote is no longer than the wait, and nearer to it than to the wait half as long.
+ * Whether a wait the daemon named is the wait of the rule. The daemon reads its clock for the
+ * time of the try and again for the line that tells of it: what it named is no longer than the
+ * wait, and nearer to it than to the wait half as long, which is the one before.
  */
-function isWait(written: number | undefined, wait: number): boolean {
-  return written !== undefined && written <= wait && written > wait * 0.6;
+function isWait(named: number | undefined, wait: number): boolean {
+  return named !== undefined && named <= wait && named > wait * 0.6;
 }
 
 describe(
@@ -1623,9 +1658,10 @@ describe(
         [1, 2, 3, 4, 5, 6, 40, 4000].map((failures) => tryAfterMs(failures)),
         [30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000, 300_000],
       );
+      assert.deepEqual(QUICK_WAITS, [60, 120, 240, 240, 240]);
       assert.deepEqual(
         [1, 2, 3, 4, 5].map((failures) => tryAfterMs(failures, QUICK_TRIES)),
-        [150, 300, 600, 600, 600],
+        QUICK_WAITS,
       );
       assert.deepEqual(
         [1, 2, 3].map((failures) => tryAfterMs(failures, { firstMs: 0 })),
@@ -1643,6 +1679,13 @@ describe(
       }
       // What counts no failure at all waits as for the first.
       for (const none of [0, -3, 1.5, Number.NaN]) assert.equal(tryAfterMs(none), 30_000, String(none));
+    });
+
+    it('waits longer before every try than Discord takes between two Identifies of one bot, by the numbers of production: a try makes a connection of its own, which keeps no time of the Identify before it', () => {
+      assert.ok(TRY_AFTER_MS > DEFAULT_TIMING.identifySpacingMs);
+      for (const failures of [1, 2, 3, 9, 4000]) {
+        assert.ok(tryAfterMs(failures) >= TRY_AFTER_MS, `after ${failures} failures`);
+      }
     });
 
     it('tries a chat service whose token is refused again and again at no session start, each try later than the one before up to the longest wait, and has it back without a restart once its owner has written a token it takes into its secrets file: one session start, a line in the log, the health file says that both are connected, the new token is struck out of the log, and the owner is obeyed there again', async () => {
@@ -1684,8 +1727,8 @@ describe(
         line(m.written.at(-1)),
         'disconnected {slack: connected, discord: failed (refused: token_refused)}',
       );
-      const waits = waitsOf(m.written.slice(before), 'discord');
-      for (const [index, wait] of [150, 300, 600, 600, 600].entries()) {
+      const waits = waitsOf(m, 'discord', before);
+      for (const [index, wait] of QUICK_WAITS.entries()) {
         assert.ok(isWait(waits[index], wait), `the wait after failure ${index + 1}: ${waits[index]} ms`);
       }
       // No try is made before the time the file names for it.
@@ -1798,9 +1841,9 @@ describe(
         ],
       );
       // The first record of the failure names the try, and the one after the try names none.
-      const waits = waitsOf(m.written.slice(before), 'discord');
+      const waits = waitsOf(m, 'discord', before);
       assert.equal(waits.length, 2, lines(m.written).join('\n'));
-      assert.ok(isWait(waits[0], 150), `${waits[0]} ms`);
+      assert.ok(isWait(waits[0], QUICK_TRIES.firstMs), `${waits[0]} ms`);
       assert.equal(waits[1], undefined);
       assert.deepEqual(m.written.at(-1)?.services?.discord, {
         state: 'failed',
@@ -1810,7 +1853,7 @@ describe(
       // However long the bridge runs on: nothing more is asked of that chat service.
       await m.discord.barrier();
       const asked = m.discord.requests.length;
-      await pause(2000);
+      await pause(NO_TRY_COMES_MS);
       await m.discord.barrier();
       assert.equal(m.discord.requests.length, asked, 'the chat service was asked again');
       assert.equal(m.discord.identifies.length, 2);
@@ -1838,7 +1881,7 @@ describe(
           lines(m.written).join('\n'),
         );
         assert.ok(
-          isWait(waitsOf(m.written, 'discord').at(-1), 150),
+          isWait(waitsOf(m, 'discord').at(-1), QUICK_TRIES.firstMs),
           'it is tried again, after the first wait',
         );
         assert.equal(
@@ -1878,7 +1921,7 @@ describe(
         triesInLog(m.stateDir).map((entry) => [entry.level, entry.msg, entry.fields]),
         [['error', 'discord will not be tried again', { cost: 'never' }]],
       );
-      await pause(2000);
+      await pause(NO_TRY_COMES_MS);
       await m.discord.barrier();
       assert.equal(m.discord.requests.length, asked, 'the chat service was asked something');
       assert.equal(m.discord.identifies.length, 1);
@@ -1984,8 +2027,8 @@ describe(
           if (!entry.msg.includes('could not come back')) continue;
           assert.match(String(entry.fields?.message), row.message);
         }
-        const waits = waitsOf(m.written, row.failed);
-        for (const [index, wait] of [150, 300, 600, 600].entries()) {
+        const waits = waitsOf(m, row.failed);
+        for (const [index, wait] of QUICK_WAITS.slice(0, 4).entries()) {
           assert.ok(isWait(waits[index], wait), `the wait after failure ${index + 1}: ${waits[index]} ms`);
         }
         assert.equal(m.discord.identifies.length, row.failed === 'discord' ? 0 : 1, 'session starts spent');
@@ -2095,7 +2138,7 @@ describe(
         kind: 'ended',
         reason: APP_TOKEN_ENDED.reason,
       });
-      assert.ok(isWait(waitsOf(m.written, 'slack').at(-1), 600), 'the next try is named');
+      assert.ok(isWait(waitsOf(m, 'slack').at(-1), QUICK_TRIES.longestMs), 'the next try is named');
       for (const entry of triesInLog(m.stateDir)) {
         if (entry.msg.includes('could not come back')) {
           assert.deepEqual(entry.fields, {
@@ -2178,7 +2221,7 @@ describe(
         await m.says('disconnected {slack: connected, discord: failed (refused: token_refused)}'),
         true,
       );
-      assert.ok(isWait(waitsOf(m.written, 'discord').at(-1), 60_000));
+      assert.ok(isWait(waitsOf(m, 'discord').at(-1), 60_000));
       await m.discord.barrier();
       const asked = m.discord.requests.length;
 
@@ -2245,7 +2288,7 @@ describe(
       );
       assert.equal(m.written.at(-1)?.services?.discord?.retryAt, undefined);
       const written = m.written.length;
-      await pause(1000);
+      await pause(NO_TRY_COMES_MS);
       assert.equal(m.written.length, written, 'nothing is written after the stop');
     });
 
@@ -2285,13 +2328,14 @@ describe(
     });
 
     it('tries nothing again once no chat service is left: when the last one ends for good while the other waits for its next try, the bridge has failed as on every machine, the file names no try, and none is made', async () => {
-      const waits = { firstMs: 400, longestMs: 400 };
-      const m = await machine({ slackTeam: OTHER_WORKSPACE, tries: waits });
+      // Every try of this bridge comes the same wait after the failure before it.
+      const waitMs = 150;
+      const m = await machine({ slackTeam: OTHER_WORKSPACE, tries: { firstMs: waitMs, longestMs: waitMs } });
       const app = await m.start();
       assert.deepEqual(await app.ready, DISCORD_BOT);
       assert.equal(await m.says('disconnected {slack: failed, discord: connected}'), true);
       await eventually(() => (failedTries(m.stateDir, 'slack') >= 1 ? true : undefined), 'a try of the one');
-      assert.ok(isWait(waitsOf(m.written, 'slack').at(-1), 400));
+      assert.ok(isWait(waitsOf(m, 'slack').at(-1), waitMs));
 
       m.discord.closeConnection(4004);
 
@@ -2307,14 +2351,16 @@ describe(
       });
       // A try that was under way at that moment is given up, and what it had opened is closed.
       assert.equal(await m.slack.waitForNoConnections(), true);
-      await pause(600);
+      // Once the try that waited for its time would have come, nothing is asked and nothing is
+      // written, for as long as four more would take.
+      await pause(2 * waitMs);
       await m.slack.barrier();
       const [asked, tried, written] = [
         m.slack.requests.length,
         triesInLog(m.stateDir).length,
         m.written.length,
       ];
-      await pause(1500);
+      await pause(4 * waitMs);
       await m.slack.barrier();
       assert.deepEqual(
         [m.slack.requests.length, triesInLog(m.stateDir).length, m.written.length],
@@ -2411,7 +2457,7 @@ describe('startApp on a machine of both chat services, when a try begins and whe
       return m.written.length > written + 1 && !underWay(last, 'discord') ? true : undefined;
     }, 'the try to fail');
     assert.equal(line(m.written.at(-1)), named);
-    assert.ok(isWait(waitsOf(m.written, 'discord').at(-1), 400));
+    assert.ok(isWait(waitsOf(m, 'discord').at(-1), 400));
     assert.equal(m.discord.identifies.length, 0);
     assert.equal(await app.stop(), 0);
   });

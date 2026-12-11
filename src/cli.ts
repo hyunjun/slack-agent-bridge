@@ -51,8 +51,10 @@
  *   manifest as on every machine, and so does `init --force`, which starts a machine over for
  *   Slack, whatever its configuration names, or Slack alone on a machine of both. `init
  *   --discord` asks for the manifest on no machine, with `--force` or without, and neither
- *   does a run with `--remove`. The manifest is never waited for: what stands in its place and
- *   is no regular file (a named pipe, a device, a socket) cannot be read.
+ *   does a run with `--remove`, nor any form of `init` on a configuration of both that cannot
+ *   be read, which is refused before that (see `init`). The manifest is never waited for: what
+ *   stands in its place and is no regular file (a named pipe, a device, a socket) cannot be
+ *   read.
  * - Everything the command line says itself is for the person at the terminal, in Korean, one
  *   fact per line (the line of `version` is a name and a number, and a line of `project list`
  *   an alias and a directory). It never holds a token, a key or a value of a secrets file. An
@@ -114,6 +116,21 @@
  * `config.json` can be read as the daemon reads it and holds the section of the other chat
  * service alone. The two lines name the command as it was run: `init`, `init --discord`, each
  * with `--force` or `--remove` where that was given.
+ *
+ * One file the command line tells before all of that, for every form of `init`, with
+ * `--force`, with `--remove` and with neither: a `config.json` that names the sections of both
+ * chat services and cannot be read as the daemon reads it (`holdsBrokenBoth`, by the rule the
+ * conversations and the removal leave such a file as it is by, `init.ts`: a file that is JSON
+ * names the sections its object holds, and a file that is no JSON the sections whose names its
+ * text holds as the names of members). No form changes such a machine: a conversation that
+ * started it over would set it up for one chat service alone. The command prints the one line
+ * `init.ts` has for such a file to the error output and exits with 1, and has looked at
+ * nothing else by then: not at the release, not for a daemon and not for the manifest, and it
+ * has loaded nothing and not touched the terminal. A refusal the file alone decides comes
+ * before the look for a daemon, as it does for `service`: nobody is told to stop a daemon for
+ * a run that changes nothing, and a daemon that was stopped for it would not start again with
+ * that file. A file that names one section or none and cannot be read is no such file: with
+ * `--force` it is started over, as on every machine.
  *
  * A run that adds looks at one thing more, and before it looks for a daemon: the release the
  * service runs has to read a configuration of both (`readsBothChatServices` of `release.ts`,
@@ -352,7 +369,9 @@ import {
   type ChatServiceName,
   type Config,
   chatServiceOfFile,
+  chatServicesOf,
   loadSecrets,
+  parseConfig,
   readConfigFile,
   readRegularFile,
   secretValues,
@@ -1107,6 +1126,49 @@ function addsChatService(home: string, service: ChatServiceName): boolean {
 }
 
 /**
+ * What every form of `init` says of a `config.json` that names the sections of both chat
+ * services and cannot be read as a configuration: the line `init.ts` has for such a file
+ * (`SAY.bothUnreadable` there), word for word. The command line says it before that module is
+ * loaded, so the sentence stands in both, and `test/unit/cli-both.test.ts` holds the two to
+ * one text.
+ */
+const BOTH_UNREADABLE =
+  'Slack과 Discord 항목이 함께 있는 이 머신의 config.json을 설정으로 읽을 수 없어 아무것도 바꾸지 않았습니다. ' +
+  'doctor 명령으로 원인을 확인해 고친 뒤 다시 실행해 주세요.';
+
+/**
+ * Whether no form of `init` changes the machine, because its `config.json` names the sections
+ * of both chat services and cannot be read as the daemon reads it. That is the rule by which
+ * the conversations and the removal themselves leave such a file as it is (`isBrokenBoth` of
+ * `init.ts`), and `test/unit/cli-both.test.ts` holds the two to one answer: a file that is JSON
+ * names the sections its object holds, and a file that is no JSON names a section where its
+ * text holds the name of that section as the name of a member, in quotes and with a colon
+ * behind it. A file that is not there or cannot be read at all is no such file, and neither
+ * is one in a home directory in which the bridge cannot name its configuration.
+ */
+function holdsBrokenBoth(home: string): boolean {
+  let text: string;
+  try {
+    text = readRegularFile(join(bridgePaths(home).configDir, 'config.json'));
+  } catch {
+    return false;
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    return CHAT_SERVICES.every((service) => new RegExp(`"${service}"\\s*:`).test(text));
+  }
+  if (chatServicesOf(json).length < 2) return false;
+  try {
+    parseConfig(json, { home }, CHAT_SERVICES);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
  * The version of the release the service runs, where that release could not read a
  * `config.json` that holds the sections of both chat services (`readsBothChatServices`): the
  * release the link `<installDir>/current` leads to. Undefined where it reads such a file, and
@@ -1486,6 +1548,12 @@ async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promis
   const service: ChatServiceName = args.includes('--discord') ? 'discord' : 'slack';
   const force = args.includes('--force');
   const remove = args.includes('--remove');
+  // Told first, and from the file alone: no form changes such a machine, so nobody is told to
+  // stop a daemon for it, which would not start again with that file.
+  if (holdsBrokenBoth(home)) {
+    io.printError(BOTH_UNREADABLE);
+    return EXIT.failed;
+  }
   // Without either option the run adds its chat service where the machine is set up for the other one.
   const adds = !force && !remove && addsChatService(home, service);
   if (force || remove || adds) {

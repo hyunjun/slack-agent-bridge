@@ -19,10 +19,11 @@
  * as the command line does, with the exit code of the daemon.
  *
  * The waits are a last argument behind the word `discord` or `both`: a JSON object of whole
- * numbers of milliseconds under the names of `WAITS`. They are the times a scenario would
- * otherwise have to sit out although their length shows nothing. Each goes through the door
- * the bridge has for it and stands in the place of the time the daemon waits by in production,
- * which `test/unit/app-waits.test.ts` holds to its number:
+ * numbers of milliseconds under the names of `WAITS`, and behind the word `both` under those
+ * of `TRY_WAITS` as well. They are the times a scenario would otherwise have to sit out
+ * although their length shows nothing. Each goes through the door the bridge has for it and
+ * stands in the place of the time the daemon waits by in production, which
+ * `test/unit/app-waits.test.ts` holds to its number:
  *
  * - `postIntervalMs`: the least time between two messages into one conversation
  *   (`overrides.waits.pace`; a second in production);
@@ -32,10 +33,19 @@
  *   to reach Discord that follows a failed one (`overrides.discordTiming`; one second and
  *   fifteen in production);
  * - `identifySpacingMs`: the least time between two Identifies of one daemon
- *   (`overrides.discordTiming`; five and a half seconds in production).
+ *   (`overrides.discordTiming`; five and a half seconds in production);
+ * - `tryFirstMs` and `tryLongestMs`: the wait before the first try that brings back a chat
+ *   service the daemon goes on without, and the longest wait before such a try
+ *   (`overrides.tries`; thirty seconds and five minutes in production, which
+ *   `test/unit/app-both.test.ts` holds to their numbers). Only a daemon of both chat services
+ *   makes such a try, so only the door for both takes the two names.
  *
  * A wait that is not named is the daemon's own, and so is every wait of a daemon behind the
- * door of Slack. A wait changes how long the daemon waits and nothing of what it does.
+ * door of Slack. A wait changes how long the daemon waits and nothing of what it does. What
+ * Discord does can depend on it all the same: Discord takes one Identify in five seconds, and
+ * a try makes a connection of its own, which knows nothing of the Identify before it. The
+ * thirty seconds of production keep a try clear of that; a try that is named a shorter wait
+ * can identify sooner, and is answered as Discord answers that.
  *
  * Three things keep it from doing harm. It refuses to start unless every address its door
  * takes is on 127.0.0.1, and unless what it is named as waits is such an object: a daemon never
@@ -84,7 +94,14 @@ const WAITS = [
   'reconnectMaxMs',
   'identifySpacingMs',
 ] as const;
-type Waits = Partial<Record<(typeof WAITS)[number], number>>;
+
+/**
+ * The names under which a test names the waits before the tries that bring a chat service
+ * back, behind the door for both.
+ */
+const TRY_WAITS = ['tryFirstMs', 'tryLongestMs'] as const;
+
+type Waits = Partial<Record<(typeof WAITS)[number] | (typeof TRY_WAITS)[number], number>>;
 
 /** `text` when it is the address of a server on 127.0.0.1 over plain HTTP, otherwise undefined. */
 function onThisMachine(text: unknown): string | undefined {
@@ -115,10 +132,11 @@ function agentAdditions(json: string | undefined): Record<string, string> | unde
 
 /**
  * The waits of the daemon a test may name: no argument names none, and anything but a JSON
- * object of whole numbers of milliseconds, none below zero, each under a name of `WAITS`, is
+ * object of whole numbers of milliseconds, none below zero, each under one of `names`, is
  * undefined.
+ * @param names The names the door of the daemon takes.
  */
-function waitsNamed(json: string | undefined): Waits | undefined {
+function waitsNamed(json: string | undefined, names: readonly string[]): Waits | undefined {
   if (json === undefined) return {};
   let parsed: unknown;
   try {
@@ -127,7 +145,6 @@ function waitsNamed(json: string | undefined): Waits | undefined {
     return undefined;
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
-  const names: readonly string[] = WAITS;
   const fits = Object.entries(parsed).every(
     ([name, ms]) => names.includes(name) && Number.isSafeInteger(ms) && ms >= 0,
   );
@@ -151,10 +168,11 @@ if (
   process.exit(EXIT.usage);
 }
 // Only a door with Discord behind it takes waits: behind the door of Slack nothing is read
-// beyond the two.
-const waits = waitsNamed(door === 'slack' ? undefined : behind[addresses + 1]);
+// beyond the two. The waits before a try are those of a daemon of both, and of no other.
+const taken: readonly string[] = door === 'both' ? [...WAITS, ...TRY_WAITS] : WAITS;
+const waits = waitsNamed(door === 'slack' ? undefined : behind[addresses + 1], taken);
 if (waits === undefined) {
-  writeSync(2, `e2e entry: the waits of the daemon are whole milliseconds under ${WAITS.join(', ')}\n`);
+  writeSync(2, `e2e entry: the waits of the daemon are whole milliseconds under ${taken.join(', ')}\n`);
   process.exit(EXIT.usage);
 }
 
@@ -175,10 +193,14 @@ process.stdin.resume();
 // Each wait that is named goes through the door the bridge has for it, and no door is opened
 // for a wait that is not: a daemon that is named none is handed the address of its chat service
 // and the environment of its agents, and nothing else.
-const { postIntervalMs, shutdownSendMs, ...ofTheGateway } = waits;
+const { postIntervalMs, shutdownSendMs, tryFirstMs, tryLongestMs, ...ofTheGateway } = waits;
 const ofTheRuntime = {
   ...(postIntervalMs === undefined ? {} : { pace: { postIntervalMs } }),
   ...(shutdownSendMs === undefined ? {} : { shutdownSendMs }),
+};
+const ofTheTries = {
+  ...(tryFirstMs === undefined ? {} : { firstMs: tryFirstMs }),
+  ...(tryLongestMs === undefined ? {} : { longestMs: tryLongestMs }),
 };
 const overrides: NonNullable<AppOptions['overrides']> = {
   ...(slackApiUrl === undefined ? {} : { slackApiUrl }),
@@ -186,6 +208,7 @@ const overrides: NonNullable<AppOptions['overrides']> = {
   agentEnvironment: (base) => buildChildEnv(base, additions),
   ...(Object.keys(ofTheRuntime).length === 0 ? {} : { waits: ofTheRuntime }),
   ...(Object.keys(ofTheGateway).length === 0 ? {} : { discordTiming: ofTheGateway }),
+  ...(Object.keys(ofTheTries).length === 0 ? {} : { tries: ofTheTries }),
 };
 const { run } = createCommands({
   ...processWiring(),
