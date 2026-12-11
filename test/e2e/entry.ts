@@ -3,24 +3,26 @@
  *
  *   node test/e2e/entry.ts <Slack API URL> <additions to the agent environment, as JSON>
  *   node test/e2e/entry.ts discord <Discord REST API URL> <additions to the agent environment, as JSON> [<waits of the daemon, as JSON>]
+ *   node test/e2e/entry.ts both <Slack API URL> <Discord REST API URL> <additions to the agent environment, as JSON> [<waits of the daemon, as JSON>]
  *
  * It is the command line's own `run` with the doors the bridge has for a test of the whole of
  * it (`AppOptions.overrides`): the address of the chat service, the environment of agent
  * processes, which points them at a model on this machine the way the contract tests do
  * (`buildChildEnv` of the base environment and the additions), and the waits a test names for
  * the daemon. The address is that of the Slack API or, behind the word `discord`, that of the
- * REST API of Discord: a test names the one its machine is configured for. Nothing else is
+ * REST API of Discord: a test names the one its machine is configured for, and behind the word
+ * `both` the two, in that order, for a machine that is configured for both. Nothing else is
  * replaced: the program is `runAsProgram` of the command line, as it is when `src/cli.ts` is
  * the program, with the one command `run`; `run` builds the options of the daemon and its host
  * from this process, and what stands between the two is `Wiring.runDaemon`, which here adds the
  * overrides to the options `run` built and hands them to the real `runDaemon`. The program ends
  * as the command line does, with the exit code of the daemon.
  *
- * The waits are a last argument behind the word `discord`: a JSON object of whole numbers of
- * milliseconds under the names of `WAITS`. They are the times a scenario would otherwise have
- * to sit out although their length shows nothing. Each goes through the door the bridge has
- * for it and stands in the place of the time the daemon waits by in production, which
- * `test/unit/app-waits.test.ts` holds to its number:
+ * The waits are a last argument behind the word `discord` or `both`: a JSON object of whole
+ * numbers of milliseconds under the names of `WAITS`. They are the times a scenario would
+ * otherwise have to sit out although their length shows nothing. Each goes through the door
+ * the bridge has for it and stands in the place of the time the daemon waits by in production,
+ * which `test/unit/app-waits.test.ts` holds to its number:
  *
  * - `postIntervalMs`: the least time between two messages into one conversation
  *   (`overrides.waits.pace`; a second in production);
@@ -35,13 +37,13 @@
  * A wait that is not named is the daemon's own, and so is every wait of a daemon behind the
  * door of Slack. A wait changes how long the daemon waits and nothing of what it does.
  *
- * Three things keep it from doing harm. It refuses to start unless both addresses are on
- * 127.0.0.1, and unless what it is named as waits is such an object: a daemon never runs with
- * something else than its test asked for. It refuses every connection that leaves this machine
- * and says so at once on its error output, where the test finds the line also when the daemon
- * is killed a moment later. That keeps a daemon here whatever address it takes from somewhere
- * else: the gateway of Discord, which its REST API names, and the real service, for a machine
- * whose chat service is not the one of the address it was handed. And it tells itself to stop
+ * Three things keep it from doing harm. It refuses to start unless every address its door
+ * takes is on 127.0.0.1, and unless what it is named as waits is such an object: a daemon never
+ * runs with something else than its test asked for. It refuses every connection that leaves
+ * this machine and says so at once on its error output, where the test finds the line also when
+ * the daemon is killed a moment later. That keeps a daemon here whatever address it takes from
+ * somewhere else: the gateway of Discord, which its REST API names, and the real service, for a
+ * machine with a chat service whose address it was not handed. And it tells itself to stop
  * when its standard input ends: the test holds the other end and writes nothing, so the input
  * ends when the test process is gone, and with it everybody who would stop this daemon and its
  * agents.
@@ -60,6 +62,16 @@ const REFUSED_CONNECTION = 'e2e entry: refused a connection that leaves this mac
 
 /** The word in front of an address that says it is the REST API of Discord. */
 const DISCORD = 'discord';
+
+/** The word in front of two addresses that says they are the Slack API and the REST API of Discord. */
+const BOTH = 'both';
+
+/** What the entry says it needs, by the door it was started through. */
+const NEEDS = {
+  slack: 'needs the address of a Slack API and of a model, both on 127.0.0.1',
+  discord: 'needs the address of a Discord REST API and of a model, both on 127.0.0.1',
+  both: 'needs the address of a Slack API, of a Discord REST API and of a model, all three on 127.0.0.1',
+} as const;
 
 /** The variable of the agent environment that says where the model is. */
 const MODEL_URL = 'ANTHROPIC_BASE_URL';
@@ -123,17 +135,24 @@ function waitsNamed(json: string | undefined): Waits | undefined {
 }
 
 const given = process.argv.slice(2);
-const discord = given[0] === DISCORD;
-const [chatArgument, agentArgument] = discord ? given.slice(1) : given;
-const chatApiUrl = onThisMachine(chatArgument);
-const additions = agentAdditions(agentArgument);
-if (chatApiUrl === undefined || additions === undefined) {
-  const api = discord ? 'a Discord REST API' : 'a Slack API';
-  writeSync(2, `e2e entry: needs the address of ${api} and of a model, both on 127.0.0.1\n`);
+const door = given[0] === DISCORD ? 'discord' : given[0] === BOTH ? 'both' : 'slack';
+// Behind the word of a door stand its addresses, the additions, and the waits where it takes any.
+const behind = door === 'slack' ? given : given.slice(1);
+const addresses = door === 'both' ? 2 : 1;
+const slackApiUrl = door === 'discord' ? undefined : onThisMachine(behind[0]);
+const discordApiUrl = door === 'slack' ? undefined : onThisMachine(behind[addresses - 1]);
+const additions = agentAdditions(behind[addresses]);
+if (
+  (door !== 'discord' && slackApiUrl === undefined) ||
+  (door !== 'slack' && discordApiUrl === undefined) ||
+  additions === undefined
+) {
+  writeSync(2, `e2e entry: ${NEEDS[door]}\n`);
   process.exit(EXIT.usage);
 }
-// Only the door of Discord takes waits: behind the door of Slack nothing is read beyond the two.
-const waits = waitsNamed(discord ? given[3] : undefined);
+// Only a door with Discord behind it takes waits: behind the door of Slack nothing is read
+// beyond the two.
+const waits = waitsNamed(door === 'slack' ? undefined : behind[addresses + 1]);
 if (waits === undefined) {
   writeSync(2, `e2e entry: the waits of the daemon are whole milliseconds under ${WAITS.join(', ')}\n`);
   process.exit(EXIT.usage);
@@ -162,7 +181,8 @@ const ofTheRuntime = {
   ...(shutdownSendMs === undefined ? {} : { shutdownSendMs }),
 };
 const overrides: NonNullable<AppOptions['overrides']> = {
-  ...(discord ? { discordRestBaseUrl: chatApiUrl } : { slackApiUrl: chatApiUrl }),
+  ...(slackApiUrl === undefined ? {} : { slackApiUrl }),
+  ...(discordApiUrl === undefined ? {} : { discordRestBaseUrl: discordApiUrl }),
   agentEnvironment: (base) => buildChildEnv(base, additions),
   ...(Object.keys(ofTheRuntime).length === 0 ? {} : { waits: ofTheRuntime }),
   ...(Object.keys(ofTheGateway).length === 0 ? {} : { discordTiming: ofTheGateway }),

@@ -107,6 +107,8 @@ const LINES = {
   useForce: '다시 설정하려면 init --force를 실행하세요.',
   useDiscordForce: '다시 설정하려면 init --discord --force를 실행하세요.',
   machineOfDiscord: 'Discord로 설정된 머신이니, 다시 설정하려면 init --discord --force를 실행하세요.',
+  machineOfBoth:
+    'Slack과 Discord를 함께 쓰는 머신입니다. 이 버전에서는 두 서비스의 설정을 config.json에서 직접 고쳐 주세요.',
   nothingWritten: '설정 파일은 쓰지 않았습니다.',
   machine: '이 머신의 이름:',
   token: '봇 토큰 (Developer Portal의 Bot 페이지에서 받은 것, 입력은 화면에 보이지 않습니다):',
@@ -647,17 +649,34 @@ const OF_DISCORD: readonly (readonly [what: string, text: string])[] = [
   ['one that holds nothing but the section', '{ "discord": {} }'],
 ];
 
-/** Configurations that do not say that the machine is one of Discord. */
+/** Configurations that do not say that the machine is one of Discord, nor that it is one of both. */
 const NOT_OF_DISCORD: readonly (readonly [what: string, text: string])[] = (() => {
   const slack = { teamId: TEAM, ownerUserId: SLACK_OWNER };
   const { discord: _section, ...withoutSection } = discordConfig();
   return [
     ['a configuration of Slack', written({ ...withoutSection, slack })],
-    ['both sections', written({ ...discordConfig(), slack })],
     ['neither section', written(withoutSection)],
     ['what is no JSON', '{ "discord": '],
     ['a list', written([discordConfig()])],
     ['the word alone', 'discord'],
+  ] as const;
+})();
+
+/** Configurations that hold the sections of both chat services, whatever else is to be said of them. */
+const OF_BOTH: readonly (readonly [what: string, text: string])[] = (() => {
+  const slack = { teamId: TEAM, ownerUserId: SLACK_OWNER };
+  return [
+    ['both sections', written({ ...discordConfig(), slack })],
+    ['both sections on one line, the one of Slack first', JSON.stringify({ slack, ...discordConfig() })],
+    [
+      'both sections with a byte order mark',
+      `${String.fromCodePoint(0xfeff)}${written({ ...discordConfig(), slack })}`,
+    ],
+    [
+      'both sections, one of which breaks a rule',
+      written({ ...discordConfig(), slack: { teamId: 'workspace' } }),
+    ],
+    ['nothing but the two sections', '{ "slack": {}, "discord": {} }'],
   ] as const;
 })();
 
@@ -823,7 +842,7 @@ describe('runInit, the conversation for Slack, on a machine whose configuration 
   );
 
   it(
-    'says what it says of every machine that is set up where the configuration does not say that the machine is one of Discord: the two lines, and --force',
+    'says what it says of every machine that is set up where the configuration does not say that the machine is one of Discord, nor one of both: the two lines, and --force',
     LIMIT,
     async () => {
       for (const [what, text] of NOT_OF_DISCORD) {
@@ -840,11 +859,63 @@ describe('runInit, the conversation for Slack, on a machine whose configuration 
       }
     },
   );
+
+  it(
+    'says of a machine whose configuration holds both sections that it has both chat services and that their configuration is changed by hand, names no command, asks nothing and changes nothing',
+    LIMIT,
+    async () => {
+      for (const [what, text] of OF_BOTH) {
+        const m = slackMachine({ answers: SLACK_FRESH });
+        place(m.files.config, text, 0o644);
+        place(m.files.discord, `DISCORD_BOT_TOKEN=${TOKEN}\n`);
+        const before = snapshot(m.home);
+
+        const result = await runInit(m.deps);
+
+        assert.deepEqual(result, { outcome: 'already_configured' }, what);
+        assert.deepEqual(m.shown, [LINES.configured, LINES.machineOfBoth], what);
+        assert.deepEqual(m.asked, [], what);
+        assert.deepEqual(m.calls, [], `${what}: nothing was asked of Slack`);
+        assert.deepEqual(snapshot(m.home), before, what);
+      }
+    },
+  );
+
+  it('names neither init --force nor init --discord --force there: either would start that machine over for one chat service alone', () => {
+    assert.match(LINES.machineOfBoth, /[가-힣]/);
+    assert.match(LINES.machineOfBoth, /Slack/);
+    assert.match(LINES.machineOfBoth, /Discord/);
+    assert.match(LINES.machineOfBoth, /config\.json/);
+    assert.doesNotMatch(LINES.machineOfBoth, /--force|init|\n/);
+  });
+
+  it(
+    'does not replace a configuration of both that appeared while the person was answering, and says the same two lines',
+    LIMIT,
+    async () => {
+      const text = OF_BOTH[0]?.[1] ?? '';
+      const m = slackMachine({
+        answers: SLACK_FRESH,
+        pair: async (_tokens, _expected, _signal, listening) => {
+          place(m.files.config, text);
+          listening();
+          return { userId: SLACK_OWNER };
+        },
+      });
+
+      const result = await runInit(m.deps);
+
+      assert.deepEqual(result, { outcome: 'already_configured' });
+      assert.deepEqual(m.shown.slice(-2), [LINES.configured, LINES.machineOfBoth]);
+      assert.deepEqual(readdirSync(m.files.dir), ['config.json']);
+      assert.equal(readFileSync(m.files.config, 'utf8'), text);
+    },
+  );
 });
 
 describe('runDiscordInit: step D1, already set up, and whether it can be written', () => {
   it(
-    'says that the machine is set up and names init --discord --force, asks nothing and changes nothing, whichever chat service the configuration names',
+    'says that the machine is set up and names init --discord --force, asks nothing and changes nothing, whichever one chat service the configuration names',
     LIMIT,
     async () => {
       for (const [what, text] of [...OF_DISCORD, ...NOT_OF_DISCORD]) {
@@ -857,6 +928,27 @@ describe('runDiscordInit: step D1, already set up, and whether it can be written
 
         assert.deepEqual(result, { outcome: 'already_configured' }, what);
         assert.deepEqual(m.shown, [LINES.configured, LINES.useDiscordForce], what);
+        assert.deepEqual(m.asked, [], what);
+        assert.deepEqual(m.calls, [], `${what}: nothing was asked of Discord`);
+        assert.deepEqual(snapshot(m.home), before, what);
+      }
+    },
+  );
+
+  it(
+    'says of a machine whose configuration holds both sections what the conversation for Slack says of it: that it has both and that their configuration is changed by hand, with no command, and asks nothing and changes nothing',
+    LIMIT,
+    async () => {
+      for (const [what, text] of OF_BOTH) {
+        const m = machine({ answers: FRESH });
+        place(m.files.config, text, 0o644);
+        place(m.files.discord, `DISCORD_BOT_TOKEN=${OTHER_TOKEN}\n`);
+        const before = snapshot(m.home);
+
+        const result = await runDiscordInit(m.deps);
+
+        assert.deepEqual(result, { outcome: 'already_configured' }, what);
+        assert.deepEqual(m.shown, [LINES.configured, LINES.machineOfBoth], what);
         assert.deepEqual(m.asked, [], what);
         assert.deepEqual(m.calls, [], `${what}: nothing was asked of Discord`);
         assert.deepEqual(snapshot(m.home), before, what);

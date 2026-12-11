@@ -18,7 +18,11 @@
  *    line names the command that starts the machine over: `init --force`. On a machine whose
  *    configuration names Discord (`chatServiceOfFile`) it says that the machine is one of
  *    Discord and names `init --discord --force`: `init --force` would start that machine over
- *    for Slack.
+ *    for Slack. On a machine whose configuration holds the sections of both chat services
+ *    (`chatServicesOfFile`), also where it breaks a rule, the second line of either
+ *    conversation says that the machine has both and that its configuration is changed by
+ *    hand in this version, and names no command: with `--force` either conversation would
+ *    start such a machine over for its one chat service alone.
  *    With `force` it starts over, whichever chat service the old configuration names: the
  *    old file is kept beside the new one as `config.json.bak` when the new one is written. The
  *    new configuration holds the one project of the conversation (step 7), whatever the old one
@@ -124,7 +128,8 @@
  * comes first, because step D6 names the machine in the channel.
  *
  * - D1. **Already set up? Can it be written?** Step 1. The second line of a machine that is set
- *   up names `init --discord --force`, whichever chat service its configuration names.
+ *   up names `init --discord --force`, whichever one chat service its configuration names; of
+ *   a machine of both it is the line of step 1 about such a machine.
  * - D2. **Machine name.** Step 5. The name goes to chat in step D6, so a name that is a secret
  *   which a file of the setup holds now (the bot token of `discord.env`, the credential of
  *   `agent.env`) ends `init` as `failed` at once.
@@ -319,6 +324,7 @@ import {
   CHAT_SERVICES,
   ConfigError,
   chatServiceOfFile,
+  chatServicesOfFile,
   isCredentialText,
   loadSecrets,
   parseConfig,
@@ -521,6 +527,8 @@ const SAY = {
 
   alreadyConfigured: '이 머신은 이미 설정되어 있습니다.',
   useForce: '다시 설정하려면 init --force를 실행하세요.',
+  machineOfBoth:
+    'Slack과 Discord를 함께 쓰는 머신입니다. 이 버전에서는 두 서비스의 설정을 config.json에서 직접 고쳐 주세요.',
 
   noAccess: (code: string | undefined): string =>
     `설정 디렉터리(${CONFIG_DIR_SHOWN})에 접근할 수 없습니다${inBrackets(code)}.`,
@@ -1787,11 +1795,14 @@ function holdsAnotherProject(file: string, home: string, alias: string): boolean
  * and nothing is changed. The second line names the command that starts the machine over for
  * the chat service of the conversation. The conversation for Slack does not send the owner of a
  * machine of Discord to `init --force`, which would start that machine over for Slack: it says
- * that the machine is one of Discord, and names the command of that chat service.
+ * that the machine is one of Discord, and names the command of that chat service. And neither
+ * conversation names a command on a machine of both chat services, which either would start
+ * over for one alone: the line says that the configuration of both is changed by hand.
  */
 function alreadySetUp(talk: Talk): InitResult {
   say(talk, SAY.alreadyConfigured);
-  if (talk.service === 'discord') say(talk, ON_DISCORD.useForce);
+  if (chatServicesOfFile(talk.files.config).length > 1) say(talk, SAY.machineOfBoth);
+  else if (talk.service === 'discord') say(talk, ON_DISCORD.useForce);
   else if (chatServiceOfFile(talk.files.config) === 'discord') say(talk, ON_DISCORD.machineOfDiscord);
   else say(talk, SAY.useForce);
   return { outcome: 'already_configured' };

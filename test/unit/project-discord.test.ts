@@ -72,7 +72,7 @@ const BACKED_UP = '이전 설정은 config.json.prev로 남겼습니다.';
 /** What every form says of a configuration it cannot read, on a machine `init` can set up again. */
 const unreadable = (why: string): string =>
   `config.json을 설정으로 읽을 수 없습니다 (${why}). doctor 명령으로 원인을 확인해 고치거나 init --force로 다시 설정해 주세요.`;
-/** What it says where the file holds the section of Discord alone: `init --force` would start over for another chat service. */
+/** What it says where the file holds the section of Discord, alone or beside the one of Slack: `init --force` would start over for Slack alone. */
 const unreadableOfDiscord = (why: string): string =>
   `config.json을 설정으로 읽을 수 없습니다 (${why}). doctor 명령으로 원인을 확인해 고쳐 주세요.`;
 
@@ -222,7 +222,7 @@ describe('the project command on a machine of Discord', () => {
   });
 
   it(
-    'works on no configuration that breaks a rule of its chat service: a wrong id, another key in the section, two keys with one id, both sections, neither; and names init --force only where the file does not say that the machine is one of Discord',
+    'works on no configuration that breaks a rule of its chat service: a wrong id, another key in the section, two keys with one id, a section of Slack beside it that breaks a rule, neither section; and names init --force only where the file holds no section of Discord',
     LIMIT,
     () => {
       const json = (): Record<string, Record<string, unknown>> => JSON.parse(CONFIG);
@@ -266,10 +266,10 @@ describe('the project command on a machine of Discord', () => {
           unreadableOfDiscord,
         ],
         [
-          'both sections',
-          `${JSON.stringify({ ...json(), slack: { teamId: 'T0000000001', ownerUserId: 'U0000000001' } })}\n`,
+          'both sections, the one of Slack without its owner',
+          `${JSON.stringify({ ...json(), slack: { teamId: 'T0000000001' } })}\n`,
           1,
-          unreadable,
+          unreadableOfDiscord,
         ],
         ['neither section', `${JSON.stringify({ ...json(), discord: undefined })}\n`, 1, unreadable],
       ];

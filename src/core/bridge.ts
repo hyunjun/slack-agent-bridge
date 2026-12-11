@@ -366,8 +366,8 @@
  * | `!status`           | this machine's sessions that are not dormant or failed, and how many tasks wait for their project | the same |
  * | `!projects`         | the projects of this machine           | the same                                |
  * | `!version`          | the version of the bridge              | the same                                |
- * | `!stop`             | `stop` (reason `owner`)                | with exactly one busy session, stop it; with several, say how many and how to stop one or all; with none, say so |
- * | `!stop all`         | stop every busy session, say how many  | the same                                |
+ * | `!stop`             | `stop` (reason `owner`)                | with exactly one busy session on this machine, stop it; with several, say how many and how to stop one or all; with none, say so |
+ * | `!stop all`         | stop every busy session of this machine, say how many | the same                 |
  * | `!mode ask`, `auto` | `set_mode` with announcement           | say that it needs a thread              |
  * | `!mode`             | say which mode the session is in       | say that it needs a thread              |
  * | `!new`              | `fresh`                                | say that it needs a thread              |
@@ -387,6 +387,35 @@
  * and holds no word about them when there is none. Counting ends no choice: a record whose
  * time is over is ended by whoever looks at it (see "Time"), and `!status` looks at the task
  * of the thread it was typed in, like every command, and at no other.
+ *
+ * ### On a machine of several chat services
+ *
+ * The sessions of a bridge are those of its chat service (`BridgeDeps.sessions`), and so are
+ * the tasks that wait for their project (`BridgeDeps.store`). Three commands are about the
+ * whole machine all the same, and their words say "this machine": `!status`, `!stop` outside
+ * the thread of a session or of a waiting task, and `!stop all`. For these three a bridge is
+ * handed what the other chat services of its machine hold (`BridgeDeps.elsewhere`, `Elsewhere`
+ * of `front.ts`); a bridge that is handed none answers them for its own chat service, which is
+ * the whole of a machine of one.
+ *
+ * - `!status` lists the sessions of its own chat service that are neither dormant nor failed,
+ *   in the order of the runner, and behind them those of the other chat services, each with
+ *   the name its chat service is shown by. What a list leaves out for its length it leaves out
+ *   from the end, so what the owner can act on in a thread here stands first. The tasks that
+ *   wait for their project are counted on every chat service together.
+ * - `!stop` outside a thread counts the busy sessions of every chat service: with exactly one
+ *   it stops that one, on whichever chat service it runs; with several it says how many; with
+ *   none it says so.
+ * - `!stop all` stops every busy session of every chat service and says how many.
+ *
+ * A session of another chat service is handed the stop of the owner through what the bridge
+ * was handed, and says that it was stopped in its own thread, on its own chat service; the
+ * command is answered where it was typed. Nothing else of the bridge asks about another chat
+ * service: every other command, every reply, edit, deletion and click finds the records of its
+ * own chat service and no other, and a task that waits for its project on another chat service
+ * is left alone by every stop, as one in another thread is. The three commands are carried out
+ * for whom every command is: the owner of the chat service they are typed on, whose message
+ * was claimed and did not come late.
  *
  * ## A thread whose project is gone
  *
@@ -453,7 +482,10 @@
  * ## Also kept
  *
  * The conversation of the first direct message from the owner is stored under `OWNER_DM_KEY`, for
- * messages that belong to no thread.
+ * messages that belong to no thread. A bridge that is handed a key of its own
+ * (`BridgeDeps.ownerDmKey`) stores it under that key in its place, and neither reads nor writes
+ * `OWNER_DM_KEY`: the bridges of a machine of several chat services each keep the conversation
+ * of their own owner in one store.
  */
 
 import type { Clock, IdGen, Logger, PostTarget, Store } from '../ports.ts';
@@ -462,6 +494,7 @@ import type { DenyReason, OwnerIdentity } from './authz.ts';
 import { authorize } from './authz.ts';
 import type { Command, Task, UnknownCommand } from './directives.ts';
 import { AVAILABLE_COMMANDS } from './directives.ts';
+import type { Elsewhere } from './front.ts';
 import type { Delivery, Outbox } from './outbox.ts';
 import { profileOr } from './profile.ts';
 import type { ChoiceOutcome, ProjectsView, Renderer, StatusView } from './renderer.ts';
@@ -573,6 +606,17 @@ export type BridgeDeps = {
    * Slack's chat profile says. What is there and is not `true` says that it does not.
    */
   editNotifies?: boolean;
+  /**
+   * The store key under which this bridge keeps the conversation of the owner's direct
+   * messages: see "Also kept". Absent means `OWNER_DM_KEY`.
+   */
+  ownerDmKey?: string;
+  /**
+   * What the other chat services of this machine hold, for the commands that are about the
+   * whole machine: see "On a machine of several chat services". Absent means that the machine
+   * has no other chat service: `sessions` and `store` hold all of it.
+   */
+  elsewhere?: Elsewhere;
 };
 
 export interface Bridge {
@@ -750,6 +794,10 @@ const ID_SHAPED = /^[\w.:-]{1,80}$/;
  *   reply and no `stop`, `set_mode`, `resume` or `fresh` from its thread: it is handed
  *   `project_gone` in their place, which tells the thread that the project is gone and opens no
  *   agent for what could not go on.
+ * - What the other chat services of the machine hold (`BridgeDeps.elsewhere`) is asked for, and
+ *   a session of theirs is stopped, only by `!status`, by `!stop` outside the thread of a task
+ *   and by `!stop all`, each carried out as every command is: for a message of the owner that
+ *   was claimed and did not come late. No other event asks about another chat service.
  * - A log line names things (ids, kinds, reasons) and never quotes a message or a button value.
  */
 export function createBridge(deps: BridgeDeps): Bridge {
@@ -975,8 +1023,9 @@ export function createBridge(deps: BridgeDeps): Bridge {
   function rememberOwnerConversation(message: InboundMessage): void {
     if (message.surface !== 'dm') return;
     try {
-      if (deps.store.getValue(OWNER_DM_KEY) !== message.ref.channel) {
-        deps.store.setValue(OWNER_DM_KEY, message.ref.channel);
+      const key = deps.ownerDmKey ?? OWNER_DM_KEY;
+      if (deps.store.getValue(key) !== message.ref.channel) {
+        deps.store.setValue(key, message.ref.channel);
       }
     } catch (error) {
       // The message is claimed: it is carried out whether or not this could be written.
@@ -1217,33 +1266,40 @@ export function createBridge(deps: BridgeDeps): Bridge {
 
   /**
    * What `!status` shows: this machine's sessions that are neither dormant nor failed, and how
-   * many tasks wait for their project.
+   * many tasks wait for their project. The sessions of this chat service stand first, and
+   * behind them those of the other chat services of the machine, each with the name of its
+   * chat service.
    */
   function statusView(): StatusView {
+    const shown = (session: SessionRecord): boolean =>
+      session.phase !== 'dormant' && session.phase !== 'failed';
+    const own = deps.sessions.list().filter(shown);
+    const { elsewhere } = deps;
     return {
       machine: deps.machine,
       home: deps.home,
       version: deps.version,
       maxRunningTurns: deps.maxRunningTurns,
-      sessions: deps.sessions
-        .list()
-        .filter((session) => session.phase !== 'dormant' && session.phase !== 'failed'),
+      sessions: elsewhere === undefined ? own : [...own, ...elsewhere.sessions().filter(shown)],
       waitingForProject: waitingTasks(),
     };
   }
 
   /**
    * How many tasks wait for their project at this moment: the records whose thread holds no
-   * session and whose time is not over. Counting changes nothing: a record that is over is
-   * ended by whoever looks at it (`lookAt`), not by a question about all of them.
+   * session and whose time is not over, on this chat service and on the others of the machine.
+   * Counting changes nothing: a record that is over is ended by whoever looks at it (`lookAt`),
+   * not by a question about all of them.
    */
   function waitingTasks(): number {
     const now = deps.clock.now();
-    return deps.store
+    const own = deps.store
       .listChoices()
       .filter(
         (record) => deps.sessions.find(record.thread) === undefined && now - record.createdAt < lifetime(),
       ).length;
+    const { elsewhere } = deps;
+    return elsewhere === undefined ? own : own + elsewhere.waitingForProject(now);
   }
 
   function projectsView(): ProjectsView {
@@ -1268,6 +1324,9 @@ export function createBridge(deps: BridgeDeps): Bridge {
    *
    * In the thread of a session the session answers. Elsewhere the bridge does, in the thread of
    * the command, as for every command: the sessions it stops say so in threads of their own.
+   * Elsewhere, and with `all`, the busy sessions are those of the machine: of this chat service
+   * and of the others, which are stopped through what the bridge was handed of them
+   * (`BridgeDeps.elsewhere`) and say so on their own chat service.
    *
    * In the thread of a task that waits for its project the stop cancels that choice, as the cancel
    * button of its card does, and the line that ends the choice is the answer: without `all`
@@ -1291,13 +1350,21 @@ export function createBridge(deps: BridgeDeps): Bridge {
     if (waiting.record !== undefined) end(waiting.record, 'cancelled', waiting.record.card);
     if (!everything && (waiting.record !== undefined || waiting.over)) return;
     const busy = deps.sessions.list().filter((task) => BUSY.has(task.phase));
-    if (!everything && busy.length > 1) {
-      say(thread, cardMessage(notices.severalBusy(busy.length)));
+    const { elsewhere } = deps;
+    // The busy sessions of the other chat services of this machine, where it has any.
+    const others = elsewhere === undefined ? [] : elsewhere.sessions().filter((task) => BUSY.has(task.phase));
+    const tasks = busy.length + others.length;
+    if (!everything && tasks > 1) {
+      say(thread, cardMessage(notices.severalBusy(tasks)));
       return;
     }
     let stopped = 0;
     for (const task of busy) {
       if (hand(task.id, { type: 'stop', reason: 'owner' })) stopped += 1;
+    }
+    for (const task of others) {
+      if (elsewhere?.stop(task.id) === true) stopped += 1;
+      else log('warn', 'bridge: a session did not take an input', { session: task.id, input: 'stop' });
     }
     say(thread, cardMessage(notices.stoppedAll(stopped)));
   }

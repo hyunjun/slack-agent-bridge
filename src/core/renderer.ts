@@ -1135,6 +1135,12 @@ export type StatusSession = {
   inputTokens: number;
   outputTokens: number;
   costUsd?: number;
+  /**
+   * The name of the chat service the session runs on, as the owner reads it, where the list
+   * holds sessions of another chat service than the one it is shown on. Absent for a session of
+   * the chat service the list is shown on, and on a machine of one chat service.
+   */
+  service?: string;
 };
 
 /** What `statusText` reports. */
@@ -2875,16 +2881,24 @@ export function createRenderer(profile: ChatProfile) {
     return inertMarkdown(lines.filter((line) => line !== undefined).join('\n'));
   }
 
+  /**
+   * One session of the status: its head (phase, agent, project or directory, mode), its title,
+   * and what it used. A session that names its chat service has that name behind its mode, as
+   * inert code on the same line, cut at 40 characters; a name that is no text, or shows
+   * nothing, is none, and the entry is written as one that names no chat service.
+   */
   function statusEntry(session: StatusSession, index: number, home: string | undefined): string {
     const place =
       session.project === undefined
         ? markdownCode(displayPath(session.cwd, home), 120)
         : `${markdownCode(session.project, 60)} (${markdownCode(displayPath(session.cwd, home), 120)})`;
+    const service = oneLine(textOf(session.service));
     const head = [
       `**${own(PHASE_LABEL, session.phase, '알 수 없음')}**`,
       agentLabel(session.agent),
       place,
       `${modeLabel(session.mode)} 모드`,
+      ...(service === '' ? [] : [markdownCode(service, 40)]),
     ].join(' · ');
     const usage = [
       `토큰 입력 ${count(session.inputTokens)} · 출력 ${count(session.outputTokens)}`,
@@ -2931,6 +2945,13 @@ export function createRenderer(profile: ChatProfile) {
    * not dropped silently. Titles and paths are made inert, and the text is a fixed point of the
    * neutraliser of the chat profile whatever they hold. The text fits into one message: fewer
    * sessions are listed when twenty of them, written inert, would not.
+   *
+   * The sessions are listed in the order they are handed in, and those that are left out are
+   * left out from the end: a caller that lists the sessions of several chat services puts first
+   * what is to be seen first. A session that names the chat service it runs on
+   * (`StatusSession.service`) is listed with that name behind its mode, inert as every name is;
+   * one that names none is written as on a machine of one chat service. The count by phase is
+   * of all of them, whatever chat service they run on.
    *
    * With `waitingForProject` of at least one, one last line, behind a blank one, says how many
    * tasks wait for their project and that each starts once its project is chosen on its card.

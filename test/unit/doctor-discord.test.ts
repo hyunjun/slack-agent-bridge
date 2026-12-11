@@ -857,11 +857,10 @@ describe('the rows of a chat service', () => {
     assert.deepEqual(without.checks, plain.checks);
   });
 
-  it('are those of Slack where the file does not say which chat service the machine has: no file, no JSON, both sections, neither', async () => {
+  it('are those of Slack where the file names no chat service of the machine: no file, no JSON, neither section', async () => {
     const unsaid: readonly (readonly [what: string, config: unknown])[] = [
       ['no file', null],
       ['what is no JSON', '{ "discord": '],
-      ['both sections', { ...discordConfig(), slack: { teamId: 'T0000000042', ownerUserId: 'U0000000042' } }],
       ['neither section', shared()],
       ['a list', [discordConfig()]],
     ];
@@ -876,15 +875,7 @@ describe('the rows of a chat service', () => {
         what,
       );
     }
-    // The configuration that holds both sections, or neither, is told so, by the names of the two.
-    const both = await check(
-      healthy({ config: { ...discordConfig(), slack: {} }, slackEnv: SLACK_ENV }),
-      'config',
-    );
-    assert.match(
-      both.detail ?? '',
-      /\(config\): must hold the section of one chat service, "slack" or "discord", and holds both/,
-    );
+    // The configuration that holds neither section is told so, by the names of the two.
     const neither = await check(healthy({ config: shared(), slackEnv: SLACK_ENV }), 'config');
     assert.match(neither.detail ?? '', /"slack" or "discord", and holds neither/);
   });

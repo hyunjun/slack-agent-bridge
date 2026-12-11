@@ -35,6 +35,17 @@
  *    number. Only `force: true` lets the deploy go on and cut them off: any other value, or
  *    none, refuses. A state file the daemon could not start from: `refused: state`, also with
  *    `force`.
+ *    Then the way back is looked at, where `config.json` holds the sections of both chat
+ *    services (`chatServicesOfFile`): the release `current` leads to has to be one that reads
+ *    such a file (`readsBothChatServices` of `release.ts`). A release from before a machine
+ *    could have both refuses the file, and a deploy that went back to it would leave a daemon
+ *    that cannot start. Where `current` leads to such a release the outcome is `refused:
+ *    way_back`, with `force` as without, in two lines: what is wrong, with the version of that
+ *    release, and the way on (take the section of one chat service out, deploy, put it back,
+ *    `service restart`). A machine without a current release has nothing to go back to and is
+ *    not refused. On a machine whose `config.json` holds the section of one chat service, or
+ *    of none, or cannot be read, nothing is asked: the file is looked at for its sections, and
+ *    for nothing else.
  * 4. **Release.** `<installDir>/releases/<sha>`. One that is there with a `RELEASE` file naming
  *    this commit is used as it is. Otherwise it is built beside its final name and moved there
  *    only when complete: the commit's files (`git archive`, unpacked with `tar`), then
@@ -133,7 +144,8 @@
  *   stood under the name of that file (what an earlier deploy left, a link, a named pipe) is
  *   removed and never opened.
  * - `deps.say` gets Korean lines, one per step begun and one per result, and one where step 2
- *   takes its second way. No secret can reach them: the deploy reads no secrets file. The
+ *   takes its second way. No secret can reach them: the deploy reads no secrets file, and of
+ *   `config.json` only which sections it holds. The
  *   output of `doctor` is passed on as it is, and so is what the service says about a start
  *   that failed.
  * - `deploy` never rejects.
@@ -160,9 +172,9 @@ import { basename, dirname, join } from 'node:path';
 import type { ChecksAnswer } from './adapters/github-checks.ts';
 import type { CommandResult } from './adapters/service-launchd.ts';
 import { inspectStateFile } from './adapters/store-file.ts';
-import { bridgePaths, readRegularFile } from './config.ts';
+import { bridgePaths, chatServicesOfFile, readRegularFile } from './config.ts';
 import { healthFile, readHealth } from './health.ts';
-import { bridgeVersion, isCommitId, readRelease, writeRelease } from './release.ts';
+import { bridgeVersion, isCommitId, readRelease, readsBothChatServices, writeRelease } from './release.ts';
 
 /** How long the new daemon gets to report itself connected. */
 export const HEALTH_TIMEOUT_MS = 90_000;
@@ -239,7 +251,7 @@ export type DeployResult =
   | { outcome: 'deployed'; sha: string; version: string; started: boolean }
   | {
       outcome: 'refused';
-      reason: 'not_a_checkout' | 'dirty' | 'ci' | 'busy' | 'state' | 'doctor';
+      reason: 'not_a_checkout' | 'dirty' | 'ci' | 'busy' | 'state' | 'way_back' | 'doctor';
     }
   /** `sha` is the commit the deploy was for, as in `deployed`: not the release that runs again. */
   | { outcome: 'rolled_back'; sha: string; healthy: boolean }
@@ -299,6 +311,10 @@ const LINE = {
     `배포하지 않습니다: CI 실행 ${total}개 중 ${failed}개가 성공하지 못했고 ${running}개가 아직 끝나지 않았습니다.`,
   busy: (count: number): string => `배포하지 않습니다: 작업 중인 세션이 ${count}개 있습니다.`,
   state: '배포하지 않습니다: 데몬이 읽을 수 없는 상태 파일입니다.',
+  noWayBack: (version: string): string =>
+    `배포하지 않습니다: 지금 릴리스(${version})는 Slack과 Discord 항목이 함께 있는 config.json을 읽지 못해, 새 릴리스가 연결되지 않으면 되돌아갈 수 없습니다.`,
+  wayOn:
+    'config.json에서 한 서비스의 항목을 잠시 빼고 배포한 다음, 그 항목을 다시 넣고 service restart를 실행해 주세요.',
   notBuilt: (what: string): string => `배포하지 못했습니다: 릴리스를 만들지 못했습니다 (${what}).`,
   exited: (program: string, code: unknown): string => `${program} 종료 코드 ${exitCode(code)}`,
   placeInUse: 'current가 가리키는 디렉터리가 온전한 릴리스가 아닙니다',
@@ -416,11 +432,14 @@ type Layout = {
   /** The copy of the state file, beside it. */
   stateBackup: string;
   healthFile: string;
+  /** `config.json`, of which a deploy reads which sections it holds. */
+  configFile: string;
 };
 
 function layoutOf(home: string): Layout {
-  const { installDir, stateDir } = bridgePaths(home);
+  const { installDir, stateDir, configDir } = bridgePaths(home);
   return {
+    configFile: join(configDir, 'config.json'),
     releases: join(installDir, 'releases'),
     current: join(installDir, 'current'),
     stateFile: join(stateDir, 'state.json'),
@@ -664,6 +683,21 @@ function idleStep(deps: DeployDeps): Step<{ layout: Layout; busy: number }> {
   const layout = layoutOf(deps.home);
   const look = idleLook(deps, layout);
   return 'result' in look ? look : { next: { layout, busy: look.next } };
+}
+
+/**
+ * The look at the way back, behind step 3. Where `config.json` holds the sections of both chat
+ * services, the release `current` leads to has to read such a file: a deploy that went back to
+ * one that does not would leave the machine with a daemon that cannot start. A machine without
+ * a current release has nothing to go back to. Where the file holds the section of one chat
+ * service or of none, nothing is asked, and nothing but the file is looked at.
+ */
+function wayBackStep(deps: DeployDeps, layout: Layout): Step<undefined> {
+  if (chatServicesOfFile(layout.configFile).length < 2) return GO;
+  const current = currentOf(layout);
+  if (current === undefined || current === 'foreign' || readsBothChatServices(current.dir)) return GO;
+  quiet(deps)(LINE.noWayBack(current.version));
+  return refuse(deps, 'way_back', LINE.wayOn);
 }
 
 /** The release the deploy makes current. */
@@ -1241,6 +1275,9 @@ export async function deploy(deps: DeployDeps): Promise<DeployResult> {
   const idle = await attempt(deps, refused('state'), () => idleStep(deps));
   if ('result' in idle) return idle.result;
   const { layout, busy } = idle.next;
+
+  const back = await attempt(deps, refused('way_back'), () => wayBackStep(deps, layout));
+  if ('result' in back) return back.result;
 
   const built = await attempt(deps, FAILED_RELEASE, () => releaseStep(deps, layout, sha));
   if ('result' in built) return built.result;

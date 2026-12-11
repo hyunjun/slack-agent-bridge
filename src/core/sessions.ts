@@ -105,9 +105,28 @@
  * event, the error of a turn) is passed on with the event. The log names the reason or the
  * kind of the error and never holds a line of `renderer.ts`. What the runner itself says in
  * chat (that the store fails, the line of an approval a restart cancelled, the card of an
- * activity a restart cut) it builds with the renderer it is handed (`SessionsDeps.renderer`),
- * which is also the one `present` gets in its context; a runner that is handed none says it
- * with the renderer of Slack's chat profile.
+ * activity a restart cut) it builds with the renderer of the voice it says it with (see
+ * "Voices"), which is also the one `present` gets in its context; a voice that names none says
+ * it with the renderer of Slack's chat profile.
+ *
+ * ## Voices
+ *
+ * How the runner speaks in the places of one chat service is a voice (`Voice`): the outbox
+ * that sends there, the owner who is mentioned there, and the renderer that writes for there.
+ * The runner of a machine of one chat service is handed the three among what it is made with,
+ * and they are its one voice, in every place. The runner of a machine of several chat services
+ * is handed their voices (`Voices`), which say for every conversation whose it is.
+ *
+ * A session has the voice of the conversation its thread stands in, from the moment it comes
+ * into memory for as long as it stays there. Everything it says goes through that voice: what
+ * `present` builds is built for its owner and by its renderer, what the runner says itself is
+ * built by its renderer, and all of it is handed to its outbox. The line that replaces the card
+ * of an approval whose session is at rest or gone goes through the voice of the conversation
+ * the card stands in. `settled` waits for the outbox of every voice.
+ *
+ * Everything else is one for the machine, whatever voice a session has: the store and its
+ * batches, the slots, the tokens of the day, the timers and the agents, and that the owner is
+ * told once of an outage of the store.
  *
  * ## Permission requests
  *
@@ -301,10 +320,45 @@ export type OwnerInput = Extract<
   }
 >;
 
-export type SessionsDeps = {
+/**
+ * How the runner speaks in the places of one chat service: see "Voices" at the top of this
+ * file.
+ */
+export type Voice = {
+  /** What is said there is handed to this outbox. */
+  outbox: Outbox;
+  /** The owner there: the one person a message mentions. */
+  ownerUserId: string;
+  /**
+   * The builders of the chat profile that is posted under there, for the presentation and for
+   * what the runner says itself. Absent means the renderer of Slack's chat profile.
+   */
+  renderer?: Renderer;
+};
+
+/** The voices of a machine of several chat services. */
+export type Voices = {
+  /**
+   * The voice of the chat service a conversation belongs to. Every conversation has one: it
+   * answers for whatever it is asked.
+   */
+  at(channel: string): Voice;
+  /** Every voice of the machine, each once. */
+  all(): readonly Voice[];
+};
+
+/**
+ * What the session runner is made with: what is the machine's (`SharedSessionsDeps`), and how
+ * it speaks. That is the one voice of a machine of one chat service, as its three members
+ * `outbox`, `ownerUserId` and `renderer`, or the voices of a machine of several, as `voices`.
+ * Where `voices` is there, it is what counts.
+ */
+export type SessionsDeps = SharedSessionsDeps & (Voice | { voices: Voices });
+
+/** What the session runner is made with whatever chat services its machine has. */
+type SharedSessionsDeps = {
   /** The driver of each agent this machine can run. */
   drivers: Partial<Record<AgentKind, AgentDriver>>;
-  outbox: Outbox;
   store: Store;
   clock: Clock;
   ids: IdGen;
@@ -314,7 +368,6 @@ export type SessionsDeps = {
   awake?: AwakePort;
   machine: string;
   home?: string;
-  ownerUserId: string;
   limits: SessionLimits & {
     maxRunningTurns: number;
     /** How long an agent may take to open. A minute is plenty: a driver opens in milliseconds. */
@@ -344,11 +397,6 @@ export type SessionsDeps = {
    * `present.ts`); tests of the runner put small scripted ones here.
    */
   rules?: SessionRules;
-  /**
-   * The builders of the chat profile this machine posts under, for the presentation and for
-   * what the runner says itself. Absent means the renderer of Slack's chat profile.
-   */
-  renderer?: Renderer;
 };
 
 /** What the runner runs: the rules of a session and how what it says becomes messages. */
@@ -489,10 +537,10 @@ export interface Sessions {
   shutdown(timeoutMs: number): Promise<number>;
   /**
    * Resolves when every mailbox is empty, no call on an agent (`open`, `send`, `setMode`,
-   * `interrupt`, `close`) is in flight, the outbox is idle (`Outbox.idle`), and one more turn of
-   * the event loop has brought no new input. A timer that has not fired, and a request that
-   * waits for the clock, do not count; neither does an `open` or a close whose timeout the
-   * runner has already answered.
+   * `interrupt`, `close`) is in flight, the outbox of every voice is idle (`Outbox.idle`), and
+   * one more turn of the event loop has brought no new input. A timer that has not fired, and a
+   * request that waits for the clock, do not count; neither does an `open` or a close whose
+   * timeout the runner has already answered.
    */
   settled(): Promise<void>;
 }
@@ -579,6 +627,8 @@ type Agent = {
 /** One session in memory. */
 type Sess = {
   id: string;
+  /** How the runner speaks in the thread of this session, for as long as the session is in memory. */
+  voice: Voice;
   state: SessionState;
   /** The record as the store holds it; undefined while the store holds none. */
   stored: SessionRecord | undefined;
@@ -773,8 +823,14 @@ function denial(why: 'cancelled' | 'unverified'): PermissionDecision {
   return { allow: false, message: denyMessage({ why }) };
 }
 
+/** The voices of a runner that is handed one voice: that one, in every place. */
+function oneVoice(voice: Voice): Voices {
+  const all: readonly Voice[] = [voice];
+  return { at: () => voice, all: () => all };
+}
+
 /**
- * Create the session runner of one bridge. It must be the only one that uses `deps.store`.
+ * Create the session runner of one machine. It must be the only one that uses `deps.store`.
  *
  * Guarantees:
  * - Inputs of one session are applied one at a time, in the order they were handed in, except
@@ -788,7 +844,9 @@ function denial(why: 'cancelled' | 'unverified'): PermissionDecision {
  * - After `shutdown` has resolved no agent of this runner is running and none is started.
  */
 export function createSessions(deps: SessionsDeps): Sessions {
-  const { outbox, store, clock, ids, processes, limits } = deps;
+  const { store, clock, ids, processes, limits } = deps;
+  // The three members a runner of one chat service is handed are its one voice, as they are.
+  const voices: Voices = 'voices' in deps ? deps.voices : oneVoice(deps);
   const autoAvailable = deps.autoAvailable === true;
   const rules = {
     reduce: deps.rules?.reduce ?? reduce,
@@ -797,7 +855,6 @@ export function createSessions(deps: SessionsDeps): Sessions {
     restartNotice: deps.rules?.restartNotice ?? restartNotice,
     interruptedActivity: deps.rules?.interruptedActivity ?? interruptedActivity,
   };
-  const renderer = rendererOr(deps.renderer);
 
   /** The sessions in memory, by id. */
   const sessions = new Map<string, Sess>();
@@ -849,17 +906,18 @@ export function createSessions(deps: SessionsDeps): Sessions {
     }
   }
 
-  function presentContext(now: number): PresentContext {
+  /** What the presentation is handed for something that is said with `voice`. */
+  function presentContext(now: number, voice: Voice): PresentContext {
     const context: PresentContext = {
       now,
       machine: deps.machine,
-      ownerUserId: deps.ownerUserId,
+      ownerUserId: voice.ownerUserId,
       limits,
       autoAvailable,
     };
     if (deps.home !== undefined) context.home = deps.home;
-    // A runner that was handed no renderer names none: the presentation then takes Slack's.
-    if (deps.renderer !== undefined) context.renderer = deps.renderer;
+    // A voice that names no renderer names none here: the presentation then takes Slack's.
+    if (voice.renderer !== undefined) context.renderer = voice.renderer;
     return context;
   }
 
@@ -1226,7 +1284,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
     storeDown = true;
     send(sess, {
       op: 'post',
-      message: cardMessage(renderer.notices.storeFailing()),
+      message: cardMessage(rendererOr(sess.voice.renderer).notices.storeFailing()),
       alternatives: [],
       durable: false,
     });
@@ -1237,7 +1295,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
   function say(sess: Sess, effect: ChatEffect, now: number): void {
     let outbounds: Outbound[];
     try {
-      outbounds = rules.present(effect, sess.state, presentContext(now));
+      outbounds = rules.present(effect, sess.state, presentContext(now, sess.voice));
     } catch (error) {
       note('error', 'an effect could not be presented', {
         sessionId: sess.id,
@@ -1249,9 +1307,13 @@ export function createSessions(deps: SessionsDeps): Sessions {
     for (const outbound of outbounds) send(sess, outbound);
   }
 
-  /** Hand one thing to the outbox, in the thread of the session, and bring back what comes of it. */
+  /**
+   * Hand one thing to the outbox of the session's voice, in the thread of the session, and bring
+   * back what comes of it.
+   */
   function send(sess: Sess, outbound: Outbound): void {
     const to = threadOf(sess.state.record);
+    const { outbox } = sess.voice;
     try {
       switch (outbound.op) {
         case 'post': {
@@ -2119,6 +2181,9 @@ export function createSessions(deps: SessionsDeps): Sessions {
   function create(record: SessionRecord, stored: SessionRecord | undefined): Sess {
     return {
       id: record.id,
+      // The voices answer for whatever they are asked: also for a record that names no thread,
+      // which the types rule out and a caller can hand in all the same.
+      voice: voices.at(record.thread?.channel),
       state: rules.initialState(record),
       stored,
       mailbox: [],
@@ -2310,7 +2375,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
   function replaceOpenActivity(sess: Sess, ref: MessageRef): void {
     let message: Outgoing;
     try {
-      message = cardMessage(rules.interruptedActivity(undefined, renderer));
+      message = cardMessage(rules.interruptedActivity(undefined, rendererOr(sess.voice.renderer)));
     } catch (error) {
       note('error', 'an effect could not be presented', {
         sessionId: sess.id,
@@ -2321,7 +2386,7 @@ export function createSessions(deps: SessionsDeps): Sessions {
     }
     try {
       const to = threadOf(sess.state.record);
-      follow(sess, outbox.update(ref, message, to, { durable: true }), () => {});
+      follow(sess, sess.voice.outbox.update(ref, message, to, { durable: true }), () => {});
     } catch (error) {
       note('error', 'the outbox failed', { sessionId: sess.id, op: 'update', error: errorName(error) });
     }
@@ -2330,7 +2395,8 @@ export function createSessions(deps: SessionsDeps): Sessions {
   /** The restart notice of a session, kept across another restart whatever the presentation says of it. */
   function restartNoticeFor(sess: Sess, what: { cut: boolean; undelivered: number }): Outbound[] {
     try {
-      return rules.restartNotice(sess.state, presentContext(clock.now()), what).map((outbound) => {
+      const context = presentContext(clock.now(), sess.voice);
+      return rules.restartNotice(sess.state, context, what).map((outbound) => {
         if (outbound.op === 'upload') return { ...outbound, durable: true };
         // A message behind a file is the one thing the outbox does not keep.
         if (outbound.op === 'post' && outbound.attachment === undefined)
@@ -2347,9 +2413,9 @@ export function createSessions(deps: SessionsDeps): Sessions {
     }
   }
 
-  /** What replaces the card of an approval that a restart cancelled. */
-  function decidedCard(approval: ApprovalRecord): Outgoing {
-    return cardMessage(renderer.approvalResolved('cancelled', approval.summary));
+  /** What replaces the card of an approval that a restart cancelled, as `voice` writes it. */
+  function decidedCard(approval: ApprovalRecord, voice: Voice): Outgoing {
+    return cardMessage(rendererOr(voice.renderer).approvalResolved('cancelled', approval.summary));
   }
 
   /**
@@ -2362,7 +2428,9 @@ export function createSessions(deps: SessionsDeps): Sessions {
     if (approval.message === undefined) return;
     try {
       const to = threadOf(sess.state.record);
-      follow(sess, outbox.update(approval.message, decidedCard(approval), to, { durable: true }), () => {});
+      const { voice } = sess;
+      const card = decidedCard(approval, voice);
+      follow(sess, voice.outbox.update(approval.message, card, to, { durable: true }), () => {});
     } catch (error) {
       note('error', 'the outbox failed', { sessionId: sess.id, op: 'update', error: errorName(error) });
     }
@@ -2403,12 +2471,14 @@ export function createSessions(deps: SessionsDeps): Sessions {
       if (approval.message === undefined) return [];
       const record = sessions.get(approval.sessionId)?.state.record ?? storedSession(approval.sessionId);
       const thread = record === undefined ? undefined : threadOf(record);
-      return [{ ref: approval.message, message: decidedCard(approval), thread }];
+      // The card stands in a conversation, whatever became of its session: that is whose voice replaces it.
+      const voice = voices.at(approval.message.channel);
+      return [{ ref: approval.message, message: decidedCard(approval, voice), thread, voice }];
     });
     const replace = (): void => {
-      for (const { ref, message, thread } of cards) {
+      for (const { ref, message, thread, voice } of cards) {
         try {
-          Promise.resolve(outbox.update(ref, message, thread, { durable: true })).catch(() => {});
+          Promise.resolve(voice.outbox.update(ref, message, thread, { durable: true })).catch(() => {});
         } catch (error) {
           note('error', 'the outbox failed', { op: 'update', error: errorName(error) });
         }
@@ -2635,9 +2705,9 @@ export function createSessions(deps: SessionsDeps): Sessions {
   }
 
   /**
-   * One round is: wait until nothing is in a mailbox and no call is out, wait for the outbox, wait
-   * one turn of the event loop. The runner is settled after a round in which no input was handed
-   * in: an input may have started something the round did not wait for.
+   * One round is: wait until nothing is in a mailbox and no call is out, wait for the outbox of
+   * every voice, wait one turn of the event loop. The runner is settled after a round in which
+   * no input was handed in: an input may have started something the round did not wait for.
    */
   async function settled(): Promise<void> {
     try {
@@ -2648,10 +2718,12 @@ export function createSessions(deps: SessionsDeps): Sessions {
           });
         }
         const seen = handed;
-        try {
-          await outbox.idle();
-        } catch (error) {
-          note('error', 'the outbox failed', { op: 'idle', error: errorName(error) });
+        for (const voice of voices.all()) {
+          try {
+            await voice.outbox.idle();
+          } catch (error) {
+            note('error', 'the outbox failed', { op: 'idle', error: errorName(error) });
+          }
         }
         await new Promise<void>((resolve) => {
           clock.soon(resolve);

@@ -1,8 +1,9 @@
 /**
  * The chat service a configuration names: the section `slack` or `discord` of `config.json`,
- * one of the two and never both, and which of them a reader takes. What a configuration holds
- * beside that section, and everything about a reader that takes Slack alone, is held by
- * `test/unit/config.test.ts`.
+ * one of the two, and which of them a reader takes. What a configuration holds beside that
+ * section, and everything about a reader that takes Slack alone, is held by
+ * `test/unit/config.test.ts`; what a reader makes of a configuration that holds both sections,
+ * by `test/unit/config-both.test.ts`.
  */
 
 import assert from 'node:assert/strict';
@@ -125,14 +126,10 @@ function readBySlackAlone(json: unknown): { value: SlackConfig } | { issues: Iss
   }
 }
 
-/** The one issue a reader of both names for a configuration that does not hold exactly one section. */
+/** The one issue a reader of both names for a configuration that holds the section of neither. */
 const NEITHER = {
   key: '(config)',
   message: 'must hold the section of one chat service, "slack" or "discord", and holds neither',
-};
-const BOTH = {
-  key: '(config)',
-  message: 'must hold the section of one chat service, "slack" or "discord", and holds both',
 };
 
 describe('CHAT_SERVICES', () => {
@@ -431,12 +428,15 @@ describe('parseConfig: a configuration that names Discord', () => {
   });
 });
 
-describe('parseConfig: one chat service for a machine', () => {
-  it('refuses a configuration that holds both sections, under the key (config), in one issue that names the two', () => {
-    assert.deepEqual(issuesOf({ ...shared(), slack: SLACK, discord: DISCORD }, CHAT_SERVICES), [BOTH]);
-    // In either order of the file, and whatever stands in the sections.
-    assert.deepEqual(issuesOf({ discord: DISCORD, slack: SLACK, ...shared() }, CHAT_SERVICES), [BOTH]);
-    assert.deepEqual(issuesOf({ ...shared(), slack: null, discord: {} }, CHAT_SERVICES), [BOTH]);
+describe('parseConfig: the chat services of a machine', () => {
+  it('takes a configuration that holds both sections, in either order of the file, and holds what stands in each to the rules of that section', () => {
+    assert.deepEqual(issuesOf({ ...shared(), slack: SLACK, discord: DISCORD }, CHAT_SERVICES), []);
+    assert.deepEqual(issuesOf({ discord: DISCORD, slack: SLACK, ...shared() }, CHAT_SERVICES), []);
+    // Whatever stands in the sections is named by its key, and nothing under the key (config).
+    assert.deepEqual(
+      issuesOf({ ...shared(), slack: null, discord: {} }, CHAT_SERVICES).map((issue) => issue.key),
+      ['slack', 'discord.guildId', 'discord.channelId', 'discord.ownerUserId', 'discord.applicationId'],
+    );
   });
 
   it('refuses a configuration that holds neither section, in one issue that names the two', () => {
@@ -448,14 +448,15 @@ describe('parseConfig: one chat service for a machine', () => {
     const rest: Json = { ...shared(), machine: { name: '' }, limits: { idleCloseSecs: 1 }, extra: true };
     const expected = ['extra', 'limits.idleCloseSecs', 'machine.name'];
     for (const [json, first] of [
-      [rest, NEITHER],
-      [{ ...rest, slack: SLACK, discord: DISCORD }, BOTH],
+      [rest, [NEITHER]],
+      // Both sections are nothing wrong: of such a configuration only the rest is named.
+      [{ ...rest, slack: SLACK, discord: DISCORD }, []],
     ] as const) {
       const issues = issuesOf(json, CHAT_SERVICES);
-      assert.deepEqual(issues[0], first);
+      assert.deepEqual(issues.slice(0, first.length), first);
       assert.deepEqual(
         issues
-          .slice(1)
+          .slice(first.length)
           .map((issue) => issue.key)
           .sort(),
         expected,
@@ -485,7 +486,17 @@ describe('parseConfig: one chat service for a machine', () => {
       thrown = error;
     }
     assert.ok(thrown instanceof ConfigError);
-    assert.equal(thrown.message.includes(planted), false, thrown.message);
+    // A key that is no key of its section is named, as in a configuration of one chat service;
+    // no value is.
+    assert.ok(
+      thrown.issues.some((issue) => issue.key === `discord.${planted}` && issue.message === 'unknown key'),
+      thrown.message,
+    );
+    assert.equal(
+      thrown.message.replaceAll(`discord.${planted}`, '').includes(planted),
+      false,
+      thrown.message,
+    );
   });
 
   it('says of what is no object of JSON what a reader of Slack alone says of it', () => {
@@ -653,9 +664,13 @@ describe('a configuration of a chat service on disk', () => {
       assert.deepEqual(readConfigFile(file, env, CHAT_SERVICES), readConfigFile(file, env));
     });
 
-    it('names the file and the keys of a configuration that holds both sections, or a wrong id, and no value of it', () => {
+    it('names the file and the keys of a configuration that holds neither section, or a wrong id beside the section of the other chat service or alone, and no value of it', () => {
       const cases: readonly (readonly [Json, readonly string[]])[] = [
-        [{ ...shared(), slack: SLACK, discord: DISCORD }, ['(config)']],
+        [shared(), ['(config)']],
+        [
+          { ...shared(), slack: SLACK, discord: { ...DISCORD, channelId: 'planted-channel' } },
+          ['discord.channelId'],
+        ],
         [ofDiscord({ ...DISCORD, channelId: 'planted-channel' }), ['discord.channelId']],
       ];
       for (const [json, keys] of cases) {

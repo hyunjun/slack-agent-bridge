@@ -5,14 +5,20 @@
  * and `readRegularFile`, the way to read a file that is known by its name without ever waiting
  * for it.
  *
- * A machine has one chat service, and `config.json` names it by the section it holds for it:
- * `slack` or `discord` (`CHAT_SERVICES`), one of the two and never both. A reader of the
- * configuration says which chat services it takes. One that does not say takes Slack alone: for
- * it the section `slack` has to be there, and a `discord` section is an unknown key. The daemon
- * and the commands that work on the configuration of the machine they run on take both
- * (`parseConfig`). The section `discord` names four things by their ids, the server, the machine
- * channel, the owner and the application, and the owner and the application are the id of
- * nothing else it names (`DISCORD_APART`).
+ * `config.json` names the chat services of its machine by the sections it holds for them:
+ * `slack`, `discord`, or both (`CHAT_SERVICES`). A reader of the configuration says which chat
+ * services it takes. One that does not say takes Slack alone: for it the section `slack` has to
+ * be there, and a `discord` section is an unknown key. The daemon and the commands that work on
+ * the configuration of the machine they run on take both (`parseConfig`), and are handed a
+ * configuration that holds the section of one of the two, or the sections of both
+ * (`BothConfig`): a machine can have both chat services. A file that holds neither section is
+ * refused. Each section is held to the rules of its own chat service, whether it stands alone
+ * or beside the other, and no rule relates the two. The section `discord` names four things by
+ * their ids, the server, the machine channel, the owner and the application, and the owner and
+ * the application are the id of nothing else it names (`DISCORD_APART`).
+ *
+ * Which sections a file holds, `chatServicesOf` tells: every one of them, also where the file
+ * breaks a rule. `chatServiceOf` tells the one chat service of a file that holds one section.
  *
  * Path checks here are lexical: they compare expanded absolute paths segment by segment when the
  * configuration is validated. Resolving symbolic links at run time belongs to `core/paths.ts`.
@@ -302,7 +308,18 @@ const discordConfigSchema = z.strictObject({
   ...sharedSections,
 });
 
-/** A configuration without the section of a chat service: what is left when it names none, or two. */
+/**
+ * Shape of the `config.json` of a machine of both chat services: the two sections beside each
+ * other, each as the configuration of its one chat service holds it. Nothing relates the two.
+ */
+const bothConfigSchema = z.strictObject({
+  machine: machineSchema,
+  slack: slackSchema,
+  discord: discordSchema,
+  ...sharedSections,
+});
+
+/** A configuration without the section of a chat service: what is left when it names none. */
 const sharedSchema = z.strictObject({ machine: machineSchema, ...sharedSections });
 
 /** The shape of a configuration by the chat service it names. */
@@ -314,17 +331,24 @@ export type SlackConfig = z.output<typeof configSchema>;
 /** A validated configuration of a machine whose chat service is Discord. */
 export type DiscordConfig = z.output<typeof discordConfigSchema>;
 
+/** A validated configuration of a machine of both chat services: it holds both sections. */
+export type BothConfig = z.output<typeof bothConfigSchema>;
+
 /**
  * A validated configuration. Project paths and `allowWrite` entries are absolute. It holds the
- * section of one chat service, `slack` or `discord`, and no key of the other.
+ * section of one chat service, `slack` or `discord`, and no key of the other, or the sections
+ * of both.
  */
-export type Config = SlackConfig | DiscordConfig;
+export type Config = SlackConfig | DiscordConfig | BothConfig;
 
-/** A validated configuration that names one of the chat services `Service`. */
-export type ConfigOf<Service extends ChatServiceName> = {
-  slack: SlackConfig;
-  discord: DiscordConfig;
-}[Service];
+/**
+ * The validated configurations a reader that takes the chat services `Service` is written for:
+ * one that names one of them, and for a reader that takes every chat service one of both as
+ * well.
+ */
+export type ConfigOf<Service extends ChatServiceName> =
+  | { slack: SlackConfig; discord: DiscordConfig }[Service]
+  | ([ChatServiceName] extends [Service] ? BothConfig : never);
 
 /** One entry of `projects`. */
 export type ProjectConfig = Config['projects'][string];
@@ -782,31 +806,34 @@ function sectionsNamed(json: unknown, services: readonly ChatServiceName[]): Cha
 }
 
 /**
- * The chat service by whose shape a configuration is read: the one whose section it holds.
+ * The shape by which a configuration is read: that of the chat service whose section it holds,
+ * and that of both for a reader of both where it holds both sections.
  *
  * A reader that takes one chat service reads every configuration by the shape of that one, which
  * says what is wrong with a configuration that has no such section, or the section of the other.
  * So does a reader of both for what is no object of JSON, by the shape of the first it names.
  *
  * @throws `ConfigError` when the reader takes both chat services and the configuration holds
- *   both sections, or neither: one issue under `(config)` that names the two sections, and
- *   behind it every issue of the rest of the configuration. A plain `Error` when the reader
- *   takes no chat service at all.
+ *   the section of neither: one issue under `(config)` that names the two sections, and behind
+ *   it every issue of the rest of the configuration. A plain `Error` when the reader takes no
+ *   chat service at all.
  */
-function serviceNamed(json: unknown, services: readonly ChatServiceName[]): ChatServiceName {
+function shapeFor(
+  json: unknown,
+  services: readonly ChatServiceName[],
+): (typeof SCHEMAS)[ChatServiceName] | typeof bothConfigSchema {
   const taken = [...new Set(services)];
   const [first] = taken;
   if (first === undefined) throw new Error('a reader of the configuration takes at least one chat service');
   const named = sectionsNamed(json, taken);
-  if (!isRecord(json) || taken.length === 1 || named.length === 1) return named[0] ?? first;
+  if (!isRecord(json) || taken.length === 1 || named.length === 1) return SCHEMAS[named[0] ?? first];
+  if (named.length > 1) return bothConfigSchema;
   const sections = taken.map((service) => `"${service}"`).join(' or ');
-  const rest = sharedSchema.safeParse(
-    Object.fromEntries(Object.entries(json).filter(([key]) => !named.some((service) => service === key))),
-  );
+  const rest = sharedSchema.safeParse(Object.fromEntries(Object.entries(json)));
   throw new ConfigError([
     {
       key: '(config)',
-      message: `must hold the section of one chat service, ${sections}, and holds ${named.length === 0 ? 'neither' : 'both'}`,
+      message: `must hold the section of one chat service, ${sections}, and holds neither`,
     },
     ...(rest.success ? [] : shapeIssues(rest.error)),
   ]);
@@ -817,12 +844,14 @@ function serviceNamed(json: unknown, services: readonly ChatServiceName[]): Chat
  * `allowWrite` entry absolute ("~" expands to `env.home`).
  *
  * `services` are the chat services the caller takes (`CHAT_SERVICES` for both). The
- * configuration is read by the shape of the one whose section it holds, and the section of a
- * chat service the caller does not take is an unknown key. A caller that takes both gets a
- * configuration with the section of exactly one: a configuration that holds both sections, or
- * neither, is rejected under the key `(config)`, in a message that names the two. A caller that
- * leaves `services` out takes Slack alone. A list without a chat service is a mistake of the
- * caller, and throws a plain `Error`.
+ * configuration is read by the shape of the chat service whose section it holds, and the
+ * section of a chat service the caller does not take is an unknown key. A caller that takes
+ * both gets a configuration with the section of one, or with the sections of both where the
+ * configuration holds both: each section is then held to the rules it is held to alone, and
+ * what it does not know is named by its key (`discord.<key>`). A configuration that holds
+ * neither section is rejected under the key `(config)`, in a message that names the two. A
+ * caller that leaves `services` out takes Slack alone. A list without a chat service is a
+ * mistake of the caller, and throws a plain `Error`.
  *
  * Defaults: `projects.<alias>.instructions` is true, and the limits and the mention delay have the
  * values shown in `config.example.json`. A project without `secretNames` keeps that key absent and
@@ -868,7 +897,7 @@ export function parseConfig(
   services: readonly ChatServiceName[] = SLACK_ALONE,
 ): Config {
   const home = normalizeHome(env.home);
-  const shape = SCHEMAS[serviceNamed(json, services)].safeParse(json);
+  const shape = shapeFor(json, services).safeParse(json);
   if (!shape.success) throw new ConfigError(shapeIssues(shape.error));
 
   const config: Config = shape.data;
@@ -943,6 +972,31 @@ export function chatServiceOfFile(file: string): ChatServiceName | undefined {
     return chatServiceOf(JSON.parse(readRegularFile(file).replace(/^\uFEFF/, '')));
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * The chat services a parsed `config.json` holds a section for, in the order of
+ * `CHAT_SERVICES`: none, one or both. None for what is no object of JSON.
+ *
+ * Nothing else of the value is checked: this is the question of a caller that has to tell the
+ * chat services of a machine also where its configuration holds the sections of both, or breaks
+ * a rule. It never throws, and the list it answers with is the caller's own.
+ */
+export function chatServicesOf(json: unknown): ChatServiceName[] {
+  return sectionsNamed(json, CHAT_SERVICES);
+}
+
+/**
+ * The chat services the `config.json` at `file` holds a section for (`chatServicesOf` of what
+ * it holds). None as well when the file cannot be read or is no JSON. It never waits for the
+ * file and never throws.
+ */
+export function chatServicesOfFile(file: string): ChatServiceName[] {
+  try {
+    return chatServicesOf(JSON.parse(readRegularFile(file).replace(/^\uFEFF/, '')));
+  } catch {
+    return [];
   }
 }
 

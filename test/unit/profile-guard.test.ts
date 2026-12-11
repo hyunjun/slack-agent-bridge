@@ -16,11 +16,12 @@
  *    that chat profile and in no other module under `src/`.
  * C. The first link. The daemon names its chat profiles in one module, `src/chat.ts`: Slack's
  *    and Discord's, each once, as the chat profile of its chat service. `createRuntime` takes
- *    the chat profile of the chat service its configuration names from there, in one place,
- *    unless its caller hands it another; `startApp` hands it none. The two modules that put the
- *    daemon together, `src/app.ts` and `src/runtime.ts`, name no chat service, in code or in
- *    comment. That a runtime writes for the chat service of its configuration is shown by a
- *    runtime that runs (`test/unit/profile-wiring.test.ts`); who names what is held here as text.
+ *    the chat services its configuration names from there, in one place, and with each its chat
+ *    profile, unless its caller hands it another for the first; `startApp` hands it none. The
+ *    two modules that put the daemon together, `src/app.ts` and `src/runtime.ts`, name no chat
+ *    service, in code or in comment. That a runtime writes for the chat service of its
+ *    configuration is shown by a runtime that runs (`test/unit/profile-wiring.test.ts`); who
+ *    names what is held here as text.
  * D. Discord. Its chat profile (`src/core/profile-discord.ts`) is the one place of the core where
  *    a size, a sign or a sentence of Discord is written, beside the flavour of the neutraliser
  *    for it. No module imports that chat profile but `src/chat.ts`, where the daemon names it,
@@ -189,8 +190,20 @@ const RULES: readonly Rule[] = [
   {
     name: 'chatOf',
     from: 'src/chat.ts',
-    by: ['src/app.ts', 'src/live-check.ts', 'src/runtime.ts'],
-    why: 'the chat service of a machine, and with it its chat profile, is asked for where the daemon is put together and where the live check does as the daemon does',
+    by: ['src/live-check.ts'],
+    why: 'the first chat service of a machine, and with it its chat profile, is asked for where one chat service stands for the machine',
+  },
+  {
+    name: 'chatsOf',
+    from: 'src/chat.ts',
+    by: ['src/app.ts', 'src/runtime.ts'],
+    why: 'the chat services of a machine, and with them their chat profiles, are asked for where the daemon is put together',
+  },
+  {
+    name: 'ownerOfPlace',
+    from: 'src/chat.ts',
+    by: ['src/runtime.ts'],
+    why: 'whose a place is on a machine of several chat services is asked for where their fronts are put together',
   },
   {
     name: 'rendererOr',
@@ -756,15 +769,23 @@ describe('the first link of the wiring', () => {
     assert.deepEqual(linesNaming(CHAT, 'discordProfile'), ['profile: discordProfile,']);
   });
 
-  it('createRuntime takes the chat service of its configuration in one place, and its chat profile unless it is handed another', () => {
+  it('createRuntime takes the chat services of its configuration in one place, and for the first of them the chat profile it is handed, where it is handed one', () => {
     const code = bodyOf('src/runtime.ts');
-    assert.deepEqual(usesOf(code, 'chatOf'), [['config']], 'the runtime asks for its chat service once');
-    assert.deepEqual(linesNaming('src/runtime.ts', 'chatOf'), ['const service = chatOf(config);']);
-    assert.match(code, /^ {2}const profile = parts\.profile \?\? service\.profile;$/m);
+    assert.deepEqual(usesOf(code, 'chatsOf'), [['config']], 'the runtime asks for its chat services once');
+    assert.deepEqual(linesNaming('src/runtime.ts', 'chatsOf'), ['const services = chatsOf(config);']);
+    assert.deepEqual(
+      usesOf(code, 'ownerOfPlace'),
+      [['services']],
+      'and once whose a place is, of those chat services',
+    );
+    assert.match(
+      code,
+      /^ {4}const profile = \(index === 0 \? parts\.profile : undefined\) \?\? service\.profile;$/m,
+    );
     assert.deepEqual(
       linesNaming('src/runtime.ts', 'parts\\.profile'),
-      ['const profile = parts.profile ?? service.profile;'],
-      'the chat profile a caller hands in is read in that one line',
+      ['const profile = (index === 0 ? parts.profile : undefined) ?? service.profile;'],
+      'the chat profile a caller hands in is read in that one line, for the first chat service',
     );
   });
 

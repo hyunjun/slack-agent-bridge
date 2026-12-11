@@ -67,6 +67,46 @@
  * `dialect-discord.ts` says how such a world is put together and what of the adapter it leaves
  * out.
  *
+ * ## A machine of both chat services
+ *
+ * `createWorldOfBoth()` builds the world of a machine whose configuration names Slack and
+ * Discord: one runtime, one store, one agent driver and one clock, and for each chat service
+ * what a world of that chat service has (its dialect, its fake chat, its people), as
+ * `world.slack` and `world.discord`. The bridge is started as `startApp` starts it there: what
+ * the previous run left is settled once, then the front of each chat service is opened with
+ * the bot and the port of its own connection (`Front.open`), Slack's first.
+ *
+ * - A person acts on the chat service of their side: `world.discord.owner.dm('...')`. What the
+ *   chat service sends for it reaches the bridge of that chat service and no other, as each
+ *   connection of `startApp` hands its events to its own bridge.
+ * - A place says which chat service it stands on, by its conversation, as the runtime tells
+ *   them apart (`ownerOfPlace` of `src/chat.ts`). So `world.thread(place)`, `transcript`,
+ *   `mentions`, `session` and `sending` take a place of either. A thread is read in the fake
+ *   chat of its chat service, with that chat service's owner as the one a message mentions.
+ * - The machine is one: `world.driver`, `world.store`, `world.log`, `world.sessions`, the clock,
+ *   `settle`, `advance`, `catchUp`, `crash`, `start`, `stop` and the end of the scenario are
+ *   those of the world.
+ * - `side.cut()` plays a chat service that cannot be reached: every request of the bridge to it
+ *   fails as `unavailable`, and nobody can act there, until `side.mend()`. The connection is
+ *   not over: the bridge of that chat service stays open.
+ * - `side.endForGood()` plays a connection that ended for good while the other chat service
+ *   goes on (a token that was reset), as `startApp` takes it: the line of the log, which the
+ *   scenario has to expect, and `Front.setAside()`. From then on every request of the bridge
+ *   to that chat service fails as `unauthorized`, and nobody can act there, until the bridge is
+ *   started again.
+ * - `side.failNextStart()` plays a chat service that cannot start at the next `start()` while
+ *   the other can: the line of the log, `Front.setAside()`, and a front that is never opened.
+ *   What the bridge has to say there waits behind its gate, and the world answers for the
+ *   outbox of that front that it is idle, so that `settle` comes to rest. Where no chat service
+ *   is left that can start, the start of the bridge fails, and `start()` rejects.
+ * - While something waits for a chat service that takes nothing (cut, over, or not started),
+ *   `sending()` is true and `catchUp()` does not wait for it: it waits for what can leave.
+ * - `world.configure([...])`, while the bridge is down, changes which chat services the
+ *   configuration names, as an edit of `config.json` does: the next `start()` runs a machine
+ *   of those. With one, the runtime is put together and opened as in a world of one chat
+ *   service. The fake chat and the people of a chat service that is not configured stay, and
+ *   nobody can act there.
+ *
  * ## The machine
  *
  * A temporary home directory (below `os.tmpdir()`, removed by `dispose()`, and by a
@@ -250,8 +290,8 @@ import type { BaseEnv } from '../../src/adapters/env.ts';
 import { createPathIo } from '../../src/adapters/path-io.ts';
 import type { SandboxCheck } from '../../src/adapters/sandbox-probe.ts';
 import { toInboundAction, toInboundMessage } from '../../src/adapters/slack-text.ts';
-import type { ConnectedBot } from '../../src/chat.ts';
-import { type ChatServiceName, type Config, parseConfig } from '../../src/config.ts';
+import { type ConnectedBot, chatsOf, ownerOfPlace } from '../../src/chat.ts';
+import { CHAT_SERVICES, type ChatServiceName, type Config, parseConfig } from '../../src/config.ts';
 import type { Bridge } from '../../src/core/bridge.ts';
 import { DEFAULT_OUTBOX_OPTIONS, type Outbox } from '../../src/core/outbox.ts';
 import { createRenderer, type Renderer } from '../../src/core/renderer.ts';
@@ -270,17 +310,18 @@ import type {
   ThreadRef,
   TurnOutcome,
 } from '../../src/core/types.ts';
-import type {
-  AgentDriver,
-  AgentSession,
-  AwakePort,
-  ChatPort,
-  Clock,
-  DriverHost,
-  IdGen,
-  Logger,
-  PostTarget,
-  ProcessPort,
+import {
+  type AgentDriver,
+  type AgentSession,
+  type AwakePort,
+  ChatError,
+  type ChatPort,
+  type Clock,
+  type DriverHost,
+  type IdGen,
+  type Logger,
+  type PostTarget,
+  type ProcessPort,
 } from '../../src/ports.ts';
 import {
   createRuntime,
@@ -718,6 +759,78 @@ export interface World {
   assertClean(): void;
   dispose(): Promise<void>;
 }
+
+/** The members of a world that a world of both chat services has once for each of them. */
+type OfOneChat =
+  | 'renderer'
+  | 'discord'
+  | 'chat'
+  | 'botMention'
+  | 'outbox'
+  | 'bridge'
+  | 'owner'
+  | 'stranger'
+  | 'outsider'
+  | 'bot'
+  | 'person'
+  | 'redeliver'
+  | 'deliver'
+  | 'handed'
+  | 'topLevel';
+
+/**
+ * One chat service of a world of both: what a world of that chat service has of it (the chat,
+ * the people, the bridge that takes its events), and what a scenario does to its connection.
+ * See "A machine of both chat services" at the top of this file.
+ */
+export interface ChatSide extends Pick<World, OfOneChat> {
+  /** The chat service, by the name of its section of `config.json`. */
+  readonly name: ChatServiceName;
+  /**
+   * Whether the bridge of the run that is up takes the events of this chat service: the
+   * configuration names it, its front was opened, and its connection is neither cut nor over.
+   */
+  readonly connected: boolean;
+  /**
+   * The chat service cannot be reached from now on: every request of the bridge to it fails as
+   * `unavailable`, and nobody can act there. Its connection is not over, and its bridge stays.
+   */
+  cut(): void;
+  /** The chat service can be reached again. */
+  mend(): void;
+  /**
+   * The connection of this chat service ends for good while the other goes on, as when its token
+   * is reset: what `startApp` does then. The log gets its line of level `error`, which the
+   * scenario has to expect; the front is set aside; and every request of the bridge to this
+   * chat service fails as `unauthorized` until the bridge is started again.
+   */
+  endForGood(): void;
+  /**
+   * At the next `start()` this chat service cannot start, and the bridge goes on without it,
+   * as `startApp` does: the log gets its line of level `error`, which the scenario has to
+   * expect, the front is set aside, and it is never opened in that run. Counts once.
+   */
+  failNextStart(): void;
+}
+
+/** Everything a scenario of a machine of both chat services works with. */
+export interface WorldOfBoth extends Omit<World, OfOneChat | 'chatService'> {
+  readonly slack: ChatSide;
+  readonly discord: ChatSide;
+  /** The chat services the configuration names, in the order the daemon has them. */
+  readonly configured: readonly ChatServiceName[];
+  /**
+   * Change which chat services the configuration names, as an edit of `config.json` does. Only
+   * while the bridge is down: the next `start()` runs a machine of those.
+   */
+  configure(services: readonly ChatServiceName[]): void;
+}
+
+/**
+ * What a world of both chat services is made with: what a world of one is, without what belongs
+ * to one chat service alone.
+ */
+export type WorldOfBothOptions = Omit<WorldOptions, 'chat' | 'bot' | 'connectedTeamId'>;
 
 // ----------------------------------------------------------------------------- the dialect of a chat service
 
@@ -1448,6 +1561,44 @@ type Life = {
   chatInFlight: number;
 };
 
+/**
+ * What a world has of one chat service of its machine: the dialect, the fake chat, and what
+ * people wrote and the bridge was handed there. A world of one chat service has one.
+ */
+type Stage = {
+  readonly dialect: Dialect;
+  readonly play: Play;
+  readonly chat: FakeChat;
+  /** The token that mentions the owner of this chat service. */
+  readonly ownerMention: string;
+  /** Every message a person wrote on this chat service, in the order they were written. */
+  readonly written: Written[];
+  /** Every event the bridge was handed for this chat service. */
+  readonly handed: Handed[];
+  /**
+   * What every request of the bridge to this chat service fails with, where the scenario said
+   * that it cannot be reached (`unavailable`) or that its connection ended for good
+   * (`unauthorized`). Undefined while the chat service takes what it is sent.
+   */
+  down: 'unavailable' | 'unauthorized' | undefined;
+  /** Whether the next start finds that this chat service cannot start. */
+  failsNextStart: boolean;
+};
+
+/** What one process of the bridge has of one chat service of its machine. */
+type Link = {
+  stage: Stage;
+  /** The outbox that sends to this chat service. */
+  outbox: Outbox;
+  bridge: Bridge | undefined;
+  /** Resolves with the bridge once the start is through; rejects when the start failed. */
+  bridgeReady: Promise<Bridge>;
+  announceBridge(bridge: Bridge): void;
+  refuseBridge(reason: unknown): void;
+  /** The bridge goes on without this chat service: its start failed, or its connection ended for good. */
+  aside: boolean;
+};
+
 /** One process of the bridge, from its start to its death. */
 type Run = {
   life: Life;
@@ -1456,11 +1607,9 @@ type Run = {
   logger: Logger;
   /** The runtime of the run, as the daemon puts it together. */
   runtime: Runtime;
-  outbox: Outbox;
   sessions: Sessions;
-  bridge: Bridge | undefined;
-  /** Resolves with the bridge once the start is through; rejects when the start failed. */
-  bridgeReady: Promise<Bridge>;
+  /** One for each chat service the configuration of the run names, in the order of the runtime's fronts. */
+  links: Link[];
   ready: Promise<void>;
   stopping: Promise<number> | undefined;
   /** Requests to the outbox that have not resolved, by thread. */
@@ -1470,7 +1619,7 @@ type Run = {
 };
 
 /** The world of the scenario that is running, until `endScenario` ended it. */
-let openWorld: World | undefined;
+let openWorld: Pick<World, 'assertClean' | 'dispose'> | undefined;
 /** Removes the temporary home of that world, for a process that exits with it still open. */
 let removeOpenHome: (() => void) | undefined;
 
@@ -1503,6 +1652,40 @@ export async function endScenario(): Promise<void> {
  *   or started: nothing of it is left then, its temporary home included.
  */
 export async function createWorld(options: WorldOptions = {}): Promise<World> {
+  const { alone } = await buildWorld(options, false);
+  if (alone === undefined) throw new Error('createWorld: the world of one chat service was not made');
+  return alone;
+}
+
+/**
+ * Build the world of one scenario on a machine of both chat services and, unless
+ * `options.start` is false, start its bridge. See "A machine of both chat services" at the top
+ * of this file.
+ * @throws when the world of an earlier scenario is still open, and when the world cannot be made
+ *   or started: nothing of it is left then, its temporary home included.
+ */
+export async function createWorldOfBoth(options: WorldOfBothOptions = {}): Promise<WorldOfBoth> {
+  const { both } = await buildWorld(options, true);
+  if (both === undefined) throw new Error('createWorldOfBoth: the world of both chat services was not made');
+  return both;
+}
+
+/** What an error is called in a line of the log, as `startApp` names one: its name and its message. */
+function named(error: unknown): { error: string; message: string } {
+  return {
+    error: error instanceof Error ? error.name : 'error',
+    message: error instanceof Error ? error.message : '',
+  };
+}
+
+/**
+ * Build a world: of the one chat service the options name, or of both. One function for the two,
+ * so that everything but what is said of a chat service is the same code in both.
+ */
+async function buildWorld(
+  options: WorldOptions,
+  ofBoth: boolean,
+): Promise<{ alone?: World; both?: WorldOfBoth }> {
   if (openWorld !== undefined) {
     throw new Error(
       'createWorld: the world of an earlier scenario is still open. Every scenario file needs `afterEach(endScenario)`, and a scenario has one world.',
@@ -1511,7 +1694,15 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
   // --------------------------------------------------------------------------- the chat service
 
-  const dialect = options.chat === 'discord' ? await discordDialect(options) : slackDialect(options);
+  /** The dialect of each chat service of the world, in the order the daemon has its chat services. */
+  const dialects: Dialect[] = ofBoth
+    ? [slackDialect({}), await discordDialect({})]
+    : [options.chat === 'discord' ? await discordDialect(options) : slackDialect(options)];
+  /**
+   * The dialects of the chat services the configuration names, in that order: all of the world,
+   * until `configure` takes one out while the bridge is down.
+   */
+  let chosen: Dialect[] = dialects;
 
   // --------------------------------------------------------------------------- the machine
 
@@ -1552,27 +1743,33 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     },
   ]);
   let defaultProject = defaultAlias;
-  /** The configuration of the machine as a daemon that starts now reads it. */
-  const configured = (): Config =>
-    dialect.parse(
-      {
-        machine: { name: options.machine ?? 'test-machine' },
-        ...dialect.section,
-        defaults: { agent: 'claude', project: defaultProject },
-        projects: Object.fromEntries(registered),
-        agents: { claude: { model: MODEL, region: REGION } },
-        limits: {
-          maxRunningTurns: options.limits?.maxRunningTurns,
-          idleCloseSec: options.limits?.idleCloseSec,
-          approvalReminderSec: options.limits?.approvalReminderSec,
-          approvalTtlSec: options.limits?.approvalTtlSec,
-          turnTimeoutMin: options.limits?.turnTimeoutMin,
-          dailyTokenCap: options.limits?.dailyTokenCap,
-        },
-        notify: { mentionAfterSec: options.limits?.mentionAfterSec },
-      },
-      home,
-    );
+  /** `config.json` as it stands now, with the sections of these chat services. */
+  const jsonWith = (sections: readonly Dialect[]): Record<string, unknown> => ({
+    machine: { name: options.machine ?? 'test-machine' },
+    ...Object.assign({}, ...sections.map((each) => each.section)),
+    defaults: { agent: 'claude', project: defaultProject },
+    projects: Object.fromEntries(registered),
+    agents: { claude: { model: MODEL, region: REGION } },
+    limits: {
+      maxRunningTurns: options.limits?.maxRunningTurns,
+      idleCloseSec: options.limits?.idleCloseSec,
+      approvalReminderSec: options.limits?.approvalReminderSec,
+      approvalTtlSec: options.limits?.approvalTtlSec,
+      turnTimeoutMin: options.limits?.turnTimeoutMin,
+      dailyTokenCap: options.limits?.dailyTokenCap,
+    },
+    notify: { mentionAfterSec: options.limits?.mentionAfterSec },
+  });
+  /**
+   * The configuration of the machine as a daemon that starts now reads it: with one chat service
+   * as the dialect of that one reads it, and with both as `startApp` does.
+   */
+  const configured = (): Config => {
+    const [only] = chosen;
+    return chosen.length === 1 && only !== undefined
+      ? only.parse(jsonWith(chosen), home)
+      : parseConfig(jsonWith(chosen), { home }, CHAT_SERVICES);
+  };
   let config: Config;
   let files: World['files'];
   try {
@@ -1597,7 +1794,6 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     options.autoAvailable === false
       ? { ok: false, reason: 'the scenario plays a machine whose sandbox does not work' }
       : { ok: true };
-  const identity = dialect.bot;
   const base: BaseEnv = { path: '/usr/bin:/bin', home, tmpdir: join(home, 'tmp') };
   const agentSecrets: Readonly<Record<string, string>> = { AWS_BEARER_TOKEN_BEDROCK: AGENT_CREDENTIAL };
   const limits: SessionsDeps['limits'] = limitsOf(config, totalMemoryBytes);
@@ -1605,36 +1801,85 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
   // --------------------------------------------------------------------------- what outlives a process
 
   const clock = new ManualClock(options.startAt);
-  let play: Play;
-  let driver: FakeDriver;
-  let cast: Record<keyof Dialect['cast'], Person>;
-  try {
-    play = dialect.stage(clock, config, {
-      up: () => current !== undefined,
-      echo,
+
+  /**
+   * Stage one chat service of the world: its fake chat and everything of its dialect that moves.
+   * A world of one chat service stages it with the configuration of the machine; a world of both
+   * stages each with the configuration a machine of that chat service alone would read, which
+   * holds the same section.
+   */
+  function staged(dialect: Dialect): Stage {
+    let made: Stage | undefined;
+    const mine = (): Stage => {
+      if (made === undefined) throw new Error('harness: a chat service was asked for while it was staged');
+      return made;
+    };
+    const play = dialect.stage(clock, ofBoth ? dialect.parse(jsonWith([dialect]), home) : config, {
+      up: () => (ofBoth ? takesEvents(mine()) : current !== undefined),
+      echo: (inbound) => echo(mine(), inbound),
       mishap: (text) => {
         mishaps.push(text);
       },
-      mentionsOwner: (content) => startsWithMention(content, ownerMention),
+      mentionsOwner: (content) => startsWithMention(content, mine().ownerMention),
     });
-    driver = new FakeDriver({ ...options.driver, agent: 'claude' });
-    cast = {
-      owner: person('owner', dialect.cast.owner),
-      stranger: person('stranger', dialect.cast.stranger),
-      outsider: person('outsider', dialect.cast.outsider),
-      bot: person('bot', dialect.cast.bot),
+    made = {
+      dialect,
+      play,
+      chat: play.chat,
+      ownerMention: play.chat.profile.mention.write(play.chat.ownerUserId),
+      written: [],
+      handed: [],
+      down: undefined,
+      failsNextStart: false,
     };
+    return made;
+  }
+
+  const stages: Stage[] = [];
+  let driver: FakeDriver;
+  const casts: Record<keyof Dialect['cast'], Person>[] = [];
+  try {
+    for (const dialect of dialects) stages.push(staged(dialect));
+    driver = new FakeDriver({ ...options.driver, agent: 'claude' });
+    for (const stage of stages) {
+      casts.push({
+        owner: person(stage, 'owner', stage.dialect.cast.owner),
+        stranger: person(stage, 'stranger', stage.dialect.cast.stranger),
+        outsider: person(stage, 'outsider', stage.dialect.cast.outsider),
+        bot: person(stage, 'bot', stage.dialect.cast.bot),
+      });
+    }
   } catch (error) {
     // A world whose chat, driver or people cannot be made leaves no home behind.
     removeHome();
     throw error;
   }
-  const { chat } = play;
+  const [lead] = stages;
+  const [leading] = casts;
+  if (lead === undefined || leading === undefined) {
+    removeHome();
+    throw new Error('createWorld: a world has at least one chat service');
+  }
+  /** The first chat service of the world, which is the only one of a world of one, and its people. */
+  const first: Stage = lead;
+  const cast: Record<keyof Dialect['cast'], Person> = leading;
   const processes = new FakeProcesses();
   const awake = new FakeAwake();
   const counter = new CounterIds();
   const log: LogLine[] = [];
-  const ownerMention = chat.profile.mention.write(chat.ownerUserId);
+
+  /**
+   * Whose a place is on a machine of both chat services, as the runtime tells: by the
+   * conversation, with the rule of `src/chat.ts`. A world of one chat service asks nobody.
+   */
+  const whose = ofBoth ? ownerOfPlace(chatsOf(config)) : undefined;
+
+  /** The chat service a conversation belongs to: the one of the world, or of both the one the runtime has it belong to. */
+  function stageAt(channel: string): Stage {
+    if (whose === undefined) return first;
+    const { name } = whose(channel);
+    return stages.find((stage) => stage.dialect.name === name) ?? first;
+  }
 
   /** What the next start finds, and while a run is up the store of that run. */
   let store = new MemoryStore(clock);
@@ -1647,10 +1892,20 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
   const expected: { pattern: string | RegExp; met: boolean }[] = [];
   /** Every text a person typed. */
   const typed: string[] = [];
-  /** Every message a person wrote, in the order they were written. */
-  const written: Written[] = [];
-  /** Every event the bridge was handed. */
-  const handed: Handed[] = [];
+
+  /** What the run that is up has of a chat service; undefined where its configuration does not name it. */
+  function linkOf(run: Run, stage: Stage): Link | undefined {
+    return run.links.find((link) => link.stage === stage);
+  }
+
+  /**
+   * Whether the bridge takes the events of a chat service now: a run is up, its configuration
+   * names the chat service, the bridge goes on with it, and it can be reached.
+   */
+  function takesEvents(stage: Stage): boolean {
+    const link = current === undefined ? undefined : linkOf(current, stage);
+    return link !== undefined && !link.aside && stage.down === undefined;
+  }
 
   // --------------------------------------------------------------------------- the ports of one process
 
@@ -1737,20 +1992,31 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     };
   }
 
-  /** Hand the bridge the event of something it did itself, as the service does. Whatever becomes of it is the bridge's. */
-  function echo(inbound: Inbound): void {
+  /**
+   * Hand the bridge of a chat service the event of something it did itself, as the service does.
+   * Whatever becomes of it is the bridge's.
+   */
+  function echo(stage: Stage, inbound: Inbound): void {
     const run = current;
     if (run === undefined) return;
-    handed.push({ event: inbound, echo: true });
-    run.bridgeReady.then((bridge) => bridge.handle(inbound)).catch(() => {});
+    const link = linkOf(run, stage);
+    if (link === undefined) return;
+    stage.handed.push({ event: inbound, echo: true });
+    link.bridgeReady.then((bridge) => bridge.handle(inbound)).catch(() => {});
   }
 
   /**
-   * The chat as one process reaches it. A request of a process that died never comes back. What
-   * the chat service tells the bridge of a call is the dialect's to say: it is asked when the fake
-   * has taken the call, and what it answers with is done when the answer to the call is back.
+   * A chat service as one process reaches it. A request of a process that died never comes back.
+   * What the chat service tells the bridge of a call is the dialect's to say: it is asked when
+   * the fake has taken the call, and what it answers with is done when the answer to the call is
+   * back. While the scenario plays a chat service that takes nothing (`Stage.down`), a request
+   * fails at once and never reaches the fake.
    */
-  function chatOf(life: Life): ChatPort {
+  function chatOf(life: Life, stage: Stage): ChatPort {
+    const { chat, play } = stage;
+    /** The failure of a request the chat service does not take. */
+    const refusal = <T>(code: ChatError['code']): Promise<T> =>
+      Promise.reject(new ChatError(code, 'the scenario plays a chat service that takes nothing'));
     const flight = <T>(request: Promise<T>, arrived: () => void): Promise<T> => {
       life.chatInFlight += 1;
       const back = (): boolean => {
@@ -1766,21 +2032,25 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     return {
       post(to, message) {
         if (!life.alive) return never();
+        if (stage.down !== undefined) return refusal(stage.down);
         const request = chat.post(to, message);
         return flight(request, play.post(to, message));
       },
       update(ref, message) {
         if (!life.alive) return never();
+        if (stage.down !== undefined) return refusal(stage.down);
         const request = chat.update(ref, message);
         return flight(request, play.update(ref, message));
       },
       react(ref, emoji) {
         if (!life.alive) return never();
+        if (stage.down !== undefined) return refusal(stage.down);
         const request = chat.react(ref, emoji);
         return flight(request, play.react(ref, emoji));
       },
       upload(to, shared) {
         if (!life.alive) return never();
+        if (stage.down !== undefined) return refusal(stage.down);
         const request = chat.upload(to, shared);
         return flight(request, play.upload(to, shared));
       },
@@ -1830,8 +2100,16 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     };
   }
 
-  /** The outbox of a run, with a count of what it was handed and has not resolved, by thread. */
-  function watched(outbox: Outbox, onTheWay: Map<string, number>): Outbox {
+  /**
+   * The outbox of a run, with a count of what it was handed and has not resolved, by thread.
+   *
+   * `unopened`, on a machine of several chat services, says whether the front of this outbox has
+   * not been opened in its run. What such an outbox is handed waits behind its gate, and an
+   * outbox with a request in flight never says that it is idle, which the runner waits for
+   * before it is settled (`Sessions.settled`). So while its front is not opened the world
+   * answers for it: there is nothing it could send now.
+   */
+  function watched(outbox: Outbox, onTheWay: Map<string, number>, unopened?: () => boolean): Outbox {
     const going = (to: PostTarget, request: Promise<unknown>): void => {
       const key = threadKey(to);
       onTheWay.set(key, (onTheWay.get(key) ?? 0) + 1);
@@ -1879,7 +2157,11 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       },
     };
     // Everything else is the outbox's own, also what it gains later.
-    return Object.assign(Object.create(outbox) as Outbox, overrides);
+    const wrapper = Object.assign(Object.create(outbox) as Outbox, overrides);
+    if (unopened === undefined) return wrapper;
+    return Object.assign(wrapper, {
+      idle: (): Promise<void> => (unopened() ? Promise.resolve() : outbox.idle()),
+    });
   }
 
   // --------------------------------------------------------------------------- start, as `startApp` does it
@@ -1892,18 +2174,40 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     const ids = idsOf(life);
     const onTheWay = new Map<string, number>();
     const runStore = store;
-    // A new process knows nothing of what the adapter of the one before it had learned.
-    play.connected();
+    /** The chat services of this run: those the configuration names now. */
+    const mine = stages.filter((stage) => chosen.includes(stage.dialect));
+    for (const stage of mine) {
+      // A connection that ended for good is over with its process: this one connects anew.
+      if (stage.down === 'unauthorized') stage.down = undefined;
+      // A new process knows nothing of what the adapter of the one before it had learned.
+      stage.play.connected();
+    }
 
-    let announceBridge: (value: Bridge) => void = () => {};
-    let refuseBridge: (reason: unknown) => void = () => {};
-    const bridgeReady = new Promise<Bridge>((resolveBridge, rejectBridge) => {
-      announceBridge = resolveBridge;
-      refuseBridge = rejectBridge;
+    /** What the run has of each of its chat services. The outbox is the runtime's, known once that is made. */
+    const links: Link[] = mine.map((stage) => {
+      let announceBridge: (value: Bridge) => void = () => {};
+      let refuseBridge: (reason: unknown) => void = () => {};
+      const bridgeReady = new Promise<Bridge>((resolveBridge, rejectBridge) => {
+        announceBridge = resolveBridge;
+        refuseBridge = rejectBridge;
+      });
+      // An event that arrives before the bridge exists waits for it; one that arrives when the
+      // start failed is left unacknowledged.
+      bridgeReady.catch(() => {});
+      return {
+        stage,
+        outbox: undefined as unknown as Outbox,
+        bridge: undefined,
+        bridgeReady,
+        announceBridge: (bridge) => announceBridge(bridge),
+        refuseBridge: (reason) => refuseBridge(reason),
+        aside: false,
+      };
     });
-    // An event that arrives before the bridge exists waits for it; one that arrives when the
-    // start failed is left unacknowledged.
-    bridgeReady.catch(() => {});
+    /** The one chat service of a machine of one; undefined on a machine of several. */
+    const alone = links.length === 1 ? links[0] : undefined;
+    const linkNamed = (service: string): Link | undefined =>
+      links.find((link) => link.stage.dialect.name === service);
 
     const runtime = createRuntime({
       config,
@@ -1914,7 +2218,9 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       agentSecrets,
       sandbox,
       io: createPathIo({ home }),
-      chat: chatOf(life),
+      // A machine of one chat service hands the runtime its one chat port and opens it as a
+      // whole. On a machine of several each front is opened with the port of its own connection.
+      ...(alone === undefined ? {} : { chat: chatOf(life, alone.stage) }),
       store: runStore,
       clock: time.clock,
       ids,
@@ -1922,8 +2228,15 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       drivers: { claude: driverOf(life) },
       processes: processesOf(life),
       ...(options.awake === false ? {} : { awake: hold.awake }),
-      wrapOutbox: (outbox) => watched(outbox, onTheWay),
+      wrapOutbox: (outbox, service) =>
+        alone === undefined
+          ? watched(outbox, onTheWay, () => linkNamed(service)?.bridge === undefined)
+          : watched(outbox, onTheWay),
     });
+    for (const link of links) {
+      const front = runtime.fronts.find((each) => each.name === link.stage.dialect.name);
+      link.outbox = front === undefined ? runtime.outbox : front.outbox;
+    }
 
     const run: Run = {
       life,
@@ -1931,10 +2244,8 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       clock: time.clock,
       logger,
       runtime,
-      outbox: runtime.outbox,
       sessions: runtime.sessions,
-      bridge: undefined,
-      bridgeReady,
+      links,
       ready: Promise.resolve(),
       stopping: undefined,
       onTheWay,
@@ -1946,13 +2257,57 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
     run.ready = (async (): Promise<void> => {
       await runtime.recover();
-      // Here the connection is up, and says which workspace its tokens belong to.
-      run.bridge = runtime.open(identity);
-      announceBridge(run.bridge);
-      logger.info('the bridge is ready', { version });
+      if (alone !== undefined) {
+        if (alone.stage.failsNextStart) {
+          // The one chat service of the machine cannot start: the start of the bridge fails.
+          alone.stage.failsNextStart = false;
+          throw new Error('the scenario plays a chat service that cannot start');
+        }
+        // Here the connection is up, and says which workspace its tokens belong to.
+        alone.bridge = runtime.open(alone.stage.dialect.bot);
+        alone.announceBridge(alone.bridge);
+        logger.info('the bridge is ready', { version });
+        return;
+      }
+      // A machine of several chat services, as `startApp` starts one: the front of each is opened
+      // once its connection has said who the bot is, and a chat service that cannot start while
+      // another goes on is set aside.
+      let ready = false;
+      let failure: unknown;
+      for (const link of links) {
+        const { stage } = link;
+        const front = runtime.fronts.find((each) => each.name === stage.dialect.name);
+        try {
+          if (front === undefined)
+            throw new Error('the runtime has no front for a chat service of the machine');
+          if (stage.failsNextStart) {
+            stage.failsNextStart = false;
+            throw new Error('the scenario plays a chat service that cannot start');
+          }
+          link.bridge = front.open(stage.dialect.bot, chatOf(life, stage));
+          link.announceBridge(link.bridge);
+          if (!ready) {
+            ready = true;
+            logger.info('the bridge is ready', { version });
+          }
+        } catch (error) {
+          link.refuseBridge(error);
+          link.aside = true;
+          failure = error;
+          if (links.some((other) => !other.aside)) {
+            logger.error(
+              `${stage.dialect.name} could not start; the bridge goes on without it`,
+              named(error),
+            );
+            front?.setAside();
+          }
+        }
+      }
+      // No chat service is left: the start of the bridge has failed.
+      if (links.every((link) => link.aside)) throw failure;
     })();
     run.ready.catch((error: unknown) => {
-      refuseBridge(error);
+      for (const link of links) link.refuseBridge(error);
       if (run.stopping !== undefined) return;
       logger.error('the bridge could not start', { error: error instanceof Error ? error.name : 'error' });
     });
@@ -2095,10 +2450,31 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     return stored.some((post) => key === undefined || threadKey(post.to) === key);
   }
 
+  /**
+   * Whether something the bridge queued for chat can leave now. In a world of one chat service
+   * that is everything that has not left. On a machine of both it is what goes to a chat service
+   * whose front is open and that takes what it is sent: what waits for one that is cut off, over
+   * or not started waits for the scenario, not for the clock.
+   */
+  function leaving(): boolean {
+    if (!ofBoth) return sending();
+    const run = current;
+    const takes = (channel: string): boolean => {
+      const stage = stageAt(channel);
+      const link = run === undefined ? undefined : linkOf(run, stage);
+      return link?.bridge !== undefined && stage.down === undefined;
+    };
+    if (run !== undefined && [...run.onTheWay.keys()].some((key) => takes(key.split(' ')[0] ?? ''))) {
+      return true;
+    }
+    const stored = (run?.store ?? store).reopened().listPendingPosts();
+    return stored.some((post) => takes(post.to.channel));
+  }
+
   async function catchUp(): Promise<void> {
     up('catchUp()');
     await settle();
-    for (let waited = 0; sending(); waited += SEND_INTERVAL_MS) {
+    for (let waited = 0; leaving(); waited += SEND_INTERVAL_MS) {
       if (waited >= CATCH_UP_LIMIT_MS) {
         throw new Error(
           `catchUp(): ${waited} ms later the bridge still has something to send. Is the chat failing, or a request held back? ${pendingOf(current).join('; ')}`,
@@ -2111,12 +2487,35 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
   // --------------------------------------------------------------------------- events
 
-  /** Hand an event to the bridge as `startApp` does: it waits for the bridge when the start is still under way. */
-  async function hand(inbound: Inbound, what: string): Promise<boolean> {
+  /**
+   * The run that is up, for somebody who acts on a chat service. On a machine of both the bridge
+   * has to take the events of that chat service: nobody can act where it does not.
+   */
+  function reach(stage: Stage, what: string): Run {
     const run = up(what);
-    handed.push({ event: inbound, echo: false });
+    if (ofBoth && !takesEvents(stage)) {
+      throw new Error(
+        `${what}: the bridge takes no events of ${stage.dialect.name} now: the configuration does not name it, it cannot be reached, or the bridge goes on without it`,
+      );
+    }
+    return run;
+  }
+
+  /**
+   * Hand an event to the bridge of a chat service as `startApp` does: it waits for the bridge
+   * when the start is still under way.
+   */
+  async function hand(stage: Stage, inbound: Inbound, what: string): Promise<boolean> {
+    const run = up(what);
+    const link = linkOf(run, stage);
+    if (link === undefined) {
+      throw new Error(
+        `${what}: the configuration of the bridge that is up does not name ${stage.dialect.name}`,
+      );
+    }
+    stage.handed.push({ event: inbound, echo: false });
     try {
-      await (await run.bridgeReady).handle(inbound);
+      await (await link.bridgeReady).handle(inbound);
       return true;
     } catch {
       return false;
@@ -2128,13 +2527,14 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
    * beside that event (`beside`) reaches the bridge in front of it, back to back.
    */
   async function act<T>(
+    stage: Stage,
     what: string,
     inbound: Inbound,
     sent: T,
     beside: readonly Inbound[] = [],
   ): Promise<T> {
-    const others = beside.map((event) => hand(event, what));
-    const acknowledged = await hand(inbound, what);
+    const others = beside.map((event) => hand(stage, event, what));
+    const acknowledged = await hand(stage, inbound, what);
     if (others.length > 0) await Promise.all(others);
     await settle();
     if (!acknowledged) throw new Unacknowledged(what, sent);
@@ -2142,8 +2542,13 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
   }
 
   /** The adapter kept a deed to itself: hand over what came beside it, come to rest, and say so. */
-  async function keptBack(what: string, kept: Kept, beside: readonly Inbound[]): Promise<never> {
-    await Promise.all(beside.map((event) => hand(event, what)));
+  async function keptBack(
+    stage: Stage,
+    what: string,
+    kept: Kept,
+    beside: readonly Inbound[],
+  ): Promise<never> {
+    await Promise.all(beside.map((event) => hand(stage, event, what)));
     await settle();
     throw new Unheard(what, kept);
   }
@@ -2153,6 +2558,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
    * action returns, or the action throws because the adapter kept the deed at `at` to itself.
    */
   function heard<Event extends Inbound, T>(
+    stage: Stage,
     what: string,
     deed: Heard<Event>,
     at: MessageRef,
@@ -2160,9 +2566,9 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
   ): Promise<T> {
     const beside = deed.beside ?? [];
     if ('kept' in deed) {
-      return keptBack(what, { ref: { channel: at.channel, ts: at.ts }, reason: deed.kept }, beside);
+      return keptBack(stage, what, { ref: { channel: at.channel, ts: at.ts }, reason: deed.kept }, beside);
     }
-    return act(what, deed.event, sent(deed.event), beside);
+    return act(stage, what, deed.event, sent(deed.event), beside);
   }
 
   async function unacknowledged<T>(action: Promise<T>): Promise<T> {
@@ -2185,14 +2591,14 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     return assert.fail('the adapter handed the event on, and the scenario said it would keep it');
   }
 
-  async function deliver(inbound: Inbound): Promise<boolean> {
-    const acknowledged = await hand(inbound, 'deliver()');
+  async function deliver(stage: Stage, inbound: Inbound): Promise<boolean> {
+    const acknowledged = await hand(stage, inbound, 'deliver()');
     await settle();
     return acknowledged;
   }
 
-  async function redeliver(sent: Sent | Clicked | Inbound): Promise<void> {
-    await act('redeliver()', 'event' in sent ? sent.event : sent, undefined);
+  async function redeliver(stage: Stage, sent: Sent | Clicked | Inbound): Promise<void> {
+    await act(stage, 'redeliver()', 'event' in sent ? sent.event : sent, undefined);
   }
 
   // --------------------------------------------------------------------------- places
@@ -2208,7 +2614,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     if ('event' in place) return place.thread;
     if ('threadTs' in place) return { channel: place.channel, threadTs: place.threadTs };
     const ref = refOf(place);
-    return { channel: ref.channel, threadTs: chat.message(ref).threadTs ?? ref.ts };
+    return { channel: ref.channel, threadTs: stageAt(ref.channel).chat.message(ref).threadTs ?? ref.ts };
   }
 
   function threadTarget(place: Place): PostTarget {
@@ -2218,8 +2624,9 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
   // --------------------------------------------------------------------------- people
 
-  function person(name: string, who: Identity): Person {
-    const actor = play.actor(name, who);
+  function person(stage: Stage, name: string, who: Identity): Person {
+    const { chat, written } = stage;
+    const actor = stage.play.actor(name, who);
 
     function sentOf(note: Written, event: InboundMessage): Sent {
       return {
@@ -2233,7 +2640,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
     async function write(where: PostTarget, text: string, extras: Extras | undefined): Promise<Sent> {
       const what = `${name} writes`;
-      up(what);
+      reach(stage, what);
       const deed = actor.write(where, text, extras?.files ?? 0);
       const note: Written = {
         by: name,
@@ -2246,7 +2653,7 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       };
       written.push(note);
       typed.push(text);
-      return heard<InboundMessage, Sent>(what, deed, note.ref, (event) => sentOf(note, event));
+      return heard<InboundMessage, Sent>(stage, what, deed, note.ref, (event) => sentOf(note, event));
     }
 
     /** The message of this person that `sent` names, as it is now. */
@@ -2273,9 +2680,9 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     }
 
     async function press(what: string, on: MessageRef, button: Button, stale: boolean): Promise<Clicked> {
-      up(what);
+      reach(stage, what);
       const deed = actor.press(on, button, stale);
-      return heard(what, deed, on, (event) => ({ by: name, on, button, event }));
+      return heard(stage, what, deed, on, (event) => ({ by: name, on, button, event }));
     }
 
     return {
@@ -2289,29 +2696,29 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
       async edit(message, text) {
         const what = `${name} edits`;
-        up(what);
+        reach(stage, what);
         const note = own(message, what);
         const deed = actor.edit(note, text);
         note.text = text;
         note.edits += 1;
         typed.push(text);
-        return heard(what, deed, note.ref, (event) => sentOf(note, event));
+        return heard(stage, what, deed, note.ref, (event) => sentOf(note, event));
       },
 
       async preview(message) {
         const what = `the chat service adds a preview to a message of ${name}`;
-        up(what);
+        reach(stage, what);
         const note = own(message, what);
         const deed = actor.preview(note);
-        return heard(what, deed, note.ref, (event) => sentOf(note, event));
+        return heard(stage, what, deed, note.ref, (event) => sentOf(note, event));
       },
 
       async delete(message) {
         const what = `${name} deletes`;
-        up(what);
+        reach(stage, what);
         const note = own(message, what);
         const deed = actor.delete(note);
-        return heard(what, deed, note.ref, (event) => sentOf(note, event));
+        return heard(stage, what, deed, note.ref, (event) => sentOf(note, event));
       },
 
       async click(message, button) {
@@ -2351,7 +2758,8 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
   // --------------------------------------------------------------------------- what the owner sees
 
-  function seenOfBridge(message: ChatMessage): Seen {
+  function seenOfBridge(stage: Stage, message: ChatMessage): Seen {
+    const { dialect, ownerMention } = stage;
     const { content } = message;
     const seen: Seen = {
       by: 'bridge',
@@ -2377,7 +2785,8 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     return seen;
   }
 
-  function seenOfPerson(note: Written): Seen {
+  function seenOfPerson(stage: Stage, note: Written): Seen {
+    const { chat } = stage;
     return {
       by: note.by,
       kind: 'text',
@@ -2397,21 +2806,23 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
    * of a person stands behind the calls that were made before it was written.
    */
   function seenWhere(
+    stage: Stage,
     channel: string,
     belongs: (ts: string | undefined, threadTs: string | undefined) => boolean,
   ): Seen[] {
+    const { chat, written } = stage;
     const found: { at: [number, number]; seen: Seen }[] = [];
     for (const note of written) {
       if (note.ref.channel !== channel || !belongs(note.ref.ts, note.threadTs)) continue;
       // The chat says whether a message is still there, also for one that was deleted behind the bridge.
       if (chat.message(note.ref).deleted) continue;
-      found.push({ at: [note.after, 1 + note.turn], seen: seenOfPerson(note) });
+      found.push({ at: [note.after, 1 + note.turn], seen: seenOfPerson(stage, note) });
     }
     for (const call of chat.calls('post')) {
       if (call.ref === undefined || call.ref.channel !== channel) continue;
       const message = chat.message(call.ref);
       if (message.deleted || !belongs(message.ref.ts, message.threadTs)) continue;
-      found.push({ at: [call.seq, 0], seen: seenOfBridge(message) });
+      found.push({ at: [call.seq, 0], seen: seenOfBridge(stage, message) });
     }
     for (const call of chat.uploads()) {
       if (call.to.channel !== channel || !belongs(undefined, call.to.threadTs)) continue;
@@ -2435,13 +2846,14 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
 
   function thread(place: Place): Seen[] {
     const { channel, threadTs } = threadOf(place);
+    const stage = stageAt(channel);
     // A thread that never was is a mistake of the scenario, not an empty thread.
-    chat.message({ channel, ts: threadTs });
-    return seenWhere(channel, (ts, inThread) => ts === threadTs || inThread === threadTs);
+    stage.chat.message({ channel, ts: threadTs });
+    return seenWhere(stage, channel, (ts, inThread) => ts === threadTs || inThread === threadTs);
   }
 
-  function topLevel(channel: string = dialect.ownerChannel): Seen[] {
-    return seenWhere(channel, (ts, inThread) => ts !== undefined && inThread === undefined);
+  function topLevel(stage: Stage, channel: string = stage.dialect.ownerChannel): Seen[] {
+    return seenWhere(stage, channel, (ts, inThread) => ts !== undefined && inThread === undefined);
   }
 
   function lineOf(seen: Seen): string {
@@ -2507,14 +2919,16 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
         found.push(error instanceof Error ? error.message : String(error));
       }
     };
-    attempt(() => chat.assertClean());
+    for (const { chat } of stages) attempt(() => chat.assertClean());
     attempt(() => driver.assertClean());
     attempt(() => processes.assertClean());
-    found.push(...play.problems());
-    if (chat.pendingFailures() > 0) {
-      found.push(
-        `${chat.pendingFailures()} failure(s) that the scenario injected into the chat never met a call: the fault it was about did not happen`,
-      );
+    for (const { play } of stages) found.push(...play.problems());
+    for (const { chat } of stages) {
+      if (chat.pendingFailures() > 0) {
+        found.push(
+          `${chat.pendingFailures()} failure(s) that the scenario injected into the chat never met a call: the fault it was about did not happen`,
+        );
+      }
     }
 
     for (const line of log) {
@@ -2554,11 +2968,13 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       }
     }
     found.push(...leaked);
-    for (const call of chat.calls()) {
-      if (call.method === 'react') continue;
-      const texts = textsIn(call.method === 'upload' ? call.file : call.message);
-      if (texts.some((text) => text.includes(AGENT_CREDENTIAL))) {
-        found.push(`FakeChat ${call.method} #${call.seq} holds a credential of the agent`);
+    for (const { chat } of stages) {
+      for (const call of chat.calls()) {
+        if (call.method === 'react') continue;
+        const texts = textsIn(call.method === 'upload' ? call.file : call.message);
+        if (texts.some((text) => text.includes(AGENT_CREDENTIAL))) {
+          found.push(`FakeChat ${call.method} #${call.seq} holds a credential of the agent`);
+        }
       }
     }
     return found;
@@ -2576,11 +2992,14 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     disposed = true;
     await settleClock();
     removeHome();
-    if (openWorld === world) {
+    if (openWorld === opened) {
       openWorld = undefined;
       removeOpenHome = undefined;
     }
   }
+
+  /** What `endScenario` ends: this world, whichever kind it is. */
+  const opened = { assertClean, dispose };
 
   // --------------------------------------------------------------------------- the configuration between two runs
 
@@ -2631,31 +3050,85 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     });
   }
 
+  /**
+   * Change which chat services the configuration names and read it anew, as the next start will.
+   * Only while the bridge is down, and never to none: a configuration names at least one.
+   */
+  function configure(services: readonly ChatServiceName[]): void {
+    const what = 'configure()';
+    if (disposed) throw new Error(`${what}: the world was disposed`);
+    if (current !== undefined) {
+      throw new Error(
+        `${what}: the bridge is up. A daemon reads its configuration when it starts: change it between stop() or crash() and start().`,
+      );
+    }
+    const wanted = dialects.filter((dialect) => services.includes(dialect.name));
+    if (wanted.length === 0 || wanted.length !== new Set(services).size) {
+      throw new Error(
+        `${what}: a configuration names one or both of ${dialects.map((each) => each.name).join(' and ')}`,
+      );
+    }
+    const before = chosen;
+    try {
+      chosen = wanted;
+      config = configured();
+    } catch (error) {
+      chosen = before;
+      throw error;
+    }
+  }
+
   // --------------------------------------------------------------------------- the world
 
-  const world: World = {
+  /** What the run that is up has of a chat service, for a member of the world that needs it. */
+  function linked(stage: Stage, what: string): Link {
+    const link = linkOf(up(what), stage);
+    if (link === undefined) {
+      throw new Error(
+        `${what}: the configuration of the bridge that is up does not name ${stage.dialect.name}`,
+      );
+    }
+    return link;
+  }
+
+  /** The bridge of a chat service in the run that is up. */
+  function bridgeOf(stage: Stage, what: string): Bridge {
+    const { bridge } = linked(stage, what);
+    if (bridge === undefined) throw new Error(`${what}: the start did not get as far as the bridge`);
+    return bridge;
+  }
+
+  const mentions = (place: Place): number =>
+    thread(place).filter((seen) => seen.by === 'bridge' && seen.notifiedOwner).length;
+  const project = (alias: string = defaultProject): { alias: string; cwd: string } => {
+    const entry = registered.find(([known]) => known === alias);
+    if (entry === undefined) throw new Error(`project(): this world has no project ${alias}`);
+    return { alias, cwd: entry[1].path };
+  };
+  const expectLogError = (message: string | RegExp): void => {
+    expected.push({ pattern: message, met: false });
+  };
+
+  /** The world of a machine of one chat service. */
+  const alone = (): World => ({
     home,
     get config() {
       return config;
     },
     limits,
     files,
-    botMention: `<@${identity.botUserId}>`,
-    project(alias = defaultProject) {
-      const entry = registered.find(([known]) => known === alias);
-      if (entry === undefined) throw new Error(`project(): this world has no project ${alias}`);
-      return { alias, cwd: entry[1].path };
-    },
+    botMention: `<@${first.dialect.bot.botUserId}>`,
+    project,
     file,
     removeProject,
     renameProject,
 
-    chatService: dialect.name,
-    renderer: createRenderer(chat.profile),
-    discord: play.discord,
+    chatService: first.dialect.name,
+    renderer: createRenderer(first.chat.profile),
+    discord: first.play.discord,
 
     clock,
-    chat,
+    chat: first.chat,
     driver,
     processes,
     awake,
@@ -2668,12 +3141,10 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
       return up('world.sessions').sessions;
     },
     get outbox() {
-      return up('world.outbox').outbox;
+      return linked(first, 'world.outbox').outbox;
     },
     get bridge() {
-      const bridge = up('world.bridge').bridge;
-      if (bridge === undefined) throw new Error('world.bridge: the start did not get as far as the bridge');
-      return bridge;
+      return bridgeOf(first, 'world.bridge');
     },
     get running() {
       return current !== undefined;
@@ -2683,12 +3154,12 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     stranger: cast.stranger,
     outsider: cast.outsider,
     bot: cast.bot,
-    person,
-    redeliver,
-    deliver,
+    person: (name, who) => person(first, name, who),
+    redeliver: (sent) => redeliver(first, sent),
+    deliver: (inbound) => deliver(first, inbound),
     unacknowledged,
     unheard,
-    handed,
+    handed: first.handed,
 
     settle,
     advance,
@@ -2698,9 +3169,9 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     sending,
 
     thread,
-    topLevel,
+    topLevel: (channel) => topLevel(first, channel),
     transcript,
-    mentions: (place) => thread(place).filter((seen) => seen.by === 'bridge' && seen.notifiedOwner).length,
+    mentions,
     session,
 
     crash,
@@ -2708,14 +3179,151 @@ export async function createWorld(options: WorldOptions = {}): Promise<World> {
     stop,
     beginStop,
 
-    expectLogError(message) {
-      expected.push({ pattern: message, met: false });
-    },
+    expectLogError,
     assertClean,
     dispose,
+  });
+
+  /** One chat service of a world of both. */
+  const sideOf = (stage: Stage, people: Record<keyof Dialect['cast'], Person>): ChatSide => {
+    const { name } = stage.dialect;
+    return {
+      name,
+      renderer: createRenderer(stage.chat.profile),
+      discord: stage.play.discord,
+      chat: stage.chat,
+      botMention: `<@${stage.dialect.bot.botUserId}>`,
+      get outbox() {
+        return linked(stage, `world.${name}.outbox`).outbox;
+      },
+      get bridge() {
+        return bridgeOf(stage, `world.${name}.bridge`);
+      },
+      get connected() {
+        return takesEvents(stage);
+      },
+
+      owner: people.owner,
+      stranger: people.stranger,
+      outsider: people.outsider,
+      bot: people.bot,
+      person: (who, identity) => person(stage, who, identity),
+      redeliver: (sent) => redeliver(stage, sent),
+      deliver: (inbound) => deliver(stage, inbound),
+      handed: stage.handed,
+      topLevel: (channel) => topLevel(stage, channel),
+
+      cut() {
+        if (stage.down === 'unauthorized') {
+          throw new Error(`world.${name}.cut(): the connection of this chat service is over`);
+        }
+        stage.down = 'unavailable';
+      },
+      mend() {
+        if (stage.down === 'unavailable') stage.down = undefined;
+      },
+      endForGood() {
+        const what = `world.${name}.endForGood()`;
+        const run = up(what);
+        const link = linkOf(run, stage);
+        if (link?.bridge === undefined || link.aside) {
+          throw new Error(`${what}: the bridge does not take the events of this chat service`);
+        }
+        if (!run.links.some((other) => other !== link && !other.aside)) {
+          throw new Error(
+            `${what}: no chat service would be left, and the daemon would end: stop() plays that`,
+          );
+        }
+        // As `startApp` takes the end of a connection while another chat service goes on: the
+        // line of the log, then the front is set aside. The connection is gone by then, so
+        // nothing of what the stopped tasks say reaches the chat service.
+        run.logger.error(`${name} connection ended for good`, {
+          reason: 'token_refused',
+          message: 'the scenario ended the connection for good',
+        });
+        link.aside = true;
+        stage.down = 'unauthorized';
+        run.runtime.fronts.find((front) => front.name === name)?.setAside();
+      },
+      failNextStart() {
+        stage.failsNextStart = true;
+      },
+    };
   };
 
-  openWorld = world;
+  /** The world of a machine of both chat services. */
+  const both = (sides: readonly ChatSide[]): WorldOfBoth => {
+    const side = (name: ChatServiceName): ChatSide => {
+      const found = sides.find((each) => each.name === name);
+      if (found === undefined) throw new Error(`createWorldOfBoth: the world has no chat service ${name}`);
+      return found;
+    };
+    return {
+      home,
+      get config() {
+        return config;
+      },
+      limits,
+      files,
+      project,
+      file,
+      removeProject,
+      renameProject,
+
+      slack: side('slack'),
+      discord: side('discord'),
+      get configured() {
+        return chosen.map((dialect) => dialect.name);
+      },
+      configure,
+
+      clock,
+      driver,
+      processes,
+      awake,
+      get store() {
+        return current?.store ?? store;
+      },
+      log,
+
+      get sessions() {
+        return up('world.sessions').sessions;
+      },
+      get running() {
+        return current !== undefined;
+      },
+
+      unacknowledged,
+      unheard,
+
+      settle,
+      advance,
+      catchUp,
+      sleep,
+      pending: () => pendingOf(current),
+      sending,
+
+      thread,
+      transcript,
+      mentions,
+      session,
+
+      crash,
+      start,
+      stop,
+      beginStop,
+
+      expectLogError,
+      assertClean,
+      dispose,
+    };
+  };
+
+  const world = ofBoth
+    ? { both: both(stages.map((stage, index) => sideOf(stage, casts[index] ?? cast))) }
+    : { alone: alone() };
+
+  openWorld = opened;
   removeOpenHome = removeHome;
   if (options.start !== false) {
     try {

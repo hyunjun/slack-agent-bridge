@@ -1,15 +1,19 @@
 /**
- * The chat service of one machine: what the configuration and the secrets file of the machine
- * make of the one chat service the configuration names (`config.ts`).
+ * The chat services of one machine: what the configuration and the secrets files of the machine
+ * make of each chat service the configuration names (`config.ts`), which is one, or both.
  *
  * This is the one module outside the adapters and the chat profiles that names a chat service
- * for the daemon. `chatOf` turns a configuration into one value, `ChatService`, that holds
- * everything the daemon needs of its chat service, and the modules that put the daemon together
- * (`app.ts`, `runtime.ts`) take it from here and name none:
+ * for the daemon. `chatsOf` turns a configuration into one value for each chat service it
+ * names, `ChatService`, that holds everything the daemon needs of that chat service, and the
+ * modules that put the daemon together (`app.ts`, `runtime.ts`) take it from here and name
+ * none. They come in the order of `CHAT_SERVICES`, Slack first, and `chatOf` gives the first of
+ * them, which is the only one on a machine of one chat service:
  *
  * |                                             | Slack                                                    | Discord                                             |
  * | ------------------------------------------- | -------------------------------------------------------- | --------------------------------------------------- |
  * | `name`                                      | `slack`                                                  | `discord`                                           |
+ * | `shown`, the name as the owner reads it     | `Slack`                                                  | `Discord`                                           |
+ * | `conversations`, where it acts              | none named: they are learned from its events             | `discord.channelId` alone, the machine channel      |
  * | `profile`, the chat profile                 | `slackProfile`                                           | `discordProfile`                                    |
  * | `secretsFile`, beside `config.json`         | `slack.env`: `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN`     | `discord.env`: `DISCORD_BOT_TOKEN`                  |
  * | `ownerUserId`                               | `slack.ownerUserId`                                      | `discord.ownerUserId`                               |
@@ -17,8 +21,21 @@
  * | the bot that connected is the configured one | when its workspace is `slack.teamId`                    | when its application is `discord.applicationId`     |
  * | the owner identity: workspace, owner, app   | `slack.teamId`, `slack.ownerUserId`, the app of the bot  | `discord.guildId`, `discord.ownerUserId`, `discord.applicationId` |
  *
- * The chat profile: the daemon names its chat profile here and nowhere else, one for each chat
- * service, and everything behind `createRuntime` is handed the one of the configured service.
+ * Whose a place is (`ownerOfPlace`): on a machine of several chat services every conversation
+ * belongs to exactly one of them, and with it every message, thread and record that stands in
+ * it. A place belongs to the chat service that names its conversation (`conversations`). Every
+ * other place belongs to the first chat service that names none of its own, and to the first of
+ * all where every one names its own. With Slack and Discord that is: the machine channel of the
+ * configuration is Discord's, and every other place is Slack's. Nothing is read off the shape
+ * of an id here. What the rule rests on, each adapter does by itself. The adapter of Discord
+ * hands on no event of another channel than its machine channel and makes no request for a
+ * place that is not below it. The adapter of Slack makes no request for a place whose channel
+ * is not the id of a conversation of Slack, which begins with a letter, and an id of Discord
+ * is digits. So nothing one chat service is asked to send can leave for a place of the other.
+ *
+ * The chat profile: the daemon names its chat profiles here and nowhere else, one for each chat
+ * service, and everything behind `createRuntime` is handed the one of the chat service it
+ * speaks for.
  *
  * The owner identity is what the bridge authorizes every event by (`core/authz.ts`). On Discord
  * the owner's server stands in the place of the workspace: the Discord adapter names it as the
@@ -35,15 +52,15 @@
  * the first of them. On Discord it is the machine channel of the configuration, from the first
  * start on.
  *
- * The tokens: this module reads no file. A machine reads the secrets file of its own chat
- * service and no other: the caller loads `secretsFile` with `loadSecrets`, under the rules of
- * every secrets file (the owner's file, mode 600), and hands what it holds to `connector`. A
- * token goes from there to the adapter and nowhere else: into no environment of any process,
- * into no log line and into no error. An error of this module names a file and a variable, or
- * says in one fixed sentence that the bot is not the configured one.
+ * The tokens: this module reads no file. A machine reads the secrets file of each chat service
+ * it is configured for and of no other: the caller loads `secretsFile` with `loadSecrets`,
+ * under the rules of every secrets file (the owner's file, mode 600), and hands what it holds
+ * to `connector`. A token goes from there to the adapter and nowhere else: into no environment
+ * of any process, into no log line and into no error. An error of this module names a file and
+ * a variable, or says in one fixed sentence that the bot is not the configured one.
  *
  * The adapter of a chat service is loaded when its connection is made, and only then: a machine
- * loads the adapter of the chat service it is configured for and nothing of the other one, and
+ * loads the adapter of each chat service it is configured for and nothing of one it is not, and
  * a module that asks this one for a chat profile or a name loads no client at all.
  *
  * What a connection says of itself, beside whether it is up (`onConnection`), only the
@@ -226,10 +243,19 @@ export type ChatConnection = {
   stop(): Promise<void>;
 };
 
-/** What the daemon needs of the chat service of its machine. See the table at the top of this file. */
+/** What the daemon needs of one chat service of its machine. See the table at the top of this file. */
 export type ChatService = {
   /** The name of the chat service: its section of `config.json`, and the word of a log line. */
   name: ChatServiceName;
+  /** The name of the chat service as the owner reads it. */
+  shown: string;
+  /**
+   * The conversations the chat service acts in, where the configuration names every one of
+   * them: its adapter hands on no event of another conversation and makes no request for a
+   * place outside them. Frozen. Undefined where the conversations are learned from the events
+   * of the chat service.
+   */
+  conversations: readonly string[] | undefined;
   /** The chat profile the bridge writes for. */
   profile: ChatProfile;
   /** The name of the secrets file that holds the tokens, beside `config.json`. */
@@ -271,6 +297,8 @@ function slackOf(config: SlackConfig): ChatService {
   const { teamId, ownerUserId } = config.slack;
   return {
     name: 'slack',
+    shown: 'Slack',
+    conversations: undefined,
     profile: slackProfile,
     secretsFile: SECRETS_FILES.slack,
     ownerUserId,
@@ -380,6 +408,8 @@ function discordOf(config: DiscordConfig): ChatService {
   };
   return {
     name: 'discord',
+    shown: 'Discord',
+    conversations: Object.freeze([channelId]),
     profile: discordProfile,
     secretsFile: SECRETS_FILES.discord,
     ownerUserId,
@@ -456,9 +486,47 @@ function discordOf(config: DiscordConfig): ChatService {
 }
 
 /**
- * The chat service of a machine, as its configuration names it. Nothing is read, loaded or
- * connected by this: it only says what the configuration says.
+ * The first chat service of a machine (`chatsOf`): the one its configuration names, and Slack
+ * where it names both. Nothing is read, loaded or connected by this: it only says what the
+ * configuration says.
  */
 export function chatOf(config: Config): ChatService {
-  return 'discord' in config ? discordOf(config) : slackOf(config);
+  return 'slack' in config ? slackOf(config) : discordOf(config);
+}
+
+/**
+ * The chat services of a machine, as its configuration names them: Slack first, then Discord,
+ * each where the configuration holds its section. The list is the caller's own. Nothing is
+ * read, loaded or connected by this: it only says what the configuration says.
+ */
+export function chatsOf(config: Config): ChatService[] {
+  return [
+    ...('slack' in config ? [slackOf(config)] : []),
+    ...('discord' in config ? [discordOf(config)] : []),
+  ];
+}
+
+/**
+ * Whose a place is on a machine of the chat services `services`: what it returns answers, for
+ * the conversation of a place, with the one chat service the place belongs to.
+ *
+ * A place belongs to the chat service that names its conversation
+ * (`ChatService.conversations`), and to the first of them where several name it. Every other
+ * place belongs to the first chat service that names none of its own, and to the first of all
+ * where every one names its own. So every place has exactly one chat service, whatever is asked
+ * for, and the answer is one of `services`, the object itself.
+ *
+ * @throws when `services` is empty: a machine has at least one chat service.
+ */
+export function ownerOfPlace(services: readonly ChatService[]): (channel: string) => ChatService {
+  const [first] = services;
+  if (first === undefined) throw new Error('a machine has at least one chat service');
+  const named = new Map<string, ChatService>();
+  for (const service of services) {
+    for (const conversation of service.conversations ?? []) {
+      if (!named.has(conversation)) named.set(conversation, service);
+    }
+  }
+  const rest = services.find((service) => service.conversations === undefined) ?? first;
+  return (channel) => named.get(channel) ?? rest;
 }

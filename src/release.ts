@@ -5,6 +5,12 @@
  * file into it. The version of the bridge is the version of its package followed by the commit:
  * `0.1.0+1a2b3c4`. A directory without that file is a working copy and calls itself `0.1.0+dev`.
  *
+ * The version of the package also tells what a release can read. A `config.json` may hold the
+ * sections of both chat services, and a release from before that refuses such a file: its
+ * daemon does not start. From `READS_BOTH_FROM` on a release reads it, and
+ * `readsBothChatServices` judges a directory by that, for a deploy that must not go back to a
+ * release which cannot read the configuration of its machine.
+ *
  * Neither the `RELEASE` file nor `package.json` is ever waited for: what stands in the place of
  * one of them and is no regular file (a named pipe, a device, a socket) is taken for a file that
  * cannot be read, and nothing is read from it. Writing the `RELEASE` file does not wait either:
@@ -89,6 +95,40 @@ function packageVersion(root: string): string {
   } catch {
     return '0.0.0';
   }
+}
+
+/**
+ * The version of the package from which a release reads a `config.json` that holds the sections
+ * of both chat services. A release of an earlier version refuses such a file.
+ */
+export const READS_BOTH_FROM = '0.1.0';
+
+/** A version of three numbers, with or without a build behind a plus sign. */
+const THREE_NUMBERS = /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:\+[0-9A-Za-z.-]+)?$/;
+
+/** The three numbers of a version; undefined for one that is not three numbers. */
+function numbersOf(version: string): number[] | undefined {
+  const numbers = THREE_NUMBERS.exec(version)?.slice(1, 4);
+  return numbers?.map(Number);
+}
+
+/**
+ * Whether the release, or the working copy, in `root` reads a `config.json` that holds the
+ * sections of both chat services: its package gives itself a version of `READS_BOTH_FROM` or a
+ * later one, judged by its three numbers, each as a number and the first of them first. A
+ * version that is no three numbers says nothing of that (one with a word behind a hyphen, as a
+ * version before a release has), and neither does a package that cannot be read: such a
+ * directory counts as one that does not read both. Never throws, and never waits for a file.
+ */
+export function readsBothChatServices(root: string): boolean {
+  const has = numbersOf(packageVersion(root));
+  const needs = numbersOf(READS_BOTH_FROM);
+  if (has === undefined || needs === undefined) return false;
+  for (const [place, needed] of needs.entries()) {
+    const number = has[place] ?? 0;
+    if (number !== needed) return number > needed;
+  }
+  return true;
 }
 
 /**

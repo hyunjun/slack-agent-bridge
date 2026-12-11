@@ -1,16 +1,23 @@
 /**
  * The bridge of one machine, put together: configuration and secrets, the store, the connection
- * to the chat service, the agent drivers, and the core that sits between them.
+ * to each chat service of the machine, the agent drivers, and the core that sits between them.
  *
  * This file decides nothing about what a session does. It reads what the machine's owner
  * configured, builds every port from it, hands them to `createRuntime` (`runtime.ts`), which
  * puts the core together, and starts and stops everything in the right order.
  *
- * It names no chat service. Which one the machine has, the configuration says, and `chatOf`
- * (`chat.ts`) turns that into what this file needs of it: the name of its secrets file, which
- * is the one such file of a chat service that is read here, the connection its tokens make, and
- * its name for a line of the log. `createRuntime` takes the rest of it from the configuration
- * in the same way.
+ * It names no chat service. Which ones the machine has, the configuration says, and `chatsOf`
+ * (`chat.ts`) turns that into what this file needs of each: the name of its secrets file, which
+ * is the one such file of that chat service that is read here, the connection its tokens make,
+ * and its name for a line of the log. `createRuntime` takes the rest of it from the
+ * configuration in the same way.
+ *
+ * A machine has one chat service, or several. What there is one of for each chat service (its
+ * secrets, its connection, what the health file says of it, and the bridge that takes its
+ * events) is held as one life (`Life`), and a machine of one chat service has one life, whose
+ * steps are the ones below in their order: everything here that speaks of "the connection" is
+ * said of each life. What only a machine of several chat services meets stands under "several
+ * chat services" below.
  *
  * start: the log is opened first, and a log that cannot be written ends the start with nothing
  * else done. What the previous run left is settled before the first event is taken; events that
@@ -55,6 +62,44 @@
  * waits for the settling that is under way): a daemon that is stopped while it starts does not
  * leave that to the next one.
  *
+ * several chat services: the bridge is one, with one log, one store and one health file, and
+ * each chat service has a life of its own beside the others. The secrets files are read in the
+ * order of the chat services (`chatsOf`), and the log is told the secrets of every one that
+ * could be read. The connections are made in that order, and each starts by itself once what
+ * the previous run left is settled, which is asked for once. The bridge is ready (`ready`, and
+ * the line of the log) when the first chat service takes events. The health file says of each
+ * chat service what the file of a machine of one says of its own, with the reason beside it
+ * (`Health.services`), and `state` is what they come to together (`wholeOf`): `connected` only
+ * when every one is. Beside `state` such a file holds no reason while the bridge runs.
+ *
+ * A chat service that fails while another goes on is set aside, and the bridge goes on without
+ * it. That is a chat service whose secrets file cannot be used, which is known before the log
+ * is opened; one whose start rejects; and one whose connection ends for good while it takes
+ * events. The log holds the reason (the error of the secrets file or of the start, in a line
+ * that says that the bridge goes on without that chat service, or the line of an end with its
+ * sentence), the health file says `failed` for it and why, its bridge takes no more events, its
+ * tasks are stopped as a stop of the bridge stops them (`Front.setAside`), and its connection
+ * is closed. Of a secrets file that cannot be used the file holds a reason of its own
+ * (`SECRETS_UNUSABLE`), in a fixed sentence: the error, which names the file and the number of
+ * a line and never a value, is in the log. Nothing is printed and nobody is told to stop the
+ * bridge: `ended` stays pending. A chat service that was set aside stays so until the bridge
+ * is started again.
+ *
+ * The bridge has failed only when no chat service is left: the last one could not start, or
+ * its connection ended for good. Then everything is as on a machine of one. Where the bridge
+ * never took events, `ready` rejects with the error of the start that failed last, and the log
+ * says that the bridge could not start. Where it had taken events, `ended` resolves: with the
+ * end of the connection that ended last, or, for a chat service that could not start when the
+ * others were lost already, with one fixed sentence that points to the log
+ * (`NO_CHAT_SERVICE_LEFT`), which holds the error of that start in a line that says that no
+ * chat service is left. The health file says `failed` and stays, and beside `state` it holds
+ * the reason of the chat service that was lost last, where its connection gave one
+ * (`Health.why`). A machine none of whose chat services has a secrets file it can use does not
+ * start at all, and says why as a machine of one does, before anything is written.
+ *
+ * A stop closes every connection at once: one after the other they could take longer than a
+ * stop is given. The health file says `stopping` for every chat service that was not set aside.
+ *
  * Nothing of the process's own environment is read here except through `options.base`, which the
  * caller builds from the few variables the service definition names.
  */
@@ -73,11 +118,15 @@ import { probeSandbox, type SandboxCheck } from './adapters/sandbox-probe.ts';
 import { createStore } from './adapters/store-file.ts';
 import { randomIds, systemClock } from './adapters/system.ts';
 import {
+  type ChatConnection,
+  type ChatHooks,
   type ChatOverrides,
+  type ChatService,
   type ConnectedBot,
   type ConnectionEnd,
+  type ConnectionState,
   type ConnectionWait,
-  chatOf,
+  chatsOf,
   type StartRefusal,
 } from './chat.ts';
 import {
@@ -97,10 +146,12 @@ import {
   type HealthWhy,
   healthFile,
   removeHealth,
+  type ServiceHealth,
+  wholeOf,
   writeHealth,
 } from './health.ts';
 import type { AgentDriver } from './ports.ts';
-import { createRuntime, type RuntimeWaits } from './runtime.ts';
+import { createRuntime, type Front, type RuntimeWaits } from './runtime.ts';
 
 export type AppOptions = {
   /** Home directory of the account the bridge runs as. */
@@ -138,7 +189,9 @@ export type AppOptions = {
 export type App = {
   /**
    * Resolves when the bridge is connected and takes events, with who its bot is; rejects when it
-   * could not start.
+   * could not start. On a machine of several chat services it resolves with the bot of the
+   * first of them that takes events, and rejects, with the error of the start that failed
+   * last, when none of them could start.
    */
   ready: Promise<ConnectedBot>;
   /**
@@ -147,6 +200,9 @@ export type App = {
    * person does about it. By then the health file says so and the log holds the sentence; the
    * bridge is still to be stopped. It never rejects, and stays pending for as long as no such
    * end comes: an end that comes while the start is under way makes `ready` reject instead.
+   * On a machine of several chat services it resolves only when no chat service is left, with
+   * how the last of them was lost (see "several chat services" at the top of this file), and
+   * stays pending while the bridge goes on without a chat service that was set aside.
    * A stand-in for a bridge may leave it out.
    */
   ended?: Promise<ConnectionEnd>;
@@ -194,30 +250,162 @@ export function healthWhy(
 }
 
 /**
+ * What the health file says of a chat service whose secrets file cannot be used, on a machine
+ * that goes on without it: the word for it, and one fixed sentence. What is wrong with the
+ * file is in the log, in the error that names the file.
+ */
+export const SECRETS_UNUSABLE: StartRefusal = Object.freeze({
+  reason: 'secrets_unusable',
+  sentence:
+    'the secrets file of the chat service cannot be used: repair the file the log of the bridge names, and start the bridge again',
+});
+
+/**
+ * What `App.ended` resolves with where the last chat service of a machine could not start: the
+ * bridge had taken events with another, which is lost, and is without a chat service now. The
+ * error of that start is in the log.
+ */
+export const NO_CHAT_SERVICE_LEFT: ConnectionEnd = Object.freeze({
+  reason: 'start_failed',
+  sentence:
+    'the last chat service of this machine could not start: the log of the bridge has the reason; repair it and start the bridge again',
+});
+
+/**
+ * One chat service of the machine, from its secrets file to the bridge that takes its events:
+ * what `startApp` holds of it while it runs.
+ */
+type Life = {
+  service: ChatService;
+  /** What its secrets file holds. Undefined where the file cannot be read. */
+  secrets: Record<string, string> | undefined;
+  /** What makes its connection. Undefined where its secrets cannot be used. */
+  connect: ((hooks: ChatHooks) => Promise<ChatConnection>) | undefined;
+  /** What kept its secrets from being used, where something did. */
+  unusable: { error: unknown } | undefined;
+  /** Its connection, once it is made. */
+  connection: ChatConnection | undefined;
+  /** What the connection said last of whether it is up. */
+  link: ConnectionState;
+  /** Whether its bridge takes events. */
+  takesEvents: boolean;
+  /** What the health file says of it. */
+  says: HealthState;
+  /** Why the connection is not up, as it said last; undefined when it said nothing, and once it is up. */
+  wait: ConnectionWait | undefined;
+  /** How the connection ended for good, once it has. */
+  over: ConnectionEnd | undefined;
+  /** Why the connection refused to start, once it has. */
+  refused: StartRefusal | undefined;
+  /** It failed while another chat service of the machine goes on, and the bridge goes on without it. */
+  aside: boolean;
+  /** The bridge that takes its events, once there is one. */
+  bridge: Promise<Bridge>;
+  announceBridge(bridge: Bridge): void;
+  refuseBridge(reason: unknown): void;
+};
+
+/** The life of a chat service at the start of the bridge: nothing of it is read or made yet. */
+function lifeOf(service: ChatService): Life {
+  let announceBridge: (bridge: Bridge) => void = () => {};
+  let refuseBridge: (reason: unknown) => void = () => {};
+  const bridge = new Promise<Bridge>((resolveBridge, rejectBridge) => {
+    announceBridge = resolveBridge;
+    refuseBridge = rejectBridge;
+  });
+  // An event that arrives before the bridge exists waits for it; one that arrives when the start
+  // failed is left unacknowledged.
+  bridge.catch(() => {});
+  return {
+    service,
+    secrets: undefined,
+    connect: undefined,
+    unusable: undefined,
+    connection: undefined,
+    link: 'disconnected',
+    takesEvents: false,
+    says: 'starting',
+    wait: undefined,
+    over: undefined,
+    refused: undefined,
+    aside: false,
+    bridge,
+    announceBridge,
+    refuseBridge,
+  };
+}
+
+/** What a line of the log says of an error: its name and its message. */
+function named(error: unknown): { error: string; message: string } {
+  return {
+    error: error instanceof Error ? error.name : 'error',
+    message: error instanceof Error ? error.message : '',
+  };
+}
+
+/**
+ * One promise for several: the promise itself where there is one, so that nothing is put around
+ * it, and otherwise a promise for all of them.
+ */
+function together(promises: readonly Promise<unknown>[]): Promise<unknown> {
+  const [only] = promises;
+  return promises.length === 1 && only !== undefined ? only : Promise.all(promises);
+}
+
+/**
  * Start the bridge of this machine.
  *
  * Rejects when the bridge cannot be put together; such a bridge has taken no event and opened no
  * connection. A configuration or a secrets file that cannot be used is found before anything is
- * written. What fails once the health file is written (a state file the bridge cannot start
- * from) is said there: the file then says `failed`, the log holds the reason, and the log is
- * closed. Everything later is reported through `ready`.
+ * written: on a machine of several chat services, `agent.env`, or the secrets file of every
+ * chat service, in which case the error is that of the first of them. What fails once the
+ * health file is written (a state file the bridge cannot start from) is said there: the file
+ * then says `failed`, the log holds the reason, and the log is closed. Everything later is
+ * reported through `ready`.
  */
 export async function startApp(options: AppOptions): Promise<App> {
   const { home, base, version } = options;
   const paths = bridgePaths(home);
   const config: Config = readConfigFile(join(paths.configDir, 'config.json'), { home }, CHAT_SERVICES);
-  const service = chatOf(config);
-  // The secrets file of the machine's own chat service, and of no other.
-  const chatFile = join(paths.configDir, service.secretsFile);
-  const chatSecrets = loadSecrets(chatFile);
+  const services = chatsOf(config);
+  /** Whether the machine has several chat services: only then can one fail while another goes on. */
+  const several = services.length > 1;
+  // The secrets file of each of the machine's own chat services, and of no other.
+  const lives: Life[] = services.map((service) => {
+    const life = lifeOf(service);
+    try {
+      life.secrets = loadSecrets(join(paths.configDir, service.secretsFile));
+    } catch (error) {
+      // A machine of one chat service does not start without it.
+      if (!several) throw error;
+      life.unusable = { error };
+    }
+    return life;
+  });
   const agentSecrets = loadSecrets(join(paths.configDir, 'agent.env'));
-  const connect = service.connector(chatSecrets, chatFile);
+  for (const life of lives) {
+    if (life.secrets === undefined) continue;
+    try {
+      life.connect = life.service.connector(life.secrets, join(paths.configDir, life.service.secretsFile));
+    } catch (error) {
+      if (!several) throw error;
+      life.unusable = { error };
+    }
+  }
+  // A machine none of whose chat services can be used does not start, as a machine of one does not.
+  const [first] = lives;
+  if (first?.unusable !== undefined && lives.every((life) => life.connect === undefined)) {
+    throw first.unusable.error;
+  }
 
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 });
   const logger: FileLogger = createFileLogger({
     file: join(paths.stateDir, 'logs', 'bridge.log'),
     // What the secrets files hold that is no secret (a region, a model id) stays readable.
-    secrets: [...secretValues(chatSecrets), ...secretValues(agentSecrets)],
+    secrets: [
+      ...lives.flatMap((life) => (life.secrets === undefined ? [] : secretValues(life.secrets))),
+      ...secretValues(agentSecrets),
+    ],
     ...(options.mirror === undefined ? {} : { mirror: options.mirror }),
   });
   // A daemon without a log would connect, take events and leave nothing to read when something
@@ -229,32 +417,54 @@ export async function startApp(options: AppOptions): Promise<App> {
   const startedAt = new Date(clock.now()).toISOString();
   const healthPath = healthFile(paths.stateDir);
   let sandboxProblem: string | undefined;
-  /** The state the health file holds. */
-  let fileSays: HealthState = 'starting';
-  /** Why the connection is not up, as it said last; undefined when it said nothing, and once it is up. */
-  let wait: ConnectionWait | undefined;
-  /** How the connection ended for good, once it has. */
-  let over: ConnectionEnd | undefined;
-  /** Why the connection refused to start, once it has. */
-  let refused: StartRefusal | undefined;
+  /** The chat service whose loss left the machine without one, once that has happened. */
+  let lost: Life | undefined;
 
-  const health = (state: HealthState): void => {
-    fileSays = state;
+  /** Why a chat service is not connected, as the health file says it beside what it says of that one. */
+  const whyOf = (life: Life): HealthWhy | undefined =>
+    healthWhy(life.says, life.wait, life.over, life.refused);
+
+  /**
+   * Write the health file: what the chat services of the machine come to together, and on a
+   * machine of several what is said of each. Of one chat service that is what is said of it,
+   * with its reason beside it.
+   */
+  const health = (): void => {
     const body: Health = {
       pid: process.pid,
       version,
       startedAt,
-      state,
+      state: wholeOf(lives.map((life) => life.says)),
       updatedAt: new Date(clock.now()).toISOString(),
     };
     if (sandboxProblem !== undefined) body.sandbox = sandboxProblem;
-    const why = healthWhy(state, wait, over, refused);
+    // Of several chat services only a bridge that failed names a reason beside its state: that
+    // of the chat service that was lost last. Every other reason stands with its chat service.
+    const reasoned = several ? lost : first;
+    const why = reasoned === undefined ? undefined : whyOf(reasoned);
     if (why !== undefined) body.why = why;
+    if (several) {
+      body.services = Object.fromEntries(
+        lives.map((life): [string, ServiceHealth] => {
+          const reason = whyOf(life);
+          return [
+            life.service.name,
+            reason === undefined ? { state: life.says } : { state: life.says, why: reason },
+          ];
+        }),
+      );
+    }
     try {
       (options.overrides?.writeHealth ?? writeHealth)(healthPath, body);
     } catch {
       logger.warn('the health file could not be written');
     }
+  };
+
+  /** Say in the health file what has become of a chat service. */
+  const say = (life: Life, state: HealthState): void => {
+    life.says = state;
+    health();
   };
 
   /**
@@ -263,17 +473,30 @@ export async function startApp(options: AppOptions): Promise<App> {
    * failed where it said that one was under way.
    */
   const startFailed = (error: unknown): void => {
-    logger.error('the bridge could not start', {
-      error: error instanceof Error ? error.name : 'error',
-      message: error instanceof Error ? error.message : '',
-    });
-    health('failed');
+    logger.error('the bridge could not start', named(error));
+    for (const life of lives) life.says = 'failed';
+    health();
   };
 
-  health('starting');
+  // A chat service whose secrets cannot be used has failed before the bridge starts, and the
+  // bridge goes on without it.
+  for (const life of lives) {
+    if (life.unusable === undefined) continue;
+    life.says = 'failed';
+    life.aside = true;
+    life.refused = SECRETS_UNUSABLE;
+  }
+  health();
 
   // From here on a health file says that a start is under way: whatever fails is said in it.
   try {
+    for (const life of lives) {
+      if (life.unusable === undefined) continue;
+      logger.error(
+        `${life.service.name} could not start; the bridge goes on without it`,
+        named(life.unusable.error),
+      );
+    }
     const store = createStore({ file: join(paths.stateDir, 'state.json'), clock });
     const io = createPathIo({ home });
 
@@ -281,7 +504,7 @@ export async function startApp(options: AppOptions): Promise<App> {
     const sandbox: SandboxCheck = options.overrides?.sandbox ?? (await probeSandbox({ path: base.path }));
     if (!sandbox.ok) {
       sandboxProblem = sandbox.reason;
-      health('starting');
+      health();
     }
 
     const drivers: Partial<Record<AgentKind, AgentDriver>> = options.overrides?.drivers ?? {
@@ -295,53 +518,43 @@ export async function startApp(options: AppOptions): Promise<App> {
       }),
     };
 
-    // The health file says what the connection says only once the bridge takes events: a start
-    // whose bot is not the configured one is connected for a moment, and whoever waits for the
-    // file to say `connected` (the deploy) must not take that moment for a bridge that works.
-    let connection: 'connected' | 'disconnected' = 'disconnected';
-    let takesEvents = false;
-
-    let announceBridge: (value: Bridge) => void = () => {};
-    let refuseBridge: (reason: unknown) => void = () => {};
-    const bridgeReady = new Promise<Bridge>((resolveBridge, rejectBridge) => {
-      announceBridge = resolveBridge;
-      refuseBridge = rejectBridge;
-    });
-    // An event that arrives before the bridge exists waits for it; one that arrives when the start
-    // failed is left unacknowledged.
-    bridgeReady.catch(() => {});
-
     let announceEnd: (end: ConnectionEnd) => void = () => {};
     const ended = new Promise<ConnectionEnd>((resolveEnded) => {
       announceEnd = resolveEnded;
     });
 
-    const adapter = await connect({
-      logger,
-      onInbound: async (inbound: Inbound) => (await bridgeReady).handle(inbound),
-      onConnection: (state) => {
-        logger.info(`${service.name} connection changed`, { state });
-        connection = state;
-        // A connection that is up waits for nothing.
-        if (state === 'connected') wait = undefined;
-        if (takesEvents) health(state);
-      },
-      onWait: (waiting) => {
-        wait = waiting;
-        // Said beside the state the file holds, where that is one a daemon waits in.
-        if (fileSays === 'starting' || fileSays === 'disconnected') health(fileSays);
-      },
-      onEnded: (end) => {
-        over = end;
-        // An end that comes while the start is under way rejects the start, which says the rest.
-        if (takesEvents) endedForGood(end);
-      },
-      onRefused: (refusal) => {
-        // The start rejects over it, and the health file says why beside the word that it failed.
-        refused = refusal;
-      },
-      ...(options.overrides === undefined ? {} : { overrides: options.overrides }),
-    });
+    // The health file says what a connection says only once its bridge takes events: a start
+    // whose bot is not the configured one is connected for a moment, and whoever waits for the
+    // file to say `connected` (the deploy) must not take that moment for a bridge that works.
+    for (const life of lives) {
+      if (life.connect === undefined) continue;
+      life.connection = await life.connect({
+        logger,
+        onInbound: async (inbound: Inbound) => (await life.bridge).handle(inbound),
+        onConnection: (state) => {
+          logger.info(`${life.service.name} connection changed`, { state });
+          life.link = state;
+          // A connection that is up waits for nothing.
+          if (state === 'connected') life.wait = undefined;
+          if (life.takesEvents) say(life, state);
+        },
+        onWait: (waiting) => {
+          life.wait = waiting;
+          // Said beside the state the file holds, where that is one a daemon waits in.
+          if (life.says === 'starting' || life.says === 'disconnected') health();
+        },
+        onEnded: (end) => {
+          life.over = end;
+          // An end that comes while the start is under way rejects the start, which says the rest.
+          if (life.takesEvents) endedForGood(life, end);
+        },
+        onRefused: (refusal) => {
+          // The start rejects over it, and the health file says why beside the word that it failed.
+          life.refused = refusal;
+        },
+        ...(options.overrides === undefined ? {} : { overrides: options.overrides }),
+      });
+    }
 
     const awake = createAwakePort({ logger });
     const runtime = createRuntime({
@@ -353,7 +566,6 @@ export async function startApp(options: AppOptions): Promise<App> {
       agentSecrets,
       sandbox,
       io,
-      chat: adapter.chat,
       store,
       clock,
       ids,
@@ -367,55 +579,148 @@ export async function startApp(options: AppOptions): Promise<App> {
       ...(options.overrides?.waits === undefined ? {} : { waits: options.overrides.waits }),
     });
 
+    /** The bridge's side of a chat service in the runtime: the front of its name. */
+    const frontOf = (life: Life): Front => {
+      const front = runtime.fronts.find((candidate) => candidate.name === life.service.name);
+      if (front === undefined) throw new Error('the runtime has no front for a chat service of the machine');
+      return front;
+    };
+
     let stopping: Promise<number> | undefined;
     /**
-     * The start failed, or the connection ended for good: the health file keeps saying so, also
-     * after the stop.
+     * The bridge failed: its start failed, or its connection ended for good, and no chat
+     * service is left. The health file keeps saying so, also after the stop.
      */
     let failed = false;
+    /** Whether the bridge has taken events: a chat service of it has. */
+    let up = false;
+
+    /** Whether a chat service beside this one is left that the bridge has not gone on without. */
+    const othersGoOn = (life: Life): boolean => lives.some((other) => other !== life && !other.aside);
 
     /**
-     * The connection ended for good while the bridge took events. The health file says that the
-     * bridge failed and why, the log holds the sentence of the connection about it, and whoever
-     * runs the bridge is told, to stop it.
+     * A chat service has failed while another goes on: the bridge goes on without it. The health
+     * file says that it failed and why, its bridge takes no more events, its tasks are stopped as
+     * a stop of the bridge stops them, and its connection is closed.
      */
-    const endedForGood = (end: ConnectionEnd): void => {
-      failed = true;
-      logger.error(`${service.name} connection ended for good`, {
+    const setAside = (life: Life): void => {
+      life.aside = true;
+      say(life, 'failed');
+      frontOf(life).setAside();
+      void life.connection?.stop().catch(() => {});
+    };
+
+    /**
+     * The connection ended for good while its bridge took events. The log holds the sentence of
+     * the connection about it. Where another chat service goes on, this one is set aside. Where
+     * none is left, the bridge has failed: the health file says so and why, and whoever runs the
+     * bridge is told, to stop it.
+     */
+    const endedForGood = (life: Life, end: ConnectionEnd): void => {
+      const last = !othersGoOn(life);
+      if (last) failed = true;
+      logger.error(`${life.service.name} connection ended for good`, {
         reason: end.reason,
         message: end.sentence,
       });
-      health('failed');
+      if (!last) {
+        setAside(life);
+        return;
+      }
+      lost = life;
+      say(life, 'failed');
       announceEnd(end);
     };
 
-    const ready = (async (): Promise<ConnectedBot> => {
-      await runtime.recover();
-      // The start does not go on behind a stop. A stop that came meanwhile found no connection to
-      // close: the adapter does nothing before its start, and would connect now, with nothing left
-      // to close it. (A stop that comes while it connects makes its start reject by itself.)
-      if (stopping !== undefined) throw new Error('the bridge was stopped before it had started');
-      const identity = await adapter.start();
-      announceBridge(runtime.open(identity));
-      takesEvents = true;
-      health(connection);
-      logger.info('the bridge is ready', { version });
-      return identity;
-    })();
-
-    ready.catch((error: unknown) => {
-      refuseBridge(error);
+    /**
+     * The start of a chat service failed. Where another chat service goes on, this one is set
+     * aside, and the log holds the reason. Where none is left, the bridge has failed: its start,
+     * where it never took events, and else the bridge that ran, of which whoever runs it is told.
+     */
+    const startFailedOf = (life: Life, error: unknown): void => {
+      life.refuseBridge(error);
       if (stopping !== undefined) return;
+      if (othersGoOn(life)) {
+        logger.error(`${life.service.name} could not start; the bridge goes on without it`, named(error));
+        setAside(life);
+        return;
+      }
       failed = true;
-      startFailed(error);
-    });
+      lost = life;
+      if (!up) {
+        startFailed(error);
+        return;
+      }
+      logger.error(`${life.service.name} could not start; no chat service is left`, named(error));
+      say(life, 'failed');
+      announceEnd(NO_CHAT_SERVICE_LEFT);
+    };
+
+    /** The settling of what the previous run left: asked for once, by the chat service that starts first. */
+    let recovered: Promise<void> | undefined;
+
+    /** The start of one chat service, from what the previous run left to a bridge that takes its events. */
+    const begin = (life: Life, connection: ChatConnection): Promise<ConnectedBot> =>
+      (async (): Promise<ConnectedBot> => {
+        recovered ??= runtime.recover();
+        await recovered;
+        // The start does not go on behind a stop. A stop that came meanwhile found no connection to
+        // close: the adapter does nothing before its start, and would connect now, with nothing left
+        // to close it. (A stop that comes while it connects makes its start reject by itself.)
+        if (stopping !== undefined) throw new Error('the bridge was stopped before it had started');
+        const identity = await connection.start();
+        life.announceBridge(frontOf(life).open(identity, connection.chat));
+        life.takesEvents = true;
+        say(life, life.link);
+        if (!up) {
+          up = true;
+          logger.info('the bridge is ready', { version });
+        }
+        return identity;
+      })();
+
+    const starts = lives.flatMap((life) =>
+      life.connection === undefined ? [] : [{ life, started: begin(life, life.connection) }],
+    );
+    const [alone] = starts;
+    let announceReady: (bot: ConnectedBot) => void = () => {};
+    let refuseReady: (reason: unknown) => void = () => {};
+    // The start of one chat service is the start of the bridge, the promise itself. Of several,
+    // the bridge has started when the first takes events, and has not when none could start.
+    const ready: Promise<ConnectedBot> =
+      starts.length === 1 && alone !== undefined
+        ? alone.started
+        : new Promise<ConnectedBot>((resolveReady, rejectReady) => {
+            announceReady = resolveReady;
+            refuseReady = rejectReady;
+          });
+    let left = starts.length;
+    for (const { life, started } of starts) {
+      if (started !== ready) started.then(announceReady, () => {});
+      started.catch((error: unknown) => {
+        startFailedOf(life, error);
+        left -= 1;
+        if (left === 0) refuseReady(error);
+      });
+    }
+    // What is said of a start that failed is said above: nobody has to ask `ready` for it.
+    if (alone?.started !== ready) ready.catch(() => {});
 
     const stop = (): Promise<number> => {
       stopping ??= (async () => {
-        if (!failed) health('stopping');
+        if (!failed) {
+          for (const life of lives) if (!life.aside) life.says = 'stopping';
+          health();
+        }
         logger.info('the bridge is stopping');
         runtime.close();
-        await adapter.stop().catch(() => {});
+        // Every connection at once: closed one after the other, they could take longer than a
+        // stop is given. One that was closed before is closed once all the same, and waited for.
+        await together(
+          lives.flatMap((life) =>
+            life.connection === undefined ? [] : [life.connection.stop().catch(() => {})],
+          ),
+        );
         const killed = await runtime.stop();
         logger.info('the bridge has stopped', { killed });
         logger.close();

@@ -19,15 +19,15 @@
  *
  * The configuration is read as the daemon reads it: `config.json` is read without ever being
  * waited for (`readRegularFile`), parsed as JSON and checked with `parseConfig`, as the
- * configuration of whichever chat service it names. The section of that chat service, `slack`
- * or `discord`, is nothing a form works on: every form leaves it as it found it. Where there is
- * no file, the form says so and names `init`. Where what is there cannot be read as a
- * configuration (it cannot be opened, is no regular file, is no JSON, or breaks a rule of the
- * configuration), the form says which of these it is and names `doctor`, which says what is
- * wrong, and `init --force`. It names `doctor` alone where the file that breaks a rule says
- * that the machine is one of Discord (`chatServiceOf`): `init` sets a machine up for Slack, and
- * `init --force` would start that machine over for another chat service than its own. Nothing
- * is changed in either case.
+ * configuration of whichever chat services it names: one, or both. The section of a chat
+ * service, `slack` or `discord`, is nothing a form works on: every form leaves each section it
+ * finds as it found it. Where there is no file, the form says so and names `init`. Where what
+ * is there cannot be read as a configuration (it cannot be opened, is no regular file, is no
+ * JSON, or breaks a rule of the configuration), the form says which of these it is and names
+ * `doctor`, which says what is wrong, and `init --force`. It names `doctor` alone where the
+ * file that breaks a rule holds the section of Discord, alone or beside the one of Slack
+ * (`chatServicesOf`): `init` sets a machine up for Slack, and `init --force` would start that
+ * machine over for Slack alone. Nothing is changed in either case.
  *
  * # `addProject`: `project add <directory> [alias]`
  *
@@ -248,7 +248,7 @@ import {
   bridgePaths,
   CHAT_SERVICES,
   ConfigError,
-  chatServiceOf,
+  chatServicesOf,
   NotRegularFileError,
   parseConfig,
   RESERVED_ALIASES,
@@ -457,8 +457,10 @@ function readConfiguration(home: string): Configuration | { line: string } {
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     const why = SAY.brokenRules(error.issues.length);
-    // `init --force` would start a machine of Discord over for Slack: its line does not name it.
-    return { line: chatServiceOf(json) === 'discord' ? SAY.unreadableByHand(why) : SAY.unreadable(why) };
+    // `init --force` starts a machine over for Slack alone: the line names it only where the
+    // file holds the section of no other chat service.
+    const byInit = chatServicesOf(json).every((service) => service === 'slack');
+    return { line: byInit ? SAY.unreadable(why) : SAY.unreadableByHand(why) };
   }
   // A configuration `parseConfig` takes is an object, and so is what it holds under `projects`.
   return { file, text, json: json as Record<string, unknown>, config };

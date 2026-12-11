@@ -20,6 +20,18 @@
  * in fixed English words that hold no token, no id and nothing anybody wrote in chat. The member
  * is written only when there is something to say. A record without it is a whole record, and
  * the member changes no other: a reader that does not know it reads the members it knows.
+ *
+ * A daemon of a machine of several chat services says of each of them what a daemon of one says
+ * of itself: a state, and beside it the reason where there is one (`services`, `ServiceHealth`),
+ * under the name of the chat service. `state` is then what they come to together (`wholeOf`),
+ * which is `connected` only where every chat service is, and `failed` only where every one has
+ * failed: a daemon that goes on with one chat service while another has failed says
+ * `disconnected`, and beside the one that failed why. `why` beside that `state` is said only
+ * where every chat service has failed, as the reason of the one that was lost last; every other
+ * reason stands with its chat service. The member is the last of a record and is written on such
+ * a machine alone: the record of a machine of one chat service is the record without it, and a
+ * reader that does not know the member reads `state`, which says truly whether the daemon is
+ * connected everywhere.
  */
 
 import { closeSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -65,9 +77,42 @@ export type Health = {
    * refused to start beside `failed`. Absent when there is nothing to say.
    */
   why?: HealthWhy;
+  /**
+   * On a machine of several chat services: what the daemon says of each, under the name of the
+   * chat service. `state` is then what they come to together (`wholeOf`). Absent on a machine
+   * of one chat service.
+   */
+  services?: Record<string, ServiceHealth>;
+};
+
+/** What a daemon of several chat services says of one of them. */
+export type ServiceHealth = {
+  state: HealthState;
+  /** Why this chat service is not connected, where its connection says why. */
+  why?: HealthWhy;
 };
 
 const STATES: readonly string[] = ['starting', 'connected', 'disconnected', 'stopping', 'failed'];
+
+/**
+ * What the chat services of a machine come to together, from what the daemon says of each:
+ *
+ * | what is said of them              | together       |
+ * | --------------------------------- | -------------- |
+ * | of one, `stopping`                | `stopping`     |
+ * | of every one, `failed`            | `failed`       |
+ * | else, of one, `starting`          | `starting`     |
+ * | of every one, `connected`         | `connected`    |
+ * | anything else                     | `disconnected` |
+ *
+ * Of one chat service that is what is said of it. The list is not changed.
+ */
+export function wholeOf(states: readonly HealthState[]): HealthState {
+  if (states.includes('stopping')) return 'stopping';
+  if (states.every((state) => state === 'failed')) return 'failed';
+  if (states.includes('starting')) return 'starting';
+  return states.every((state) => state === 'connected') ? 'connected' : 'disconnected';
+}
 
 /** Where the health file of a state directory is. */
 export function healthFile(stateDir: string): string {
@@ -136,6 +181,35 @@ function whyOf(value: unknown): HealthWhy | undefined {
 }
 
 /**
+ * How a chat service is named in a record: a short word of small letters, digits and
+ * underscores that begins with a letter, as the sections of `config.json` are named.
+ */
+const SERVICE_NAME = /^[a-z][a-z0-9_]{0,39}$/;
+
+/**
+ * What a record says of each chat service: an object with a member for at least one, in which
+ * every member is named as a chat service is and holds an object with a known state. Of each
+ * only what a daemon says of one is kept: the state, and the reason where it is one of a kind
+ * this reader knows. Undefined for anything else: one member that is not that leaves nothing
+ * to be said of the others. A list is none: its members have numbers for names, and no state.
+ */
+function servicesOf(value: unknown): Record<string, ServiceHealth> | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const entries: [string, ServiceHealth][] = [];
+  for (const [name, said] of Object.entries(value)) {
+    if (!SERVICE_NAME.test(name)) return undefined;
+    if (typeof said !== 'object' || said === null) return undefined;
+    const { state, why } = said as Record<string, unknown>;
+    if (typeof state !== 'string' || !STATES.includes(state)) return undefined;
+    const reason = whyOf(why);
+    const known = state as HealthState;
+    entries.push([name, reason === undefined ? { state: known } : { state: known, why: reason }]);
+  }
+  // Each a member of its own, whatever its name is: a name every object has is one as well.
+  return entries.length === 0 ? undefined : Object.fromEntries(entries);
+}
+
+/**
  * Read a health file.
  *
  * @returns What the file says, or `undefined` when there is no file, it cannot be read, or it
@@ -144,7 +218,10 @@ function whyOf(value: unknown): HealthWhy | undefined {
  *   those texts say is not checked, nor whether a process can have that id: whoever shows one of
  *   them or asks the system about the process takes care of that. The same holds for the time,
  *   the word and the sentence of `why`, which is left out when it is no reason of a kind this
- *   reader knows.
+ *   reader knows. `services` is left out when it is not what a daemon says of its chat
+ *   services: an object with a member for at least one, each under a name as a chat service
+ *   has one and with a known state. Whether `state` is what those come to together is not
+ *   checked.
  *   Fields it does not know are left out of the result. Never throws, and never waits: what is
  *   no regular file cannot be read, and nothing is read from it.
  */
@@ -156,7 +233,10 @@ export function readHealth(file: string): Health | undefined {
     return undefined;
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
-  const { pid, version, startedAt, state, updatedAt, sandbox, why } = parsed as Record<string, unknown>;
+  const { pid, version, startedAt, state, updatedAt, sandbox, why, services } = parsed as Record<
+    string,
+    unknown
+  >;
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid < 1) return undefined;
   if (!isText(version) || !isText(startedAt) || !isText(updatedAt)) return undefined;
   if (typeof state !== 'string' || !STATES.includes(state)) return undefined;
@@ -164,5 +244,7 @@ export function readHealth(file: string): Health | undefined {
   if (isText(sandbox)) health.sandbox = sandbox;
   const reason = whyOf(why);
   if (reason !== undefined) health.why = reason;
+  const each = servicesOf(services);
+  if (each !== undefined) health.services = each;
   return health;
 }
