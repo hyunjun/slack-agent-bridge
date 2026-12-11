@@ -3,7 +3,8 @@
 > **실험 단계입니다.** Discord 쪽은 문서를 근거로 만들고 테스트용 가짜 Discord로만 검증했습니다. 실제 Discord에서
 > 확인한 결과는 아직 [probes.md](probes.md)에 없습니다. 확인이 끝나면 이 문구를 지웁니다.
 
-머신 하나에 Discord 애플리케이션(봇) 하나가 필요합니다. 한 머신은 Slack과 Discord 가운데 하나로 설정합니다.
+머신 하나에 Discord 애플리케이션(봇) 하나가 필요합니다. 한 머신은 Slack이나 Discord 하나로 설정하거나, 둘을 함께
+설정할 수 있습니다(함께 쓰는 방법은 [README](../README.md)의 "Slack과 Discord를 한 머신에서 함께 쓰기").
 
 ## 준비할 것
 
@@ -78,6 +79,7 @@ node src/cli.ts init --discord
 - 다시 설정하려면 `init --discord --force`를 씁니다(데몬이 돌고 있으면 먼저 `service stop`). 토큰은 실행할 때마다
   다시 묻습니다. 잃어버렸으면 `Reset Token`으로 새로 받습니다.
 - Discord로 설정된 머신에서 `--discord` 없이 `init --force`를 하면 Slack으로 새로 설정합니다.
+- Slack과 함께 쓰는 머신에서는 `init --discord --force`를 쓰지 않습니다. 머신이 Discord 하나로 다시 설정됩니다.
 - 실패하거나 중간에 그만둔 실행은 파일을 쓰지 않습니다. 다만 확인 단계에서 단 반응이나 스레드는 서버에 남을 수
   있고, 다음 실행은 새 코드를 다시 써야 합니다.
 - 한 번 실행할 때마다 Discord가 하루 1,000번 허용하는 접속 시작을 한 번 씁니다.

@@ -1,7 +1,8 @@
 # Agent instructions for this repository
 
-A small daemon that bridges Slack threads to Claude Code and Codex CLI sessions running on the same
-machine. One daemon and one Slack app per machine; there is no central server.
+A small daemon that bridges chat threads (Slack, Discord, or both on one machine) to Claude Code and
+Codex CLI sessions running on the same machine. One daemon per machine and one bot per chat service
+of that machine; there is no central server.
 
 ## Commands
 
