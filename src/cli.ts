@@ -5,7 +5,8 @@
  * | ---------------------------------------------- | ---------------------------------------------------------------- |
  * | `run`                                          | runs the daemon until it is told to stop (`runDaemon`)           |
  * | `doctor [--offline] [--live] [--fit]`          | checks this machine (`runDoctor`) and prints the report          |
- * | `init [--discord] [--force]`                   | sets this machine up: tokens, owner, configuration (`runInit`, `runDiscordInit`) |
+ * | `init [--discord] [--force]`                   | sets this machine up: tokens, owner, configuration (`runInit`, `runDiscordInit`); on a machine that is set up for the other chat service it adds its own |
+ * | `init [--discord] --remove`                    | takes one chat service away from a machine of both (`removeChatService`) |
  * | `project add <directory> [alias] | list | remove <alias> | rename <alias> <new alias> | move <alias> <directory> | default <alias>` | registers the working directories of this machine in the configuration (`project.ts`) |
  * | `service install [--dev] | uninstall | restart | stop | start | status` | manages the service of the bridge on this machine |
  * | `deploy [--force] [--no-ci-check]`             | makes the commit of this working copy the running release (`deploy`) |
@@ -39,16 +40,18 @@
  *   finds it missing, empty or not absolute says so and exits with 1.
  * - `doctor` and `init` need the app manifest of the directory the program lives in
  *   (`manifest/slack-app.json`) for Slack: it names the scopes the Slack app needs. When it
- *   cannot be read or is no JSON, the command says so and exits with 1; `init --force` looks
- *   for a running daemon before it looks for the manifest. On a machine whose configuration
- *   names Discord (`chatServiceOfFile`) nothing needs those scopes: `doctor` has no row of
- *   Slack there, and `init` says there that the machine is set up, and changes nothing. The
- *   two commands do not ask for the manifest on such a machine, and a program that has none
- *   runs them all the same. What they hand on in its place reads the file only when the scopes
- *   are asked for after all (`manifestWhenAsked`). `init --force` starts a machine over for
- *   Slack, whatever its configuration names, and needs the manifest as on every machine.
- *   `init --discord` sets a machine up for Discord and asks for the manifest on no machine,
- *   with `--force` or without. The manifest is never waited for: what stands in its place and
+ *   cannot be read or is no JSON, the command says so and exits with 1; an `init` that looks
+ *   for a running daemon looks for it before it looks for the manifest. On a machine whose
+ *   configuration names Discord (`chatServiceOfFile`) `doctor` has no row of Slack, and where
+ *   `init` adds no Slack to such a machine (its configuration breaks a rule) it says that the
+ *   machine is set up, and changes nothing: there nothing needs those scopes. The two commands
+ *   do not ask for the manifest then, and a program that has none runs them all the same. What
+ *   they hand on in its place reads the file only when the scopes are asked for after all
+ *   (`manifestWhenAsked`). An `init` that adds Slack to a machine of Discord needs the
+ *   manifest as on every machine, and so does `init --force`, which starts a machine over for
+ *   Slack, whatever its configuration names, or Slack alone on a machine of both. `init
+ *   --discord` asks for the manifest on no machine, with `--force` or without, and neither
+ *   does a run with `--remove`. The manifest is never waited for: what stands in its place and
  *   is no regular file (a named pipe, a device, a socket) cannot be read.
  * - Everything the command line says itself is for the person at the terminal, in Korean, one
  *   fact per line (the line of `version` is a name and a number, and a line of `project list`
@@ -101,6 +104,36 @@
  * what lies under the name of the lock does not let it tell, it says that and where the lock
  * lies, asks nothing and exits with 1 as well.
  *
+ * What a run of `init` does, its conversation decides by what `config.json` holds (`init.ts`):
+ * on a machine that is set up for the other chat service it adds its own, and with `--force`
+ * on a machine of both it starts its own over and leaves the other. No run that changes a
+ * machine that is set up runs beside the daemon, which reads its configuration when it starts:
+ * the look for a running daemon is taken by every run with `--force`, by every run with
+ * `--remove`, and by a run with neither that adds. The command line tells such a run before
+ * the terminal is touched, by the rule the conversation adds by (`addsChatService`):
+ * `config.json` can be read as the daemon reads it and holds the section of the other chat
+ * service alone. The two lines name the command as it was run: `init`, `init --discord`, each
+ * with `--force` or `--remove` where that was given.
+ *
+ * A run that adds looks at one thing more, and before it looks for a daemon: the release the
+ * service runs has to read a configuration of both (`readsBothChatServices` of `release.ts`,
+ * asked of the directory the link `<installDir>/current` leads to, as a deploy asks it before
+ * it goes back to a release). Where it does not, the daemon of that release would not start
+ * with what the run is about to write: the command says in one line which release that is and
+ * that it does not begin, in a second to deploy this version first, asks nothing and exits
+ * with 1. A machine without a release has nothing that could fail to read the configuration,
+ * and neither has one whose `current` leads to no directory or is no link, which no deploy
+ * made. A run that starts one chat service over or takes one away writes no section the
+ * machine did not have, and does not look.
+ *
+ * `init --remove` takes Slack away from a machine of both, and `init --discord --remove`
+ * Discord (`removeChatService` of `init.ts`, named by `Wiring.initRemoval` and loaded when the
+ * command runs). It asks nothing, so the terminal is not touched and no manifest is read: the
+ * command looks for a running daemon as `--force` does, and prints the lines the removal
+ * says, to the standard output when the chat service was taken away and to the error output
+ * when it was not, and exits with 0 or with 1. `--remove` together with `--force` is a
+ * command line that was not understood.
+ *
  * `init --discord` is `runDiscordInit` on the same terminal: the conversation that sets the
  * machine up for Discord in the place of Slack. It is handed the questions to Discord (`askBot`,
  * `askApplication` and `askGuilds` of `adapters/discord-check.ts`), the pairing and the proof
@@ -113,7 +146,8 @@
  * that asks Slack is loaded for it, and the app manifest is not read. `--force` means for it
  * what it means for the conversation of Slack, the look for a running daemon included: a
  * daemon of either chat service that runs beside the pairing would see the pairing message as
- * well. The lines about a daemon then name the command as `init --discord --force`.
+ * well. The lines about a daemon then name the command as `init --discord --force`. On a
+ * machine of Slack it adds Discord, after the two looks of a run that adds.
  *
  * `project`: the six forms of `project.ts` for the home directory of the account. `add
  * <directory> [alias]` is `addProject`, which is handed the directory and the alias as they
@@ -280,7 +314,7 @@
 
 import { execFile } from 'node:child_process';
 import { randomInt } from 'node:crypto';
-import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, lstatSync, realpathSync, statSync } from 'node:fs';
 import { hostname, totalmem, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -314,9 +348,12 @@ import type { TerminalInput } from './adapters/terminal.ts';
 import type { AppOptions } from './app.ts';
 import {
   bridgePaths,
+  CHAT_SERVICES,
+  type ChatServiceName,
   type Config,
   chatServiceOfFile,
   loadSecrets,
+  readConfigFile,
   readRegularFile,
   secretValues,
 } from './config.ts';
@@ -326,7 +363,7 @@ import type { DeployDeps } from './deploy.ts';
 import type { DoctorDeps } from './doctor.ts';
 import type { Logger } from './ports.ts';
 import type { ProjectResult } from './project.ts';
-import { bridgeVersion, readRelease } from './release.ts';
+import { bridgeVersion, readRelease, readsBothChatServices } from './release.ts';
 
 /** What `main` needs from the process. Tests replace all of it. */
 export type CliIo = {
@@ -382,7 +419,8 @@ const USAGE = [
   '명령:',
   '  run                                  데몬을 실행합니다. 중지 신호를 받을 때까지 돕니다.',
   '  doctor [--offline] [--live] [--fit]  이 머신을 점검하고 결과를 출력합니다.',
-  '  init [--discord] [--force]           이 머신을 설정합니다: 토큰, 소유자, 설정 파일. --discord를 주면 Slack 대신 Discord로 설정합니다.',
+  '  init [--discord] [--force]           이 머신을 설정합니다: 토큰, 소유자, 설정 파일. --discord를 주면 Slack 대신 Discord로 설정합니다. 다른 서비스로 설정된 머신에서는 그 서비스를 그대로 두고 추가하며, 데몬이 실행 중이면 추가하지 않습니다.',
+  '  init [--discord] --remove            Slack과 Discord를 함께 쓰는 머신에서 한 서비스를 뺍니다: --discord를 주면 Discord, 아니면 Slack. 데몬이 실행 중이면 하지 않습니다.',
   '  project add <디렉터리> [별칭]        디렉터리를 프로젝트로 등록합니다. 별칭을 적지 않으면 디렉터리 이름을 씁니다.',
   '  project list                         등록된 프로젝트를 보여 줍니다.',
   '  project remove <별칭>                프로젝트 등록을 지웁니다. 디렉터리는 그대로 둡니다.',
@@ -403,7 +441,7 @@ const USAGE = [
   '  doctor --offline       Slack에 묻지 않습니다.',
   '  doctor --live          에이전트로 실제 턴을 한 번 실행합니다. 비용이 듭니다.',
   '  doctor --fit           배포가 릴리스를 바꾸기 전에 하는 점검입니다. 실행 중인 데몬은 보지 않습니다.',
-  '  init --force           이미 있는 설정을 새로 만듭니다. 데몬이 실행 중이면 하지 않습니다.',
+  '  init --force           이미 있는 설정을 새로 만듭니다. Slack과 Discord를 함께 쓰는 머신에서는 그 서비스의 설정만 새로 만듭니다. 데몬이 실행 중이면 하지 않습니다.',
   '  service install --dev  현재 릴리스 대신 이 디렉터리의 코드로 실행하게 설치합니다.',
   '  deploy --force         작업 중인 세션이 있어도 배포합니다.',
   '  deploy --no-ci-check   GitHub의 검사 결과를 확인하지 않습니다.',
@@ -428,7 +466,7 @@ const ACCEPTS: {
 } = {
   run: [],
   doctor: ['--offline', '--live', '--fit'],
-  init: ['--force', '--discord'],
+  init: ['--force', '--discord', '--remove'],
   project: { add: [], list: [], remove: [], rename: [], move: [], default: [] },
   service: { install: ['--dev'], uninstall: [], restart: [], stop: [], start: [], status: [] },
   deploy: ['--force', '--no-ci-check'],
@@ -447,14 +485,23 @@ const ARGUMENTS: Readonly<Record<string, readonly [fewest: number, most: number]
   'project default': [1, 1],
 };
 
+/**
+ * The options of a form that do not go together: a command line that gives both of a pair was
+ * not understood.
+ */
+const APART: Readonly<Record<string, readonly (readonly [string, string])[]>> = {
+  init: [['--force', '--remove']],
+};
+
 function isCommand(word: string): word is keyof Commands {
   return Object.hasOwn(ACCEPTS, word);
 }
 
 /**
- * Whether the arguments of a command are the ones it takes: known options, each at most once,
- * and as many arguments that are no options as its form takes. A word that begins with `-` is
- * an option, and an empty word is no argument.
+ * Whether the arguments of a command are the ones it takes: known options, each at most once
+ * and none beside one it does not go together with, and as many arguments that are no options
+ * as its form takes. A word that begins with `-` is an option, and an empty word is no
+ * argument.
  */
 function understood(name: keyof Commands, args: readonly string[]): boolean {
   const accepted = ACCEPTS[name];
@@ -475,7 +522,9 @@ function understood(name: keyof Commands, args: readonly string[]): boolean {
   const words = rest.filter((arg) => !arg.startsWith('-'));
   if (words.length < fewest || words.length > most || words.includes('')) return false;
   const given = rest.filter((arg) => arg.startsWith('-'));
-  return given.every((arg, index) => options.includes(arg) && given.indexOf(arg) === index);
+  if (!given.every((arg, index) => options.includes(arg) && given.indexOf(arg) === index)) return false;
+  const apart = (Object.hasOwn(APART, form) ? APART[form] : undefined) ?? [];
+  return !apart.some((pair) => pair.every((option) => given.includes(option)));
 }
 
 /** Print a text that ends with a line break, line by line. */
@@ -1042,6 +1091,41 @@ function namesDiscord(home: string): boolean {
 }
 
 /**
+ * Whether `init` for a chat service, run without `--force` and without `--remove`, adds that
+ * chat service to the machine: its `config.json` can be read as the daemon reads it, and holds
+ * the section of the other chat service alone. That is the rule by which the conversation
+ * itself adds (`init.ts`). A home directory in which the bridge cannot name its configuration
+ * has no machine to add to.
+ */
+function addsChatService(home: string, service: ChatServiceName): boolean {
+  try {
+    const file = join(bridgePaths(home).configDir, 'config.json');
+    return !Object.hasOwn(readConfigFile(file, { home }, CHAT_SERVICES), service);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The version of the release the service runs, where that release could not read a
+ * `config.json` that holds the sections of both chat services (`readsBothChatServices`): the
+ * release the link `<installDir>/current` leads to. Undefined where it reads such a file, and
+ * where there is no such release: no link, a link that leads to no directory, and what is no
+ * link, which no deploy made.
+ */
+function releaseOfOne(home: string): string | undefined {
+  try {
+    const current = join(bridgePaths(home).installDir, 'current');
+    if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink() !== true) return undefined;
+    const dir = realpathSync(current);
+    if (!statSync(dir).isDirectory()) return undefined;
+    return readsBothChatServices(dir) ? undefined : bridgeVersion(dir);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * The app manifest a command hands on (see the rules for every command in the header): read
  * now, unless the configuration of the machine names Discord, where nothing needs it.
  * @throws a `CliError` that says so when the manifest is needed and cannot be read.
@@ -1129,6 +1213,12 @@ export type Wiring = {
       'pairInChannel' | 'proveChannel' | 'PAIRING_CODE_DIGITS'
     >;
   }>;
+  /**
+   * What `init --remove` takes a chat service away with: `removeChatService` of `init.ts`,
+   * loaded when this is called and not before. A wiring may name none: `init --remove` then
+   * says that it cannot take a chat service away, and exits with 1.
+   */
+  initRemoval?(): Promise<Pick<typeof import('./init.ts'), 'removeChatService'>>;
   modules: Modules;
 };
 
@@ -1190,6 +1280,7 @@ export function processWiring(
       ]);
       return { init, check, pairing };
     },
+    initRemoval: () => import('./init.ts'),
     modules: {
       doctor: () => import('./doctor.ts'),
       slackCheck: () => import('./adapters/slack-check.ts'),
@@ -1392,30 +1483,47 @@ async function doctorCommand({ io, args }: CommandContext, wiring: Wiring): Prom
 
 async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promise<number> {
   const home = homeOf(io.env);
-  if (args.includes('--force')) {
+  const service: ChatServiceName = args.includes('--discord') ? 'discord' : 'slack';
+  const force = args.includes('--force');
+  const remove = args.includes('--remove');
+  // Without either option the run adds its chat service where the machine is set up for the other one.
+  const adds = !force && !remove && addsChatService(home, service);
+  if (force || remove || adds) {
+    // The command as a line names it, in whichever order its options were given.
+    const words = ['init', ...(service === 'discord' ? ['--discord'] : [])];
+    const named = [...words, ...(force ? ['--force'] : []), ...(remove ? ['--remove'] : [])].join(' ');
+    const notBegun = `${named}${named === 'init' ? '을' : '를'} 시작하지 않았습니다`;
+    if (adds) {
+      // Looked at first: a daemon that is stopped for this run would not start from that release again.
+      const version = releaseOfOne(home);
+      if (version !== undefined) {
+        io.printError(
+          `지금 릴리스(${version})는 Slack과 Discord 항목이 함께 있는 config.json을 읽지 못해 ${notBegun}.`,
+        );
+        io.printError('deploy로 이 버전을 먼저 배포한 뒤 다시 실행해 주세요.');
+        return EXIT.failed;
+      }
+    }
     // Asked before the terminal is touched: the pairing must not share the app's connection with a daemon.
     const lock = join(bridgePaths(home).stateDir, LOCK_FILE);
-    // The command as a line names it, in whichever order its two options were given.
-    const named = args.includes('--discord') ? 'init --discord --force' : 'init --force';
     let daemon: number | undefined;
     try {
       daemon = await wiring.daemon(home);
     } catch (error) {
-      io.printError(
-        `데몬이 실행 중인지 확인하지 못해 ${named}를 시작하지 않았습니다 (${nameAndCode(error)}).`,
-      );
+      io.printError(`데몬이 실행 중인지 확인하지 못해 ${notBegun} (${nameAndCode(error)}).`);
       io.printError(`${lock} 경로에 있는 것을 확인해 주세요.`);
       return EXIT.failed;
     }
     if (daemon !== undefined) {
-      io.printError(`데몬이 실행 중이어서 ${named}를 시작하지 않았습니다 (pid ${daemon}).`);
+      io.printError(`데몬이 실행 중이어서 ${notBegun} (pid ${daemon}).`);
       io.printError('service stop으로 데몬을 멈춘 뒤 다시 실행해 주세요.');
       return EXIT.failed;
     }
   }
-  if (args.includes('--discord')) return initForDiscord(home, args.includes('--force'), wiring);
-  // A run that starts the machine over sets it up for Slack, whatever it is set up for now.
-  const manifest = args.includes('--force') ? readManifest(io.root) : manifestFor(io.root, home);
+  if (remove) return removeService(io, home, service, wiring);
+  if (service === 'discord') return initForDiscord(home, force, wiring);
+  // A run that starts over or adds sets Slack up, whatever the machine is set up for now.
+  const manifest = force || adds ? readManifest(io.root) : manifestFor(io.root, home);
   const [init, terminal, slack] = await Promise.all([
     wiring.modules.init(),
     wiring.modules.terminal(),
@@ -1429,7 +1537,7 @@ async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promis
       prompter,
       hostname: hostname(),
       manifest,
-      force: args.includes('--force'),
+      force,
       slack: {
         askBotToken: (token) => slack.askBotToken(token),
         askAppToken: (token) => slack.askAppToken(token),
@@ -1459,6 +1567,28 @@ async function initCommand({ io, args }: CommandContext, wiring: Wiring): Promis
       // The conversation is over and its outcome stands, also when the terminal cannot be let go of.
     }
   }
+}
+
+/**
+ * `init --remove` (see the header): takes one chat service away with the removal the wiring
+ * names, and prints what the removal says. The command has looked for a running daemon by then.
+ */
+async function removeService(
+  io: CliIo,
+  home: string,
+  service: ChatServiceName,
+  wiring: Wiring,
+): Promise<number> {
+  const load = wiring.initRemoval?.bind(wiring);
+  if (load === undefined) throw new CliError('이 프로그램으로는 채팅 서비스를 뺄 수 없습니다.');
+  const { removeChatService } = await load();
+  const result = removeChatService(home, service);
+  const removed = result.outcome === 'removed';
+  for (const line of result.lines) {
+    if (removed) io.print(line);
+    else io.printError(line);
+  }
+  return removed ? EXIT.ok : EXIT.failed;
 }
 
 /**

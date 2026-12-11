@@ -93,7 +93,10 @@
  *    does not, it is the conversation of the owner's direct messages with the bot, and the
  *    owner is told once the bridge knows which that is: from the first direct message on.
  *    A front that is opened again, for a new connection, hands what it says to the port of
- *    that connection from then on, closes the bridge it made before and makes a new one.
+ *    that connection from then on, closes the bridge it made before and makes a new one. That
+ *    is also how a front comes back that was set aside (step 4): from then on it is a front
+ *    like any other, and what its outbox still holds leaves through the new port when the
+ *    outbox asks again, by its own rules.
  * 4. `close()`: the bridge of every front takes no more events, and the timers of the tasks
  *    that wait for their project are stopped. The caller closes the connections after it.
  *    `Front.setAside()` is for a front whose connection is gone for good while the machine goes
@@ -106,8 +109,12 @@
  *    the stop comes: the runtime is not over before what the previous run left running is
  *    killed and its sessions are settled (`ProcessPort` bounds how long a kill takes). What is
  *    still to be sent gets `SHUTDOWN_SEND_MS` to leave, on every front that was opened at once
- *    and in that one time for all of them (a front that was never opened lets none of it leave
- *    and is not waited for); then nothing is sent any more.
+ *    and in that one time for all of them; then nothing is sent any more. Two kinds of front
+ *    let nothing leave and are not waited for: one that was never opened, and, on a machine of
+ *    several chat services, one that is set aside and cannot send, because its chat service
+ *    refused the app the last time the front asked it something. What such a front still has
+ *    to say would sit out the whole of that time for nothing. A front that is set aside while
+ *    its chat service takes what it sends is waited for as any other.
  *    Where a message of a session is posted in that time, its place is still recorded
  *    (`Sessions.shutdown`): the card of a request that the stop cancelled is replaced by its
  *    outcome, in the same stop where the time allows, and the header of a task keeps its place
@@ -291,7 +298,8 @@ export type Front = {
   bridge(): Bridge | undefined;
   /**
    * The connection of this chat service is gone for good while the machine goes on: take no
-   * more events of it, and stop its tasks that are at work. Step 4 of the header.
+   * more events of it, and stop its tasks that are at work. Step 4 of the header. It is set
+   * aside until it is opened again.
    */
   setAside(): void;
 };
@@ -348,6 +356,12 @@ type Gate = {
   open(chat: ChatPort): void;
   shut(): void;
   isOpen(): boolean;
+  /**
+   * Whether the chat service refused the app (`unauthorized`) the last time the port of the
+   * gate answered a request of a front that has places of its own. False for the one front of
+   * a machine of one chat service, of which nobody asks.
+   */
+  refuses(): boolean;
 };
 
 /**
@@ -360,16 +374,34 @@ type Gate = {
  *
  * `owns`, where there is one, says which conversations are the front's own. A request for any
  * other place is rejected as `rejected` at once, before the port is asked and whether the gate
- * is open or not; a place that names no conversation is nobody's.
+ * is open or not; a place that names no conversation is nobody's. Such a gate also keeps what
+ * its port answered last, as far as that says whether the chat service accepts the app: a
+ * request it refused as `unauthorized` says that it does not, one that got through says that it
+ * does, and so does a new port. Nothing is put around a request for that: the outbox is handed
+ * what the port returned.
  */
 function held(owns: Owns | undefined): Gate {
   let state: 'held' | 'open' | 'shut' = 'held';
   /** The port of the connection the gate was opened with last. */
   let port: ChatPort | undefined;
+  /** Whether the last answer of the port said that the chat service does not accept the app. */
+  let refusing = false;
   let release: () => void = () => {};
   const opened = new Promise<void>((resolve) => {
     release = resolve;
   });
+  /** Keep what a request comes to, and hand the request itself on. */
+  const noting = <T>(asked: Promise<T>): Promise<T> => {
+    asked.then(
+      () => {
+        refusing = false;
+      },
+      (error: unknown) => {
+        if (error instanceof ChatError && error.code === 'unauthorized') refusing = true;
+      },
+    );
+    return asked;
+  };
   /**
    * Make a request of the port. There is one from the first `open` on, which is before any
    * request is let through.
@@ -384,6 +416,7 @@ function held(owns: Owns | undefined): Gate {
       if (conversation === undefined || !owns(conversation)) {
         return Promise.reject(new ChatError('rejected', NOT_ITS_PLACE));
       }
+      return noting(state === 'open' ? through(request) : opened.then(() => through(request)));
     }
     // Open, a request goes straight through: the outbox sees the chat port itself.
     return state === 'open' ? through(request) : opened.then(() => through(request));
@@ -398,6 +431,8 @@ function held(owns: Owns | undefined): Gate {
     open(chat) {
       if (state === 'shut') return;
       port = chat;
+      // Nothing says of the port of a new connection that its chat service refuses the app.
+      refusing = false;
       if (state !== 'held') return;
       state = 'open';
       release();
@@ -407,6 +442,7 @@ function held(owns: Owns | undefined): Gate {
       if (state === 'held') state = 'shut';
     },
     isOpen: () => state === 'open',
+    refuses: () => refusing,
   };
 }
 
@@ -488,6 +524,8 @@ type Built = {
   ownerDmKey: string;
   announcedKey: string;
   bridge: Bridge | undefined;
+  /** Whether the front is set aside: from `Front.setAside()` until it is opened again. */
+  aside: boolean;
 };
 
 /** Put the runtime of one machine together. See the header. */
@@ -552,6 +590,7 @@ export function createRuntime(parts: RuntimeParts): Runtime {
       ownerDmKey: index === 0 ? OWNER_DM_KEY : `${OWNER_DM_KEY}.${service.name}`,
       announcedKey: index === 0 ? ANNOUNCED_KEY : `${ANNOUNCED_KEY}.${service.name}`,
       bridge: undefined,
+      aside: false,
     };
   });
   const [first] = built;
@@ -665,6 +704,8 @@ export function createRuntime(parts: RuntimeParts): Runtime {
     const { service, profile, renderer, owns } = front;
     // It throws for a bot that is not the configured one, before anything is let through.
     const owner = service.ownerOf(identity);
+    // A front that was set aside is back with the connection it is opened for.
+    front.aside = false;
     front.gate.open(chat);
     // The bridge of the connection before takes no more events: this one takes them from here on.
     front.bridge?.close();
@@ -738,6 +779,7 @@ export function createRuntime(parts: RuntimeParts): Runtime {
     open: (identity, chat) => open(front, identity, chat),
     bridge: () => front.bridge,
     setAside() {
+      front.aside = true;
       front.bridge?.close();
       for (const record of sessions.list()) {
         if (ownerAt !== undefined && frontOf(ownerAt, record.thread.channel) !== front) continue;
@@ -781,7 +823,9 @@ export function createRuntime(parts: RuntimeParts): Runtime {
       // A stop that comes while what the previous run left is being settled does not end the
       // runtime before that run's processes are killed: see step 5 of the header.
       if (recovering !== undefined) await recovering.catch(() => {});
-      const sending = built.filter((front) => front.gate.isOpen());
+      // A front that is set aside and whose chat service refuses the app can send nothing: what
+      // it still has to say would wait out the whole time for nothing.
+      const sending = built.filter((front) => front.gate.isOpen() && !(front.aside && front.gate.refuses()));
       if (sending.length > 0) {
         let cancelDeadline: () => void = () => {};
         await Promise.race([
@@ -796,7 +840,7 @@ export function createRuntime(parts: RuntimeParts): Runtime {
         // When everything left in time, the deadline is not left to run out behind the stop.
         cancelDeadline();
       }
-      // A front that was never opened lets nothing leave, now or later: there is nothing to wait for.
+      // A front that was not waited for lets nothing leave, now or later: there is nothing to wait for.
       for (const front of built) {
         front.gate.shut();
         front.outbox.stop();

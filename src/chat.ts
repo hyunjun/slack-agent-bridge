@@ -20,6 +20,7 @@
  * | `ownerChannel`                              | none: the conversation the owner's first direct message opens | `discord.channelId`, the machine channel       |
  * | the bot that connected is the configured one | when its workspace is `slack.teamId`                    | when its application is `discord.applicationId`     |
  * | the owner identity: workspace, owner, app   | `slack.teamId`, `slack.ownerUserId`, the app of the bot  | `discord.guildId`, `discord.ownerUserId`, `discord.applicationId` |
+ * | `again`, what a try to connect again may cost | nothing, ever                                          | a session start, nothing, or the try is never made  |
  *
  * Whose a place is (`ownerOfPlace`): on a machine of several chat services every conversation
  * belongs to exactly one of them, and with it every message, thread and record that stands in
@@ -63,39 +64,60 @@
  * loads the adapter of each chat service it is configured for and nothing of one it is not, and
  * a module that asks this one for a chat profile or a name loads no client at all.
  *
- * What a connection says of itself, beside whether it is up (`onConnection`), only the
- * connection of Discord says:
+ * What a connection says of itself, beside whether it is up (`onConnection`):
  *
- * - why it is not up (`onWait`). Few session starts are left, and its gateway client does not
- *   identify before a time (`session_starts`). Or Discord cannot be reached, and the adapter
- *   goes on trying (`unreachable`): a question of the start got no answer, or an attempt to
- *   connect came to nothing, while the connection starts and after it has started. What it said
- *   holds until it says something else, and until it is connected: a connection that is up
- *   waits for nothing, and says so by being up. When the time it waits until has come, and when
- *   Discord has answered while nothing is connected yet, it says that it waits for nothing it
- *   knows of any more: the time it names is never one that has passed;
+ * - why it is not up (`onWait`), which only the connection of Discord says. Few session starts
+ *   are left, and its gateway client does not identify before a time (`session_starts`). Or
+ *   Discord cannot be reached, and the adapter goes on trying (`unreachable`): a question of
+ *   the start got no answer, or an attempt to connect came to nothing, while the connection
+ *   starts and after it has started. What it said holds until it says something else, and until
+ *   it is connected: a connection that is up waits for nothing, and says so by being up. When
+ *   the time it waits until has come, and when Discord has answered while nothing is connected
+ *   yet, it says that it waits for nothing it knows of any more: the time it names is never one
+ *   that has passed;
  * - that it has ended for good (`onEnded`), once, after it said that it is not connected: with
  *   the reason, and with one sentence that says what happened and what a person does about it.
- *   The sentence is the one a start that such an end rejects is rejected with: the words of the
- *   gateway client for the end, and behind them the advice of the adapter;
- * - that it refuses to start (`onRefused`), once, before its start rejects: with the word for
- *   what is wrong, and with one sentence that says it and what a person does about it. The
- *   sentence is the adapter's own for the reason (`StartRefusedError`), or this module's for a
- *   bot of another application than the configured one. It holds nothing Discord wrote: what
- *   Discord refused a question with stands in the error the start rejects with, and nowhere
- *   else. A start that ends over anything else says no such thing: one that was stopped, one
- *   whose connection ended for good, which `onEnded` says, and one that fails for a reason
- *   nobody has a sentence for.
+ *   The sentence is the one a start that such an end rejects is rejected with. Of Discord it is
+ *   the words of the gateway client for the end, and behind them the advice of the adapter. The
+ *   connection of Slack ends for good for one reason: no socket is open, and Slack refuses the
+ *   app-level token for the next one (`adapters/slack.ts`, "The connection");
+ * - that it refuses to start (`onRefused`), which only the connection of Discord says, once,
+ *   before its start rejects: with the word for what is wrong, and with one sentence that says
+ *   it and what a person does about it. The sentence is the adapter's own for the reason
+ *   (`StartRefusedError`), or this module's for a bot of another application than the
+ *   configured one. It holds nothing Discord wrote: what Discord refused a question with stands
+ *   in the error the start rejects with, and nowhere else. A start that ends over anything else
+ *   says no such thing: one that was stopped, one whose connection ended for good, which
+ *   `onEnded` says, and one that fails for a reason nobody has a sentence for.
  *
- * The connection of Slack says none of the three: its client connects again by itself for as
- * long as it runs, there is no end of it that a person would have to repair, and a start of it
- * that fails says why in its error alone.
+ * The connection of Slack says one of the three, the end. While Slack cannot be reached its
+ * clients connect again by themselves, and nothing is said of that but that the connection is
+ * not up; and a start of it that fails says why in its error alone.
  *
- * The Discord adapter says what it knows itself: what its connection is through the one
- * listener for its status (`DiscordStatus`), and that it refuses to start through the error its
- * start rejects with, which is this module's own where the start ends over its judgement of
- * the bot. This module hands that on, and reads nothing out of a log: the sentences of a log
- * are the adapter's to change.
+ * Each adapter says what it knows itself: the one of Discord what its connection is through the
+ * one listener for its status (`DiscordStatus`), and that it refuses to start through the error
+ * its start rejects with, which is this module's own where the start ends over its judgement of
+ * the bot; the one of Slack that its connection has ended through its own hook for that. This
+ * module hands that on, and reads nothing out of a log: the sentences of a log are the
+ * adapter's to change.
+ *
+ * What a try may cost (`ChatService.again`): the daemon of a machine of several chat services
+ * goes on without one that failed and tries it again by itself (`app.ts`). A try is a start of
+ * that chat service, from its secrets file on, and what a start may cost is the chat service's
+ * to say, by how the last start or connection failed (`ConnectionFailure`):
+ *
+ * - Slack: nothing (`free`), whatever failed. A start asks Slack over HTTP and opens a socket,
+ *   and Slack counts neither.
+ * - Discord: a start that reaches the gateway identifies, and Discord allows a bot a number of
+ *   those a day (a session start). After a refusal of the start that came before the gateway
+ *   was asked (a question over HTTP gave it, or the daemon could not use the secrets file), a
+ *   try costs nothing: while the cause is there, the try is refused again in the same place.
+ *   After an end the gateway gave, after the one refusal that comes behind an Identify
+ *   (`other_bot`) and after a failure the connection had no word for, a try may spend a
+ *   session start on a cause that is still there (`costs`): no question shows it repaired.
+ *   After an end over a close code that only another version of the bridge mends
+ *   (`close_code`), no try is made (`never`): nothing on this machine changes what Discord
+ *   answers, and a deploy starts the daemon again.
  */
 
 import type { DiscordAdapterOptions, DiscordStatus, StartRefusalReason } from './adapters/discord.ts';
@@ -170,6 +192,20 @@ export type StartRefusal = {
  * than the configuration names.
  */
 export type DiscordRefusalReason = StartRefusalReason | 'other_application';
+
+/**
+ * How a start or a connection of a chat service failed, as its connection said it: that it
+ * ended for good, that it refused to start, or neither, where the connection had no word for
+ * the failure.
+ */
+export type ConnectionFailure = { ended?: ConnectionEnd; refused?: StartRefusal };
+
+/**
+ * What a try to connect a chat service again may cost that chat service: nothing (`free`),
+ * something the chat service counts and allows only so much of (`costs`), or the try is not to
+ * be made at all (`never`). See "What a try may cost" at the top of this file.
+ */
+export type TryCost = 'free' | 'costs' | 'never';
 
 /**
  * Where the clients of a chat service go in place of the real service, and what they wait by in
@@ -285,6 +321,11 @@ export type ChatService = {
     secrets: Readonly<Record<string, string>>,
     file: string,
   ): (hooks: ChatHooks) => Promise<ChatConnection>;
+  /**
+   * What a try to connect this chat service again may cost it, after a start or a connection
+   * of it failed in this way. Nothing is asked of anybody: the answer is read off the failure.
+   */
+  again(failure: ConnectionFailure): TryCost;
 };
 
 function required(secrets: Readonly<Record<string, string>>, name: string, file: string): string {
@@ -312,7 +353,7 @@ function slackOf(config: SlackConfig): ChatService {
     connector(secrets, file) {
       const botToken = required(secrets, SLACK_BOT_TOKEN, file);
       const appToken = required(secrets, SLACK_APP_TOKEN, file);
-      return async ({ logger, onInbound, onConnection, overrides }) => {
+      return async ({ logger, onInbound, onConnection, onEnded, overrides }) => {
         const { createSlackAdapter } = await import('./adapters/slack.ts');
         return createSlackAdapter({
           botToken,
@@ -321,11 +362,20 @@ function slackOf(config: SlackConfig): ChatService {
           ...(overrides?.slackApiUrl === undefined ? {} : { slackApiUrl: overrides.slackApiUrl }),
           onInbound,
           onConnection,
+          // The end as the adapter says it: its word for the reason, and its sentence.
+          onEnded: ({ reason, sentence }) => onEnded?.({ reason, sentence }),
         });
       };
     },
+    again: () => 'free',
   };
 }
+
+/** The end of the gateway of Discord after which no try is made: only another version of the bridge mends it. */
+const NEVER_TRIED_AGAIN: Extract<DiscordStatus, { state: 'ended' }>['reason'] = 'close_code';
+
+/** The refusal of a start of Discord that comes behind an Identify: the start had spent a session start. */
+const REFUSED_BEHIND_AN_IDENTIFY: StartRefusalReason = 'other_bot';
 
 /** What `ownerOf` says of a bot of Discord that belongs to another application than the configured one. */
 const OTHER_APPLICATION = 'the Discord bot token belongs to another application than the configuration names';
@@ -481,6 +531,12 @@ function discordOf(config: DiscordConfig): ChatService {
           stop: () => adapter.stop(),
         };
       };
+    },
+    again({ ended, refused }) {
+      if (ended !== undefined) return ended.reason === NEVER_TRIED_AGAIN ? 'never' : 'costs';
+      // A failure the connection had no word for: nothing says that the gateway was not asked.
+      if (refused === undefined) return 'costs';
+      return refused.reason === REFUSED_BEHIND_AN_IDENTIFY ? 'costs' : 'free';
     },
   };
 }

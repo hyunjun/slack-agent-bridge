@@ -16,6 +16,36 @@
  * - With default settings a rate limit on one call stalls every call of that client, a request never
  *   times out, and a long outage ends in an unhandled rejection. The sending client rejects rate
  *   limits at once and does not retry; the receiving clients retry for ever at a capped interval.
+ * - The Socket Mode client makes its connection again by calling its own `start()`: after a socket
+ *   is lost, and when Slack asks for a planned refresh. When Slack then refuses the app-level
+ *   token (`APP_TOKEN_REFUSALS`), the client gives the connection up and rejects inside its own
+ *   listener, where nobody waits for it: a process would end over a rejection nothing handled.
+ *   The adapter stands in front of that `start()` and takes the refusal itself ("The connection").
+ *
+ * # The connection
+ *
+ * The adapter says whether a socket that delivers events is open (`onConnection`). While Slack
+ * cannot be reached, or answers the question for a new connection with anything but a refusal of
+ * the app-level token, the clients go on asking, and nothing is said but that.
+ *
+ * The connection has ended for good when no socket is open and Slack refuses the app-level token
+ * for the next one: the token was revoked, or the app, the account or the workspace behind it
+ * was disabled. The adapter then says so once (`onEnded`), after it said that the connection is
+ * gone: with the reason, and with one sentence that names the answer of Slack and says what a
+ * person does about it. A line of the log says it as well. No connection is made again: a
+ * person has to repair something first. A `start()` that is still under way when that happens
+ * (its first socket was lost before Slack said hello) rejects with the sentence. Where Slack
+ * refuses the token for the new connection of a planned refresh, the one that is open stays and
+ * goes on delivering events: a line of the log says so, and the end is said when that connection
+ * is gone in its turn. The same holds where the socket that is still open is one a planned
+ * refresh had replaced, and the newer one was lost: the Socket Mode client asks for no
+ * connection once that socket is gone, so the end is said then, with the answer Slack gave.
+ * Nothing is said once `stop()` was called. What `onEnded` throws is logged and changes nothing.
+ *
+ * A refusal of the token for the first connection, the one `start()` asks for, is no end of a
+ * connection: `start()` rejects with the answer of Slack, as it does for every token Slack
+ * refuses. Whatever else the Socket Mode client rejects with inside its own listeners is left
+ * as it is. None of the answers of `APP_TOKEN_REFUSALS` was observed on the real service.
  *
  * What goes out follows `ChatPort` in `ports.ts`. Not everything about it was measured on the real
  * service. The error codes Slack answers with and what each of them means are written from memory
@@ -58,6 +88,20 @@ import { toInboundAction, toInboundMessage } from './slack-text.ts';
 /** Whether a Socket Mode connection that can deliver events is open. */
 export type ConnectionState = 'connected' | 'disconnected';
 
+/** The word of the adapter for why a connection ended for good: Slack refused the app-level token. */
+export type SlackEndReason = 'app_token_refused';
+
+/** A connection that has ended for good: none is made again before a person has repaired something. */
+export type SlackEnd = {
+  reason: SlackEndReason;
+  /**
+   * What happened and what a person does about it: one sentence in fixed words of the adapter,
+   * with the error code Slack answered with, which is one of `APP_TOKEN_REFUSALS`. It holds no
+   * token, no id and nothing else Slack sent.
+   */
+  sentence: string;
+};
+
 /** Who this app is, as Slack reports it once connected. */
 export type SlackIdentity = { botUserId: string; teamId: string; appId: string };
 
@@ -86,6 +130,11 @@ export type SlackAdapterOptions = {
   /** Called when the connection state changes, never twice in a row with the same state. */
   onConnection?(state: ConnectionState): void;
   /**
+   * Called once when the connection has ended for good, after `onConnection` heard that it is
+   * gone, and never once `stop()` was called. What it throws is logged and changes nothing.
+   */
+  onEnded?(end: SlackEnd): void;
+  /**
    * How long one Web API request may take before it fails, 30 seconds by default. A whole number
    * from 1 to 600000; there is no way to switch the timeout off.
    */
@@ -100,13 +149,15 @@ export type SlackAdapter = {
    * Check the bot token, open the Socket Mode connection and report who this app is.
    *
    * While Slack cannot be reached this keeps trying and stays pending. It rejects when Slack refuses
-   * a token or does not say who the app is, and when `stop()` is called before it is done. It can be
-   * called once: an adapter that was started cannot be started again, whatever became of the start.
+   * a token or does not say who the app is, and when `stop()` is called before it is done. It
+   * rejects with the sentence of the end when the connection ends for good while it is under
+   * way, which `onEnded` has heard by then. It can be called once: an adapter that was started
+   * cannot be started again, whatever became of the start.
    */
   start(): Promise<SlackIdentity>;
   /**
-   * Close the connection for good. Resolves once the socket is closed; `onConnection` is not called
-   * for it. A `start()` that is still under way rejects and opens no socket afterwards. If the
+   * Close the connection for good. Resolves once the socket is closed; neither `onConnection` nor
+   * `onEnded` is called for it. A `start()` that is still under way rejects and opens no socket afterwards. If the
    * adapter is trying to reach Slack at that moment, the attempt in flight still finishes and is
    * the last one. Does nothing before `start()`.
    */
@@ -125,6 +176,25 @@ const STOP_DEADLINE_MS = 5_000;
 
 /** Why a `start()` or a reconnect ended when `stop()` was called in the middle of it. */
 const STOPPED = 'the Slack adapter was stopped';
+
+/**
+ * The error codes with which Slack refuses the app-level token for good where a connection is
+ * asked for (`apps.connections.open`): the ones over which the pinned Socket Mode client gives
+ * the connection up (its `UnrecoverableSocketModeStartError`). The list is copied from that
+ * client. None of the codes was observed on the real service, and neither was which of them
+ * Slack answers with for a token that was revoked and which for an app that was disabled.
+ */
+export const APP_TOKEN_REFUSALS: readonly string[] = Object.freeze([
+  'not_authed',
+  'invalid_auth',
+  'account_inactive',
+  'user_removed_from_team',
+  'team_disabled',
+]);
+
+/** What a person does about an app-level token Slack refuses, as the sentence of an end says it. */
+const APP_TOKEN_REPAIR =
+  'give the bridge a valid app-level token of an app that is installed and enabled in its workspace, and start it again';
 
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
@@ -823,7 +893,7 @@ function payload(value: unknown): SlackPayload {
  * API URL or the request timeout is not acceptable.
  */
 export function createSlackAdapter(options: SlackAdapterOptions): SlackAdapter {
-  const { botToken, appToken, logger, onInbound, onConnection } = options;
+  const { botToken, appToken, logger, onInbound, onConnection, onEnded } = options;
   if (botToken === '' || appToken === '') throw new Error('Slack tokens must not be empty');
   const apiUrl = resolveApiUrl(options.slackApiUrl);
   const timeoutMs = resolveTimeout(options.requestTimeoutMs);
@@ -898,13 +968,92 @@ export function createSlackAdapter(options: SlackAdapterOptions): SlackAdapter {
     helloApp = helloAppId(data) ?? helloApp;
   });
 
+  /** Whether a socket that delivers events is open, as `onConnection` heard last. */
+  let connected = false;
+  /**
+   * A refusal of the app-level token that is said as the end once no socket is open: Slack gave
+   * it while a socket was open after which the Socket Mode client asks for no connection.
+   */
+  let unsaid: { code: string; cause: unknown } | undefined;
   const stopWatching = watchConnection(receiver.client, (state) => {
+    connected = state === 'connected';
     try {
       onConnection?.(state);
     } catch (error) {
       logger.error('slack: connection callback failed', { error: redact(describe(error)) });
     }
+    if (!connected && unsaid !== undefined) end(unsaid.code, unsaid.cause);
   });
+
+  /** How the connection ended for good, once it has. */
+  let over: SlackEnd | undefined;
+  /** Rejects a `start()` that is under way when the connection ends for good meanwhile. */
+  let endStart: (error: Error) => void = () => {};
+  const endedMeanwhile = new Promise<never>((_resolve, reject) => {
+    endStart = reject;
+  });
+  // A start that is through, or was never made, does not ask what became of the connection.
+  endedMeanwhile.catch(() => {});
+
+  /**
+   * Say that the connection has ended for good because Slack refused the app-level token: once,
+   * and not once `stop()` was called.
+   * @param code The error code Slack answered with: one of `APP_TOKEN_REFUSALS`.
+   * @param cause What the Socket Mode client rejected with.
+   */
+  function end(code: string, cause: unknown): void {
+    if (over !== undefined || stopped()) return;
+    const sentence = `Slack refused the app-level token when the connection was made again (${code}): ${APP_TOKEN_REPAIR}`;
+    over = { reason: 'app_token_refused', sentence };
+    logger.error('slack: the connection has ended for good and is not made again', {
+      reason: over.reason,
+      code,
+    });
+    try {
+      onEnded?.(over);
+    } catch (error) {
+      logger.error('slack: connection callback failed', { error: redact(describe(error)) });
+    }
+    endStart(new Error(sentence, { cause }));
+  }
+
+  // The Socket Mode client makes its connection again by calling its own `start()`, and what
+  // that rejects with it throws on inside its own listener. So the adapter stands in front of
+  // the method: a refusal of the app-level token for a call the client made itself is taken
+  // here, and the call resolves for the client, which reads nothing out of it and leaves the
+  // connection alone from then on.
+  const socketMode = receiver.client;
+  const makeConnection = socketMode.start.bind(socketMode);
+  /**
+   * True from the moment the adapter's own start asks for the first connection until the client's
+   * `start()` is entered for that call: every other call of it is one the client made itself.
+   */
+  let ownCall = false;
+  socketMode.start = async () => {
+    const own = ownCall;
+    ownCall = false;
+    try {
+      return await makeConnection();
+    } catch (error) {
+      const code = platformCode(error);
+      // A refusal for the first connection is the rejection of `start()`, as for every token
+      // Slack refuses. What is no refusal of the token is the client's own to deal with.
+      if (own || code === undefined || !APP_TOKEN_REFUSALS.includes(code)) throw error;
+      if (connected && !stopped()) {
+        logger.warn(
+          'slack: Slack refused the app-level token for a new connection; the one that is open stays',
+          { code },
+        );
+        // The client asks again when the socket it uses is gone. Where that one is gone already,
+        // the socket that is open is one a refresh had replaced, and nothing asks after it.
+        if (socketMode.websocket?.readyState === undefined) unsaid = { code, cause: error };
+      } else {
+        end(code, error);
+      }
+      // The answer of Slack, as the Web API gives it: no connection was made.
+      return { ok: false, error: code };
+    }
+  };
 
   const sender = new WebClient(botToken, {
     slackApiUrl: apiUrl,
@@ -928,6 +1077,7 @@ export function createSlackAdapter(options: SlackAdapterOptions): SlackAdapter {
     // The Socket Mode client forgets an earlier disconnect() when it is started, so this check and
     // the call below must stay together, with nothing awaited in between.
     refuseWhenStopped();
+    ownCall = true;
     await app.start();
     refuseWhenStopped();
     return { botUserId: auth.user_id, teamId: auth.team_id, appId: helloApp ?? auth.app_id };
@@ -936,11 +1086,17 @@ export function createSlackAdapter(options: SlackAdapterOptions): SlackAdapter {
   async function start(): Promise<SlackIdentity> {
     if (started) throw new Error('the Slack adapter was already started');
     started = true;
-    const { botUserId, teamId, appId } = await connect().catch((error: unknown) => {
-      // Whatever a stop() in the middle made the clients fail with, the reason is the stop.
-      refuseWhenStopped();
-      throw error;
-    });
+    const connecting = connect();
+    // A start that the end of the connection rejects goes on inside the clients until the adapter
+    // is stopped: nobody asks what it comes to then.
+    connecting.catch(() => {});
+    const { botUserId, teamId, appId } = await Promise.race([connecting, endedMeanwhile]).catch(
+      (error: unknown) => {
+        // Whatever a stop() in the middle made the clients fail with, the reason is the stop.
+        refuseWhenStopped();
+        throw error;
+      },
+    );
     if (!botUserId || !teamId || !appId) {
       await stop();
       throw new Error('Slack did not report the bot user, team and app ids');

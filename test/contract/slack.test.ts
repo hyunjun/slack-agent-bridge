@@ -1829,6 +1829,414 @@ describe('Slack adapter: lifecycle', () => {
   });
 });
 
+// ----------------------------------------------------------------------------- an end for good
+
+/** What the adapter says of a connection that has ended for good. */
+type SlackEnd = Parameters<NonNullable<SlackAdapterOptions['onEnded']>>[0];
+
+/**
+ * The error codes with which Slack refuses the app-level token for good where a connection is
+ * asked for, as the pinned Socket Mode client lists them: over each of them that client gives
+ * the connection up.
+ */
+const APP_TOKEN_REFUSALS = [
+  'not_authed',
+  'invalid_auth',
+  'account_inactive',
+  'user_removed_from_team',
+  'team_disabled',
+] as const;
+
+/** The one sentence of the adapter about such an end: what happened, and what a person does about it. */
+const endedOver = (code: string): SlackEnd => ({
+  reason: 'app_token_refused',
+  sentence: `Slack refused the app-level token when the connection was made again (${code}): give the bridge a valid app-level token of an app that is installed and enabled in its workspace, and start it again`,
+});
+
+/** How long after a socket is gone the Socket Mode client asks for a new one, and a little more. */
+const RECONNECT_MS = 15_000;
+
+/**
+ * The rejections nobody handled while a test runs. The Socket Mode client rejects inside its own
+ * listeners, where nobody waits for it: a process hears of such a rejection here, and nowhere else.
+ */
+function unhandledIn(t: TestContext): unknown[] {
+  const heard: unknown[] = [];
+  const hear = (reason: unknown): void => {
+    heard.push(reason);
+  };
+  process.on('unhandledRejection', hear);
+  t.after(() => {
+    process.off('unhandledRejection', hear);
+  });
+  return heard;
+}
+
+/** Let what is under way in this process come to rest: a rejection nobody handles is heard by then. */
+async function turnOfTheLoop(): Promise<void> {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+/** What an adapter said of its connection, in the order it said it, and the ends among it. */
+type Told = { said: string[]; ends: SlackEnd[]; ended: Promise<void> };
+
+/** The two hooks of an adapter that write down what it says of its connection. */
+function telling(): Told & Pick<SlackAdapterOptions, 'onConnection' | 'onEnded'> {
+  const said: string[] = [];
+  const ends: SlackEnd[] = [];
+  const over = deferred();
+  return {
+    said,
+    ends,
+    ended: over.promise,
+    onConnection: (state) => {
+      said.push(state);
+    },
+    onEnded: (end) => {
+      said.push('ended');
+      ends.push(end);
+      over.resolve();
+    },
+  };
+}
+
+describe('Slack adapter: an end for good', () => {
+  it(
+    'takes for a refusal of the app-level token the answers over which the pinned Socket Mode client gives a connection up, and no other: any other answer that client asks again by itself',
+    LIMIT,
+    async () => {
+      // The Socket Mode client that the pinned Bolt loads, and the list by which it gives up.
+      const { UnrecoverableSocketModeStartError } = await import('@slack/socket-mode');
+      const { APP_TOKEN_REFUSALS: listed } = await import('../../src/adapters/slack.ts');
+      const givenUpOver: string[] = Object.values(UnrecoverableSocketModeStartError);
+      assert.deepEqual([...listed].sort(), [...givenUpOver].sort());
+      assert.deepEqual([...listed].sort(), [...APP_TOKEN_REFUSALS].sort());
+      assert.ok(Object.isFrozen(listed));
+    },
+  );
+
+  it(
+    'says once that the connection has ended for good, after it said that it is disconnected, when Slack refuses the app-level token as the connection is made again: with the reason and one sentence that names the answer of Slack and says what to do, for each answer the Socket Mode client gives up over; no socket is opened after it, and nothing is rejected that nobody handles',
+    LIMIT,
+    async (t) => {
+      const unhandled = unhandledIn(t);
+      const runs = await Promise.all(
+        APP_TOKEN_REFUSALS.map(async (code) => {
+          const told = telling();
+          const { fake, adapter, log } = await setup(t, told);
+          await adapter.start();
+          fake.handle('apps.connections.open', () => answers.error(code));
+          fake.terminateConnection();
+          return { code, told, fake, adapter, log };
+        }),
+      );
+
+      for (const { code, told, fake, adapter, log } of runs) {
+        await told.ended;
+        await fake.barrier();
+        await turnOfTheLoop();
+
+        assert.deepEqual(told.said, ['connected', 'disconnected', 'ended'], code);
+        assert.deepEqual(told.ends, [endedOver(code)], code);
+        assert.match(told.ends[0]?.sentence ?? '', /^[^\n]+: [^\n]+$/, 'what happened, and what to do');
+        assert.equal(fake.connections.length, 1, `${code}: a socket was opened after the end`);
+        assert.deepEqual(
+          fake.calls('apps.connections.open').map((request) => request.tokenKind),
+          ['app', 'app'],
+          `${code}: the question was asked once more, and no more`,
+        );
+        const line = log.lines.find((candidate) => /has ended for good/.test(candidate.message));
+        assert.deepEqual(
+          line,
+          {
+            level: 'error',
+            message: 'slack: the connection has ended for good and is not made again',
+            fields: { reason: 'app_token_refused', code },
+          },
+          code,
+        );
+        // Stopped then, it is stopped as any adapter: nothing more is said, and nothing is left open.
+        await adapter.stop();
+        assert.deepEqual(told.said, ['connected', 'disconnected', 'ended'], code);
+      }
+      assert.deepEqual(unhandled, [], 'a rejection of the Socket Mode client reached the process');
+    },
+  );
+
+  it(
+    'says so although the hook for it throws, in one line of its log, and without the hook: the end is in the log, and nothing is rejected that nobody handles',
+    LIMIT,
+    async (t) => {
+      const unhandled = unhandledIn(t);
+      const throwing = telling();
+      const thrower = await setup(t, {
+        ...throwing,
+        onEnded: (end) => {
+          throwing.onEnded?.(end);
+          throw new Error(`a hook that fails and quotes ${APP_TOKEN}`);
+        },
+      });
+      const deaf = await setup(t);
+      for (const { fake, adapter } of [thrower, deaf]) {
+        await adapter.start();
+        fake.handle('apps.connections.open', () => answers.error('invalid_auth'));
+        fake.terminateConnection();
+      }
+
+      for (const { log } of [thrower, deaf]) await log.next(/has ended for good/);
+      await turnOfTheLoop();
+
+      assert.deepEqual(throwing.ends, [endedOver('invalid_auth')]);
+      const failed = thrower.log.lines.filter((line) => line.message === 'slack: connection callback failed');
+      assert.equal(failed.length, 1, 'the log says that the hook failed');
+      assert.equal(JSON.stringify(failed).includes(APP_TOKEN), false);
+      assert.deepEqual(deaf.states, ['connected', 'disconnected']);
+      assert.deepEqual(unhandled, [], 'a rejection of the Socket Mode client reached the process');
+    },
+  );
+
+  it(
+    'says no end when Slack answers the question for a new connection with anything but a refusal of the token: a failure of its own, a rate limit that comes as an error code, a code nobody knows; it goes on asking',
+    LIMIT,
+    async (t) => {
+      const unhandled = unhandledIn(t);
+      const runs = await Promise.all(
+        ['internal_error', 'ratelimited', 'a_code_of_a_later_slack'].map(async (code) => {
+          const told = telling();
+          const { fake, adapter, log } = await setup(t, told);
+          await adapter.start();
+          fake.script('apps.connections.open', () => answers.error(code));
+          fake.terminateConnection();
+          return { code, told, fake, adapter, log };
+        }),
+      );
+
+      for (const { code, told, fake, log } of runs) {
+        const asked = await fake.waitForCalls('apps.connections.open', 2, RECONNECT_MS);
+        assert.ok(asked !== undefined, `${code}: the adapter never asked for a new connection`);
+        await log.next(/Failed to retrieve a new WSS URL/);
+        await fake.barrier();
+        await turnOfTheLoop();
+        assert.deepEqual(told.said, ['connected', 'disconnected'], code);
+        assert.deepEqual(told.ends, [], code);
+        assert.equal(
+          log.lines.some((line) => /has ended for good/.test(line.message)),
+          false,
+          code,
+        );
+      }
+      assert.deepEqual(unhandled, []);
+    },
+  );
+
+  it(
+    'keeps trying while Slack cannot be reached, and is connected again once it can: a question that is cut off and one that a server in front of Slack fails are asked again, and nothing ends',
+    LIMIT,
+    async (t) => {
+      const unhandled = unhandledIn(t);
+      const reconnected = deferred();
+      const told = telling();
+      const { fake, adapter } = await setup(t, {
+        ...told,
+        onConnection: (state) => {
+          told.onConnection?.(state);
+          if (told.said.length === 3) reconnected.resolve();
+        },
+      });
+      await adapter.start();
+      fake.script('apps.connections.open', () => answers.reset());
+      fake.script('apps.connections.open', () => answers.status(503));
+
+      fake.terminateConnection();
+      await reconnected.promise;
+      await turnOfTheLoop();
+
+      assert.deepEqual(told.said, ['connected', 'disconnected', 'connected']);
+      assert.deepEqual(told.ends, []);
+      assert.deepEqual(
+        fake.calls('apps.connections.open').map((request) => request.responded),
+        [200, 'reset', 503, 200],
+      );
+      assert.equal(fake.openConnections().length, 1);
+      assert.deepEqual(unhandled, []);
+    },
+  );
+
+  it(
+    'keeps the connection that is open when Slack refuses the token for the one a planned refresh asks for: nothing is said, events are still taken, and the end is said once that connection is gone and none can be made',
+    LIMIT,
+    async (t) => {
+      const unhandled = unhandledIn(t);
+      const told = telling();
+      const { fake, adapter, log } = await setup(t, told);
+      await adapter.start();
+      fake.handle('apps.connections.open', () => answers.error('invalid_auth'));
+
+      fake.sendDisconnect('refresh_requested');
+      const refused = await log.next(/refused the app-level token for a new connection/);
+      await fake.barrier();
+      await turnOfTheLoop();
+
+      assert.deepEqual(refused, {
+        level: 'warn',
+        message: 'slack: Slack refused the app-level token for a new connection; the one that is open stays',
+        fields: { code: 'invalid_auth' },
+      });
+      assert.deepEqual(told.said, ['connected']);
+      assert.equal(fake.openConnections().length, 1);
+      const envelopeId = fake.sendEnvelope('events_api', eventCallback(userMessage('still taken')));
+      assert.ok((await fake.waitForAck(envelopeId)) !== undefined, 'an event of the open connection');
+      assert.deepEqual(unhandled, []);
+
+      fake.closeConnection(1);
+      await told.ended;
+      await turnOfTheLoop();
+
+      assert.deepEqual(told.said, ['connected', 'disconnected', 'ended']);
+      assert.deepEqual(told.ends, [endedOver('invalid_auth')]);
+      // Slack was asked once more when that connection was gone, and the end is its answer to that.
+      assert.equal(fake.calls('apps.connections.open').length, 3);
+      assert.deepEqual(unhandled, []);
+    },
+  );
+
+  it(
+    'says the end as well where the connection that is still open is one a planned refresh had replaced: the newer one is lost, Slack refuses the token for the next, events of the older one are still taken, and the end is said when that one is gone, although the Socket Mode client asks for no connection then',
+    LIMIT,
+    async (t) => {
+      const unhandled = unhandledIn(t);
+      const gone = deferred();
+      const told = telling();
+      const { fake, adapter, log } = await setup(t, {
+        ...told,
+        onConnection: (state) => {
+          told.onConnection?.(state);
+          if (state === 'disconnected') gone.resolve();
+        },
+      });
+      await adapter.start();
+      // A planned refresh that works: the second connection is the one in use, and Slack has not
+      // closed the first yet.
+      fake.sendDisconnect('refresh_requested', 1);
+      assert.equal(await fake.waitForConnections(2), true, 'the refresh opened no second connection');
+      const onTheNewer = fake.sendEnvelope('events_api', eventCallback(userMessage('on the newer one')), {
+        connId: 2,
+      });
+      assert.ok((await fake.waitForAck(onTheNewer)) !== undefined, 'an event of the newer connection');
+      fake.handle('apps.connections.open', () => answers.error('invalid_auth'));
+
+      fake.terminateConnection(2);
+      await log.next(/refused the app-level token for a new connection/);
+      await fake.barrier();
+      await turnOfTheLoop();
+
+      assert.deepEqual(told.said, ['connected']);
+      assert.deepEqual(
+        fake.openConnections().map((connection) => connection.id),
+        [1],
+      );
+      const onTheOlder = fake.sendEnvelope('events_api', eventCallback(userMessage('still taken')));
+      assert.ok((await fake.waitForAck(onTheOlder)) !== undefined, 'an event of the older connection');
+
+      fake.closeConnection(1);
+      await gone.promise;
+      await turnOfTheLoop();
+
+      assert.deepEqual(told.said, ['connected', 'disconnected', 'ended']);
+      assert.deepEqual(told.ends, [endedOver('invalid_auth')]);
+      // Slack was asked for the first connection, for the refresh, and for the one after the loss.
+      assert.equal(fake.calls('apps.connections.open').length, 3);
+      assert.equal(fake.connections.length, 2, 'a socket was opened after the end');
+      assert.deepEqual(unhandled, []);
+    },
+  );
+
+  it(
+    'says nothing once it was stopped, also when Slack then refuses the token for a connection that was being made again',
+    LIMIT,
+    async (t) => {
+      const unhandled = unhandledIn(t);
+      const told = telling();
+      const { fake, adapter, log } = await setup(t, told);
+      await adapter.start();
+      const answer = fake.hold('apps.connections.open');
+      fake.handle('apps.connections.open', () => answers.error('invalid_auth'));
+
+      fake.terminateConnection();
+      const asked = await fake.waitForCalls('apps.connections.open', 2, RECONNECT_MS);
+      await adapter.stop();
+      answer();
+      await log.next(/Failed to retrieve a new WSS URL/);
+      await fake.barrier();
+      await turnOfTheLoop();
+
+      assert.ok(asked !== undefined, 'the adapter never asked for a new connection');
+      assert.deepEqual(told.said, ['connected', 'disconnected']);
+      assert.deepEqual(told.ends, []);
+      assert.equal(
+        log.lines.some((line) => /has ended for good/.test(line.message)),
+        false,
+      );
+      assert.deepEqual(unhandled, [], 'a rejection of the Socket Mode client reached the process');
+    },
+  );
+
+  it(
+    'rejects a start() that is under way with the sentence of the end, when the first socket is lost before Slack said hello and the token is refused for the next: the end is said once, and a stop afterwards rejects nothing',
+    LIMIT,
+    async (t) => {
+      const unhandled = unhandledIn(t);
+      const told = telling();
+      const { fake, adapter } = await setup(t, told);
+      fake.helloOnConnect = false;
+
+      const starting = adapter.start().then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      const opened = await fake.waitForConnections(1);
+      fake.handle('apps.connections.open', () => answers.error('account_inactive'));
+      fake.terminateConnection();
+      const error = await starting;
+
+      assert.equal(opened, true, 'start() never opened a socket');
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, endedOver('account_inactive').sentence);
+      assert.deepEqual(told.said, ['ended'], 'a connection that was never up is not said to be lost');
+      assert.deepEqual(told.ends, [endedOver('account_inactive')]);
+      await adapter.stop();
+      await turnOfTheLoop();
+      assert.deepEqual(unhandled, [], 'a rejection reached the process');
+    },
+  );
+
+  it(
+    'rejects start() as before when Slack refuses the app-level token for the first connection: with the answer of Slack, and without a word about an end',
+    LIMIT,
+    async (t) => {
+      const unhandled = unhandledIn(t);
+      for (const code of APP_TOKEN_REFUSALS) {
+        const told = telling();
+        const { fake, adapter } = await setup(t, told);
+        fake.handle('apps.connections.open', () => answers.error(code));
+
+        await assert.rejects(adapter.start(), (error: unknown) => {
+          assert.ok(error instanceof Error, code);
+          assert.equal(error.name, 'WebAPIPlatformError', code);
+          assert.equal(error.message, `An API error occurred: ${code}`, code);
+          return true;
+        });
+
+        assert.deepEqual(told.said, [], code);
+        assert.equal(fake.connections.length, 0, code);
+      }
+      await turnOfTheLoop();
+      assert.deepEqual(unhandled, []);
+    },
+  );
+});
+
 // A real process that starts the adapter, posts once, stops it and then does nothing more. Whether
 // stop() left a handle behind shows in the only way that matters: the process ends, or it does not.
 const CHILD_SCRIPT = `
@@ -1867,8 +2275,11 @@ type ChildRun = {
   groupGone: boolean;
 };
 
-/** Run the child with an allowlisted environment, a hard timeout and a process-group kill at the end. */
-async function runChild(apiUrl: string, home: string): Promise<ChildRun> {
+/**
+ * Run the child with an allowlisted environment, a hard timeout and a process-group kill at the end.
+ * @param script What the child runs: the process that stops its adapter, unless given.
+ */
+async function runChild(apiUrl: string, home: string, script: string = CHILD_SCRIPT): Promise<ChildRun> {
   const env = buildChildEnv({ path: `${dirname(process.execPath)}:/usr/bin:/bin`, home, tmpdir: home });
   const moduleUrl = (path: string): string => pathToFileURL(join(import.meta.dirname, path)).href;
   const args = [
@@ -1877,7 +2288,7 @@ async function runChild(apiUrl: string, home: string): Promise<ChildRun> {
     apiUrl,
     IDS.dm,
   ];
-  const child = spawn(process.execPath, ['--input-type=module', '-e', CHILD_SCRIPT, ...args], {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script, ...args], {
     env,
     cwd: home,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -1957,4 +2368,77 @@ describe('Slack adapter: a process that stopped it', () => {
     assert.deepEqual(report.afterImport, report.before);
     assert.equal(report.blocked, 0);
   });
+});
+
+// A real process whose adapter loses its socket while Slack names an address that is none for the
+// next one. The Socket Mode client then rejects inside its own listener over something that is no
+// refusal of the app-level token, and a process hears of that as a rejection nobody handled: it
+// has to be a process of its own, because the test process would fail over it.
+const LISTENER_SCRIPT = `
+import { writeSync } from 'node:fs';
+const [adapterUrl, fakeUrl, apiUrl] = process.argv.slice(1);
+// If the test process dies, nobody is left to kill this one.
+setTimeout(() => process.exit(3), 30_000).unref();
+const { createSlackAdapter } = await import(adapterUrl);
+const { APP_TOKEN, BOT_TOKEN, installLoopbackGuard } = await import(fakeUrl);
+installLoopbackGuard();
+const said = [];
+const logged = [];
+process.on('unhandledRejection', (reason) => {
+  const ended = logged.some((line) => /ended for good/.test(line));
+  writeSync(1, 'REJECTED ' + JSON.stringify({ name: reason?.name, said, ended }) + '\\n');
+  process.exit(7);
+});
+const log = (message) => {
+  logged.push(String(message));
+};
+const adapter = createSlackAdapter({
+  botToken: BOT_TOKEN,
+  appToken: APP_TOKEN,
+  slackApiUrl: apiUrl,
+  logger: { info: log, warn: log, error: log },
+  onInbound: async () => {},
+  onConnection: (state) => {
+    said.push(state);
+  },
+  onEnded: () => {
+    said.push('ended');
+  },
+});
+await adapter.start();
+`;
+
+describe('Slack adapter: what its Socket Mode client rejects with inside its own listeners', () => {
+  it(
+    'leaves a rejection that is no refusal of the app-level token where it was: when a socket is lost and Slack names an address that is none for the next one, the rejection of the client reaches the process, and the adapter says no end',
+    LIMIT,
+    async (t) => {
+      const fake = await new FakeSlack().start();
+      const home = mkdtempSync(join(tmpdir(), 'bridge-slack-'));
+      t.after(async () => {
+        await fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      });
+      const running = runChild(fake.apiUrl, home, LISTENER_SCRIPT);
+      assert.equal(await fake.waitForConnections(1), true, 'the process never connected');
+      // An event that is acknowledged: the client has heard hello, and the connection is up.
+      const envelopeId = fake.sendEnvelope('events_api', eventCallback(userMessage('before the loss')));
+      assert.ok((await fake.waitForAck(envelopeId)) !== undefined, 'an event of the connection');
+      fake.handle('apps.connections.open', () => ({ json: { ok: true, url: 'no address at all' } }));
+
+      fake.terminateConnection();
+      const run = await running;
+
+      assert.equal(run.timedOut, false, `the process went on after its client had rejected\n${run.stderr}`);
+      assert.deepEqual(run.exit, { code: 7, signal: null }, run.stderr);
+      assert.deepEqual(
+        run.stdout.split('\n').filter((line) => line !== ''),
+        [
+          `REJECTED ${JSON.stringify({ name: 'SyntaxError', said: ['connected', 'disconnected'], ended: false })}`,
+        ],
+      );
+      assert.equal(run.groupGone, true, 'a process of the child was left running');
+      assert.equal(fake.calls('apps.connections.open').length, 2);
+    },
+  );
 });

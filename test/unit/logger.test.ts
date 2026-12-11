@@ -643,4 +643,101 @@ describe('createFileLogger', () => {
     assert.equal(statSync(join(root, 'logs')).mode & 0o777, 0o700);
     assert.equal(logger.dropped(), 0);
   });
+
+  it('never writes a value it is told to conceal while it runs, from then on, wherever it turns up and however JSON spells it, and goes on striking out what it was made with', () => {
+    const file = join(dir(), 'bridge.log');
+    // Assembled at run time: no token-shaped literal in this file.
+    const first = ['the', 'token', 'of', 'the', 'start', '0123'].join('-');
+    const repaired = ['the', 'token', 'a', 'person', 'wrote', 'later', '4567'].join('-');
+    const quoted = 'a"later\\value\nof two lines';
+    const mirrored: string[] = [];
+    const logger = open({ file, secrets: [first], mirror: (line) => mirrored.push(line) });
+    logger.info(`before: ${first} and ${repaired}`);
+
+    logger.conceal([repaired, quoted, 'abc']);
+
+    logger.info(`after: ${first} and ${repaired}`);
+    logger.warn('in fields', { header: `Bearer ${repaired}`, nested: { list: [quoted, first] } });
+    logger.error(`as a key: ${quoted}`, { [repaired]: 1 });
+    // A value too short to search for is left alone, as one the log was made with.
+    logger.info('the word abc stays');
+    assert.deepEqual(lines(file), [
+      // What was written before the log was told is as it was written: the file is not written again.
+      { t: '2026-01-02T03:04:05.678Z', level: 'info', msg: `before: [redacted] and ${repaired}` },
+      { t: '2026-01-02T03:04:05.678Z', level: 'info', msg: 'after: [redacted] and [redacted]' },
+      {
+        t: '2026-01-02T03:04:05.678Z',
+        level: 'warn',
+        msg: 'in fields',
+        fields: { header: 'Bearer [redacted]', nested: { list: ['[redacted]', '[redacted]'] } },
+      },
+      {
+        t: '2026-01-02T03:04:05.678Z',
+        level: 'error',
+        msg: 'as a key: [redacted]',
+        fields: { '[redacted]': 1 },
+      },
+      { t: '2026-01-02T03:04:05.678Z', level: 'info', msg: 'the word abc stays' },
+    ]);
+    assert.deepEqual(
+      mirrored.slice(1).filter((line) => line.includes(repaired) || line.includes(first)),
+      [],
+    );
+    assert.equal(logger.dropped(), 0);
+  });
+
+  it('strikes out a value it is told later as a whole where it holds one it knew, or begins with one, and a number whose digits hold it', () => {
+    const file = join(dir(), 'bridge.log');
+    const inner = 'inner-secret';
+    const logger = open({ file, secrets: [inner] });
+    const outer = `prefix-${inner}-suffix`;
+    const longer = `${inner}-and-the-rest-of-it`;
+
+    logger.conceal([outer, longer, '700000']);
+
+    logger.info(`value ${outer} end, ${longer} end, ${inner} end`, { ms: 700000, at: 1700000123 });
+    assert.deepEqual(lines(file), [
+      {
+        t: '2026-01-02T03:04:05.678Z',
+        level: 'info',
+        msg: 'value [redacted] end, [redacted] end, [redacted] end',
+        fields: { ms: '[redacted]', at: '1[redacted]123' },
+      },
+    ]);
+  });
+
+  it('cuts a line that is too long without leaving half of a value it was told later', () => {
+    const file = join(dir(), 'bridge.log');
+    const later = 'L'.repeat(40);
+    const logger = open({ file });
+    logger.conceal([later]);
+    logger.info(`${'x'.repeat(480)}${later}${'y'.repeat(LOG_LINE_LIMIT)}`);
+    const text = readFileSync(file, 'utf8');
+    assert.equal(text.includes('LLL'), false, 'no part of the value is left');
+    assert.equal(lines(file).length, 1);
+  });
+
+  it('is told the same values again and again without a word, takes what is no text for nothing, and never throws: for what is no list, and after it was closed', () => {
+    const file = join(dir(), 'bridge.log');
+    const token = ['told', 'again', 'and', 'again', '89'].join('-');
+    const logger = open({ file });
+    for (let told = 0; told < 1000; told += 1) logger.conceal([token]);
+    const hostile = [undefined, null, 7654321, { length: 12 }, token] as unknown as string[];
+    assert.doesNotThrow(() => logger.conceal(hostile));
+    assert.doesNotThrow(() => logger.conceal(undefined as unknown as string[]));
+    assert.doesNotThrow(() => logger.conceal(token as unknown as string[]));
+    assert.doesNotThrow(() => logger.conceal([]));
+    logger.info(`the number 7654321 stays and ${token} goes`, { n: 7654321 });
+    assert.deepEqual(lines(file), [
+      {
+        t: '2026-01-02T03:04:05.678Z',
+        level: 'info',
+        msg: 'the number 7654321 stays and [redacted] goes',
+        fields: { n: 7654321 },
+      },
+    ]);
+    logger.close();
+    assert.doesNotThrow(() => logger.conceal(['told-after-the-close']));
+    assert.equal(logger.dropped(), 0);
+  });
 });

@@ -989,6 +989,103 @@ describe('The daemon at its start', () => {
   );
 });
 
+// ----------------------------------------------------------------------------- a connection that ends for good
+
+describe('The daemon when its connection ends for good', () => {
+  it(
+    'When Slack refuses the app-level token as the daemon makes its connection again, the daemon ends as one whose connection ended for good: it prints the one sentence about it, exits with 1, and leaves its health file, which says that it failed and why; its log holds the sentence, and no error that nothing caught. Started again, it cannot start for as long as Slack refuses the token, and says so; once Slack takes the token again, it starts and obeys its owner.',
+    NO_AGENT,
+    async (t) => {
+      const machine = await bench.machine(t);
+      const { fake } = machine.chat;
+      const daemon = await machine.start();
+      await machine.until(
+        () => machine.log().some((line) => line.msg === 'the bridge is ready'),
+        'the daemon to be ready',
+      );
+
+      // As after the app-level token was revoked, or the app was disabled: Slack refuses the
+      // token where a connection is asked for, and the connection the daemon has is lost.
+      fake.handle('apps.connections.open', () => ({ json: { ok: false, error: 'invalid_auth' } }));
+      fake.terminateConnection();
+
+      assert.deepEqual(await daemon.exited(), FAILED);
+      const sentence =
+        'Slack refused the app-level token when the connection was made again (invalid_auth): give the bridge a valid app-level token of an app that is installed and enabled in its workspace, and start it again';
+      assert.deepEqual([daemon.stdout, daemon.stderr], ['', printed(sentence)]);
+      const health = machine.health();
+      assert.deepEqual(
+        { pid: health?.pid, version: health?.version, state: health?.state, why: health?.why },
+        {
+          pid: daemon.pid,
+          version: VERSION,
+          state: 'failed',
+          why: { kind: 'ended', reason: 'app_token_refused' },
+        },
+      );
+      assert.deepEqual(Object.keys(health ?? {}), [
+        'pid',
+        'version',
+        'startedAt',
+        'state',
+        'updatedAt',
+        'why',
+      ]);
+      assert.deepEqual(
+        machine
+          .log()
+          .filter((line) => /^the bridge |^slack connection|^an error/.test(line.msg))
+          .map((line) => [line.level, line.msg, line.fields?.state ?? line.fields?.reason]),
+        [
+          ['info', 'slack connection changed', 'connected'],
+          ['info', 'the bridge is ready', undefined],
+          ['info', 'slack connection changed', 'disconnected'],
+          ['error', 'slack connection ended for good', 'app_token_refused'],
+          ['info', 'the bridge is stopping', undefined],
+          ['info', 'the bridge has stopped', undefined],
+        ],
+      );
+      const ended = machine.log().find((line) => line.msg === 'slack connection ended for good');
+      assert.deepEqual(ended?.fields, { reason: 'app_token_refused', message: sentence });
+      assert.equal(existsSync(machine.files.lock), false);
+      assert.deepEqual(machine.stateEntries(), ['health.json', 'logs', 'state.json']);
+      assert.equal(await fake.waitForNoConnections(WAIT_MS), true);
+      // It asked for a new connection once, was refused, and did not ask again.
+      assert.deepEqual(
+        fake.calls('apps.connections.open').map((request) => request.responded),
+        [200, 200],
+      );
+      for (const secret of [BOT_TOKEN, APP_TOKEN]) {
+        assert.equal(machine.logText().includes(secret) || daemon.stderr.includes(secret), false);
+      }
+
+      // The service manager starts the daemon again. Slack still refuses the token: the start
+      // fails, as every start does that Slack refuses a token of.
+      const again = machine.launch();
+      assert.deepEqual(await again.exited(), FAILED);
+      assert.deepEqual(
+        [again.stdout, again.stderr],
+        ['', printed('the bridge could not start; its log has the reason')],
+      );
+      const refused = machine.health();
+      assert.deepEqual(
+        { pid: refused?.pid, state: refused?.state, why: refused?.why },
+        { pid: again.pid, state: 'failed', why: undefined },
+      );
+
+      // Slack takes the token again: the next start works, and the daemon obeys its owner.
+      const address = `${fake.apiUrl.replace(/^http/, 'ws').replace(/\/api\/$/, '')}/link?ticket=again`;
+      fake.handle('apps.connections.open', () => ({ json: { ok: true, url: address } }));
+      const third = await machine.start();
+      const asked = await machine.owner.dm('!version');
+      const said = await machine.until(() => machine.chat.thread(asked)[0], 'the daemon to answer');
+      assert.ok(said.text.includes(VERSION), said.text);
+      assert.deepEqual(await machine.stop(third), STOPPED_IN_ORDER);
+      assert.equal(third.stderr, '');
+    },
+  );
+});
+
 // ----------------------------------------------------------------------------- the program the scenarios start
 
 describe('The program the scenarios start', () => {

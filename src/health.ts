@@ -32,6 +32,14 @@
  * a machine alone: the record of a machine of one chat service is the record without it, and a
  * reader that does not know the member reads `state`, which says truly whether the daemon is
  * connected everywhere.
+ *
+ * Such a daemon goes on without a chat service that failed, and tries it again by itself where a
+ * try can help (`app.ts`). Beside `failed` it then says when (`ServiceHealth.retryAt`): the time
+ * of the next try, and from the moment a try begins the time that try began. The daemon writes
+ * the file when a try begins, so a record whose time of a try is not after the time the record
+ * was written (`updatedAt`) is that of a try under way, and every other names a try to come. A
+ * chat service that failed and says no such time is not tried again: it stays failed until the
+ * daemon is started again.
  */
 
 import { closeSync, openSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -90,6 +98,13 @@ export type ServiceHealth = {
   state: HealthState;
   /** Why this chat service is not connected, where its connection says why. */
   why?: HealthWhy;
+  /**
+   * When the daemon tries this chat service again, as an ISO time: written only beside `failed`,
+   * for a chat service the daemon goes on without and tries again by itself. While a try is
+   * under way it is the time that try began, which is not after `updatedAt` of the record.
+   * Absent where no try is to come.
+   */
+  retryAt?: string;
 };
 
 const STATES: readonly string[] = ['starting', 'connected', 'disconnected', 'stopping', 'failed'];
@@ -189,9 +204,10 @@ const SERVICE_NAME = /^[a-z][a-z0-9_]{0,39}$/;
 /**
  * What a record says of each chat service: an object with a member for at least one, in which
  * every member is named as a chat service is and holds an object with a known state. Of each
- * only what a daemon says of one is kept: the state, and the reason where it is one of a kind
- * this reader knows. Undefined for anything else: one member that is not that leaves nothing
- * to be said of the others. A list is none: its members have numbers for names, and no state.
+ * only what a daemon says of one is kept: the state, the reason where it is one of a kind this
+ * reader knows, and the time of the next try where it is a text that is not empty. Undefined
+ * for anything else: one member that is not that leaves nothing to be said of the others. A
+ * list is none: its members have numbers for names, and no state.
  */
 function servicesOf(value: unknown): Record<string, ServiceHealth> | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
@@ -199,11 +215,13 @@ function servicesOf(value: unknown): Record<string, ServiceHealth> | undefined {
   for (const [name, said] of Object.entries(value)) {
     if (!SERVICE_NAME.test(name)) return undefined;
     if (typeof said !== 'object' || said === null) return undefined;
-    const { state, why } = said as Record<string, unknown>;
+    const { state, why, retryAt } = said as Record<string, unknown>;
     if (typeof state !== 'string' || !STATES.includes(state)) return undefined;
     const reason = whyOf(why);
     const known = state as HealthState;
-    entries.push([name, reason === undefined ? { state: known } : { state: known, why: reason }]);
+    const of: ServiceHealth = reason === undefined ? { state: known } : { state: known, why: reason };
+    if (isText(retryAt)) of.retryAt = retryAt;
+    entries.push([name, of]);
   }
   // Each a member of its own, whatever its name is: a name every object has is one as well.
   return entries.length === 0 ? undefined : Object.fromEntries(entries);
@@ -221,7 +239,7 @@ function servicesOf(value: unknown): Record<string, ServiceHealth> | undefined {
  *   reader knows. `services` is left out when it is not what a daemon says of its chat
  *   services: an object with a member for at least one, each under a name as a chat service
  *   has one and with a known state. Whether `state` is what those come to together is not
- *   checked.
+ *   checked, and neither is what the time of a next try says, nor which state it stands beside.
  *   Fields it does not know are left out of the result. Never throws, and never waits: what is
  *   no regular file cannot be read, and nothing is read from it.
  */

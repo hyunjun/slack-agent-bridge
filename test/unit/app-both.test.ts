@@ -9,9 +9,11 @@
  * it says of the whole is what the two come to (`wholeOf`); that the events of each chat
  * service reach the bridge of that one and are answered there; that a chat service which cannot
  * start, whose secrets file cannot be used or whose connection ends for good is set aside
- * while the other goes on, what becomes of its tasks, and that it stays set aside for as long
- * as that bridge runs; that the bridge has failed only when no chat service is left, and how
- * whoever runs it hears of that; and a stop at every moment.
+ * while the other goes on, and what becomes of its tasks; that the bridge tries such a chat
+ * service again by itself, when, how often and at what cost to the chat service, what its
+ * health file says of that chat service while a try is to come and while one is under way, and
+ * that it is back without a restart once a try works; that the bridge has failed only when no chat
+ * service is left, and how whoever runs it hears of that; and a stop at every moment.
  *
  * What `startApp` does on a machine of one chat service is held by `test/unit/app-chat.test.ts`,
  * `test/unit/app-connection.test.ts` and `test/unit/runtime.test.ts`, which this step leaves as
@@ -33,8 +35,17 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, afterEach, describe, it } from 'node:test';
-
-import { type App, NO_CHAT_SERVICE_LEFT, SECRETS_UNUSABLE, startApp } from '../../src/app.ts';
+import { INTENT } from '../../src/adapters/discord-gateway.ts';
+import {
+  type App,
+  NO_CHAT_SERVICE_LEFT,
+  SECRETS_UNUSABLE,
+  startApp,
+  TRY_AFTER_MAX_MS,
+  TRY_AFTER_MS,
+  type TryWaits,
+  tryAfterMs,
+} from '../../src/app.ts';
 import { bridgePaths } from '../../src/config.ts';
 import { slackProfile } from '../../src/core/profile.ts';
 import { discordProfile } from '../../src/core/profile-discord.ts';
@@ -133,6 +144,11 @@ type MachineOptions = {
   /** The mode of each secrets file of a chat service, where it is not 600. */
   slackMode?: number;
   discordMode?: number;
+  /**
+   * The waits before the tries that bring a chat service back, in place of the thirty seconds
+   * to five minutes of the bridge: a test that lets a try come names them.
+   */
+  tries?: TryWaits;
 };
 
 type Machine = {
@@ -146,6 +162,11 @@ type Machine = {
   written: Health[];
   /** True once the last record the daemon wrote reads as `line`, false after `WITHIN_MS`. */
   says(line: string): Promise<boolean>;
+  /**
+   * What a test does at the moment the daemon has written a record, while the daemon is still
+   * in the step that wrote it: a test of what comes in the middle of that step names it.
+   */
+  onWrite?: (record: Health) => void;
   start(): Promise<App>;
 };
 
@@ -183,8 +204,8 @@ afterEach(async () => {
     assert.equal(slackClosed && discordClosed, true, 'a connection was still open after the stop');
     assert.deepEqual(discord.failures, [], 'the stand-in itself failed');
     // What every record of a machine of both holds, whatever became of the machine.
-    /** The chat services of which an earlier record said that they failed. */
-    const failedBefore = new Set<string>();
+    /** The chat services of which the record before said that they failed. */
+    let failedBefore = new Set<string>();
     for (const record of written) {
       const said = line(record);
       assert.deepEqual(Object.keys(record.services ?? {}), ['slack', 'discord'], said);
@@ -193,12 +214,32 @@ afterEach(async () => {
       assert.equal(record.state, wholeOf(states), `${said}: the whole is what the two come to`);
       if (record.why !== undefined)
         assert.equal(record.state, 'failed', `${said}: a reason beside the whole`);
-      // A chat service that failed stays so for as long as this bridge runs: nothing brings it
-      // back but a bridge that is started again.
+      const failedNow = new Set<string>();
       for (const [name, service] of Object.entries(record.services ?? {})) {
-        if (failedBefore.has(name)) assert.equal(service.state, 'failed', `${said}: ${name} had failed`);
-        if (service.state === 'failed') failedBefore.add(name);
+        // A chat service that failed says so until it takes events again: a try does not make
+        // it one that starts, and a stop does not make it one that stops. It is back as what
+        // its connection says.
+        if (failedBefore.has(name)) {
+          assert.ok(
+            ['failed', 'connected', 'disconnected'].includes(service.state),
+            `${said}: ${name} had failed`,
+          );
+        }
+        if (service.state === 'failed') failedNow.add(name);
+        // When it is tried again stands beside a chat service that failed, behind the reason,
+        // as a time; and a bridge that has failed, or stops, tries nothing again.
+        assert.deepEqual(
+          Object.keys(service).filter((key) => key !== 'why' && key !== 'retryAt'),
+          ['state'],
+          said,
+        );
+        if (service.retryAt === undefined) continue;
+        assert.equal(service.state, 'failed', `${said}: a time beside ${name}`);
+        assert.equal(Object.keys(service).at(-1), 'retryAt', said);
+        assert.equal(new Date(Date.parse(service.retryAt)).toISOString(), service.retryAt, said);
+        assert.ok(record.state !== 'failed' && record.state !== 'stopping', `${said}: a try of ${name}`);
       }
+      failedBefore = failedNow;
     }
   }
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
@@ -292,6 +333,7 @@ async function machine(options: MachineOptions = {}): Promise<Machine> {
           // of none of these waits shows anything here.
           discordTiming: { reconnectMinMs: 20, reconnectMaxMs: 100, identifySpacingMs: 0 },
           waits: { pace: { postIntervalMs: 10 }, shutdownSendMs: 500 },
+          ...(options.tries === undefined ? {} : { tries: options.tries }),
           sandbox: { ok: true },
           drivers: { claude: driver },
           writeHealth: (path, health) => {
@@ -299,6 +341,7 @@ async function machine(options: MachineOptions = {}): Promise<Machine> {
             written.push(structuredClone(health));
             writeHealth(path, health);
             wrote();
+            made.onWrite?.(health);
           },
         },
       });
@@ -928,7 +971,9 @@ describe('startApp on a machine of both chat services, when a secrets file canno
       assert.deepEqual(await app.ready, row.failed === 'slack' ? DISCORD_BOT : SLACK_BOT);
       assert.equal(await m.says(`disconnected ${of('connected')}`), true, lines(m.written).join('\n'));
       assert.deepEqual(lines(m.written), [`starting ${of('starting')}`, `disconnected ${of('connected')}`]);
-      assert.deepEqual(m.written[0]?.services?.[row.failed], {
+      // It says so with when the bridge reads the file again: thirty seconds after its start.
+      const { retryAt, ...saidOfIt } = m.written[0]?.services?.[row.failed] ?? {};
+      assert.deepEqual(saidOfIt, {
         state: 'failed',
         why: {
           kind: 'refused',
@@ -937,6 +982,8 @@ describe('startApp on a machine of both chat services, when a secrets file canno
             'the secrets file of the chat service cannot be used: repair the file the log of the bridge names, and start the bridge again',
         },
       });
+      const wait = Date.parse(retryAt ?? '') - Date.parse(m.written[0]?.updatedAt ?? '');
+      assert.ok(wait > TRY_AFTER_MS - 1000 && wait <= TRY_AFTER_MS, `it is read again after ${wait} ms`);
       assert.equal(await soon(app.ended), 'pending');
 
       // The first line of the log is the error of the file, by the name of its chat service.
@@ -1458,6 +1505,941 @@ describe('startApp on a machine of both chat services, started again', LIMIT, ()
     const said = saidOnDiscord(m.discord, task.id);
     assert.equal(said.filter((text) => text.startsWith('answered: ')).length, 1, 'the answer is said once');
     assert.equal(new Set(said).size, said.length, 'and nothing else twice');
+  });
+});
+
+// ----------------------------------------------------------------------------- coming back
+
+/** Waits of the tries that a test can sit out: the first after a moment, the longest after four of them. */
+const QUICK_TRIES: TryWaits = { firstMs: 150, longestMs: 600 };
+
+/** The token Discord makes when it resets the one of a machine, as its owner then writes it into `discord.env`. Assembled at run time. */
+const REPAIRED_TOKEN = ['the', 'token', 'made', 'by', 'a', 'reset', '0456'].join('.');
+
+/** What the connection of Slack says when Slack refuses the app-level token as the connection is made again. */
+const APP_TOKEN_ENDED = {
+  reason: 'app_token_refused',
+  sentence:
+    'Slack refused the app-level token when the connection was made again (invalid_auth): give the bridge a valid app-level token of an app that is installed and enabled in its workspace, and start it again',
+};
+
+/** What the stand-in of Slack answers by itself where it is asked who the bot is, and where a socket is opened. */
+const slackSays = {
+  whoTheBotIs: () => ({
+    json: {
+      ok: true,
+      url: 'https://fake-workspace.invalid/',
+      team: 'fake-workspace',
+      user: 'bridge',
+      team_id: SLACK.team,
+      user_id: SLACK.botUser,
+      bot_id: SLACK.bot,
+      is_enterprise_install: false,
+    },
+  }),
+  whereToConnect: (slack: FakeSlack) => ({
+    json: {
+      ok: true,
+      url: `${slack.apiUrl.replace(/^http/, 'ws').replace(/\/api\/$/, '')}/link?ticket=again`,
+    },
+  }),
+};
+
+/** Write a secrets file of a machine as its owner does: for the owner alone. */
+function writeSecrets(m: Machine, name: string, text: string): void {
+  writeFileSync(join(m.configDir, name), text);
+  chmodSync(join(m.configDir, name), 0o600);
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+type TimedEntry = LogEntry & { t: string };
+
+/** The lines of the log about a chat service the bridge goes on without and tries again, in order. */
+function triesInLog(stateDir: string): TimedEntry[] {
+  return (logOf(stateDir) as TimedEntry[]).filter((entry) =>
+    /^(slack|discord) (will be tried again|will not be tried again|could not come back|is back)/.test(
+      entry.msg,
+    ),
+  );
+}
+
+/** How many tries of a chat service the log says have failed. */
+function failedTries(stateDir: string, name: string): number {
+  return triesInLog(stateDir).filter((entry) => entry.msg.startsWith(`${name} could not come back`)).length;
+}
+
+/**
+ * Whether a record says that a try of a chat service is under way: the time it names for a try
+ * of that chat service is not after the time the record was written.
+ */
+function underWay(record: Health | undefined, name: 'slack' | 'discord'): boolean {
+  const at = record?.services?.[name]?.retryAt;
+  return record !== undefined && at !== undefined && Date.parse(at) <= Date.parse(record.updatedAt);
+}
+
+/**
+ * How long after each failure of a chat service the daemon said it tries that chat service again,
+ * and nothing where it said that it does not: read off the first record that names each try,
+ * as the time of the try less the time of the record. A record that is not older than the time
+ * it names is that of a try under way (`underWay`), and names no try to come.
+ */
+function waitsOf(written: readonly Health[], name: 'slack' | 'discord'): (number | undefined)[] {
+  const waits: (number | undefined)[] = [];
+  /** The try the record before named, as text; a failure that names none has a text of its own. */
+  let named = 'no failure';
+  for (const record of written) {
+    if (underWay(record, name)) continue;
+    const said = record.services?.[name];
+    const now = said?.state === 'failed' ? (said.retryAt ?? 'no try') : 'no failure';
+    if (now !== named && said?.state === 'failed') {
+      waits.push(
+        said.retryAt === undefined ? undefined : Date.parse(said.retryAt) - Date.parse(record.updatedAt),
+      );
+    }
+    named = now;
+  }
+  return waits;
+}
+
+/**
+ * Whether a wait the daemon wrote down is the wait of the rule. The daemon reads its clock
+ * twice, once for the time of the try and once for the time of the record, a moment apart: what
+ * it wrote is no longer than the wait, and nearer to it than to the wait half as long.
+ */
+function isWait(written: number | undefined, wait: number): boolean {
+  return written !== undefined && written <= wait && written > wait * 0.6;
+}
+
+describe(
+  'startApp on a machine of both chat services, when a chat service that was set aside is tried again',
+  LIMIT,
+  () => {
+    it('waits thirty seconds before the first try and twice as long before each one after it, five minutes at the most; a test names shorter waits, and a wait that is no time is not taken', () => {
+      assert.deepEqual([TRY_AFTER_MS, TRY_AFTER_MAX_MS], [30_000, 300_000]);
+      assert.deepEqual(
+        [1, 2, 3, 4, 5, 6, 40, 4000].map((failures) => tryAfterMs(failures)),
+        [30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000, 300_000],
+      );
+      assert.deepEqual(
+        [1, 2, 3, 4, 5].map((failures) => tryAfterMs(failures, QUICK_TRIES)),
+        [150, 300, 600, 600, 600],
+      );
+      assert.deepEqual(
+        [1, 2, 3].map((failures) => tryAfterMs(failures, { firstMs: 0 })),
+        [0, 0, 0],
+      );
+      assert.deepEqual(
+        [1, 2].map((failures) => tryAfterMs(failures, { longestMs: 40_000 })),
+        [30_000, 40_000],
+      );
+      // A first wait beyond the longest is the longest: no try waits longer than that.
+      assert.equal(tryAfterMs(1, { firstMs: 1000, longestMs: 400 }), 400);
+      for (const none of [Number.NaN, Number.POSITIVE_INFINITY, -1, '50' as unknown as number]) {
+        assert.equal(tryAfterMs(1, { firstMs: none }), 30_000, String(none));
+        assert.equal(tryAfterMs(9, { longestMs: none }), 300_000, String(none));
+      }
+      // What counts no failure at all waits as for the first.
+      for (const none of [0, -3, 1.5, Number.NaN]) assert.equal(tryAfterMs(none), 30_000, String(none));
+    });
+
+    it('tries a chat service whose token is refused again and again at no session start, each try later than the one before up to the longest wait, and has it back without a restart once its owner has written a token it takes into its secrets file: one session start, a line in the log, the health file says that both are connected, the new token is struck out of the log, and the owner is obeyed there again', async () => {
+      const m = await machine({ tries: QUICK_TRIES });
+      m.driver.script(agent(m.home));
+      const app = await m.start();
+      await app.ready;
+      assert.equal(await m.says('connected {slack: connected, discord: connected}'), true);
+      await m.discord.until(
+        () => (saidOnDiscord(m.discord, DISCORD.channel).length > 0 ? true : undefined),
+        WITHIN_MS,
+      );
+      await m.discord.barrier();
+      const asked = m.discord.requests.length;
+      const before = m.written.length;
+
+      // As after a reset of the token: Discord takes another one, and closes the gateway for good.
+      m.discord.botToken = REPAIRED_TOKEN;
+      m.discord.closeConnection(4004);
+      assert.equal(
+        await m.says('disconnected {slack: connected, discord: failed (ended: token_refused)}'),
+        true,
+        lines(m.written).join('\n'),
+      );
+      await eventually(() => (failedTries(m.stateDir, 'discord') >= 4 ? true : undefined), 'four tries');
+
+      // Each try asked who the bot is, was refused, and went no further: no session start is spent.
+      await m.discord.barrier();
+      const tries = m.discord.requests.slice(asked);
+      assert.ok(tries.length >= 4, `${tries.length} requests`);
+      assert.deepEqual(
+        [...new Set(tries.map((request) => `${request.route} ${request.responded}`))],
+        [`${ROUTES.currentUser} 401`],
+      );
+      assert.equal(m.discord.identifies.length, 1, 'session starts spent');
+      assert.equal(m.discord.connections.length, 1, 'connections made to the gateway');
+      // The file says that it failed, why the last try did, and when the next one comes.
+      assert.equal(
+        line(m.written.at(-1)),
+        'disconnected {slack: connected, discord: failed (refused: token_refused)}',
+      );
+      const waits = waitsOf(m.written.slice(before), 'discord');
+      for (const [index, wait] of [150, 300, 600, 600, 600].entries()) {
+        assert.ok(isWait(waits[index], wait), `the wait after failure ${index + 1}: ${waits[index]} ms`);
+      }
+      // No try is made before the time the file names for it.
+      const log = triesInLog(m.stateDir);
+      const failures = log.filter((entry) => entry.msg.startsWith('discord could not come back'));
+      const told = log.filter((entry) => entry.msg === 'discord will be tried again');
+      for (const [index, failure] of failures.entries()) {
+        const at = String(told[index]?.fields?.at);
+        assert.ok(Date.parse(failure.t) >= Date.parse(at), `try ${index + 1} at ${failure.t}, told ${at}`);
+        assert.equal(failure.level, 'warn');
+        assert.equal(failure.msg, 'discord could not come back; the bridge goes on without it');
+        assert.match(String(failure.fields?.message), TOKEN_REFUSED);
+      }
+      assert.equal(await soon(app.ended), 'pending', 'nobody is told to stop the bridge');
+      assert.equal(m.slack.openConnections().length, 1, 'the other is not touched');
+
+      // Its owner writes the token Discord takes now into the secrets file. Nothing is restarted.
+      writeSecrets(m, 'discord.env', `DISCORD_BOT_TOKEN=${REPAIRED_TOKEN}\n`);
+      assert.equal(
+        await m.says('connected {slack: connected, discord: connected}'),
+        true,
+        lines(m.written).join('\n'),
+      );
+      assert.deepEqual(m.written.at(-1)?.services, {
+        slack: { state: 'connected' },
+        discord: { state: 'connected' },
+      });
+      assert.equal(m.discord.identifies.length, 2, 'the try that worked is one session start');
+      assert.deepEqual(
+        m.discord.identifies.map((identify) => identify.outcome),
+        ['ready', 'ready'],
+      );
+      assert.deepEqual(
+        triesInLog(m.stateDir)
+          .slice(-3)
+          .map((entry) => [entry.level, entry.msg]),
+        [
+          ['warn', 'discord could not come back; the bridge goes on without it'],
+          ['info', 'discord will be tried again'],
+          ['info', 'discord is back'],
+        ],
+      );
+      assert.equal(
+        logOf(m.stateDir).filter((entry) => entry.msg === 'the bridge is ready').length,
+        1,
+        'the bridge was ready before, and says so once',
+      );
+      assert.equal(await soon(app.ended), 'pending');
+
+      // The token of the repair is a secret the log was never told at its start: it is told now.
+      app.report('an error nothing caught', new Error(`it quotes ${REPAIRED_TOKEN} and ${DISCORD_TOKEN}`));
+      const reported = logOf(m.stateDir).find((entry) => entry.msg === 'an error nothing caught');
+      assert.equal(reported?.fields?.message, 'it quotes [redacted] and [redacted]');
+      assert.equal(
+        readFileSync(join(m.stateDir, 'logs', 'bridge.log'), 'utf8').includes(REPAIRED_TOKEN),
+        false,
+      );
+
+      // The owner was told once that the bridge is up, less than ten minutes ago, and is not told
+      // again; and the owner is obeyed on the chat service that is back.
+      await m.discord.barrier();
+      assert.deepEqual(saidOnDiscord(m.discord, DISCORD.channel), [upNoticeOnDiscord()]);
+      const task = m.discord.owner.post(DISCORD.channel, 'scratch: asked after the return, robin-7501');
+      const answered = await m.discord.until(
+        () => saidOnDiscord(m.discord, task.id).find((text) => text.startsWith('answered: ')),
+        WITHIN_MS,
+      );
+      assert.match(answered ?? '', /robin-7501/);
+
+      assert.equal(await app.stop(), 0);
+      assert.equal(line(m.written.at(-1)), 'stopping {slack: stopping, discord: stopping}');
+      m.driver.assertClean();
+    });
+
+    it('makes one try that may cost a session start after an end only the gateway can show, and none after that try ended the same way: the chat service stays failed, the health file names no further try, the log says that none is made, and nothing more is asked of the chat service', async () => {
+      const m = await machine({ tries: QUICK_TRIES });
+      const app = await m.start();
+      await app.ready;
+      assert.equal(await m.says('connected {slack: connected, discord: connected}'), true);
+      const before = m.written.length;
+
+      // The gateway closes the session over an intent it does not allow, although the application
+      // shows the switch on, and closes the next Identify the same way.
+      m.discord.nextIdentify({ close: 4014 });
+      m.discord.closeConnection(4014);
+      assert.equal(
+        await m.says('disconnected {slack: connected, discord: failed (ended: intents_not_allowed)}'),
+        true,
+        lines(m.written).join('\n'),
+      );
+      await eventually(
+        () => (triesInLog(m.stateDir).at(-1)?.msg === 'discord will not be tried again' ? true : undefined),
+        'the tries to end',
+      );
+
+      assert.equal(m.discord.identifies.length, 2, 'the one try spent one session start');
+      assert.deepEqual(
+        m.discord.identifies.map((identify) => [identify.outcome, identify.closeCode]),
+        [
+          ['ready', undefined],
+          ['closed', 4014],
+        ],
+      );
+      assert.deepEqual(
+        triesInLog(m.stateDir).map((entry) => [entry.level, entry.msg, entry.fields?.cost]),
+        [
+          ['info', 'discord will be tried again', undefined],
+          ['warn', 'discord could not come back; the bridge goes on without it', undefined],
+          ['error', 'discord will not be tried again', 'costs'],
+        ],
+      );
+      // The first record of the failure names the try, and the one after the try names none.
+      const waits = waitsOf(m.written.slice(before), 'discord');
+      assert.equal(waits.length, 2, lines(m.written).join('\n'));
+      assert.ok(isWait(waits[0], 150), `${waits[0]} ms`);
+      assert.equal(waits[1], undefined);
+      assert.deepEqual(m.written.at(-1)?.services?.discord, {
+        state: 'failed',
+        why: { kind: 'ended', reason: 'intents_not_allowed' },
+      });
+
+      // However long the bridge runs on: nothing more is asked of that chat service.
+      await m.discord.barrier();
+      const asked = m.discord.requests.length;
+      await pause(2000);
+      await m.discord.barrier();
+      assert.equal(m.discord.requests.length, asked, 'the chat service was asked again');
+      assert.equal(m.discord.identifies.length, 2);
+      assert.equal(await soon(app.ended), 'pending');
+      assert.equal(m.slack.openConnections().length, 1);
+
+      assert.equal(await app.stop(), 0);
+      assert.equal(
+        line(m.written.at(-1)),
+        'stopping {slack: stopping, discord: failed (ended: intents_not_allowed)}',
+      );
+    });
+
+    it('counts anew what a try may cost once the chat service took events again: after an end only the gateway can show, the one try brings it back, and when it ends so again later, it is tried once more', async () => {
+      const m = await machine({ tries: QUICK_TRIES });
+      const app = await m.start();
+      await app.ready;
+      assert.equal(await m.says('connected {slack: connected, discord: connected}'), true);
+
+      for (const identifies of [2, 3]) {
+        m.discord.closeConnection(4014);
+        assert.equal(
+          await m.says('disconnected {slack: connected, discord: failed (ended: intents_not_allowed)}'),
+          true,
+          lines(m.written).join('\n'),
+        );
+        assert.ok(
+          isWait(waitsOf(m.written, 'discord').at(-1), 150),
+          'it is tried again, after the first wait',
+        );
+        assert.equal(
+          await m.says('connected {slack: connected, discord: connected}'),
+          true,
+          lines(m.written).join('\n'),
+        );
+        assert.equal(m.discord.identifies.length, identifies, 'session starts spent');
+      }
+      assert.deepEqual(
+        triesInLog(m.stateDir).map((entry) => entry.msg),
+        ['discord will be tried again', 'discord is back', 'discord will be tried again', 'discord is back'],
+      );
+      assert.equal(await app.stop(), 0);
+    });
+
+    it('never tries a chat service again whose connection ended over a close code that only another version of the bridge mends: the health file names no try, the log says that none is made, and nothing is asked of the chat service', async () => {
+      const m = await machine({ tries: QUICK_TRIES });
+      const app = await m.start();
+      await app.ready;
+      assert.equal(await m.says('connected {slack: connected, discord: connected}'), true);
+      await m.discord.barrier();
+      const asked = m.discord.requests.length;
+
+      m.discord.closeConnection(4010);
+      assert.equal(
+        await m.says('disconnected {slack: connected, discord: failed (ended: close_code)}'),
+        true,
+        lines(m.written).join('\n'),
+      );
+
+      assert.deepEqual(m.written.at(-1)?.services?.discord, {
+        state: 'failed',
+        why: { kind: 'ended', reason: 'close_code' },
+      });
+      assert.deepEqual(
+        triesInLog(m.stateDir).map((entry) => [entry.level, entry.msg, entry.fields]),
+        [['error', 'discord will not be tried again', { cost: 'never' }]],
+      );
+      await pause(2000);
+      await m.discord.barrier();
+      assert.equal(m.discord.requests.length, asked, 'the chat service was asked something');
+      assert.equal(m.discord.identifies.length, 1);
+      assert.equal(await soon(app.ended), 'pending');
+      assert.equal(await app.stop(), 0);
+    });
+
+    /** A chat service that cannot start while the other comes up, and what its owner repairs. */
+    type Row = {
+      what: string;
+      options?: MachineOptions;
+      arrange?: (m: Machine) => void;
+      failed: 'slack' | 'discord';
+      /** What the health file says of it before the first try, and after a try that failed. */
+      said: string;
+      saidAfterATry?: string;
+      /** What the line of the log about a try that failed holds as the message of the error. */
+      message: RegExp;
+      /** What its owner repairs: the next try works. */
+      mend: (m: Machine) => void;
+    };
+
+    const ROWS: readonly Row[] = [
+      {
+        what: 'a token that Discord refuses, until Discord takes it',
+        arrange: (m) => {
+          m.discord.botToken = 'the token that was made when the one of this machine was reset';
+        },
+        failed: 'discord',
+        said: 'failed (refused: token_refused)',
+        message: TOKEN_REFUSED,
+        mend: (m) => {
+          m.discord.botToken = DISCORD_TOKEN;
+        },
+      },
+      {
+        what: 'a switch for the content of messages that is off, until it is switched on',
+        arrange: (m) => {
+          m.discord.world.privilegedIntents = 0;
+        },
+        failed: 'discord',
+        said: 'failed (refused: message_content_off)',
+        message: /^the application may not read what a message holds: /,
+        mend: (m) => {
+          m.discord.world.privilegedIntents = INTENT.MESSAGE_CONTENT;
+        },
+      },
+      {
+        what: 'no secrets file of Discord, until there is one',
+        options: { discordEnv: null },
+        failed: 'discord',
+        said: 'failed (refused: secrets_unusable)',
+        message: /^cannot open secrets file .*\/discord\.env: ENOENT$/,
+        mend: (m) => writeSecrets(m, 'discord.env', `DISCORD_BOT_TOKEN=${DISCORD_TOKEN}\n`),
+      },
+      {
+        what: 'a secrets file of Slack that holds one of its two tokens, until it holds both',
+        options: { slackEnv: `SLACK_BOT_TOKEN=${SLACK_TOKEN}\n` },
+        failed: 'slack',
+        said: 'failed (refused: secrets_unusable)',
+        message: /\/slack\.env does not set SLACK_APP_TOKEN$/,
+        mend: (m) =>
+          writeSecrets(m, 'slack.env', `SLACK_BOT_TOKEN=${SLACK_TOKEN}\nSLACK_APP_TOKEN=${APP_TOKEN}\n`),
+      },
+      {
+        what: 'a bot token that Slack refuses, until Slack takes it',
+        arrange: (m) => m.slack.handle('auth.test', () => slackAnswers.error('invalid_auth')),
+        failed: 'slack',
+        // The connection of that chat service has no word for a start that fails.
+        said: 'failed',
+        message: /^An API error occurred: invalid_auth$/,
+        mend: (m) => m.slack.handle('auth.test', slackSays.whoTheBotIs),
+      },
+      {
+        what: 'an app-level token that Slack refuses for the first connection, until Slack takes it',
+        arrange: (m) => m.slack.handle('apps.connections.open', () => slackAnswers.error('invalid_auth')),
+        failed: 'slack',
+        said: 'failed',
+        message: /^An API error occurred: invalid_auth$/,
+        mend: (m) => m.slack.handle('apps.connections.open', () => slackSays.whereToConnect(m.slack)),
+      },
+    ];
+
+    for (const row of ROWS) {
+      const other = row.failed === 'slack' ? 'discord' : 'slack';
+      it(`has a chat service back that could not start, once what kept it from starting is repaired, with ${row.what}: every try before that fails for the reason the log names and costs no session start, the other chat service is not touched, and nobody is told to stop the bridge`, async () => {
+        const m = await machine({ ...row.options, tries: QUICK_TRIES });
+        row.arrange?.(m);
+        const app = await m.start();
+        const of = (slack: string, discord: string): string => `{slack: ${slack}, discord: ${discord}}`;
+        const saidOfBoth = (said: string): string =>
+          row.failed === 'slack' ? of(said, 'connected') : of('connected', said);
+
+        assert.deepEqual(await app.ready, other === 'slack' ? SLACK_BOT : DISCORD_BOT);
+        assert.equal(await m.says(`disconnected ${saidOfBoth(row.said)}`), true, lines(m.written).join('\n'));
+        await eventually(() => (failedTries(m.stateDir, row.failed) >= 3 ? true : undefined), 'three tries');
+        assert.equal(
+          line(m.written.at(-1)),
+          `disconnected ${saidOfBoth(row.saidAfterATry ?? row.said)}`,
+          'what the file says after a try that failed',
+        );
+        for (const entry of triesInLog(m.stateDir)) {
+          if (!entry.msg.includes('could not come back')) continue;
+          assert.match(String(entry.fields?.message), row.message);
+        }
+        const waits = waitsOf(m.written, row.failed);
+        for (const [index, wait] of [150, 300, 600, 600].entries()) {
+          assert.ok(isWait(waits[index], wait), `the wait after failure ${index + 1}: ${waits[index]} ms`);
+        }
+        assert.equal(m.discord.identifies.length, row.failed === 'discord' ? 0 : 1, 'session starts spent');
+        assert.equal(await soon(app.ended), 'pending');
+
+        row.mend(m);
+
+        assert.equal(
+          await m.says('connected {slack: connected, discord: connected}'),
+          true,
+          lines(m.written).join('\n'),
+        );
+        assert.equal(m.discord.identifies.length, 1, 'one session start: the one of the start that worked');
+        assert.equal(triesInLog(m.stateDir).at(-1)?.msg, `${row.failed} is back`);
+        assert.deepEqual(
+          [m.slack.openConnections().length, m.discord.openConnections().length],
+          [1, 1],
+          'each chat service has its one connection',
+        );
+        assert.equal(
+          (other === 'slack' ? m.slack : m.discord).connections.length,
+          1,
+          'the other kept its own',
+        );
+        assert.equal(await soon(app.ended), 'pending');
+        assert.equal(await app.stop(), 0);
+        assert.equal(line(m.written.at(-1)), 'stopping {slack: stopping, discord: stopping}');
+      });
+    }
+
+    it('goes on trying a chat service whose bot is not the one the configuration names, at no cost to the other: every try connects, finds the bot of another workspace, says nothing with its tokens and closes its connection again', async () => {
+      const m = await machine({ slackTeam: OTHER_WORKSPACE, tries: QUICK_TRIES });
+      const app = await m.start();
+      assert.deepEqual(await app.ready, DISCORD_BOT);
+      assert.equal(await m.says('disconnected {slack: failed, discord: connected}'), true);
+
+      await eventually(() => (failedTries(m.stateDir, 'slack') >= 2 ? true : undefined), 'two tries');
+      for (const entry of triesInLog(m.stateDir)) {
+        if (entry.msg.includes('could not come back')) {
+          assert.deepEqual(entry.fields, { error: 'Error', message: OTHER_WORKSPACE_SAID });
+        }
+      }
+      assert.equal(line(m.written.at(-1)), 'disconnected {slack: failed, discord: connected}');
+      assert.equal(m.slack.calls('chat.postMessage').length, 0, 'nothing was said with its tokens');
+      assert.equal(m.discord.identifies.length, 1);
+      assert.equal(await soon(app.ended), 'pending');
+      assert.equal(await app.stop(), 0);
+      assert.equal(await m.slack.waitForNoConnections(), true, 'every connection of a try is closed');
+      assert.ok(m.slack.connections.length >= 3, 'each try made a connection of its own');
+    });
+
+    it('sets Slack aside when Slack refuses the app-level token as its connection is made again, while a task of Discord is at work: the health file says that Slack failed and why, the log holds the sentence of the end, the task of Discord is not touched and no session start is spent; the tries fail for as long as Slack refuses the token, and Slack is back once it takes it', async () => {
+      const m = await machine({ tries: QUICK_TRIES });
+      m.driver.script(agent(m.home));
+      const app = await m.start();
+      await app.ready;
+      assert.equal(await m.says('connected {slack: connected, discord: connected}'), true);
+      const running = m.discord.owner.post(DISCORD.channel, 'scratch: run the long job, stork-7601');
+      const ofDiscord = await eventually(
+        () => m.driver.sessions.find((session) => session.turnRunning === true),
+        'the task of Discord to be at work',
+      );
+      await m.discord.until(
+        () => (saidOnDiscord(m.discord, running.id).length > 0 ? true : undefined),
+        WITHIN_MS,
+      );
+      // The task has said what it says at its start once Discord is asked nothing for a moment.
+      let askedOfDiscord = -1;
+      for (;;) {
+        await m.discord.barrier();
+        if (m.discord.requests.length === askedOfDiscord) break;
+        askedOfDiscord = m.discord.requests.length;
+        await pause(300);
+      }
+
+      // As after the app-level token was revoked: Slack refuses it for the next connection.
+      m.slack.handle('apps.connections.open', () => slackAnswers.error('invalid_auth'));
+      m.slack.terminateConnection();
+
+      assert.equal(
+        await m.says('disconnected {slack: failed (ended: app_token_refused), discord: connected}'),
+        true,
+        lines(m.written).join('\n'),
+      );
+      assert.deepEqual(saidInLog(m.stateDir).slice(-2), [
+        ['slack connection changed', { state: 'disconnected' }],
+        [
+          'slack connection ended for good',
+          { reason: APP_TOKEN_ENDED.reason, message: APP_TOKEN_ENDED.sentence },
+        ],
+      ]);
+      assert.equal(await soon(app.ended), 'pending', 'nobody is told to stop the bridge');
+      assert.equal(
+        logOf(m.stateDir).some((entry) => entry.msg === 'an error was not caught'),
+        false,
+      );
+
+      // The tries ask Slack over HTTP, and fail in the words of Slack for as long as it refuses the
+      // token. Such a try has no word of its own for the health file, which goes on saying over
+      // which end Slack is set aside: a try that fails changes the time of the next, and no more.
+      await eventually(() => (failedTries(m.stateDir, 'slack') >= 2 ? true : undefined), 'two tries');
+      assert.equal(
+        line(m.written.at(-1)),
+        'disconnected {slack: failed (ended: app_token_refused), discord: connected}',
+      );
+      assert.deepEqual(m.written.at(-1)?.services?.slack?.why, {
+        kind: 'ended',
+        reason: APP_TOKEN_ENDED.reason,
+      });
+      assert.ok(isWait(waitsOf(m.written, 'slack').at(-1), 600), 'the next try is named');
+      for (const entry of triesInLog(m.stateDir)) {
+        if (entry.msg.includes('could not come back')) {
+          assert.deepEqual(entry.fields, {
+            error: 'WebAPIPlatformError',
+            message: 'An API error occurred: invalid_auth',
+          });
+        }
+      }
+
+      // Discord heard nothing of it: its task runs on, its connection is the one it had.
+      await m.discord.barrier();
+      assert.equal(ofDiscord.turnRunning, true);
+      assert.deepEqual(
+        ofDiscord.calls
+          .map((call) => call.method)
+          .filter((method) => method === 'interrupt' || method === 'close'),
+        [],
+      );
+      assert.deepEqual([m.discord.identifies.length, m.discord.connections.length], [1, 1]);
+      assert.equal(m.discord.requests.length, askedOfDiscord, 'Discord was asked something meanwhile');
+
+      // Slack takes the token again: the next try works, and Slack obeys its owner.
+      m.slack.handle('apps.connections.open', () => slackSays.whereToConnect(m.slack));
+      assert.equal(
+        await m.says('connected {slack: connected, discord: connected}'),
+        true,
+        lines(m.written).join('\n'),
+      );
+      assert.equal(triesInLog(m.stateDir).at(-1)?.msg, 'slack is back');
+      const task = await ownerOnSlack(m.slack, 'scratch: asked after the return, swift-7602');
+      const answer = await eventually(() => answersOnSlack(m.slack, task)[0], 'the answer on Slack');
+      assert.match(answer, /^answered: .*swift-7602/);
+      assert.equal(ofDiscord.turnRunning, true, 'the task of Discord is still at work');
+
+      assert.equal(await app.stop(), 0);
+      m.driver.assertClean();
+    });
+
+    it('is ready through a try where no chat service had started yet: the chat service that comes back first is the one the bridge is ready with, the log says once that the bridge is ready, and a start of the other that fails later does not undo it', async () => {
+      const m = await machine({ discordEnv: null, tries: QUICK_TRIES });
+      // The start of the one chat service that has a secrets file is kept waiting.
+      const release = m.slack.hold('auth.test');
+      const app = await m.start();
+      assert.equal(
+        await m.says('starting {slack: starting, discord: failed (refused: secrets_unusable)}'),
+        true,
+      );
+      assert.equal(await soon(app.ready), 'pending');
+
+      writeSecrets(m, 'discord.env', `DISCORD_BOT_TOKEN=${DISCORD_TOKEN}\n`);
+
+      assert.deepEqual(await app.ready, DISCORD_BOT);
+      assert.equal(
+        await m.says('starting {slack: starting, discord: connected}'),
+        true,
+        lines(m.written).join('\n'),
+      );
+      assert.deepEqual(
+        logOf(m.stateDir)
+          .map((entry) => entry.msg)
+          .filter((msg) => /^the bridge|is back$/.test(msg)),
+        ['discord is back', 'the bridge is ready'],
+      );
+
+      // The start that was kept waiting fails: the bridge goes on with the one that is back.
+      m.slack.handle('auth.test', () => slackAnswers.error('invalid_auth'));
+      release();
+      assert.equal(await m.says('disconnected {slack: failed, discord: connected}'), true);
+      assert.deepEqual(await app.ready, DISCORD_BOT, 'the bridge had started, and stays started');
+      assert.equal(await soon(app.ended), 'pending');
+      assert.equal(await app.stop(), 0);
+    });
+
+    it('calls a try off that waits for its time when the bridge is stopped: the stop does not wait for it, the file says of the chat service that failed no time of a try any more, and no try is made afterwards', async () => {
+      const m = await machine({ tries: { firstMs: 60_000 } });
+      m.discord.botToken = 'the token that was made when the one of this machine was reset';
+      const app = await m.start();
+      await app.ready;
+      assert.equal(
+        await m.says('disconnected {slack: connected, discord: failed (refused: token_refused)}'),
+        true,
+      );
+      assert.ok(isWait(waitsOf(m.written, 'discord').at(-1), 60_000));
+      await m.discord.barrier();
+      const asked = m.discord.requests.length;
+
+      const began = Date.now();
+      assert.equal(await app.stop(), 0);
+
+      assert.ok(Date.now() - began < 10_000, 'the stop waited for the try');
+      assert.deepEqual(m.written.at(-1)?.services?.discord?.retryAt, undefined);
+      assert.equal(
+        line(m.written.at(-1)),
+        'stopping {slack: stopping, discord: failed (refused: token_refused)}',
+      );
+      assert.equal(readHealth(healthFile(m.stateDir)), undefined);
+      await m.discord.barrier();
+      assert.equal(m.discord.requests.length, asked);
+    });
+
+    it('ends a try that is under way when the bridge is stopped: the connection of the try is closed, the chat service is not back, and nothing is said of it after the stop', async () => {
+      const m = await machine({ tries: QUICK_TRIES });
+      m.discord.botToken = 'the token that was made when the one of this machine was reset';
+      const app = await m.start();
+      await app.ready;
+      assert.equal(
+        await m.says('disconnected {slack: connected, discord: failed (refused: token_refused)}'),
+        true,
+      );
+      // Discord takes its time over the question of the next try, and takes the token again.
+      const answer = m.discord.hold(ROUTES.currentUser);
+      const tries = m.discord.calls(ROUTES.currentUser).length;
+      m.discord.botToken = DISCORD_TOKEN;
+      await eventually(
+        () => (m.discord.calls(ROUTES.currentUser).length > tries ? true : undefined),
+        'the next try to ask',
+      );
+
+      // While the try is under way the file says of the chat service that it failed, why its last
+      // start failed, and the time this try began. A record that is written meanwhile, here over
+      // the connection of the other chat service, changes nothing of it.
+      assert.equal(underWay(m.written.at(-1), 'discord'), true, lines(m.written).join('\n'));
+      const tried = m.written.at(-1)?.services?.discord;
+      m.slack.terminateConnection();
+      assert.equal(
+        await m.says('disconnected {slack: disconnected, discord: failed (refused: token_refused)}'),
+        true,
+        lines(m.written).join('\n'),
+      );
+      assert.deepEqual(m.written.at(-1)?.services?.discord, tried);
+      assert.equal(tried?.why?.kind, 'refused');
+      assert.equal(underWay(m.written.at(-1), 'discord'), true, 'the time of the try that is under way');
+
+      const stopping = app.stop();
+      answer();
+
+      assert.equal(await stopping, 0);
+      assert.equal(await m.discord.waitForNoConnections(), true);
+      assert.equal(m.discord.identifies.length, 0, 'the try did not go on behind the stop');
+      assert.equal(
+        triesInLog(m.stateDir).some((entry) => entry.msg === 'discord is back'),
+        false,
+      );
+      assert.equal(
+        line(m.written.at(-1)),
+        'stopping {slack: stopping, discord: failed (refused: token_refused)}',
+      );
+      assert.equal(m.written.at(-1)?.services?.discord?.retryAt, undefined);
+      const written = m.written.length;
+      await pause(1000);
+      assert.equal(m.written.length, written, 'nothing is written after the stop');
+    });
+
+    it('gives up a try that is under way when the last other chat service is lost meanwhile: the chat service of the try is not back although its connection is made, that connection is closed, and the file says that the bridge failed, as on every machine', async () => {
+      const m = await machine({ tries: QUICK_TRIES });
+      m.slack.handle('auth.test', () => slackAnswers.error('invalid_auth'));
+      const app = await m.start();
+      assert.deepEqual(await app.ready, DISCORD_BOT);
+      assert.equal(await m.says('disconnected {slack: failed, discord: connected}'), true);
+      // Slack takes the token again, and takes its time over where the next try is to connect.
+      const answer = m.slack.hold('apps.connections.open');
+      m.slack.handle('auth.test', slackSays.whoTheBotIs);
+      assert.ok(
+        (await m.slack.waitForCalls('apps.connections.open', 1, WITHIN_MS)) !== undefined,
+        'the try never asked where to connect',
+      );
+
+      m.discord.closeConnection(4004);
+      assert.deepEqual(await soon(app.ended, WITHIN_MS), TOKEN_ENDED);
+      const failed = 'failed (ended: token_refused) {slack: failed, discord: failed (ended: token_refused)}';
+      assert.equal(line(m.written.at(-1)), failed);
+      const written = m.written.length;
+
+      // The try gets its connection now: it finds the bridge failed, and closes what it opened.
+      answer();
+      assert.equal(await m.slack.waitForConnections(1, WITHIN_MS), true, 'the try made its connection');
+      assert.equal(await m.slack.waitForNoConnections(WITHIN_MS), true, 'and closed it again');
+      await pause(300);
+      assert.equal(
+        triesInLog(m.stateDir).some((entry) => entry.msg === 'slack is back'),
+        false,
+      );
+      assert.equal(m.written.length, written, 'nothing is written over what the file says of the end');
+      assert.equal(line(m.written.at(-1)), failed);
+      assert.equal(await app.stop(), 0);
+      assert.equal(readHealth(healthFile(m.stateDir))?.state, 'failed', 'the file stays');
+    });
+
+    it('tries nothing again once no chat service is left: when the last one ends for good while the other waits for its next try, the bridge has failed as on every machine, the file names no try, and none is made', async () => {
+      const waits = { firstMs: 400, longestMs: 400 };
+      const m = await machine({ slackTeam: OTHER_WORKSPACE, tries: waits });
+      const app = await m.start();
+      assert.deepEqual(await app.ready, DISCORD_BOT);
+      assert.equal(await m.says('disconnected {slack: failed, discord: connected}'), true);
+      await eventually(() => (failedTries(m.stateDir, 'slack') >= 1 ? true : undefined), 'a try of the one');
+      assert.ok(isWait(waitsOf(m.written, 'slack').at(-1), 400));
+
+      m.discord.closeConnection(4004);
+
+      assert.deepEqual(await soon(app.ended, WITHIN_MS), TOKEN_ENDED);
+      const last = m.written.at(-1);
+      assert.equal(
+        line(last),
+        'failed (ended: token_refused) {slack: failed, discord: failed (ended: token_refused)}',
+      );
+      assert.deepEqual(last?.services, {
+        slack: { state: 'failed' },
+        discord: { state: 'failed', why: { kind: 'ended', reason: 'token_refused' } },
+      });
+      // A try that was under way at that moment is given up, and what it had opened is closed.
+      assert.equal(await m.slack.waitForNoConnections(), true);
+      await pause(600);
+      await m.slack.barrier();
+      const [asked, tried, written] = [
+        m.slack.requests.length,
+        triesInLog(m.stateDir).length,
+        m.written.length,
+      ];
+      await pause(1500);
+      await m.slack.barrier();
+      assert.deepEqual(
+        [m.slack.requests.length, triesInLog(m.stateDir).length, m.written.length],
+        [asked, tried, written],
+        'a try was made after the bridge had failed',
+      );
+      assert.equal(await app.stop(), 0);
+      assert.equal(readHealth(healthFile(m.stateDir))?.state, 'failed', 'the file stays');
+    });
+  },
+);
+
+describe('startApp on a machine of both chat services, when a try begins and when it fails', LIMIT, () => {
+  it('does not go on with a try behind a stop that comes as the try begins: the connection of that try is never started, the chat service is asked nothing although it would take the bot, and the stop ends in order', async () => {
+    const m = await machine({ discordEnv: null, tries: { firstMs: 300, longestMs: 300 } });
+    const app = await m.start();
+    assert.deepEqual(await app.ready, SLACK_BOT);
+    const unusable = 'disconnected {slack: connected, discord: failed (refused: secrets_unusable)}';
+    assert.equal(await m.says(unusable), true, lines(m.written).join('\n'));
+    // Its owner writes the file, so the next try would connect. The bridge is stopped at the
+    // moment that try begins: when it has written the record of a try under way, and before it
+    // has read the file or made a connection.
+    writeSecrets(m, 'discord.env', `DISCORD_BOT_TOKEN=${DISCORD_TOKEN}\n`);
+    let stopping: Promise<number> | undefined;
+    m.onWrite = (record) => {
+      if (stopping === undefined && underWay(record, 'discord')) stopping = app.stop();
+    };
+
+    await eventually(() => (stopping === undefined ? undefined : true), 'a try to begin');
+    assert.equal(await stopping, 0);
+
+    await pause(300);
+    await m.discord.barrier();
+    assert.deepEqual(
+      [m.discord.requests.length, m.discord.identifies.length, m.discord.connections.length],
+      [0, 0, 0],
+      'the try went on behind the stop',
+    );
+    assert.equal(
+      triesInLog(m.stateDir).some((entry) => entry.msg === 'discord is back'),
+      false,
+    );
+    assert.equal(
+      line(m.written.at(-1)),
+      'stopping {slack: stopping, discord: failed (refused: secrets_unusable)}',
+    );
+    assert.equal(m.written.at(-1)?.services?.discord?.retryAt, undefined);
+    assert.equal(readHealth(healthFile(m.stateDir)), undefined);
+  });
+
+  it('writes its file when a try begins and names the time the try began in the place of the time it was to come: until then the time the file names is still to come, from then until the try has failed it is not after the time of the record, which says that the try is under way and never that a try is late, and a try that fails names the next one to come', async () => {
+    const m = await machine({ tries: { firstMs: 400, longestMs: 400 } });
+    m.discord.botToken = 'the token that was made when the one of this machine was reset';
+    const app = await m.start();
+    await app.ready;
+    const named = 'disconnected {slack: connected, discord: failed (refused: token_refused)}';
+    assert.equal(await m.says(named), true);
+    // No try is under way: the last record names one to come.
+    const toCome = await eventually(() => {
+      const last = m.written.at(-1);
+      const names = last?.services?.discord?.retryAt !== undefined;
+      return last !== undefined && names && !underWay(last, 'discord') ? last : undefined;
+    }, 'a try to come');
+    // Discord takes its time over the question of that try, and this process is busy until the
+    // time of the try has passed by a moment: the try begins later than it was to come.
+    const answer = m.discord.hold(ROUTES.currentUser);
+    const asked = m.discord.calls(ROUTES.currentUser).length;
+    const written = m.written.length;
+    const late = Date.parse(toCome.services?.discord?.retryAt ?? '') + 50;
+    const busy = new Int32Array(new SharedArrayBuffer(4));
+    while (Date.now() < late) Atomics.wait(busy, 0, 0, late - Date.now());
+
+    await eventually(
+      () => (m.discord.calls(ROUTES.currentUser).length > asked ? true : undefined),
+      'the try to ask',
+    );
+
+    // One record was written when the try began. It says of the chat service what the one
+    // before said, but for the time: the time the try began, and not the one it was to come at,
+    // which is not after the record's own.
+    assert.equal(m.written.length, written + 1, lines(m.written).join('\n'));
+    const began = m.written.at(-1);
+    assert.equal(line(began), named);
+    assert.deepEqual(began?.services?.discord?.why, toCome.services?.discord?.why);
+    assert.deepEqual(began?.services?.slack, toCome.services?.slack);
+    assert.equal(underWay(began, 'discord'), true, `${began?.services?.discord?.retryAt} is to come`);
+    assert.ok(Date.parse(began?.services?.discord?.retryAt ?? '') >= late, 'the time the try began');
+    assert.ok(Date.parse(began?.updatedAt ?? '') > Date.parse(toCome.updatedAt), 'a record of its own');
+
+    // The try fails: the file names the next try, which is to come again.
+    answer();
+    await eventually(() => {
+      const last = m.written.at(-1);
+      return m.written.length > written + 1 && !underWay(last, 'discord') ? true : undefined;
+    }, 'the try to fail');
+    assert.equal(line(m.written.at(-1)), named);
+    assert.ok(isWait(waitsOf(m.written, 'discord').at(-1), 400));
+    assert.equal(m.discord.identifies.length, 0);
+    assert.equal(await app.stop(), 0);
+  });
+
+  it('names the reason a start or a try gave only until a try says another one, or none: once the secrets file of Slack that could not be used holds both tokens and Slack refuses the bot token, the health file says that Slack failed and no longer that its secrets file cannot be used', async () => {
+    const m = await machine({ slackEnv: `SLACK_BOT_TOKEN=${SLACK_TOKEN}\n`, tries: QUICK_TRIES });
+    m.slack.handle('auth.test', () => slackAnswers.error('invalid_auth'));
+    const app = await m.start();
+    assert.deepEqual(await app.ready, DISCORD_BOT);
+    const unusable = 'disconnected {slack: failed (refused: secrets_unusable), discord: connected}';
+    assert.equal(await m.says(unusable), true, lines(m.written).join('\n'));
+    await eventually(() => (failedTries(m.stateDir, 'slack') >= 1 ? true : undefined), 'a try');
+    assert.equal(line(m.written.at(-1)), unusable, 'a try that finds the file as it was says the same');
+    assert.equal(m.slack.requests.length, 0, 'Slack was asked nothing');
+
+    writeSecrets(m, 'slack.env', `SLACK_BOT_TOKEN=${SLACK_TOKEN}\nSLACK_APP_TOKEN=${APP_TOKEN}\n`);
+
+    // The next try reads the file, asks Slack and is refused, in the words of Slack alone.
+    assert.equal(
+      await m.says('disconnected {slack: failed, discord: connected}'),
+      true,
+      lines(m.written).join('\n'),
+    );
+    const { retryAt, ...ofSlack } = m.written.at(-1)?.services?.slack ?? {};
+    assert.deepEqual(ofSlack, { state: 'failed' });
+    assert.ok(retryAt !== undefined, 'it is tried again');
+    assert.equal(await soon(app.ended), 'pending');
+    assert.equal(await app.stop(), 0);
   });
 });
 

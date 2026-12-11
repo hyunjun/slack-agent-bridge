@@ -37,6 +37,7 @@
  * | `service`       | the service is loaded and running, the Node binary its installed definition names is there as a program (`deps.isProgram`), and so is the file the definition runs | fail when that binary or that file is not there, warn when the service is not loaded, fail when it is loaded and not running; on Linux warn when the user manager of the account cannot be reached; skip where `deps.service` is absent, on a Linux without systemd, and with `fit` |
  * | `service.boot`  | on Linux: lingering is on for the account (`deps.service.linger`), so that the service is started when the machine boots | warn when lingering is off, and when logind did not say; skip where no service is installed, where `deps.service` is absent, and with `fit` |
  * | `health`        | the health file (`readHealth`) names a live process whose state is `connected` | warn when there is no file, and when the process lives and its state is `starting`, `disconnected` or `stopping`; when the state is `failed` or the process is gone, fail while the service is loaded and running and warn otherwise; skip with `fit`. Where the record says why the daemon is not connected, or why its start failed, the row says it (below). On a machine of both chat services the row names each that is not connected, and warns of a daemon that runs with other chat services than the configuration names ("The health file of a machine of both", below) |
+ * | `health.slack`, `health.discord` | on a machine of both chat services: the record of a daemon that lives says of that chat service that it is `connected` | warn for every other state, with why and with what comes next ("The connection with each chat service", below); skip where there is no record of a daemon that lives and speaks of exactly the chat services of the configuration, and with `fit` |
  * | `slack.bot`     | Slack confirms the bot token, the workspace is the configured one, the token carries every scope of the manifest, and the clocks agree | fail; for the clock see below; skip without `deps.slack` |
  * | `slack.app`     | Slack confirms the app-level token                                             | fail; skip without `deps.slack` |
  * | `discord.bot`   | Discord takes the bot token and says who the bot is, and the application of the bot is the configured one, shows the switch for the content of messages and has no interactions endpoint | fail, each in a sentence of its own; warn when anybody may add the bot to a server, and when the bot joins a server only through the full OAuth2 code grant; skip without `deps.discord`, and with `fit` |
@@ -58,7 +59,8 @@
  * `discord.clock` are the rows of a machine whose configuration names Discord: on a machine of
  * Discord alone the first stands where `secrets.slack` stands in the report of a machine of
  * Slack, and the four that ask Discord where the two stand that ask Slack; on a machine of both
- * each row of Discord stands behind the rows of Slack it stands for. A machine reads the
+ * each row of Discord stands behind the rows of Slack it stands for. `health.slack` and
+ * `health.discord` are rows of a machine of both alone, and stand behind `health`. A machine reads the
  * secrets file of each chat service it has and of no other, and asks no chat service it has
  * not: on a machine of Slack alone nothing is asked of Discord, and on one of Discord alone
  * nothing of Slack. Every other row is in every report, and says the same in each, but for
@@ -208,17 +210,44 @@
  * with what the record says of it: that it starts, is disconnected, stops or has failed, and
  * beside the last the word of the reason, when that is small letters and underscores alone.
  * What is wrong with a chat service that failed, and what to do about it, the rows of that chat
- * service say. A chat service that failed stays so until the daemon is started again, and the
- * hint says that. A record of a live process that does not speak of exactly the chat services
+ * service say. The daemon tries a chat service that failed again by itself where a try can help,
+ * and its record then names the time of the next try beside it (`ServiceHealth.retryAt`): where
+ * every chat service that failed has such a time, the hint says that the daemon tries again by
+ * itself and points to the rows of the connections; where one has none, it stays failed until
+ * the daemon is started again, and the hint says that. A record of a live process that does not
+ * speak of exactly the chat services
  * of the configuration (it holds no `services`, or names others) was written by a daemon that
  * runs with another configuration than the file holds now, or by a release that knows one chat
  * service for a machine: the row warns, and says to start the daemon again, and to deploy this
  * version first where an older release runs. That holds on a machine of one chat service as
  * well, of a record that speaks of several.
  *
+ * The connection with each chat service: on a machine of both, the rows `health.slack` and
+ * `health.discord` say of one chat service each what the record of the daemon says of it, in
+ * the words the row `health` has on a machine of that chat service alone, with one change. A
+ * daemon of both goes on without a chat service that failed, so where those words say that the
+ * daemon stopped, or that its start failed, these say that the daemon runs on without that
+ * chat service. Of a chat service that is connected the row passes. Of one that starts, is
+ * disconnected or stops it warns, and says what the daemon waits for where the record says so.
+ * Of one that failed it warns, says why where the record says why, and the hint says what to
+ * repair and what comes next: that the daemon tries again by itself, and when, as the date and
+ * the time of day of this machine, where the record names the time of the next try; that the
+ * daemon is trying at that moment, and to run the check again in a moment, where the time the
+ * record names is not after the time the record was written, which is how the daemon says that
+ * a try is under way (`ServiceHealth.retryAt`), so that no time that has passed is named as the
+ * next try; or that it does not, and that `service restart` starts the daemon again, where the
+ * record names none. A repair in `config.json` needs that restart in every case, and a hint
+ * that names the file says so. The reasons the connection of Slack gives have their words as
+ * those of Discord have
+ * (`SLACK_ENDED`), on a machine of Slack alone as well, and so has the reason the daemon gives
+ * itself for a secrets file it cannot use. The rows never fail: a daemon that runs has not
+ * failed. Where the record is none of a daemon that lives and speaks of exactly the chat
+ * services of the configuration, the row `health` says what is wrong, and these are skipped.
+ *
  * `fit` is the form a deploy runs before it replaces the release that runs (`doctor --fit`). It
  * asks whether a release fits this machine, not how the daemon is doing that the deploy is about
- * to replace. With `deps.fit` exactly `true`, `service`, `service.boot` and `health`, the checks
+ * to replace. With `deps.fit` exactly `true`, `service`, `service.boot`, `health` and the rows
+ * of the connection with each chat service, the checks
  * that describe the daemon that runs now and how it is kept up, are reported as `skip` with a
  * detail that says so, and nothing is asked about the service, its definition, lingering or a
  * process; so a daemon that exits at every start does not keep the release from being deployed
@@ -264,6 +293,7 @@ import type { SandboxCheck } from './adapters/sandbox-probe.ts';
 import type { InstalledProgram, ServiceStatus } from './adapters/service-launchd.ts';
 import { DEFAULT_SERVICE_LABEL, installedProgram } from './adapters/service-launchd.ts';
 import { installedProgram as installedUnit, SystemdError } from './adapters/service-systemd.ts';
+import type { SlackEndReason } from './adapters/slack.ts';
 import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './adapters/slack-check.ts';
 import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
 import { inspectStateFile, StateFileError, type StateSummary } from './adapters/store-file.ts';
@@ -556,6 +586,8 @@ type Machine = {
   agentSecrets?: Record<string, string>;
   /** What the service manager said. */
   service?: ServiceStatus;
+  /** The record of the daemon as the check `health` read it, once it has: `read` is undefined where there is none. */
+  daemon?: { read: Health | undefined };
   /**
    * What no result may hold, collected as it is read: every secret of a secrets file, and the
    * identifiers of the workspace and of its people. A result is written from names, counts and
@@ -1308,31 +1340,114 @@ function waitOf(
 const THEN_IT_CONNECTS = '고친 뒤 데몬이 다시 시작되면 연결됩니다.';
 
 /**
+ * What became of the daemon over a connection that failed, and what comes next: the parts of a
+ * detail and of a hint that differ between a daemon that stopped over it and a daemon of
+ * several chat services that goes on without the one that failed.
+ */
+type Sequel = {
+  /** What became of the daemon over it: the end of a detail, without its full stop. */
+  became: string;
+  /** Said behind what to repair: what brings the connection back once that is done. */
+  mended: string;
+  /**
+   * The same behind a repair that may be one of `config.json`, which a daemon reads at its
+   * start alone.
+   */
+  mendedInConfig: string;
+  /** Said where nothing is to be repaired and another start may work: what makes one. */
+  again: string;
+  /** Said behind a hint that only points to the log: what comes next, or nothing. */
+  beside: string;
+};
+
+/** The daemon stopped over it, or could not start: it is started again, by the service manager or by a person. */
+const DAEMON_STOPPED: Sequel = {
+  became: '데몬이 멈췄습니다',
+  mended: THEN_IT_CONNECTS,
+  mendedInConfig: THEN_IT_CONNECTS,
+  again: '데몬을 다시 시작해 주세요.',
+  beside: '',
+};
+
+/** Said of a chat service the daemon goes on without and tries again by itself. */
+const TRIES_AGAIN = '데몬이 스스로 다시 연결을 시도합니다.';
+
+/** Said of one the daemon was trying again when it wrote its record: what came of the try, a later run says. */
+const TRIES_NOW = '데몬이 지금 다시 연결을 시도하고 있으니, 잠시 뒤 다시 실행해 주세요.';
+
+/** Said behind a repair in `config.json`, where the daemon tries again by itself: a try reads no configuration. */
+const CONFIG_NEEDS_RESTART = 'config.json을 고쳤다면 service restart로 데몬을 다시 시작해야 반영됩니다.';
+
+/**
+ * What comes next for a chat service a daemon of several goes on without, by what the record
+ * says of the next try: the daemon tries again by itself, at the time the record names where it
+ * is one that can be read, or it does not, and `service restart` starts the daemon again. A
+ * time that is not after the time the record was written is no time of a try to come: the
+ * daemon writes its record when a try begins, with the time it began, so the try was under way
+ * then, and no time is named.
+ * @param retryAt The time of the next try, as the record holds it; undefined where it names none.
+ * @param writtenAt When the record was written, as the record says (`Health.updatedAt`).
+ */
+function goesOnWithout(chat: ChatServiceName, retryAt: string | undefined, writtenAt: string): Sequel {
+  const became = `데몬이 ${CONNECTION[chat].name} 없이 돌고 있습니다`;
+  if (retryAt === undefined) {
+    const mended = '데몬은 스스로 다시 시도하지 않으니, 고친 뒤 service restart로 데몬을 다시 시작해 주세요.';
+    const again = '데몬은 스스로 다시 시도하지 않으니, service restart로 데몬을 다시 시작해 주세요.';
+    return { became, mended, mendedInConfig: mended, again, beside: ` ${again}` };
+  }
+  const at = shownTime(retryAt);
+  const underWay = Date.parse(retryAt) <= Date.parse(writtenAt);
+  const toCome = at === undefined ? TRIES_AGAIN : `${TRIES_AGAIN} 다음 시도는 ${at}입니다.`;
+  const tries = underWay ? TRIES_NOW : toCome;
+  return {
+    became,
+    mended: tries,
+    mendedInConfig: `${tries} ${CONFIG_NEEDS_RESTART}`,
+    again: tries,
+    beside: ` ${tries}`,
+  };
+}
+
+/**
  * What each reason for which the connection of Discord ends for good means for the owner: what
- * happened, and what to do about it. `file` is the secrets file of the machine.
+ * happened, and what to do about it. `file` is the secrets file of the machine, and `sequel`
+ * what became of the daemon over it and what comes next.
  */
 const DISCORD_ENDED: Readonly<
-  Record<GatewayEndReason, (file: string) => readonly [detail: string, hint: string]>
+  Record<GatewayEndReason, (file: string, sequel: Sequel) => readonly [detail: string, hint: string]>
 > = {
-  token_refused: (file) => [
-    'Discord가 봇 토큰을 거부해 데몬이 멈췄습니다.',
-    `${file} 파일의 ${DISCORD_BOT_TOKEN}에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다. ${THEN_IT_CONNECTS}`,
+  token_refused: (file, { became, mended }) => [
+    `Discord가 봇 토큰을 거부해 ${became}.`,
+    `${file} 파일의 ${DISCORD_BOT_TOKEN}에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다. ${mended}`,
   ],
-  intents_not_allowed: () => [
-    'Discord가 봇이 요청한 인텐트를 허용하지 않아 데몬이 멈췄습니다.',
-    `Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요. ${THEN_IT_CONNECTS}`,
+  intents_not_allowed: (_file, { became, mended }) => [
+    `Discord가 봇이 요청한 인텐트를 허용하지 않아 ${became}.`,
+    `Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요. ${mended}`,
   ],
-  close_code: () => [
-    'Discord가 다시 연결할 수 없다는 코드로 연결을 닫아 데몬이 멈췄습니다.',
+  close_code: (_file, { became }) => [
+    `Discord가 다시 연결할 수 없다는 코드로 연결을 닫아 ${became}.`,
     '브리지를 새 버전으로 업데이트해 주세요. Discord가 이 버전의 연결 방식을 더는 받지 않습니다.',
   ],
-  no_token: (file) => [
-    '봇 토큰을 Discord에 보낼 수 없어 데몬이 멈췄습니다.',
-    `${file} 파일의 ${DISCORD_BOT_TOKEN} 값을 확인해 주세요. ${THEN_IT_CONNECTS}`,
+  no_token: (file, { became, mended }) => [
+    `봇 토큰을 Discord에 보낼 수 없어 ${became}.`,
+    `${file} 파일의 ${DISCORD_BOT_TOKEN} 값을 확인해 주세요. ${mended}`,
   ],
-  no_identity: () => [
-    'Discord가 봇이 누구인지 알려 주지 않아 데몬이 멈췄습니다.',
-    '데몬을 다시 시작해 주세요. 같은 이유로 또 멈추면 브리지를 새 버전으로 업데이트해야 합니다.',
+  no_identity: (_file, { became, again }) => [
+    `Discord가 봇이 누구인지 알려 주지 않아 ${became}.`,
+    `${again} 같은 이유로 또 멈추면 브리지를 새 버전으로 업데이트해야 합니다.`,
+  ],
+};
+
+/**
+ * What the one reason for which the connection of Slack ends for good means for the owner: what
+ * happened, and what to do about it. `file` is the secrets file of the machine.
+ */
+const SLACK_ENDED: Readonly<
+  Record<SlackEndReason, (file: string, sequel: Sequel) => readonly [detail: string, hint: string]>
+> = {
+  app_token_refused: (file, { became, mended }) => [
+    `Slack이 앱 토큰을 거부해 ${became}.`,
+    `${file} 파일의 SLACK_APP_TOKEN에 유효한 앱 토큰을 넣고, Slack 앱이 워크스페이스에 설치되어 켜져 있는지 확인해 주세요. ${mended}`,
   ],
 };
 
@@ -1360,30 +1475,42 @@ function lostService(machine: Machine, health: Health): ChatServiceName | undefi
 /**
  * What the health check says of a daemon that stopped because its connection ended for good,
  * where its record says so: what happened, and what to do about it. A reason of Discord has
- * its own words where the connection was that of Discord. Any other is named by its word, when
- * that is a plain one, and the hint is `logs`. Undefined for a record that names no such end.
+ * its own words where the connection was that of Discord, and so has the reason of Slack where
+ * it was that of Slack. Any other is named by its word, when that is a plain one, and the hint
+ * is `logs`. Undefined for a record that names no such end.
  * @param chat The chat service the connection was of, where that is known.
+ * @param sequel What became of the daemon over it and what comes next: that it stopped, unless
+ *   the row is one of a chat service a daemon of several goes on without.
  */
 function endedOf(
   machine: Machine,
   chat: ChatServiceName | undefined,
   why: HealthWhy | undefined,
   logs: string,
+  sequel: Sequel = DAEMON_STOPPED,
 ): { detail: string; hint: string } | undefined {
   if (why?.kind !== 'ended') return undefined;
   if (chat === 'discord' && Object.hasOwn(DISCORD_ENDED, why.reason)) {
     const said = DISCORD_ENDED[why.reason as GatewayEndReason];
-    const [detail, hint] = said(configFile(machine, SECRETS_FILES.discord));
+    const [detail, hint] = said(configFile(machine, SECRETS_FILES.discord), sequel);
+    return { detail, hint };
+  }
+  if (chat === 'slack' && Object.hasOwn(SLACK_ENDED, why.reason)) {
+    const said = SLACK_ENDED[why.reason as SlackEndReason];
+    const [detail, hint] = said(configFile(machine, SECRETS_FILES.slack), sequel);
     return { detail, hint };
   }
   const word = REASON_WORD.test(why.reason) ? ` (${why.reason})` : '';
   const withWhom = chat === undefined ? WITH_A_CHAT_SERVICE : CONNECTION[chat].with;
-  return { detail: `${withWhom} 연결이 완전히 끝나 데몬이 멈췄습니다${word}.`, hint: logs };
+  return {
+    detail: `${withWhom} 연결이 완전히 끝나 ${sequel.became}${word}.`,
+    hint: `${logs}${sequel.beside}`,
+  };
 }
 
 /** Said where a start may work the next time, and the bridge is too old for Discord where it does not. */
-const AGAIN_OR_UPDATE =
-  '데몬을 다시 시작해 주세요. 같은 이유로 또 실패하면 브리지를 새 버전으로 업데이트해야 합니다.';
+const againOrUpdate = ({ again }: Sequel): string =>
+  `${again} 같은 이유로 또 실패하면 브리지를 새 버전으로 업데이트해야 합니다.`;
 
 /**
  * What each reason for which the connection of Discord refuses a start means for the owner: what
@@ -1393,37 +1520,37 @@ const AGAIN_OR_UPDATE =
 const DISCORD_REFUSED: Readonly<
   Record<
     DiscordRefusalReason,
-    (files: { token: string; config: string }) => readonly [why: string, hint: string]
+    (files: { token: string; config: string }, sequel: Sequel) => readonly [why: string, hint: string]
   >
 > = {
-  token_refused: ({ token }) => [
+  token_refused: ({ token }, { mended }) => [
     'Discord가 봇 토큰을 거부했습니다.',
-    `${token} 파일의 ${DISCORD_BOT_TOKEN}에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다. ${THEN_IT_CONNECTS}`,
+    `${token} 파일의 ${DISCORD_BOT_TOKEN}에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다. ${mended}`,
   ],
-  no_token: ({ token }) => [
+  no_token: ({ token }, { mended }) => [
     'Discord에 보낼 수 있는 봇 토큰이 없습니다.',
-    `${token} 파일의 ${DISCORD_BOT_TOKEN} 값을 확인해 주세요. ${THEN_IT_CONNECTS}`,
+    `${token} 파일의 ${DISCORD_BOT_TOKEN} 값을 확인해 주세요. ${mended}`,
   ],
-  no_bot: () => ['Discord가 봇이 누구인지 알려 주지 않았습니다.', AGAIN_OR_UPDATE],
-  no_application: () => [
+  no_bot: (_files, sequel) => ['Discord가 봇이 누구인지 알려 주지 않았습니다.', againOrUpdate(sequel)],
+  no_application: (_files, sequel) => [
     'Discord가 봇이 어느 애플리케이션에 속하는지 알려 주지 않았습니다.',
-    AGAIN_OR_UPDATE,
+    againOrUpdate(sequel),
   ],
-  message_content_off: () => [
+  message_content_off: (_files, { mended }) => [
     '애플리케이션의 Message Content Intent가 꺼져 있어 봇이 메시지 내용을 읽을 수 없습니다.',
-    `Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요. ${THEN_IT_CONNECTS}`,
+    `Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요. ${mended}`,
   ],
-  no_machine_channel: ({ config }) => [
+  no_machine_channel: ({ config }, { mendedInConfig }) => [
     '설정에 적힌 머신 채널이 설정에 적힌 서버의 텍스트 채널이 아니거나 봇이 볼 수 없는 채널입니다.',
-    `${config} 파일의 discord.channelId와 discord.guildId를 확인하고, 봇이 그 채널을 볼 수 있게 해 주세요. ${THEN_IT_CONNECTS}`,
+    `${config} 파일의 discord.channelId와 discord.guildId를 확인하고, 봇이 그 채널을 볼 수 있게 해 주세요. ${mendedInConfig}`,
   ],
-  other_bot: () => [
+  other_bot: (_files, { again }) => [
     '게이트웨이가 알려 준 봇이나 애플리케이션이 HTTP API가 알려 준 것과 다릅니다.',
-    '데몬을 다시 시작해 주세요. 시작하는 동안 토큰이 바뀌었습니다.',
+    `${again} 시작하는 동안 토큰이 바뀌었습니다.`,
   ],
-  other_application: ({ token, config }) => [
+  other_application: ({ token, config }, { mendedInConfig }) => [
     '봇 토큰이 설정에 적힌 애플리케이션의 것이 아닙니다.',
-    `${token} 파일의 ${DISCORD_BOT_TOKEN}과 ${config} 파일의 discord.applicationId가 같은 애플리케이션을 가리키는지 확인해 주세요. ${THEN_IT_CONNECTS}`,
+    `${token} 파일의 ${DISCORD_BOT_TOKEN}과 ${config} 파일의 discord.applicationId가 같은 애플리케이션을 가리키는지 확인해 주세요. ${mendedInConfig}`,
   ],
 };
 
@@ -1436,6 +1563,8 @@ const DISCORD_REFUSED: Readonly<
  * such refusal.
  * @param chat The chat service the connection was of, where that is known.
  * @param first What the row says of a start that failed, without the full stop at its end.
+ * @param sequel What comes next: that the daemon is started again, unless the row is one of a
+ *   chat service a daemon of several goes on without.
  */
 function refusedOf(
   machine: Machine,
@@ -1443,18 +1572,19 @@ function refusedOf(
   why: HealthWhy | undefined,
   first: string,
   logs: string,
+  sequel: Sequel = DAEMON_STOPPED,
 ): { detail: string; hint: string } | undefined {
   if (why?.kind !== 'refused') return undefined;
   if (chat === 'discord' && Object.hasOwn(DISCORD_REFUSED, why.reason)) {
     const said = DISCORD_REFUSED[why.reason as DiscordRefusalReason];
-    const [wrong, hint] = said({
-      token: configFile(machine, SECRETS_FILES.discord),
-      config: configFile(machine, 'config.json'),
-    });
+    const [wrong, hint] = said(
+      { token: configFile(machine, SECRETS_FILES.discord), config: configFile(machine, 'config.json') },
+      sequel,
+    );
     return { detail: `${first}. ${wrong}`, hint };
   }
   const word = REASON_WORD.test(why.reason) ? ` (${why.reason})` : '';
-  return { detail: `${first}${word}.`, hint: logs };
+  return { detail: `${first}${word}.`, hint: `${logs}${sequel.beside}` };
 }
 
 /** What a daemon that lives and is not connected is doing, and what to do about it. */
@@ -1483,7 +1613,8 @@ const STATE_WORDS: Readonly<Record<Exclude<HealthState, 'connected'>, string>> =
  * What the health check says of a daemon that lives on a machine of several chat services, from
  * what its record says of each: that it is connected to all of them, or which of them it is not
  * connected to, each with what the record says of it and, beside a failure, the word of the
- * reason where that is a plain one.
+ * reason where that is a plain one. What mends a chat service that failed, the hint says by
+ * whether the record names a next try of each.
  * @param said What the record says of each chat service of the machine, in the order of the report.
  */
 function severalConnections(
@@ -1503,12 +1634,19 @@ function severalConnections(
   }
   const detail = `데몬과 연결되지 않은 채팅 서비스가 있습니다. ${apart.map(({ text }) => text).join(', ')}.`;
   const states = apart.map(({ state }) => state);
-  // A chat service that failed is set aside until the daemon is started again: nothing mends it meanwhile.
-  if (states.includes('failed')) {
-    return warn(
-      detail,
-      `실패한 채팅 서비스는 원인을 고친 뒤 service restart로 데몬을 다시 시작해야 연결됩니다. 원인은 그 채팅 서비스의 항목과 ${logs}`,
-    );
+  const failed = said.filter(([, { state }]) => state === 'failed');
+  if (failed.length > 0) {
+    // The daemon tries a chat service that failed again by itself where its record names the
+    // time of a try. One that names none is set aside until the daemon is started again.
+    return failed.every(([, { retryAt }]) => retryAt !== undefined)
+      ? warn(
+          detail,
+          `실패한 채팅 서비스는 ${TRIES_AGAIN} 원인과 다음 시도 시각은 그 채팅 서비스의 연결 항목을 확인해 주세요.`,
+        )
+      : warn(
+          detail,
+          `실패한 채팅 서비스는 원인을 고친 뒤 service restart로 데몬을 다시 시작해야 연결됩니다. 원인은 그 채팅 서비스의 항목과 ${logs}`,
+        );
   }
   return states.includes('starting') || states.includes('stopping')
     ? warn(detail, '잠시 뒤 다시 실행해 주세요.')
@@ -1520,6 +1658,8 @@ function checkHealth(machine: Machine): Outcome {
   const chats = servicesOf(machine);
   const { stateDir } = bridgePaths(deps.home);
   const health = readHealth(healthFile(stateDir));
+  // The rows of the connections say of each chat service what this one record says of it.
+  machine.daemon = { read: health };
   const bringUp = bringUpHint(deps);
   if (health === undefined) {
     return warn(
@@ -1582,6 +1722,88 @@ function checkHealth(machine: Machine): Outcome {
   return ok(
     `${CONNECTION[chat].to} 연결되어 있습니다 (pid ${health.pid}, 버전 ${word(health.version, 60)}).`,
   );
+}
+
+/** The word of the daemon for a chat service whose secrets file it cannot use (`SECRETS_UNUSABLE` of `app.ts`). */
+const SECRETS_UNUSABLE = 'secrets_unusable';
+
+/** The title of the row about the secrets file of each chat service, as a hint names it. */
+const SECRETS_ROW: Readonly<Record<ChatServiceName, string>> = {
+  slack: 'Slack 토큰 파일',
+  discord: 'Discord 토큰 파일',
+};
+
+/**
+ * What the row of a connection says of a chat service a daemon of several goes on without: why
+ * it failed, where the record says why, in the words the row `health` has for a daemon of that
+ * chat service alone, and what comes next (`goesOnWithout`).
+ * @param writtenAt When the record was written, as the record says.
+ */
+function failedConnection(
+  machine: Machine,
+  chat: ChatServiceName,
+  of: ServiceHealth,
+  logs: string,
+  writtenAt: string,
+): Outcome {
+  const sequel = goesOnWithout(chat, of.retryAt, writtenAt);
+  const ended = endedOf(machine, chat, of.why, logs, sequel);
+  if (ended !== undefined) return warn(ended.detail, ended.hint);
+  const { name } = CONNECTION[chat];
+  const first = `데몬이 ${name} 연결을 시작하지 못해 ${name} 없이 돌고 있습니다`;
+  if (of.why?.kind === 'refused' && of.why.reason === SECRETS_UNUSABLE) {
+    const file = configFile(machine, SECRETS_FILES[chat]);
+    return warn(
+      `${first}. ${file} 파일을 쓸 수 없습니다.`,
+      `${file} 파일을 고쳐 주세요. 무엇이 잘못되었는지는 ${SECRETS_ROW[chat]} 항목과 로그에 있습니다. ${sequel.mended}`,
+    );
+  }
+  const refused = refusedOf(machine, chat, of.why, first, logs, sequel) ?? {
+    detail: `${first}.`,
+    hint: `${logs}${sequel.beside}`,
+  };
+  return warn(refused.detail, refused.hint);
+}
+
+/**
+ * The check of a machine of several chat services about the connection of its daemon with one
+ * of them: what the record of a daemon that lives says of that chat service. See "The connection
+ * with each chat service" in the header.
+ */
+function checkConnection(chat: ChatServiceName): (machine: Machine) => Outcome {
+  return (machine) => {
+    const { deps } = machine;
+    const chats = servicesOf(machine);
+    const { stateDir } = bridgePaths(deps.home);
+    const health = machine.daemon === undefined ? readHealth(healthFile(stateDir)) : machine.daemon.read;
+    if (health === undefined) return skip('데몬이 남긴 상태 기록이 없어 건너뜁니다.');
+    if (health.state === 'failed' || deps.isAlive(health.pid) !== true) {
+      return skip('데몬이 돌고 있지 않아 건너뜁니다.');
+    }
+    const of = saidOf(health, chat);
+    const spokenOf = health.services === undefined ? 0 : Object.keys(health.services).length;
+    if (
+      of === undefined ||
+      spokenOf !== chats.length ||
+      chats.some((each) => saidOf(health, each) === undefined)
+    ) {
+      return skip('실행 중인 데몬이 지금 설정과 다른 채팅 서비스 구성으로 돌고 있어 건너뜁니다.');
+    }
+    if (of.state === 'connected') return ok(`${CONNECTION[chat].to} 연결되어 있습니다.`);
+    const logs = `${join(stateDir, 'logs')} 디렉터리의 로그를 확인해 주세요.`;
+    if (of.state === 'failed') return failedConnection(machine, chat, of, logs, health.updatedAt);
+    if (of.state === 'stopping') return warn('데몬이 멈추는 중입니다.', '잠시 뒤 다시 실행해 주세요.');
+    // What the daemon waits for is said behind what it is doing, where its record says so.
+    const wait = waitOf(chat, of.why);
+    const [detail, hint] =
+      of.state === 'starting'
+        ? [`데몬이 ${CONNECTION[chat].to} 연결하는 중입니다.`, '잠시 뒤 다시 실행해 주세요.']
+        : [
+            `데몬이 ${CONNECTION[chat].with} 연결이 끊긴 상태입니다.`,
+            '데몬이 스스로 다시 연결하니 네트워크를 확인해 주세요.',
+          ];
+    return wait === undefined ? warn(detail, hint) : warn(`${detail} ${wait.sentence}`, wait.hint);
+  };
 }
 
 // ----------------------------------------------------------------------------- slack
@@ -1762,12 +1984,12 @@ function notConfirmed(machine: Machine, answer: unknown, notSaid: string): Outco
           );
     case 'token_refused':
       return fail(
-        DISCORD_REFUSED.token_refused(files)[0],
+        DISCORD_REFUSED.token_refused(files, DAEMON_STOPPED)[0],
         `${files.token} 파일의 ${DISCORD_BOT_TOKEN}에 유효한 봇 토큰을 넣어 주세요. 새 토큰은 Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Reset Token으로 받습니다.`,
       );
     case 'no_token':
       return fail(
-        DISCORD_REFUSED.no_token(files)[0],
+        DISCORD_REFUSED.no_token(files, DAEMON_STOPPED)[0],
         `${files.token} 파일의 ${DISCORD_BOT_TOKEN} 값을 확인해 주세요.`,
       );
     case 'refused':
@@ -1868,14 +2090,14 @@ async function checkDiscordBot(machine: Machine): Promise<Outcome> {
   } else if (!('discord' in config) || applicationId !== config.discord.applicationId) {
     findings.push({
       status: 'fail',
-      detail: DISCORD_REFUSED.other_application(files)[0],
+      detail: DISCORD_REFUSED.other_application(files, DAEMON_STOPPED)[0],
       hint: `${files.token} 파일의 ${DISCORD_BOT_TOKEN}과 ${files.config} 파일의 discord.applicationId가 같은 애플리케이션을 가리키는지 확인해 주세요. Application ID는 Developer Portal에서 애플리케이션의 General Information 페이지에 있습니다.`,
     });
   }
   if (!messageContent) {
     findings.push({
       status: 'fail',
-      detail: DISCORD_REFUSED.message_content_off(files)[0],
+      detail: DISCORD_REFUSED.message_content_off(files, DAEMON_STOPPED)[0],
       hint: 'Developer Portal에서 애플리케이션의 Bot 페이지에 있는 Message Content Intent를 켜 주세요.',
     });
   }
@@ -2089,6 +2311,11 @@ type Check = {
    * of the machine.
    */
   of?: ChatServiceName;
+  /**
+   * The check is one of a machine of several chat services alone: the report of a machine of one
+   * has no row for it.
+   */
+  ofSeveral?: true;
   /** What the check has found when it passes or only warns. */
   finds?: Fact;
   run(machine: Machine): Outcome | Promise<Outcome>;
@@ -2136,6 +2363,24 @@ const CHECKS: readonly Check[] = [
     run: checkBoot,
   },
   { id: 'health', title: '데몬 상태', needs: [], ofDaemon: true, run: checkHealth },
+  {
+    id: 'health.slack',
+    title: 'Slack 연결',
+    needs: [],
+    ofDaemon: true,
+    of: 'slack',
+    ofSeveral: true,
+    run: checkConnection('slack'),
+  },
+  {
+    id: 'health.discord',
+    title: 'Discord 연결',
+    needs: [],
+    ofDaemon: true,
+    of: 'discord',
+    ofSeveral: true,
+    run: checkConnection('discord'),
+  },
   {
     id: 'slack.bot',
     title: 'Slack 봇 토큰',
@@ -2246,12 +2491,14 @@ export async function runDoctor(deps: DoctorDeps): Promise<DoctorReport> {
   const platform: unknown = (deps as { platform?: unknown } | null)?.platform;
   const checksRun: Check[] = [];
   for (const check of CHECKS) {
-    // A check of one platform alone has no row in the report of another, and a check of one chat
-    // service none in the report of a machine that has not that one. Which chat services the
+    // A check of one platform alone has no row in the report of another, a check of one chat
+    // service none in the report of a machine that has not that one, and a check of a machine
+    // of several chat services none in the report of a machine of one. Which chat services the
     // machine has is known by the time such a check has its turn: it stands behind the check
     // that finds them.
     if (check.on !== undefined && check.on !== platform) continue;
     if (check.of !== undefined && !servicesOf(machine).includes(check.of)) continue;
+    if (check.ofSeveral === true && servicesOf(machine).length < 2) continue;
     checksRun.push(check);
     const outcome = await outcomeOf(check, machine, found);
     if (check.finds !== undefined && (outcome.status === 'ok' || outcome.status === 'warn')) {

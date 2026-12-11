@@ -82,11 +82,45 @@
  * is closed. Of a secrets file that cannot be used the file holds a reason of its own
  * (`SECRETS_UNUSABLE`), in a fixed sentence: the error, which names the file and the number of
  * a line and never a value, is in the log. Nothing is printed and nobody is told to stop the
- * bridge: `ended` stays pending. A chat service that was set aside stays so until the bridge
- * is started again.
+ * bridge: `ended` stays pending.
  *
- * The bridge has failed only when no chat service is left: the last one could not start, or
- * its connection ended for good. Then everything is as on a machine of one. Where the bridge
+ * coming back: a chat service that was set aside is tried again by the bridge itself, without
+ * a person and without a restart. A try is a start of that chat service from the beginning:
+ * its secrets file is read again, the log is told what it holds (a token a person wrote since
+ * the bridge started is a secret the log was never told), and a new connection is made from it
+ * and started. When the connection says who its bot is and that bot is the configured one, the
+ * chat service is back: its bridge takes events again, its tasks can be continued, the health
+ * file says what its connection says, and a line of the log says that it is back. The owner is
+ * told there that the bridge is up, where that was not said in the last ten minutes. A try that
+ * fails closes what it opened, and the log holds why it failed, as a warning.
+ *
+ * The first try comes `TRY_AFTER_MS` after the failure, and each further one after twice the
+ * wait of the one before, `TRY_AFTER_MAX_MS` at the most, for as long as it takes
+ * (`tryAfterMs`). What a try may cost is the chat service's to say (`ChatService.again` of
+ * `chat.ts`), by how the last start or connection of it failed, and the bridge counts the
+ * failures since the chat service last took events that may have cost something. A failure
+ * after which a try costs nothing is followed by a try, and leaves that count as it is. A
+ * failure after which a try may cost something raises the count: after the first such failure
+ * one try follows, and after the second none. A failure after which no try is to be made is
+ * followed by none. A chat service that is not tried again stays failed until the bridge is
+ * started again, and the log says so, as an error. So nothing a chat service counts is spent
+ * again and again on a cause nobody saw repaired: one try at the most.
+ *
+ * While a chat service is set aside the health file says `failed` of it, and beside that why
+ * its last start or try failed, where the connection said why, and when it is tried again
+ * (`ServiceHealth.retryAt`); a try does not make it a chat service that starts. A try that
+ * fails without a word of its connection leaves the reason of an end standing, since the chat
+ * service is set aside over that end until it is back; every other reason is that of the last
+ * start or try alone, and goes with a try that says nothing. When a try begins, the file is
+ * written with the time the try began in the place of the time it was to come: a record that
+ * is not older than the time it names for a try says that the try is under way. Where no try
+ * is to come, the file names no time. The tries exist only for a chat service that is set
+ * aside: a machine of one chat service has none, and neither has a bridge that has failed or
+ * is being stopped, which calls off the try that waits and gives up the one that is under way.
+ *
+ * The bridge has failed only when no chat service is left: the last one that was not set aside
+ * could not start, or its connection ended for good. Then everything is as on a machine of one,
+ * also where another chat service waited for its next try. Where the bridge
  * never took events, `ready` rejects with the error of the start that failed last, and the log
  * says that the bridge could not start. Where it had taken events, `ended` resolves: with the
  * end of the connection that ended last, or, for a chat service that could not start when the
@@ -98,7 +132,8 @@
  * start at all, and says why as a machine of one does, before anything is written.
  *
  * A stop closes every connection at once: one after the other they could take longer than a
- * stop is given. The health file says `stopping` for every chat service that was not set aside.
+ * stop is given. The health file says `stopping` for every chat service that is not set aside
+ * at that moment.
  *
  * Nothing of the process's own environment is read here except through `options.base`, which the
  * caller builds from the few variables the service definition names.
@@ -124,6 +159,7 @@ import {
   type ChatService,
   type ConnectedBot,
   type ConnectionEnd,
+  type ConnectionFailure,
   type ConnectionState,
   type ConnectionWait,
   chatsOf,
@@ -176,6 +212,8 @@ export type AppOptions = {
    *   pace of the outbox, and how long what is still to be sent gets to leave at a stop. A test
    *   names them so that it does not sit out a time whose length shows nothing: they change how
    *   long the bridge waits, and nothing of what it does.
+   * - `tries`: the waits before the tries that bring a chat service back, in place of the
+   *   bridge's own (`TryWaits`), for the same reason.
    */
   overrides?: ChatOverrides & {
     agentEnvironment?: typeof agentEnvironment;
@@ -183,15 +221,55 @@ export type AppOptions = {
     drivers?: Partial<Record<AgentKind, AgentDriver>>;
     writeHealth?: typeof writeHealth;
     waits?: RuntimeWaits;
+    tries?: TryWaits;
   };
 };
+
+/** How long after a chat service failed the bridge tries it again for the first time. */
+export const TRY_AFTER_MS = 30_000;
+
+/** The longest wait before a try: the wait doubles with each failure, up to this. */
+export const TRY_AFTER_MAX_MS = 5 * 60_000;
+
+/** How many tries the bridge makes that may cost a chat service something, since that chat service last took events. */
+const COSTLY_TRIES = 1;
+
+/**
+ * Waits before the tries that bring a chat service back, in place of the bridge's own, for a
+ * test of the whole bridge that would otherwise have to sit them out. The daemon names none. A
+ * wait that is no time (no finite number of milliseconds, or one below zero) is not taken.
+ */
+export type TryWaits = {
+  /** The wait before the first try, in place of `TRY_AFTER_MS`. */
+  firstMs?: number;
+  /** The longest wait before a try, in place of `TRY_AFTER_MAX_MS`. */
+  longestMs?: number;
+};
+
+/** A wait as a caller named it, where that is a time, and the bridge's own where it is none. */
+function waitOr(named: unknown, own: number): number {
+  return typeof named === 'number' && Number.isFinite(named) && named >= 0 ? named : own;
+}
+
+/**
+ * How long the bridge waits before it tries a chat service again, after so many failures of
+ * that chat service in a row: the first wait after one, twice the wait before after each
+ * further one, and never more than the longest. What counts no failure waits as after one.
+ */
+export function tryAfterMs(failures: number, waits: TryWaits = {}): number {
+  const first = waitOr(waits.firstMs, TRY_AFTER_MS);
+  const longest = waitOr(waits.longestMs, TRY_AFTER_MAX_MS);
+  // Beyond so many doublings every wait there can be is the longest one, and the number stays one.
+  const doublings = Number.isSafeInteger(failures) && failures > 1 ? Math.min(failures - 1, 64) : 0;
+  return Math.min(longest, first * 2 ** doublings);
+}
 
 export type App = {
   /**
    * Resolves when the bridge is connected and takes events, with who its bot is; rejects when it
    * could not start. On a machine of several chat services it resolves with the bot of the
-   * first of them that takes events, and rejects, with the error of the start that failed
-   * last, when none of them could start.
+   * first of them that takes events, at its start or through a try that brought it back, and
+   * rejects, with the error of the start that failed last, when none of them could start.
    */
   ready: Promise<ConnectedBot>;
   /**
@@ -299,14 +377,31 @@ type Life = {
   refused: StartRefusal | undefined;
   /** It failed while another chat service of the machine goes on, and the bridge goes on without it. */
   aside: boolean;
-  /** The bridge that takes its events, once there is one. */
+  /**
+   * Why the health file says that it failed, while it is set aside: what its last start or try
+   * said, and where a try said nothing, the end it is set aside over, where it said one before.
+   * Undefined where neither says anything, and while it is not set aside.
+   */
+  failedFor: HealthWhy | undefined;
+  /** Its starts and tries that failed since it last took events: each makes the next try wait longer. */
+  failures: number;
+  /** Those of them after which a try may cost the chat service something (`ChatService.again`). */
+  costly: number;
+  /**
+   * When it is tried again, as an ISO time, while it is set aside and a try is to come; and
+   * while a try is under way, when that try began.
+   */
+  retryAt: string | undefined;
+  /** Calls off the try that waits for its time, while one does. */
+  cancelTry: (() => void) | undefined;
+  /** The bridge that takes the events of its connection, once there is one: of the start, and then of each try. */
   bridge: Promise<Bridge>;
   announceBridge(bridge: Bridge): void;
   refuseBridge(reason: unknown): void;
 };
 
-/** The life of a chat service at the start of the bridge: nothing of it is read or made yet. */
-function lifeOf(service: ChatService): Life {
+/** The bridge of one connection, still to come: what the events of that connection wait for. */
+function bridgeToCome(): Pick<Life, 'bridge' | 'announceBridge' | 'refuseBridge'> {
   let announceBridge: (bridge: Bridge) => void = () => {};
   let refuseBridge: (reason: unknown) => void = () => {};
   const bridge = new Promise<Bridge>((resolveBridge, rejectBridge) => {
@@ -316,6 +411,11 @@ function lifeOf(service: ChatService): Life {
   // An event that arrives before the bridge exists waits for it; one that arrives when the start
   // failed is left unacknowledged.
   bridge.catch(() => {});
+  return { bridge, announceBridge, refuseBridge };
+}
+
+/** The life of a chat service at the start of the bridge: nothing of it is read or made yet. */
+function lifeOf(service: ChatService): Life {
   return {
     service,
     secrets: undefined,
@@ -329,9 +429,12 @@ function lifeOf(service: ChatService): Life {
     over: undefined,
     refused: undefined,
     aside: false,
-    bridge,
-    announceBridge,
-    refuseBridge,
+    failedFor: undefined,
+    failures: 0,
+    costly: 0,
+    retryAt: undefined,
+    cancelTry: undefined,
+    ...bridgeToCome(),
   };
 }
 
@@ -420,9 +523,13 @@ export async function startApp(options: AppOptions): Promise<App> {
   /** The chat service whose loss left the machine without one, once that has happened. */
   let lost: Life | undefined;
 
-  /** Why a chat service is not connected, as the health file says it beside what it says of that one. */
+  /**
+   * Why a chat service is not connected, as the health file says it beside what it says of that
+   * one. Of a chat service that is set aside it is why its last start or try failed: the
+   * connection of a try that is under way says nothing of that yet.
+   */
   const whyOf = (life: Life): HealthWhy | undefined =>
-    healthWhy(life.says, life.wait, life.over, life.refused);
+    life.aside ? life.failedFor : healthWhy(life.says, life.wait, life.over, life.refused);
 
   /**
    * Write the health file: what the chat services of the machine come to together, and on a
@@ -447,10 +554,12 @@ export async function startApp(options: AppOptions): Promise<App> {
       body.services = Object.fromEntries(
         lives.map((life): [string, ServiceHealth] => {
           const reason = whyOf(life);
-          return [
-            life.service.name,
-            reason === undefined ? { state: life.says } : { state: life.says, why: reason },
-          ];
+          const said: ServiceHealth =
+            reason === undefined ? { state: life.says } : { state: life.says, why: reason };
+          // When it is tried again stands beside a chat service that failed: a life is told a
+          // time only while it is set aside, and no longer once it is back or the tries are called off.
+          if (life.retryAt !== undefined) said.retryAt = life.retryAt;
+          return [life.service.name, said];
         }),
       );
     }
@@ -468,12 +577,54 @@ export async function startApp(options: AppOptions): Promise<App> {
   };
 
   /**
+   * Call the tries off: the one that waits for its time is not made, and of no chat service is
+   * a try said to come. A bridge that has failed or is being stopped tries nothing again.
+   */
+  const callOff = (): void => {
+    for (const life of lives) {
+      life.cancelTry?.();
+      life.cancelTry = undefined;
+      life.retryAt = undefined;
+    }
+  };
+
+  /**
+   * Judge the failure of a chat service the bridge goes on without, by the rule under "coming
+   * back" at the top: what its connection said of the failure is counted, and the life is told
+   * when it is tried again, or that it is not. The health file is still to be written, and the
+   * try still to be armed (`arm`).
+   */
+  const judge = (life: Life): void => {
+    life.cancelTry?.();
+    life.cancelTry = undefined;
+    life.retryAt = undefined;
+    // What the connection said of this failure stands beside `failed`. Where it said nothing,
+    // the reason of an end stays: the chat service is set aside over that end until it is back.
+    const said = healthWhy('failed', undefined, life.over, life.refused);
+    life.failedFor = said ?? (life.failedFor?.kind === 'ended' ? life.failedFor : undefined);
+    const failure: ConnectionFailure = {};
+    if (life.over !== undefined) failure.ended = life.over;
+    if (life.refused !== undefined) failure.refused = life.refused;
+    const cost = life.service.again(failure);
+    if (cost === 'costs') life.costly += 1;
+    if (cost === 'never' || life.costly > COSTLY_TRIES) {
+      logger.error(`${life.service.name} will not be tried again`, { cost });
+      return;
+    }
+    life.failures += 1;
+    const wait = tryAfterMs(life.failures, options.overrides?.tries);
+    life.retryAt = new Date(clock.now() + wait).toISOString();
+    logger.info(`${life.service.name} will be tried again`, { at: life.retryAt });
+  };
+
+  /**
    * The start failed. The reason goes into the log, where the daemon points for it and where the
    * secrets of this machine are struck out of every line, and the health file says that the start
    * failed where it said that one was under way.
    */
   const startFailed = (error: unknown): void => {
     logger.error('the bridge could not start', named(error));
+    callOff();
     for (const life of lives) life.says = 'failed';
     health();
   };
@@ -485,18 +636,16 @@ export async function startApp(options: AppOptions): Promise<App> {
     life.says = 'failed';
     life.aside = true;
     life.refused = SECRETS_UNUSABLE;
+    logger.error(
+      `${life.service.name} could not start; the bridge goes on without it`,
+      named(life.unusable.error),
+    );
+    judge(life);
   }
   health();
 
   // From here on a health file says that a start is under way: whatever fails is said in it.
   try {
-    for (const life of lives) {
-      if (life.unusable === undefined) continue;
-      logger.error(
-        `${life.service.name} could not start; the bridge goes on without it`,
-        named(life.unusable.error),
-      );
-    }
     const store = createStore({ file: join(paths.stateDir, 'state.json'), clock });
     const io = createPathIo({ home });
 
@@ -523,14 +672,20 @@ export async function startApp(options: AppOptions): Promise<App> {
       announceEnd = resolveEnded;
     });
 
-    // The health file says what a connection says only once its bridge takes events: a start
-    // whose bot is not the configured one is connected for a moment, and whoever waits for the
-    // file to say `connected` (the deploy) must not take that moment for a bridge that works.
-    for (const life of lives) {
-      if (life.connect === undefined) continue;
-      life.connection = await life.connect({
+    /**
+     * What a connection of a chat service is made with: the one of its start, and of each try.
+     * Its events wait for the bridge of that connection, and what it says of itself is said of
+     * the life.
+     *
+     * The health file says what a connection says only once its bridge takes events: a start
+     * whose bot is not the configured one is connected for a moment, and whoever waits for the
+     * file to say `connected` (the deploy) must not take that moment for a bridge that works.
+     */
+    const hooksOf = (life: Life): ChatHooks => {
+      const { bridge } = life;
+      return {
         logger,
-        onInbound: async (inbound: Inbound) => (await life.bridge).handle(inbound),
+        onInbound: async (inbound: Inbound) => (await bridge).handle(inbound),
         onConnection: (state) => {
           logger.info(`${life.service.name} connection changed`, { state });
           life.link = state;
@@ -553,7 +708,12 @@ export async function startApp(options: AppOptions): Promise<App> {
           life.refused = refusal;
         },
         ...(options.overrides === undefined ? {} : { overrides: options.overrides }),
-      });
+      };
+    };
+
+    for (const life of lives) {
+      if (life.connect === undefined) continue;
+      life.connection = await life.connect(hooksOf(life));
     }
 
     const awake = createAwakePort({ logger });
@@ -599,13 +759,30 @@ export async function startApp(options: AppOptions): Promise<App> {
     const othersGoOn = (life: Life): boolean => lives.some((other) => other !== life && !other.aside);
 
     /**
+     * Arm the try of a chat service that is set aside, for the time the life was told
+     * (`Life.retryAt`). Nothing is armed for a life that was told none.
+     */
+    const arm = (life: Life): void => {
+      if (life.retryAt === undefined) return;
+      const wait = Math.max(0, Date.parse(life.retryAt) - clock.now());
+      life.cancelTry = clock.after(wait, () => {
+        life.cancelTry = undefined;
+        void tryAgain(life);
+      });
+    };
+
+    /**
      * A chat service has failed while another goes on: the bridge goes on without it. The health
-     * file says that it failed and why, its bridge takes no more events, its tasks are stopped as
-     * a stop of the bridge stops them, and its connection is closed.
+     * file says that it failed, why, and when it is tried again, its bridge takes no more
+     * events, its tasks are stopped as a stop of the bridge stops them, and its connection is
+     * closed.
      */
     const setAside = (life: Life): void => {
       life.aside = true;
+      life.takesEvents = false;
+      judge(life);
       say(life, 'failed');
+      arm(life);
       frontOf(life).setAside();
       void life.connection?.stop().catch(() => {});
     };
@@ -628,6 +805,7 @@ export async function startApp(options: AppOptions): Promise<App> {
         return;
       }
       lost = life;
+      callOff();
       say(life, 'failed');
       announceEnd(end);
     };
@@ -652,6 +830,7 @@ export async function startApp(options: AppOptions): Promise<App> {
         return;
       }
       logger.error(`${life.service.name} could not start; no chat service is left`, named(error));
+      callOff();
       say(life, 'failed');
       announceEnd(NO_CHAT_SERVICE_LEFT);
     };
@@ -686,9 +865,10 @@ export async function startApp(options: AppOptions): Promise<App> {
     let announceReady: (bot: ConnectedBot) => void = () => {};
     let refuseReady: (reason: unknown) => void = () => {};
     // The start of one chat service is the start of the bridge, the promise itself. Of several,
-    // the bridge has started when the first takes events, and has not when none could start.
+    // the bridge has started when the first takes events, at its start or through a try, and
+    // has not when none could start: also where one of them alone could be started at all.
     const ready: Promise<ConnectedBot> =
-      starts.length === 1 && alone !== undefined
+      !several && starts.length === 1 && alone !== undefined
         ? alone.started
         : new Promise<ConnectedBot>((resolveReady, rejectReady) => {
             announceReady = resolveReady;
@@ -706,8 +886,84 @@ export async function startApp(options: AppOptions): Promise<App> {
     // What is said of a start that failed is said above: nobody has to ask `ready` for it.
     if (alone?.started !== ready) ready.catch(() => {});
 
+    /**
+     * Try a chat service again that the bridge goes on without: a start of it from its secrets
+     * file on ("coming back" at the top). A try that works brings the chat service back. One
+     * that fails closes what it opened and is judged as every failure of that chat service.
+     * Never rejects, and does nothing once the bridge is being stopped or has failed.
+     */
+    const tryAgain = async (life: Life): Promise<void> => {
+      /** Whether the bridge is over: a try does not go on behind a stop, nor once no chat service is left. */
+      const bridgeOver = (): boolean => stopping !== undefined || failed;
+      if (bridgeOver() || !life.aside) return;
+      // The time of this try has come. The file is written with the time the try began: a record
+      // that is not older than the time it names for a try says that the try is under way, and
+      // nobody reads a time that has passed as the time of a try to come.
+      life.retryAt = new Date(clock.now()).toISOString();
+      health();
+      // What this try comes to, its own connection says: nothing the one before said counts.
+      life.link = 'disconnected';
+      life.wait = undefined;
+      life.over = undefined;
+      life.refused = undefined;
+      Object.assign(life, bridgeToCome());
+      let connection: ChatConnection | undefined;
+      try {
+        const file = join(paths.configDir, life.service.secretsFile);
+        let connect: NonNullable<Life['connect']>;
+        try {
+          const secrets = loadSecrets(file);
+          // A token a person wrote since the bridge started is a secret the log was never told.
+          logger.conceal(secretValues(secrets));
+          connect = life.service.connector(secrets, file);
+        } catch (error) {
+          life.refused = SECRETS_UNUSABLE;
+          throw error;
+        }
+        connection = await connect(hooksOf(life));
+        if (bridgeOver()) throw new Error('the bridge was stopped before the chat service was back');
+        life.connection = connection;
+        const identity = await connection.start();
+        if (bridgeOver()) throw new Error('the bridge was stopped before the chat service was back');
+        life.announceBridge(frontOf(life).open(identity, connection.chat));
+        life.aside = false;
+        life.takesEvents = true;
+        life.failedFor = undefined;
+        life.failures = 0;
+        life.costly = 0;
+        life.retryAt = undefined;
+        logger.info(`${life.service.name} is back`);
+        say(life, life.link);
+        if (!up) {
+          up = true;
+          logger.info('the bridge is ready', { version });
+        }
+        announceReady(identity);
+      } catch (error) {
+        try {
+          life.refuseBridge(error);
+          void connection?.stop().catch(() => {});
+          if (bridgeOver()) return;
+          logger.warn(
+            `${life.service.name} could not come back; the bridge goes on without it`,
+            named(error),
+          );
+          judge(life);
+          health();
+          arm(life);
+        } catch {
+          // A try never ends as an error nothing caught: the chat service stays set aside.
+        }
+      }
+    };
+
+    // A chat service whose secrets file could not be used was told its first try before the
+    // health file was first written: the try is armed now that there is a runtime to open.
+    for (const life of lives) if (life.aside) arm(life);
+
     const stop = (): Promise<number> => {
       stopping ??= (async () => {
+        callOff();
         if (!failed) {
           for (const life of lives) if (!life.aside) life.says = 'stopping';
           health();

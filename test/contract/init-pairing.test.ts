@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -7,7 +16,7 @@ import type { TestContext } from 'node:test';
 import { after, describe, it } from 'node:test';
 
 import { askAppToken, askBotToken } from '../../src/adapters/slack-check.ts';
-import { loadSecrets, readConfigFile } from '../../src/config.ts';
+import { CHAT_SERVICES, loadSecrets, readConfigFile } from '../../src/config.ts';
 import type { InitResult, PairingFailure, PairingOptions, Prompter } from '../../src/init.ts';
 import {
   PAIRING_CODE_DIGITS,
@@ -766,6 +775,32 @@ describe('pairWithOwner: tokens and connection', () => {
       await assertClosed(pairing.fake);
     },
   );
+
+  it(
+    'rejects when its connection is lost while it waits for the code and Slack refuses the app-level token for the next one: it does not wait on for a message that cannot come',
+    LIMIT,
+    async (t) => {
+      let hears: () => void = () => {};
+      const heard = new Promise<void>((resolve) => {
+        hears = resolve;
+      });
+      const pairing = await pair(t, { listening: () => hears() });
+      await heard;
+      // As after the app-level token was revoked, or the app was disabled.
+      pairing.fake.handle('apps.connections.open', () => answers.error('invalid_auth'));
+
+      pairing.fake.terminateConnection();
+      // The Socket Mode client asks for a new connection five seconds after it lost one.
+      const settled = await settles(pairing.result, 12_000);
+
+      assert.equal(settled, true, 'the pairing went on waiting although its connection had ended for good');
+      await assertFailed(pairing, 'connection');
+      assert.equal(pairing.listened(), 1);
+      assert.deepEqual(reactions(pairing.fake), []);
+      await assertClosed(pairing.fake);
+      assert.equal(pairing.fake.calls('apps.connections.open').length, 2);
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- refused before anything is sent
@@ -992,4 +1027,147 @@ describe('runInit: against Slack', () => {
     const config = readConfigFile(join(home, '.config', 'slack-agent-bridge', 'config.json'), { home });
     assert.equal(config.slack.ownerUserId, IDS.owner);
   });
+});
+
+// ----------------------------------------------------------------------------- adding Slack
+
+describe('runInit on a machine of Discord: against Slack', () => {
+  /** A token of Discord as a file holds one. Assembled at run time: no token-shaped literal in this file. */
+  const DISCORD_TOKEN = ['a', 'token', 'of', 'a', 'test'].join('.');
+  /** What the machine names of Discord. Synthetic: no real id holds eight zeros in a row. */
+  const DISCORD = {
+    guildId: '100000000000000931',
+    channelId: '100000000000000932',
+    ownerUserId: '100000000000000933',
+    applicationId: '100000000000000934',
+  };
+  /** The configuration of the machine, as its owner keeps it: with a second project, limits, and lines of their own. */
+  const BEFORE = `${JSON.stringify(
+    {
+      machine: { name: 'studio' },
+      discord: DISCORD,
+      defaults: { agent: 'claude', project: 'notes' },
+      projects: { notes: { path: '~/notes' }, site: { path: '~/site', instructions: false } },
+      agents: { claude: { model: 'test-model', region: 'us-east-1' } },
+      limits: { maxRunningTurns: 2 },
+    },
+    null,
+    4,
+  )}\n`;
+
+  it(
+    'adds Slack beside Discord: it asks for the two tokens alone, Slack confirms them, whoever sends the code becomes the owner on Slack, and the machine keeps everything it had',
+    LIMIT,
+    async (t) => {
+      const fake = await new FakeSlack().start();
+      const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-init-pairing-')));
+      t.after(async () => {
+        const closed = await fake.waitForNoConnections();
+        await fake.stop();
+        rmSync(home, { recursive: true, force: true });
+        assert.equal(closed, true, 'a connection was still open after init had ended');
+      });
+      const dir = join(home, '.config', 'slack-agent-bridge');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, 'config.json'), BEFORE, { mode: 0o600 });
+      writeFileSync(join(dir, 'discord.env'), `DISCORD_BOT_TOKEN=${DISCORD_TOKEN}\n`, { mode: 0o600 });
+      writeFileSync(join(dir, 'agent.env'), 'AWS_BEARER_TOKEN_BEDROCK=not-a-real-key\n', { mode: 0o600 });
+      const manifest: unknown = JSON.parse(
+        readFileSync(join(import.meta.dirname, '..', '..', 'manifest', 'slack-app.json'), 'utf8'),
+      );
+      // Slack names the scopes of a token in a header of its answer.
+      fake.handle('auth.test', () => ({
+        headers: { 'x-oauth-scopes': 'chat:write,files:write,im:history,reactions:write' },
+        json: { ok: true, team_id: IDS.team, user_id: IDS.botUser, bot_id: IDS.bot },
+      }));
+      // The two tokens, and nothing else: the input ends behind them.
+      const typed = [BOT_TOKEN, APP_TOKEN];
+      const shown: string[] = [];
+      const asked: string[] = [];
+      const event = userMessage(CODE);
+      let openWhenShown: number | undefined;
+      const prompter: Prompter = {
+        say: (line) => {
+          shown.push(line);
+          if (!line.includes(CODE)) return;
+          openWhenShown = fake.openConnections().length;
+          fake.sendEnvelope('events_api', eventCallback(event));
+        },
+        ask: async (question) => {
+          shown.push(question);
+          asked.push(question);
+          const answer = typed.shift();
+          if (answer === undefined) throw new Error('the input ended');
+          return answer;
+        },
+      };
+
+      const result = await runInit({
+        home,
+        prompter,
+        hostname: 'another.local',
+        manifest,
+        force: false,
+        slack: {
+          askBotToken: (token) => askBotToken(token, { slackApiUrl: fake.apiUrl }),
+          askAppToken: (token) => askAppToken(token, { slackApiUrl: fake.apiUrl }),
+        },
+        pairingCode: () => CODE,
+        pair: (tokens, expected, signal, listening) =>
+          pairWithOwner({ ...tokens, ...expected, signal, listening, slackApiUrl: fake.apiUrl }),
+        after: (ms, fn) => {
+          const timer = setTimeout(fn, ms);
+          return () => clearTimeout(timer);
+        },
+      });
+
+      assert.deepEqual(result, {
+        outcome: 'configured',
+        files: [join(dir, 'slack.env'), join(dir, 'config.json')],
+      });
+      assert.equal(
+        shown[0],
+        'Discord로 설정된 머신에 Slack을 추가합니다. 머신 이름, 에이전트 설정, 프로젝트는 그대로 둡니다.',
+      );
+      assert.deepEqual(asked, [
+        '봇 토큰 (xoxb-로 시작, 입력은 화면에 보이지 않습니다):',
+        '앱 토큰 (xapp-로 시작, 입력은 화면에 보이지 않습니다):',
+      ]);
+      // The machine is one of both now, as the daemon reads it: what it had, and Slack beside it.
+      const was = readConfigFile(join(dir, 'config.json.bak'), { home }, ['discord']);
+      const now: Record<string, unknown> = readConfigFile(join(dir, 'config.json'), { home }, CHAT_SERVICES);
+      assert.deepEqual(now, {
+        ...was,
+        slack: { teamId: IDS.team, ownerUserId: IDS.owner, logChannelId: null },
+      });
+      assert.equal(readFileSync(join(dir, 'config.json.bak'), 'utf8'), BEFORE);
+      assert.deepEqual(loadSecrets(join(dir, 'slack.env')), {
+        SLACK_BOT_TOKEN: BOT_TOKEN,
+        SLACK_APP_TOKEN: APP_TOKEN,
+      });
+      assert.equal((statSync(join(dir, 'slack.env')).mode & 0o777).toString(8), '600');
+      assert.deepEqual(loadSecrets(join(dir, 'discord.env')), { DISCORD_BOT_TOKEN: DISCORD_TOKEN });
+      assert.deepEqual(readdirSync(dir).sort(), [
+        'agent.env',
+        'config.json',
+        'config.json.bak',
+        'discord.env',
+        'slack.env',
+      ]);
+      // The code was sent the moment it was shown, and somebody was listening by then.
+      assert.equal(openWhenShown, 1);
+      assert.deepEqual(reactions(fake), [[IDS.dm, event.ts, PAIRING_REACTION, 'bot']]);
+      // Asked once for each token, then connected once to wait for the owner.
+      assert.deepEqual(
+        fake.calls('apps.connections.open').map(({ tokenKind }) => tokenKind),
+        ['app', 'app'],
+      );
+      assert.equal(fake.connections.length, 1);
+      for (const line of shown) {
+        assert.equal(line.includes(IDS.owner) || line.includes(IDS.team), false, line);
+        assert.equal(line.includes(BOT_TOKEN) || line.includes(APP_TOKEN), false, line);
+        assert.equal(line.includes(DISCORD_TOKEN) || /\d{17,}/.test(line), false, line);
+      }
+    },
+  );
 });

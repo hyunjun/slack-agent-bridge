@@ -11,7 +11,8 @@
  * takes that daemon for one that is up only when the file says `connected`, which is both: it
  * waits while one chat service still starts, and goes back when one of them is not connected
  * after the time a new version gets, whatever the cause, also where the release before comes to
- * the same.
+ * the same. Before it goes back it says in one line which chat service kept the new version
+ * from being connected, with what the file says of it.
  *
  * Everything else about a deploy is held by `test/unit/deploy.test.ts`, which is left as it is.
  */
@@ -125,9 +126,9 @@ type Options = {
   /**
    * What the daemon of the service says in its health file so many milliseconds after it was
    * started, whichever release it runs. Unless given, it says at once that it is connected,
-   * and says nothing after that.
+   * and says nothing after that. `silent` is a daemon that never writes its health file.
    */
-  daemon?: (sinceStartMs: number) => Said;
+  daemon?: ((sinceStartMs: number) => Said) | 'silent';
 };
 
 const roots: string[] = [];
@@ -213,6 +214,7 @@ function machine(options: Options) {
 
   /** The daemon of the release `current` leads to writes its health file: what it says at this moment. */
   const daemonSays = (): void => {
+    if (options.daemon === 'silent') return;
     const said: Said = options.daemon?.(clock - startedAt) ?? { state: 'connected' };
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     writeHealth(healthFile(stateDir), {
@@ -469,6 +471,10 @@ describe('deploy on a machine of both chat services, waiting for the daemon of t
   /** What the way back says first and last where neither release came up. */
   const NEVER_UP = `새 버전이 ${HEALTH_TIMEOUT_MS / 1000}초 안에 연결되지 않아 되돌립니다.`;
   const BACK_DOWN = `되돌렸지만 이전 버전(${READS_BOTH}+bbbbbbb)이 연결되지 않았습니다.`;
+  /** The line in front of them that names each chat service the new version did not connect to. */
+  const notConnected = (services: string): string =>
+    `새 버전이 연결하지 못한 채팅 서비스가 있습니다. ${services}.`;
+  const START = `서비스를 시작하고 새 버전이 연결되기를 최대 ${HEALTH_TIMEOUT_MS / 1000}초 기다립니다.`;
 
   it(
     'waits for both: while the health file says that one chat service is connected and the other still starts, the daemon is not up, and the deploy is made once the file says that the daemon is connected, which is both',
@@ -511,8 +517,10 @@ describe('deploy on a machine of both chat services, waiting for the daemon of t
       assert.equal(m.isLoaded(), true, 'the release before runs again');
       // Each of the two releases got the time a new version gets.
       assert.equal(m.waited(), 2 * HEALTH_TIMEOUT_MS);
-      assert.deepEqual(m.lines.slice(-3), [
+      // Before it goes back, the deploy names the chat service the new version did not connect to.
+      assert.deepEqual(m.lines.slice(-4), [
         `서비스를 시작하고 새 버전이 연결되기를 최대 ${HEALTH_TIMEOUT_MS / 1000}초 기다립니다.`,
+        notConnected('Discord: 실패 (token_refused)'),
         NEVER_UP,
         BACK_DOWN,
       ]);
@@ -558,6 +566,117 @@ describe('deploy on a machine of both chat services, waiting for the daemon of t
       const m = machine({ config: CONFIGS.both, current: READS_BOTH, daemon: () => up });
       assert.deepEqual(await deploy(m.deps), DEPLOYED);
       assert.equal(m.waited(), 0, 'a daemon that is connected to both at once is not waited for');
+    },
+  );
+
+  it(
+    'names, before it goes back, each chat service the health file of the new version does not say is connected, with what the file says of it and, beside a failure, the word of its reason: in one line, in front of the line that says that the deploy goes back',
+    LIMIT,
+    async () => {
+      const refusedAgain: ServiceHealth = {
+        state: 'failed',
+        why: REFUSED,
+        retryAt: new Date(T0 + 30_000).toISOString(),
+      };
+      const rows: readonly (readonly [said: Said, names: string])[] = [
+        [saidOfBoth({ state: 'disconnected' }, CONNECTED), 'Slack: 연결 끊김'],
+        [
+          saidOfBoth(CONNECTED, { state: 'disconnected', why: { kind: 'unreachable' } }),
+          'Discord: 연결 끊김',
+        ],
+        [
+          saidOfBoth(CONNECTED, {
+            state: 'starting',
+            why: { kind: 'session_starts', until: new Date(T0 + 2 * HEALTH_TIMEOUT_MS).toISOString() },
+          }),
+          'Discord: 시작하는 중',
+        ],
+        [saidOfBoth({ state: 'failed' }, CONNECTED), 'Slack: 실패'],
+        [saidOfBoth(CONNECTED, { state: 'failed', why: ENDED }), 'Discord: 실패 (token_refused)'],
+        // When the daemon tries the chat service again is not the deploy's to say: the doctor says it.
+        [saidOfBoth(CONNECTED, refusedAgain), 'Discord: 실패 (token_refused)'],
+        [
+          saidOfBoth({ state: 'failed', why: { kind: 'ended', reason: 'app_token_refused' } }, CONNECTED),
+          'Slack: 실패 (app_token_refused)',
+        ],
+        [
+          saidOfBoth({ state: 'failed' }, { state: 'failed', why: ENDED }, ENDED),
+          'Slack: 실패, Discord: 실패 (token_refused)',
+        ],
+        [saidOfBoth({ state: 'stopping' }, { state: 'stopping' }), 'Slack: 멈추는 중, Discord: 멈추는 중'],
+        [
+          saidOfBoth({ state: 'starting' }, { state: 'disconnected' }),
+          'Slack: 시작하는 중, Discord: 연결 끊김',
+        ],
+        // The word of a reason stands beside a failure alone: beside any other state it is not said.
+        [
+          saidOfBoth(CONNECTED, { state: 'disconnected', why: { kind: 'ended', reason: 'token_refused' } }),
+          'Discord: 연결 끊김',
+        ],
+        // A reason that is no plain word is not repeated, and a chat service of a name the deploy
+        // does not know is named as the file names it.
+        [
+          saidOfBoth(CONNECTED, { state: 'failed', why: { kind: 'ended', reason: 'Token Refused\n!' } }),
+          'Discord: 실패',
+        ],
+        [
+          { state: 'disconnected', services: { slack: CONNECTED, another_chat: { state: 'failed' } } },
+          'another_chat: 실패',
+        ],
+      ];
+      for (const [said, names] of rows) {
+        const m = machine({ config: CONFIGS.both, current: READS_BOTH, daemon: () => said });
+        assert.deepEqual(await deploy(m.deps), WENT_BACK, names);
+        assert.deepEqual(m.lines.slice(-4), [START, notConnected(names), NEVER_UP, BACK_DOWN], names);
+      }
+    },
+  );
+
+  it(
+    'names no chat service where the health file tells of none that is not connected: a record that does not speak of each chat service, one in which each is connected while the daemon is not up, the record of another version, and no record at all',
+    LIMIT,
+    async () => {
+      const silent: readonly (readonly [what: string, said: Said])[] = [
+        ['a daemon that knows one chat service, and is not connected', { state: 'disconnected' }],
+        ['a daemon that knows one chat service, and failed', { state: 'failed', why: ENDED }],
+        [
+          'a record in which each chat service is connected and the daemon is not',
+          { state: 'starting', services: { slack: CONNECTED, discord: CONNECTED } },
+        ],
+      ];
+      for (const [what, said] of silent) {
+        const m = machine({ config: CONFIGS.both, current: READS_BOTH, daemon: () => said });
+        assert.deepEqual(await deploy(m.deps), WENT_BACK, what);
+        assert.deepEqual(m.lines.slice(-3), [START, NEVER_UP, BACK_DOWN], what);
+      }
+
+      // The daemon of the new version never writes: what stands in the file is what another
+      // daemon left, and says nothing of the new version.
+      for (const left of [true, false]) {
+        const m = machine({ config: CONFIGS.both, current: READS_BOTH, daemon: 'silent' });
+        if (left) {
+          mkdirSync(m.stateDir, { recursive: true, mode: 0o700 });
+          writeHealth(healthFile(m.stateDir), {
+            pid: 3999,
+            version: `${READS_BOTH}+bbbbbbb`,
+            startedAt: new Date(T0).toISOString(),
+            state: 'disconnected',
+            updatedAt: new Date(T0).toISOString(),
+            services: { slack: CONNECTED, discord: { state: 'failed', why: ENDED } },
+          });
+        }
+        const result = await deploy(m.deps);
+        assert.equal(result.outcome, 'rolled_back', String(left));
+        assert.equal(
+          m.lines.some((line) => line.includes('연결하지 못한 채팅 서비스')),
+          false,
+          `a record ${left ? 'of another version' : 'that is not there'} named a chat service`,
+        );
+        assert.deepEqual(m.lines.slice(m.lines.indexOf(START), m.lines.indexOf(START) + 2), [
+          START,
+          NEVER_UP,
+        ]);
+      }
     },
   );
 

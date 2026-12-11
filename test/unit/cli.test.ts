@@ -282,6 +282,7 @@ describe('usage', { timeout: 30_000 }, () => {
       'run',
       'doctor [--offline] [--live] [--fit]',
       'init [--discord] [--force]',
+      'init [--discord] --remove',
       'project add <디렉터리> [별칭]',
       'project list',
       'project remove <별칭>',
@@ -320,7 +321,7 @@ describe('usage', { timeout: 30_000 }, () => {
       .slice(1, 3)
       .map((block) => linesOf(block).slice(1));
     assert.ok(commands !== undefined && options !== undefined);
-    assert.equal(commands.length, 18);
+    assert.equal(commands.length, 19);
     assert.equal(options.length, 7);
     /** How many columns a text takes on a terminal, where a Korean syllable takes two. */
     const width = (text: string): number => text.length + (text.match(/[가-힣]/g)?.length ?? 0);

@@ -1985,6 +1985,195 @@ describe('createRuntime, stop, on a machine of both chat services', QUICK, () =>
     await assert.rejects(onDiscord.handle(world.onDiscord('!version')), /the bridge is closed/);
     assert.equal(await world.runtime.stop(), 0);
   });
+
+  /** What the port of a chat service answers that no longer accepts the app: its token was reset. */
+  const refusesTheApp = (): ChatError => new ChatError('unauthorized', 'the chat service refused the app');
+
+  /**
+   * A machine of both whose fronts are open and at rest, with a thread of the owner on each chat
+   * service, and one message that the port of the other chat service has just refused to take
+   * from an app it no longer accepts: the message waits in its outbox to be tried again.
+   */
+  const oneRefused = async () => {
+    const world = build();
+    opened(world);
+    await delivered(world);
+    await advance(world, 5000);
+    const onSlack = threadIn(world.slackChat, DM);
+    const onDiscord = threadIn(world.discordChat, MACHINE_CHANNEL);
+    world.discordChat.failNext('post', refusesTheApp());
+    void world.discord.outbox.post(onDiscord, note('Still to be said.'), { durable: true });
+    await advance(world, 0);
+    assert.equal(world.discordChat.pendingFailures(), 0, 'the port was asked, and refused');
+    assert.deepEqual(said(world.discordChat, onDiscord), []);
+    return { world, onSlack, onDiscord };
+  };
+
+  it('does not wait for a front that is set aside and cannot send, because its chat service refused the app the last time it was asked: the stop is through when the other front has sent what it had, and what the front that is set aside has to say stays in the store', async () => {
+    const { world, onSlack, onDiscord } = await oneRefused();
+    world.discord.setAside();
+    for (const index of [1, 2]) {
+      void world.slack.outbox.post(onSlack, note(`Slack ${index}`), { durable: true });
+    }
+    const began = world.clock.now();
+    const stopping = world.runtime.stop();
+    await advance(world, 999);
+    assert.equal((await settledBy(stopping)).done, false, 'the front that can send is waited for');
+    await advance(world, 1);
+    assert.deepEqual(await settledBy(stopping), { done: true, value: 0 });
+    assert.equal(world.clock.now() - began, 1000, 'and the one that cannot send is not');
+    assert.deepEqual(said(world.slackChat, onSlack), [note('Slack 1'), note('Slack 2')]);
+    assert.deepEqual(said(world.discordChat, onDiscord), []);
+    assert.deepEqual(
+      world.store.listPendingPosts().map((post) => post.item),
+      [note('Still to be said.')],
+      'what it had to say is kept for the next run',
+    );
+    assert.equal(world.clock.pending(), 0, 'no timer of the runtime is left');
+  });
+
+  it('waits for a front whose chat service refused the app while that front is not set aside: nothing says that its connection is gone for good, and it gets the time a stop gives', async () => {
+    const { world } = await oneRefused();
+    const began = world.clock.now();
+    const stopping = world.runtime.stop();
+    await advance(world, SHUTDOWN_SEND_MS - 1);
+    assert.equal((await settledBy(stopping)).done, false);
+    await advance(world, 1);
+    assert.deepEqual(await settledBy(stopping), { done: true, value: 0 });
+    assert.equal(world.clock.now() - began, SHUTDOWN_SEND_MS);
+    assert.equal(world.store.listPendingPosts().length, 1);
+  });
+
+  it('waits for a front that is set aside while its chat service takes what it sends: what its stopped tasks have to say leaves in the time of the stop, as of any front', async () => {
+    const world = build();
+    opened(world);
+    await delivered(world);
+    await advance(world, 5000);
+    const onDiscord = threadIn(world.discordChat, MACHINE_CHANNEL);
+    world.discord.setAside();
+    for (const index of [1, 2, 3]) {
+      void world.discord.outbox.post(onDiscord, note(`Discord ${index}`), { durable: true });
+    }
+    const began = world.clock.now();
+    const stopping = world.runtime.stop();
+    await advance(world, 1999);
+    assert.equal((await settledBy(stopping)).done, false);
+    await advance(world, 1);
+    assert.deepEqual(await settledBy(stopping), { done: true, value: 0 });
+    assert.equal(world.clock.now() - began, 2000);
+    assert.deepEqual(
+      said(world.discordChat, onDiscord),
+      [1, 2, 3].map((index) => note(`Discord ${index}`)),
+    );
+    assert.deepEqual(world.store.listPendingPosts(), []);
+  });
+
+  it('waits for a front that is set aside once its chat service takes what it sends again: the port that had refused the app took the next request, and what the front has to say leaves in the time of the stop', async () => {
+    const { world, onDiscord } = await oneRefused();
+    world.discord.setAside();
+    // The outbox asks again five minutes after the refusal, and the port takes the message now.
+    await advance(world, 300_000);
+    assert.deepEqual(said(world.discordChat, onDiscord), [note('Still to be said.')]);
+    await advance(world, 5000);
+    for (const index of [1, 2]) {
+      void world.discord.outbox.post(onDiscord, note(`Discord ${index}`), { durable: true });
+    }
+    const began = world.clock.now();
+    const stopping = world.runtime.stop();
+    await advance(world, 1000);
+    assert.deepEqual(await settledBy(stopping), { done: true, value: 0 });
+    assert.equal(world.clock.now() - began, 1000);
+    assert.deepEqual(said(world.discordChat, onDiscord), [
+      note('Still to be said.'),
+      note('Discord 1'),
+      note('Discord 2'),
+    ]);
+    assert.deepEqual(world.store.listPendingPosts(), []);
+  });
+
+  it('waits again for a front that came back: opened with the port of a new connection it is a front like any other, what its chat service had refused leaves when its outbox asks again, and a stop gives it its time', async () => {
+    const { world, onDiscord } = await oneRefused();
+    world.discord.setAside();
+    const again = world.discord.open(DISCORD_IDENTITY, world.discordChat);
+    // The outbox asks again by its own rules: five minutes after a chat service refused the app.
+    await advance(world, 299_000);
+    assert.deepEqual(said(world.discordChat, onDiscord), []);
+    await advance(world, 1000);
+    assert.deepEqual(said(world.discordChat, onDiscord), [note('Still to be said.')]);
+    const command = world.onDiscord('!version');
+    await again.handle(command);
+    await delivered(world);
+    assert.equal(said(world.discordChat, command).length, 1, 'its new bridge takes events');
+
+    // Its chat service takes nothing for a while: the stop waits for it all the same.
+    world.discordChat.latencyMs = 10 * 60_000;
+    void world.discord.outbox.post(onDiscord, note('Said after the return.'), { durable: true });
+    const began = world.clock.now();
+    const stopping = world.runtime.stop();
+    await advance(world, SHUTDOWN_SEND_MS - 1);
+    assert.equal((await settledBy(stopping)).done, false);
+    await advance(world, 1);
+    assert.deepEqual(await settledBy(stopping), { done: true, value: 0 });
+    assert.equal(world.clock.now() - began, SHUTDOWN_SEND_MS);
+  });
+
+  it('waits for a front that came back although its chat service refuses the app again, for as long as that front is not set aside again', async () => {
+    const { world, onDiscord } = await oneRefused();
+    world.discord.setAside();
+    world.discord.open(DISCORD_IDENTITY, world.discordChat);
+    await advance(world, 300_000);
+    assert.deepEqual(said(world.discordChat, onDiscord), [note('Still to be said.')]);
+    world.discordChat.failNext('post', refusesTheApp());
+    void world.discord.outbox.post(onDiscord, note('Refused after the return.'), { durable: true });
+    await advance(world, 1000);
+    assert.equal(world.discordChat.pendingFailures(), 0, 'the port was asked, and refused');
+
+    const began = world.clock.now();
+    const stopping = world.runtime.stop();
+    await advance(world, SHUTDOWN_SEND_MS - 1);
+    assert.equal((await settledBy(stopping)).done, false, 'a front that is not set aside gets its time');
+    await advance(world, 1);
+    assert.deepEqual(await settledBy(stopping), { done: true, value: 0 });
+    assert.equal(world.clock.now() - began, SHUTDOWN_SEND_MS);
+  });
+
+  it('waits for a front that is set aside again before the port of its new connection has answered anything: what the connection before refused says nothing of the new one', async () => {
+    const { world } = await oneRefused();
+    world.discord.setAside();
+    world.discord.open(DISCORD_IDENTITY, world.discordChat);
+    world.discord.setAside();
+    // In a thread of its own: what the port refused before holds back what stands behind it in its thread.
+    const other = threadIn(world.discordChat, MACHINE_CHANNEL);
+    for (const index of [1, 2]) {
+      void world.discord.outbox.post(other, note(`Discord ${index}`), { durable: true });
+    }
+    const stopping = world.runtime.stop();
+    await advance(world, SHUTDOWN_SEND_MS);
+    assert.deepEqual(await settledBy(stopping), { done: true, value: 0 });
+    assert.deepEqual(said(world.discordChat, other), [note('Discord 1'), note('Discord 2')]);
+  });
+
+  it('does not wait for a front that was set aside again after it came back, once its chat service refuses the app again', async () => {
+    const { world, onDiscord } = await oneRefused();
+    world.discord.setAside();
+    world.discord.open(DISCORD_IDENTITY, world.discordChat);
+    await advance(world, 300_000);
+    assert.deepEqual(said(world.discordChat, onDiscord), [note('Still to be said.')]);
+
+    // A front that came back can send: set aside then, it is waited for.
+    world.discord.setAside();
+    world.discordChat.failNext('post', refusesTheApp());
+    void world.discord.outbox.post(onDiscord, note('Said when it was lost again.'), { durable: true });
+    await advance(world, 1000);
+    assert.equal(world.discordChat.pendingFailures(), 0);
+    const began = world.clock.now();
+    assert.equal(await world.runtime.stop(), 0);
+    assert.equal(world.clock.now() - began, 0, 'the stop waits for nothing');
+    assert.deepEqual(
+      world.store.listPendingPosts().map((post) => post.item),
+      [note('Said when it was lost again.')],
+    );
+  });
 });
 
 // ----------------------------------------------------------------------------- the log, and the

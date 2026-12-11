@@ -25,10 +25,14 @@
  *
  * A daemon here waits by the times of production but for the waits its machine names
  * (`DaemonWaits` of `discord-bridge.ts`), which go through the door `entry.ts` has for them.
+ * The waits before the tries that bring a chat service back are none of them: a daemon here
+ * tries a chat service again thirty seconds after it failed, as in production, and a scenario
+ * that waits for such a try says how long it waits (`TRY_WAIT_MS`).
  * Every machine names the pace of the outbox, as on a machine of Discord, and how long what is
  * still to be sent gets to leave at a stop: a chat service that takes nothing any more keeps
  * what was to be said there, and a stop would sit that time out although its length shows
- * nothing. What these times are in production is held by `test/unit/app-waits.test.ts`.
+ * nothing. A scenario about how long a stop takes names the time of production in its place.
+ * What these times are in production is held by `test/unit/app-waits.test.ts`.
  *
  * Nothing stays behind, as in the other two files: `Bench.machine` ties the end of a machine
  * to the end of its scenario, what is still there afterwards is a finding, and so are a daemon
@@ -141,6 +145,13 @@ const STOP_SENDS_MS = 500;
 
 /** How often a fact that no event announces is looked at. */
 const LOOK_EVERY_MS = 10;
+
+/**
+ * How long a scenario waits for what the try of a chat service brings: the thirty seconds a
+ * daemon lets pass before it tries a chat service again that it goes on without, and the
+ * patience of every other wait on top.
+ */
+export const TRY_WAIT_MS = 30_000 + WAIT_MS;
 
 const ENTRY = join(import.meta.dirname, 'entry.ts');
 
@@ -614,18 +625,24 @@ export class Machine {
    * The record of the health file once it reads as `line` (`said`) and names this daemon. A
    * health file can be that of an earlier daemon, which a kill left behind: only one that names
    * this process counts.
+   * @param withinMs How long to wait; `WAIT_MS` unless a scenario waits for a try of the daemon.
    */
-  says(daemon: Daemon, line: string): Promise<Health> {
-    return this.until(() => {
-      const health = this.health();
-      if (health?.pid === daemon.pid && said(health) === line) return health;
-      assert.equal(
-        daemon.exit,
-        undefined,
-        `the daemon ended before its file said: ${line}\n${this.report()}`,
-      );
-      return undefined;
-    }, `the health file to say: ${line}`);
+  says(daemon: Daemon, line: string, withinMs: number = WAIT_MS): Promise<Health> {
+    return this.until(
+      () => {
+        const health = this.health();
+        if (health?.pid === daemon.pid && said(health) === line) return health;
+        assert.equal(
+          daemon.exit,
+          undefined,
+          `the daemon ended before its file said: ${line}\n${this.report()}`,
+        );
+        return undefined;
+      },
+      `the health file to say: ${line}`,
+      LOOK_EVERY_MS,
+      withinMs,
+    );
   }
 
   /** Tell a daemon to stop, as the service manager does, and wait for its end. */
@@ -642,11 +659,13 @@ export class Machine {
   }
 
   /**
-   * What `doctor` says of the daemon of this machine at this moment: the row of the real checks
+   * What `doctor` says of the daemon of this machine at this moment: a row of the real checks
    * about the health file, run in this process on the home directory of the machine. The run is
    * given no service manager, no network and no real turn.
+   * @param id The row: the one about the daemon unless given, or the one about its connection
+   *   with one chat service (`health.slack`, `health.discord`).
    */
-  async doctorOnDaemon(): Promise<CheckResult> {
+  async doctorOnDaemon(id: 'health' | 'health.slack' | 'health.discord' = 'health'): Promise<CheckResult> {
     const report = await runDoctor({
       home: this.home,
       base: { path: TEST_PATH, home: this.home, tmpdir: this.tmp },
@@ -658,8 +677,8 @@ export class Machine {
       isAlive: (pid) => processExists(pid),
       isProgram: () => true,
     });
-    const row = report.checks.find((check) => check.id === 'health');
-    assert.ok(row !== undefined, 'the report has a row about the daemon');
+    const row = report.checks.find((check) => check.id === id);
+    assert.ok(row !== undefined, `the report has the row ${id}`);
     return row;
   }
 
@@ -716,21 +735,23 @@ export class Machine {
    * throws ends the wait at once.
    * @param everyMs How often to look. A probe that reads the process table should look less often
    *   than the others: the reading takes a moment in which this process answers nobody.
-   * @throws after `WAIT_MS`, with what the machine looked like then; and when the scenario is over.
+   * @param withinMs How long to wait; `WAIT_MS` unless a scenario waits for a try of the daemon.
+   * @throws after that time, with what the machine looked like then; and when the scenario is over.
    */
   async until<T>(
     probe: () => T | undefined | false,
     what: string,
     everyMs: number = LOOK_EVERY_MS,
+    withinMs: number = WAIT_MS,
   ): Promise<T> {
-    const deadline = Date.now() + WAIT_MS;
+    const deadline = Date.now() + withinMs;
     for (;;) {
       // A scenario that ran out of time is still waiting somewhere. It must not go on.
       this.#refuseWhenOver();
       const value = probe();
       if (value !== undefined && value !== false) return value;
       if (Date.now() > deadline) {
-        throw new Error(`timed out after ${WAIT_MS} ms waiting for ${what}\n${this.report()}`);
+        throw new Error(`timed out after ${withinMs} ms waiting for ${what}\n${this.report()}`);
       }
       await pause(everyMs);
     }

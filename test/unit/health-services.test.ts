@@ -237,6 +237,77 @@ describe('what a daemon of several chat services says of each, in the health fil
   });
 });
 
+describe('when a daemon of several chat services tries one of them again, in the health file', () => {
+  /** The time of a try, as the file holds a time. */
+  const AT = '2026-01-01T00:00:35.000Z';
+  const ENDED = { kind: 'ended', reason: 'token_refused' } as const;
+
+  it('reads back the time of the next try beside a chat service that failed, with the reason and without one, and writes it behind the reason', () => {
+    const file = healthFile(dir);
+    const said: readonly ServiceHealth[] = [
+      { state: 'failed', retryAt: AT },
+      { state: 'failed', why: ENDED, retryAt: AT },
+      { state: 'failed', why: { kind: 'refused', reason: 'token_refused', sentence: SENTENCE }, retryAt: AT },
+    ];
+    for (const discord of said) {
+      const record = health({ state: 'disconnected', services: { slack: { state: 'connected' }, discord } });
+      writeHealth(file, record);
+      assert.deepEqual(readHealth(file), record, JSON.stringify(discord));
+      assert.deepEqual(
+        Object.keys(readHealth(file)?.services?.discord ?? {}),
+        Object.keys(discord),
+        'the members in the order a daemon writes them',
+      );
+      assert.equal(Object.keys(discord).at(-1), 'retryAt');
+    }
+    // A chat service that failed and is not tried again says no time.
+    const never = health({
+      state: 'disconnected',
+      services: { slack: { state: 'connected' }, discord: { state: 'failed', why: ENDED } },
+    });
+    writeHealth(file, never);
+    assert.deepEqual(Object.keys(readHealth(file)?.services?.discord ?? {}), ['state', 'why']);
+  });
+
+  it('leaves the time out when it is no text, or an empty one, and keeps what else the record says of that chat service', () => {
+    const file = healthFile(dir);
+    for (const retryAt of [null, 0, 1_767_225_635_000, true, '', [AT], { at: AT }]) {
+      writeFileSync(
+        file,
+        JSON.stringify({
+          ...health({ state: 'disconnected' }),
+          services: { slack: { state: 'connected' }, discord: { state: 'failed', why: ENDED, retryAt } },
+        }),
+      );
+      assert.deepEqual(
+        readHealth(file),
+        health({
+          state: 'disconnected',
+          services: { slack: { state: 'connected' }, discord: { state: 'failed', why: ENDED } },
+        }),
+        JSON.stringify(retryAt),
+      );
+    }
+  });
+
+  it('does not check what the text says, nor which state it stands beside: whoever shows the time takes care of that', () => {
+    const file = healthFile(dir);
+    for (const retryAt of ['soon', '2026-13-45T99:00:00Z', ' ']) {
+      for (const state of STATES) {
+        const services = { slack: { state: 'connected' }, discord: { state, retryAt } } as const;
+        writeFileSync(file, JSON.stringify({ ...health({ state }), services }));
+        assert.deepEqual(readHealth(file)?.services?.discord, { state, retryAt }, `${state} ${retryAt}`);
+      }
+    }
+  });
+
+  it('knows no such time of a daemon as a whole: beside the state of the record it is not read', () => {
+    const file = healthFile(dir);
+    writeFileSync(file, JSON.stringify({ ...health({ state: 'failed' }), retryAt: AT }));
+    assert.deepEqual(readHealth(file), health({ state: 'failed' }));
+  });
+});
+
 describe('wholeOf: what the chat services of a machine come to together', () => {
   it('is what the one chat service of a machine says, whatever it says', () => {
     for (const state of STATES) assert.equal(wholeOf([state]), state, state);

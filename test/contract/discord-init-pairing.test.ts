@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -20,6 +29,7 @@ import type {
   ProofOptions,
 } from '../../src/adapters/discord-pairing.ts';
 import {
+  inertText,
   PAIRING_CODE_DIGITS,
   PAIRING_INTENTS,
   PAIRING_TRY_LIMIT,
@@ -31,8 +41,8 @@ import {
 import type { OpenSocket } from '../../src/adapters/discord-socket.ts';
 import { openSocket } from '../../src/adapters/discord-socket.ts';
 import { createTerminalPrompter } from '../../src/adapters/terminal.ts';
-import { chatOf } from '../../src/chat.ts';
-import { loadSecrets, readConfigFile } from '../../src/config.ts';
+import { chatOf, chatsOf } from '../../src/chat.ts';
+import { CHAT_SERVICES, loadSecrets, readConfigFile } from '../../src/config.ts';
 import type { InitResult, Prompter } from '../../src/init.ts';
 import { ASK_LIMIT, CONFIRMATION_READ_MS, runDiscordInit } from '../../src/init.ts';
 import type { FakeDiscordOptions, FakeMessage, FakeRequest, MessagePayload } from '../fakes/fake-discord.ts';
@@ -3686,6 +3696,197 @@ describe('runDiscordInit: against Discord', () => {
           /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u,
           'a line holds a character a terminal acts on',
         );
+      }
+    },
+  );
+});
+
+// ----------------------------------------------------------------------------- adding Discord
+
+describe('runDiscordInit on a machine of Slack: against Discord', () => {
+  /** What the machine names of Slack. Synthetic ids. */
+  const SLACK = { teamId: 'T0000000931', ownerUserId: 'U0000000932' };
+  /** A name a chat would act on, were it not written as inert text. */
+  const MACHINE = 'studio *one*';
+  /** The configuration of the machine, as its owner keeps it: with a second project, limits, and lines of their own. */
+  const BEFORE = `${JSON.stringify(
+    {
+      machine: { name: MACHINE },
+      slack: SLACK,
+      defaults: { agent: 'claude', project: 'notes' },
+      projects: { notes: { path: '~/notes' }, site: { path: '~/site', instructions: false } },
+      agents: { claude: { model: 'test-model', region: 'us-east-1' } },
+      limits: { maxRunningTurns: 2 },
+    },
+    null,
+    4,
+  )}\n`;
+  /** The tokens of Slack as a file holds them. Assembled at run time: no token-shaped literal in this file. */
+  const SLACK_ENV = `SLACK_BOT_TOKEN=${['xoxb', 'not', 'a', 'token'].join('-')}\nSLACK_APP_TOKEN=${['xapp', 'not', 'a', 'token'].join('-')}\n`;
+  const TOKEN_QUESTION =
+    '봇 토큰 (Developer Portal의 Bot 페이지에서 받은 것, 입력은 화면에 보이지 않습니다):';
+  const IS_OWNER = '이 계정이 이 머신의 소유자입니까? 맞으면 확인 번호 507, 아니면 n을 입력하세요:';
+
+  it(
+    'adds Discord beside Slack: it asks for the token and for the number that confirms the owner alone, whoever writes the code becomes the owner on Discord and that channel the machine channel, the bot names the machine there by the name the configuration holds, and the machine keeps everything it had',
+    LIMIT,
+    async (t) => {
+      const fake = await new FakeDiscord({
+        heartbeatIntervalMs: NO_HEARTBEATS_MS,
+        identifyWindowMs: 0,
+      }).start();
+      const home = realpathSync(mkdtempSync(join(tmpdir(), 'bridge-discord-init-')));
+      t.after(async () => {
+        const closed = await fake.waitForNoConnections();
+        const sent = sentTo(fake);
+        await fake.stop();
+        rmSync(home, { recursive: true, force: true });
+        assert.equal(closed, true, 'a connection was still open after init had ended');
+        assert.deepEqual(fake.failures, [], 'the stand-in itself failed');
+        assertNoToken(sent, 'what init sent, outside the places where a token belongs');
+      });
+      const dir = join(home, '.config', 'slack-agent-bridge');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, 'config.json'), BEFORE, { mode: 0o600 });
+      writeFileSync(join(dir, 'slack.env'), SLACK_ENV, { mode: 0o600 });
+      writeFileSync(join(dir, 'agent.env'), 'AWS_BEARER_TOKEN_BEDROCK=not-a-real-key\n', { mode: 0o600 });
+      const at = { restBaseUrl: fake.apiUrl };
+      // The token, and the number the question about the owner names: the input ends behind them.
+      const typed = [BOT_TOKEN, 'the number that is shown'];
+      const shown: string[] = [];
+      const asked: string[] = [];
+      // The timers that count how long the number has been on the screen, which pass while the person reads.
+      const standing: { fire(): void; done: boolean }[] = [];
+      let drawn = 0;
+      const prompter: Prompter = {
+        say: (line) => {
+          shown.push(line);
+          if (line.includes(CODE)) fake.owner.post(IDS.channel, CODE);
+        },
+        ask: async (question) => {
+          shown.push(question);
+          asked.push(question);
+          for (let next = 0; next < standing.length; next += 1) {
+            const timer = standing[next];
+            if (timer === undefined || timer.done) continue;
+            timer.done = true;
+            timer.fire();
+          }
+          const answer = typed.shift();
+          if (answer === undefined) throw new Error('the input ended');
+          return answer === BOT_TOKEN ? answer : (/확인 번호 ([0-9]+)/.exec(question)?.[1] ?? '');
+        },
+      };
+
+      const result = await runDiscordInit({
+        home,
+        prompter,
+        hostname: 'another.local',
+        force: false,
+        discord: {
+          askBot: (token) => askBot(token, at),
+          askApplication: (token) => askApplication(token, at),
+          askGuilds: (token) => askGuilds(token, at),
+        },
+        pairingCode: () => {
+          drawn += 1;
+          return drawn === 1 ? CODE : '507266';
+        },
+        pair: (token, expected, signal, listening, note) =>
+          pairInChannel({ token, ...expected, signal, listening, onNote: note, ...at, timing: QUICK }),
+        prove: (token, place, said) => proveChannel({ token, ...place, ...said, ...at }),
+        after: (ms, fn) => {
+          if (ms <= CONFIRMATION_READ_MS) {
+            const set = { fire: fn, done: false };
+            standing.push(set);
+            return () => {
+              set.done = true;
+            };
+          }
+          const timer = setTimeout(fn, ms);
+          return () => clearTimeout(timer);
+        },
+      });
+
+      assert.deepEqual(result, {
+        outcome: 'configured',
+        files: [join(dir, 'discord.env'), join(dir, 'config.json')],
+      });
+      assert.equal(
+        shown[0],
+        'Slack으로 설정된 머신에 Discord를 추가합니다. 머신 이름, 에이전트 설정, 프로젝트는 그대로 둡니다.',
+      );
+      assert.deepEqual(asked, [TOKEN_QUESTION, IS_OWNER]);
+      // The machine is one of both now, as the daemon reads it: what it had, and Discord beside it.
+      const was = readConfigFile(join(dir, 'config.json.bak'), { home });
+      const now = readConfigFile(join(dir, 'config.json'), { home }, CHAT_SERVICES);
+      assert.deepEqual(now, {
+        ...was,
+        discord: {
+          guildId: IDS.guild,
+          channelId: IDS.channel,
+          ownerUserId: IDS.owner,
+          applicationId: IDS.application,
+        },
+      });
+      assert.equal(readFileSync(join(dir, 'config.json.bak'), 'utf8'), BEFORE);
+      assert.deepEqual(loadSecrets(join(dir, 'discord.env')), { DISCORD_BOT_TOKEN: BOT_TOKEN });
+      assert.equal((statSync(join(dir, 'discord.env')).mode & 0o777).toString(8), '600');
+      assert.equal(readFileSync(join(dir, 'slack.env'), 'utf8'), SLACK_ENV);
+      assert.deepEqual(readdirSync(dir).sort(), [
+        'agent.env',
+        'config.json',
+        'config.json.bak',
+        'discord.env',
+        'slack.env',
+      ]);
+
+      // Everything init asked of Discord and did there, in its order, over one connection and one session start.
+      assert.deepEqual(fake.requests.map(routeOf), [
+        ROUTES.currentUser,
+        ROUTES.currentApplication,
+        ROUTES.currentUserGuilds,
+        ROUTES.gatewayBot,
+        ROUTES.channel,
+        ROUTES.createReaction,
+        ROUTES.startThreadFromMessage,
+        ROUTES.createMessage,
+      ]);
+      assert.deepEqual([fake.connections.length, fake.identifies.length], [1, 1]);
+      // The proof names the machine by the name the configuration holds, as text a chat does not act on.
+      const [written] = fake.world.messagesIn(IDS.channel).filter((message) => message.content === CODE);
+      assert.ok(written !== undefined, 'the code was never written');
+      const [posted] = fake.world.messagesIn(written.id);
+      assert.notEqual(inertText(MACHINE), MACHINE);
+      assert.deepEqual(
+        [posted?.author.id, posted?.content, posted?.allowedMentions, posted?.mentions],
+        [IDS.bot, `이 채널은 이제 머신 ${inertText(MACHINE)}의 채널입니다.`, { parse: [] }, []],
+      );
+      for (const line of shown) {
+        assert.doesNotMatch(line, /\d{17,}/, line);
+        assertNoToken(line, 'a line that was shown');
+      }
+
+      // The daemon of that machine takes Discord from what was written: the token, the application, the channel.
+      const chat = chatsOf(now).find((service) => service.name === 'discord');
+      assert.ok(chat !== undefined, 'the configuration names no Discord');
+      const file = join(dir, chat.secretsFile);
+      const connection = await chat.connector(
+        loadSecrets(file),
+        file,
+      )({
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+        onInbound: async () => {},
+        onConnection: () => {},
+        overrides: { discordRestBaseUrl: fake.apiUrl },
+      });
+      try {
+        const bot = await connection.start();
+        assert.deepEqual(bot, { teamId: IDS.guild, appId: IDS.application, botUserId: IDS.bot });
+        assert.equal(chat.ownerChannel, IDS.channel);
+        assert.equal(chat.ownerUserId, IDS.owner);
+      } finally {
+        await connection.stop();
       }
     },
   );

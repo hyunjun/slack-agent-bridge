@@ -64,6 +64,13 @@ export type FileLogger = Logger & {
    *   the file. Also when the log was closed.
    */
   open(): void;
+  /**
+   * Tell the log values that must never be written from now on, beside the ones it was made
+   * with: a secret the process comes to hold while it runs. A line that was written before is
+   * as it was written. A value that is no text, and one too short to search for, is not taken.
+   * Never throws, whatever it is handed and also after `close()`.
+   */
+  conceal(values: readonly string[]): void;
   /** Close the file. Lines logged afterwards are dropped. */
   close(): void;
   /** Lines that could not be written since the logger was created. */
@@ -187,7 +194,8 @@ function openForAppending(file: string): { fd: number; size: number } {
  *   that carries the start of the message and says that it was cut.
  * - No line holds a value from `secrets`, neither as it is nor in the form JSON gives it. A
  *   number whose digits hold one is written as text with the secret struck out, so the line
- *   stays one JSON object.
+ *   stays one JSON object. The same holds, from the moment the log is told, for every value it
+ *   is told to conceal while it runs (`conceal`).
  * - The file and its rotated copies are created with mode 0600. The file is rotated before a
  *   line that would take it beyond `maxBytes`; at most `keep` rotated files exist.
  * - A file that was deleted while the log was open, alone or with its directory, is made anew
@@ -202,7 +210,9 @@ export function createFileLogger(options: FileLoggerOptions): FileLogger {
   const maxBytes = Math.max(1024, options.maxBytes ?? DEFAULT_LOG_BYTES);
   const keep = Math.max(0, Math.floor(options.keep ?? DEFAULT_LOGS_KEPT));
   const now = options.now ?? Date.now;
-  const forms = formsOf(options.secrets ?? []);
+  /** Every value the log was told never to write: the ones it was made with, and the ones told since. */
+  const concealed = new Set<string>(options.secrets ?? []);
+  let forms = formsOf([...concealed]);
   let fd: number | undefined;
   let size = 0;
   let closed = false;
@@ -305,6 +315,16 @@ export function createFileLogger(options: FileLoggerOptions): FileLogger {
     warn: (message, fields) => write('warn', message, fields),
     error: (message, fields) => write('error', message, fields),
     open: openNow,
+    conceal(values) {
+      try {
+        const before = concealed.size;
+        for (const value of values) concealed.add(value);
+        // The same values again, as a process tells them that reads a file anew, change nothing.
+        if (concealed.size !== before) forms = formsOf([...concealed]);
+      } catch {
+        // What is no list of values tells the log nothing.
+      }
+    },
     close() {
       closed = true;
       shut();

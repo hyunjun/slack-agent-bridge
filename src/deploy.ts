@@ -74,6 +74,13 @@
  * 9. **Back.** When that has not happened after `HEALTH_TIMEOUT_MS`, or the service would not
  *    start: stop the service, put the copy of the state file back, point `current` at the
  *    release it pointed at before, start the service, and wait the same way for that version.
+ *    Where the wait ran out and the health file of the new version says of each chat service of
+ *    the machine what the daemon says of it (`Health.services`, which a daemon of several chat
+ *    services writes), one line names, before the line that says that the deploy goes back,
+ *    each chat service the file does not say is connected: by its name, with what the file says
+ *    of it (it starts, is disconnected, stops or failed) and, beside a failure, the word of the
+ *    reason where that is small letters and underscores alone. The daemon of a machine of one
+ *    chat service writes no such member, and no such line is said there.
  *    The outcome is `rolled_back`: `sha` is the commit the deploy was for, as in `deployed`, and
  *    `healthy` says whether the old release came up. When there was no release before, there is
  *    nothing to go back to: the service is stopped, the link is removed, the state file is put
@@ -143,8 +150,9 @@
  *   a file the deploy has just made beside the copy's place, and renamed into that place: what
  *   stood under the name of that file (what an earlier deploy left, a link, a named pipe) is
  *   removed and never opened.
- * - `deps.say` gets Korean lines, one per step begun and one per result, and one where step 2
- *   takes its second way. No secret can reach them: the deploy reads no secrets file, and of
+ * - `deps.say` gets Korean lines, one per step begun and one per result, one where step 2
+ *   takes its second way, and one where step 9 names the chat services that were not
+ *   connected. No secret can reach them: the deploy reads no secrets file, and of
  *   `config.json` only which sections it holds. The
  *   output of `doctor` is passed on as it is, and so is what the service says about a start
  *   that failed.
@@ -271,8 +279,9 @@ const exitCode = (code: unknown): string =>
 /**
  * Every line the deploy says of its own: one per step begun, one per result, and one for each
  * thing that could not be put back or tidied. A line names commits, versions, counts, exit
- * codes, the status of an answer of GitHub and the names of errors. It never holds a path, the
- * output of a program or the message of an error.
+ * codes, the status of an answer of GitHub, the names of errors and, of the health file, the
+ * names of chat services with what the file says of each (`notConnected`). It never holds a
+ * path, the output of a program or the message of an error.
  */
 const LINE = {
   commit: '배포할 커밋을 확인합니다.',
@@ -331,6 +340,8 @@ const LINE = {
   notTidied: (error: string): string => `오래된 릴리스를 정리하지 못했습니다 (${error}).`,
   someNotTidied: (count: number): string => `지우지 못한 릴리스 디렉터리가 ${count}개 있습니다.`,
 
+  notConnected: (services: readonly string[]): string =>
+    `새 버전이 연결하지 못한 채팅 서비스가 있습니다. ${services.join(', ')}.`,
   neverUp: `새 버전이 ${HEALTH_TIMEOUT_SEC}초 안에 연결되지 않아 되돌립니다.`,
   wouldNotStart: (error: string): string => `서비스가 시작되지 않아 되돌립니다 (${error}).`,
   threw: (error: string): string => `오류가 나서 되돌립니다 (${error}).`,
@@ -970,6 +981,39 @@ function isUp(deps: DeployDeps, layout: Layout, version: string): boolean {
   );
 }
 
+/** How a line names each chat service a health file can speak of. Any other is named as the file names it. */
+const CHAT_SERVICE_NAMES: Readonly<Record<string, string>> = { slack: 'Slack', discord: 'Discord' };
+
+/** What a health file says of a chat service that is not connected, as a line words it. */
+const NOT_CONNECTED_WORDS: Readonly<Record<string, string>> = {
+  starting: '시작하는 중',
+  disconnected: '연결 끊김',
+  stopping: '멈추는 중',
+  failed: '실패',
+};
+
+/** The word of a connection for a reason, when it is one a line may show: small letters and underscores. */
+const REASON_WORD = /^[a-z][a-z_]{0,39}$/;
+
+/**
+ * The chat services the daemon of `version` does not say it is connected to, where its health
+ * file says of each chat service what the daemon says of it: each by its name, with what the
+ * file says of it and, beside a failure, the word of the reason where that is a plain one. None
+ * where there is no such file, where it is that of another version, and where it speaks of no
+ * chat service by its name, as the file of a machine of one chat service does not.
+ */
+function notConnected(layout: Layout, version: string): string[] {
+  const health = readHealth(layout.healthFile);
+  if (health === undefined || health.version !== version || health.services === undefined) return [];
+  return Object.entries(health.services).flatMap(([name, { state, why }]) => {
+    if (state === 'connected' || !Object.hasOwn(NOT_CONNECTED_WORDS, state)) return [];
+    const reason = why?.kind === 'ended' || why?.kind === 'refused' ? why.reason : '';
+    const named = state === 'failed' && REASON_WORD.test(reason) ? ` (${reason})` : '';
+    const service = Object.hasOwn(CHAT_SERVICE_NAMES, name) ? CHAT_SERVICE_NAMES[name] : name;
+    return [`${service}: ${NOT_CONNECTED_WORDS[state]}${named}`];
+  });
+}
+
 /**
  * Reads the health file every `HEALTH_POLL_MS` until it shows `version` up, for
  * `HEALTH_TIMEOUT_MS` at most. The number of looks is bounded as well, so the wait also ends
@@ -1073,7 +1117,9 @@ async function switchOver(
     return { up: false, why: [...ownWords(service, error), LINE.wouldNotStart(nameOf(error))] };
   }
   if (await comesUp(deps, layout, release.version)) return { up: true, started: true };
-  return { up: false, why: [LINE.neverUp] };
+  // Which chat service kept the new version from being connected, where its health file says so.
+  const apart = notConnected(layout, release.version);
+  return { up: false, why: [...(apart.length === 0 ? [] : [LINE.notConnected(apart)]), LINE.neverUp] };
 }
 
 // ----------------------------------------------------------------------------- step 9
