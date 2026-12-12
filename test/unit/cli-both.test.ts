@@ -3,14 +3,13 @@
  * that adds a chat service, `init --force` on a machine of both, and `init --remove`. What the
  * command line understands of them, what it looks at before the terminal is touched (the
  * release the service runs, a daemon that runs, the app manifest of Slack), in which order,
- * and for which runs; that it looks for a daemon exactly where the conversation changes a
- * machine that is set up; that it refuses every form on a configuration that names both chat
- * services, as JSON or in a text that is no JSON, and cannot be read, before it looks at any of
- * that, and tells such a file exactly where `init.ts` tells one; and what it prints for a chat
- * service that is taken away. The conversations themselves are held by
- * `test/unit/init-both.test.ts`. A machine without a configuration and a machine of one chat
- * service that runs the command of its own are held by `test/unit/cli.test.ts` and
- * `test/unit/cli-discord.test.ts`.
+ * and for which runs; that it looks at the release exactly where the conversation adds; that
+ * it refuses every form on a configuration of both that cannot be read before it looks at any
+ * of that; and what it prints for a chat service that is taken away. The conversations
+ * themselves are held by `test/unit/init-both.test.ts`, and the whole table of what the
+ * command line looks at for which run by `test/unit/cli-table.test.ts`. A machine without a
+ * configuration and a machine of one chat service that runs the command of its own are held
+ * by `test/unit/cli.test.ts` and `test/unit/cli-discord.test.ts`.
  */
 
 import assert from 'node:assert/strict';
@@ -31,8 +30,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 import { createProcessPort } from '../../src/adapters/processes.ts';
+import type { LaunchdService, ServiceStatus } from '../../src/adapters/service-launchd.ts';
 import { requiredBotScopes } from '../../src/adapters/slack-check.ts';
 import {
   type CliIo,
@@ -135,8 +136,18 @@ const LINES = {
   deployFirst: 'deploy로 이 버전을 먼저 배포한 뒤 다시 실행해 주세요.',
   noManifest: 'manifest/slack-app.json을 읽을 수 없습니다. 설치가 온전한지 확인해 주세요.',
   cannotRemove: '이 프로그램으로는 채팅 서비스를 뺄 수 없습니다.',
-  bothUnreadable:
-    'Slack과 Discord 항목이 함께 있는 이 머신의 config.json을 설정으로 읽을 수 없어 아무것도 바꾸지 않았습니다. doctor 명령으로 원인을 확인해 고친 뒤 다시 실행해 주세요.',
+  /** What every form says of a `config.json` that is there and cannot be read as a configuration. */
+  unreadable:
+    'config.json을 설정으로 읽을 수 없어 아무것도 바꾸지 않았습니다. doctor 명령으로 원인을 확인해 고친 뒤 다시 실행해 주세요.',
+  /** How a machine is set up from the beginning all the same: by the command of the conversation, or by either for a removal. */
+  fromTheBeginning: (args: readonly string[]): string => {
+    const commands = args.includes('--remove')
+      ? 'init 또는 init --discord'
+      : args.includes('--discord')
+        ? 'init --discord'
+        : 'init';
+    return `설정을 버리고 처음부터 다시 하려면, 데몬을 멈추고 config.json을 config.json.broken으로 옮긴 뒤 ${commands}${commands === 'init' ? '을' : '를'} 실행해 주세요.`;
+  },
 } as const;
 
 const scratches: string[] = [];
@@ -208,6 +219,11 @@ type Run = {
   /** Where the program lives; the repository unless the test names another. */
   root?: string;
   daemon?: () => Promise<number | undefined>;
+  /**
+   * How the service of the account stands, for a run that finds a daemon: the command asks the
+   * service manager whether the service runs it. A run that asks without being told fails its test.
+   */
+  service?: ServiceStatus;
   /** What the person typed, ahead of the questions. Without it the input has ended. */
   typed?: string;
   /**
@@ -244,10 +260,19 @@ async function init(
   );
   const refuse = (name: string) => async (): Promise<never> =>
     assert.fail(`the ${name} module is not to be loaded for init`);
+  const touched = (): never => assert.fail('the service is asked how it stands, and is not touched');
+  const service: LaunchdService = {
+    install: touched,
+    uninstall: touched,
+    restart: touched,
+    stop: touched,
+    start: touched,
+    status: async () => run.service ?? assert.fail('the service manager is not to be asked here'),
+  };
   const wiring: Wiring = {
     ...real,
-    launchd: () => assert.fail('the service is not to be touched here'),
-    systemd: () => assert.fail('the service is not to be touched here'),
+    launchd: () => service,
+    systemd: () => assert.fail('the service of another platform is not to be touched here'),
     daemon(of) {
       seen.asked.push(of);
       return (run.daemon ?? (async () => undefined))();
@@ -333,6 +358,9 @@ async function init(
   return { code, out, err, said, seen };
 }
 
+/** How a service stands that runs the daemon these tests find: the process the lock names. */
+const RUNS_4242: ServiceStatus = { loaded: true, running: true, pid: 4242 };
+
 /** The command of a chat service's conversation, as a line names it. */
 const COMMAND: Readonly<Record<ChatServiceName, string>> = { slack: 'init', discord: 'init --discord' };
 /** The arguments that name a chat service. */
@@ -409,9 +437,9 @@ describe('the command line: init --remove', { timeout: 30_000 }, () => {
     assert.deepEqual(
       lines.filter((line) => /^ {2}init /.test(line)),
       [
-        '  init [--discord] [--force]           이 머신을 설정합니다: 토큰, 소유자, 설정 파일. --discord를 주면 Slack 대신 Discord로 설정합니다. 다른 서비스로 설정된 머신에서는 그 서비스를 그대로 두고 추가하며, 데몬이 실행 중이면 추가하지 않습니다.',
+        '  init [--discord] [--force]           이 머신을 설정합니다: 토큰, 소유자, 설정 파일. --discord를 주면 Slack 대신 Discord로 설정합니다. 다른 서비스로 설정된 머신에서는 그 서비스를 그대로 두고 추가합니다. 데몬이 실행 중이면 하지 않습니다.',
         '  init [--discord] --remove            Slack과 Discord를 함께 쓰는 머신에서 한 서비스를 뺍니다: --discord를 주면 Discord, 아니면 Slack. 데몬이 실행 중이면 하지 않습니다.',
-        '  init --force           이미 있는 설정을 새로 만듭니다. Slack과 Discord를 함께 쓰는 머신에서는 그 서비스의 설정만 새로 만듭니다. 데몬이 실행 중이면 하지 않습니다.',
+        '  init --force           그 서비스만 쓰는 머신에서는 머신 설정을 처음부터 새로 만듭니다. Slack과 Discord를 함께 쓰는 머신에서는 그 서비스의 설정만 새로 만듭니다. 다른 서비스만 쓰는 머신에서는 아무것도 바꾸지 않습니다(--force 없이 실행하면 그 서비스를 추가합니다). config.json이 있는데 설정으로 읽을 수 없으면 어떤 옵션으로도 아무것도 바꾸지 않습니다. 데몬이 실행 중이면 하지 않습니다.',
       ],
     );
   });
@@ -447,7 +475,7 @@ describe('init on a machine of the other chat service: what the command line loo
       const { home, config } = machine(CONFIGS[other]);
       const before = readFileSync(config, 'utf8');
 
-      const ran = await init(args, home, { daemon: async () => 4242 });
+      const ran = await init(args, home, { daemon: async () => 4242, service: RUNS_4242 });
 
       assert.equal(ran.code, EXIT.failed);
       assert.deepEqual(ran.err, [LINES.beside(named, 4242), LINES.stopFirst]);
@@ -528,7 +556,11 @@ describe('init on a machine of the other chat service: what the command line loo
     assert.deepEqual(without.seen.loaded, []);
     assert.deepEqual(readdirSync(configDir), ['config.json']);
 
-    const beside = await init([], home, { root: programWithoutManifest(), daemon: async () => 7 });
+    const beside = await init([], home, {
+      root: programWithoutManifest(),
+      daemon: async () => 7,
+      service: { loaded: true, running: true, pid: 7 },
+    });
     assert.deepEqual(beside.err, [LINES.beside('init', 7), LINES.stopFirst]);
 
     // With it, the conversation is handed the scopes the manifest names.
@@ -549,7 +581,7 @@ describe('init on a machine of the other chat service: what the command line loo
   });
 });
 
-describe('the command line looks for a daemon, and at the release, exactly where the conversation adds', {
+describe('the command line looks at the release exactly where the conversation adds, and for a daemon where it adds or sets a machine up', {
   timeout: 60_000,
 }, () => {
   const adding: Readonly<Record<ChatServiceName, string>> = {
@@ -560,17 +592,19 @@ describe('the command line looks for a daemon, and at the release, exactly where
   for (const service of CHAT_SERVICES) {
     for (const [what, config, added] of MACHINES) {
       const adds = added === service;
+      // Without an option a run goes on where it adds, and on a machine without a configuration.
+      const goesOn = adds || config === null;
 
-      it(`${COMMAND[service]} on a machine whose configuration ${what}: ${adds ? 'adds, and both are looked at' : 'adds nothing, and neither is looked at'}`, async () => {
+      it(`${COMMAND[service]} on a machine whose configuration ${what}: ${adds ? 'adds, and both are looked at' : goesOn ? 'sets the machine up, and looks for a daemon and not at the release' : 'changes nothing, and neither is looked at'}`, async () => {
         const { home } = machine(config);
         // The input has ended: a conversation that begins says its first line, asks, and is cancelled.
         const ran = await init(ARGS[service], home, { conversations: 'real' });
 
         assert.equal(ran.said.startsWith(`${adding[service]}\n`), adds, ran.said);
-        assert.deepEqual(ran.seen.asked, adds ? [home] : []);
+        assert.deepEqual(ran.seen.asked, goesOn ? [home] : []);
         assert.equal(ran.said.includes(adding[service]), adds);
 
-        // The release is looked at for the same runs: one that could not read both refuses those, and no other.
+        // The release is looked at for a run that adds: one that could not read both refuses those, and no other.
         const old = machine(config);
         release(old.home, '0.0.0');
         const refused = await init(ARGS[service], old.home, { conversations: 'real' });
@@ -580,13 +614,17 @@ describe('the command line looks for a daemon, and at the release, exactly where
     }
   }
 
-  it('a directory in the place of config.json, and a home the bridge cannot name its configuration in, add nothing', async () => {
+  it('a directory in the place of config.json, and a home the bridge cannot name its configuration in, add nothing and are looked at for nothing', async () => {
     const { home, config } = machine(null);
     mkdirSync(config, { recursive: true });
     for (const service of CHAT_SERVICES) {
       const ran = await init(ARGS[service], home, { conversations: 'real' });
       assert.deepEqual(ran.seen.asked, [], service);
-      assert.match(ran.said, /^이 머신은 이미 설정되어 있습니다\.\n/, service);
+      assert.deepEqual(
+        [ran.code, ran.said, ran.err],
+        [EXIT.failed, '', [LINES.unreadable, LINES.fromTheBeginning(ARGS[service])]],
+        service,
+      );
 
       const roundabout = await init(ARGS[service], `${home}/tmp/..`, { conversations: 'real' });
       assert.deepEqual([roundabout.code, roundabout.seen.asked], [EXIT.failed, []], service);
@@ -631,7 +669,11 @@ describe('init that adds, through the command line, with the conversation itself
     const { home, configDir, config } = machine(CONFIGS.both);
     place(join(configDir, 'discord.env'), 'DISCORD_BOT_TOKEN=a.token.of-a-test\n');
 
-    const beside = await init(['--force'], home, { conversations: 'real', daemon: async () => 4242 });
+    const beside = await init(['--force'], home, {
+      conversations: 'real',
+      daemon: async () => 4242,
+      service: RUNS_4242,
+    });
     assert.deepEqual(beside.err, [LINES.beside('init --force', 4242), LINES.stopFirst]);
 
     // A release that reads one chat service alone keeps nobody from starting one over: nothing is added.
@@ -649,7 +691,7 @@ describe('init that adds, through the command line, with the conversation itself
 
 // ----------------------------------------------------------------------------- a configuration of both that cannot be read
 
-describe('init on a machine whose configuration names both chat services and cannot be read: the command line refuses every form before it looks at anything else', {
+describe('init on a machine whose configuration of both chat services cannot be read: the command line refuses every form before it looks at anything else', {
   timeout: 60_000,
 }, () => {
   /** Every form of `init`, with its options in either order. */
@@ -671,7 +713,7 @@ describe('init on a machine whose configuration names both chat services and can
     ['a byte order mark before it', `${String.fromCodePoint(0xfeff)}${CONFIGS.brokenBoth}`],
   ];
 
-  /** Such a file that is no JSON: its text holds the names of both sections, each as the name of a member. */
+  /** Such a file that is no JSON, after the slips a hand makes in a configuration of both. */
   const NO_JSON: readonly (readonly [what: string, config: string])[] = [
     ['a comma missing between its two sections', CONFIGS.both.replace('},\n  "discord"', '}\n  "discord"')],
     ['half a file, cut behind the two sections', CONFIGS.both.slice(0, -20)],
@@ -689,7 +731,7 @@ describe('init on a machine whose configuration names both chat services and can
   const held = (configDir: string): string[] =>
     readdirSync(configDir).map((name) => `${name}: ${readFileSync(join(configDir, name), 'utf8')}`);
 
-  it('the files of these tests name the sections of both, as JSON or in a text that is no JSON, and the daemon starts with none of them', () => {
+  it('the files of these tests are configurations of both, as JSON or with a slip that leaves no JSON, and the daemon starts with none of them', () => {
     assert.equal(new Set(UNREADABLE.map(([, config]) => config)).size, UNREADABLE.length);
     for (const [what, config] of BROKEN) {
       const { home, config: file } = machine(config);
@@ -699,9 +741,6 @@ describe('init on a machine whose configuration names both chat services and can
     for (const [what, config] of NO_JSON) {
       const { home, config: file } = machine(config);
       assert.throws(() => JSON.parse(config), SyntaxError, what);
-      assert.deepEqual(chatServicesOfFile(file), [], what);
-      assert.match(config, /"slack"\s*:/, what);
-      assert.match(config, /"discord"\s*:/, what);
       assert.throws(() => readConfigFile(file, { home }, CHAT_SERVICES), what);
     }
   });
@@ -709,7 +748,7 @@ describe('init on a machine whose configuration names both chat services and can
   for (const args of FORMS) {
     const named = ['init', ...args].join(' ');
 
-    it(`${named}: says the one line of such a file on the error output and exits with 1, and has not asked whether a daemon runs, looked at the release or for the manifest, loaded anything or touched the terminal`, async () => {
+    it(`${named}: says the two lines of such a file on the error output and exits with 1, and has not asked whether a daemon runs, looked at the release or for the manifest, loaded anything or touched the terminal`, async () => {
       for (const [what, config] of UNREADABLE) {
         const { home, configDir } = machine(config);
         // Everything a form of init looks at would refuse it in words of its own: a release that
@@ -726,7 +765,7 @@ describe('init on a machine whose configuration names both chat services and can
         });
 
         assert.equal(ran.code, EXIT.failed, what);
-        assert.deepEqual(ran.err, [LINES.bothUnreadable], what);
+        assert.deepEqual(ran.err, [LINES.unreadable, LINES.fromTheBeginning(args)], what);
         assert.deepEqual([ran.out, ran.said], [[], ''], what);
         assert.deepEqual(
           ran.seen.asked,
@@ -740,13 +779,13 @@ describe('init on a machine whose configuration names both chat services and can
     });
   }
 
-  it('says of such a file what the conversations and the removal of init.ts say of it: the same line', async () => {
+  it('says of such a file what the conversations and the removal of init.ts say of it: the same two lines', async () => {
     for (const [what, config] of UNREADABLE) {
       for (const service of CHAT_SERVICES) {
         const { home } = machine(config);
         assert.deepEqual(
           removeChatService(home, service),
-          { outcome: 'refused', lines: [LINES.bothUnreadable] },
+          { outcome: 'refused', lines: [LINES.unreadable, LINES.fromTheBeginning(['--remove'])] },
           `${what}: the removal of ${service}`,
         );
         // The conversation itself, where the command line did not tell the file: it was written
@@ -761,101 +800,10 @@ describe('init on a machine whose configuration names both chat services and can
         });
         assert.deepEqual(
           [ran.code, ran.out, ran.err, ran.said],
-          [EXIT.failed, [], [], `${LINES.bothUnreadable}\n`],
+          [EXIT.failed, [], [], `${LINES.unreadable}\n${LINES.fromTheBeginning(ARGS[service])}\n`],
           `${what}: the conversation of ${service}`,
         );
         assert.equal(readFileSync(fresh.config, 'utf8'), config, what);
-      }
-    }
-  });
-
-  it('tells such a file exactly where init.ts tells one, configuration by configuration: the two hold one rule', async () => {
-    /** Takes the comma behind the last section of a chat service out of a configuration: what is left is no JSON. */
-    const withoutAComma = (config: string): string => config.replace('},\n  "defaults"', '}\n  "defaults"');
-    const aliased = CONFIGS.slack.replaceAll('"notes"', '"discord"');
-    const kinds: readonly (readonly [what: string, config: string | null])[] = [
-      ...MACHINES.map(([what, config]) => [`a configuration that ${what}`, config] as const),
-      ...UNREADABLE,
-      ['both, behind a byte order mark', `${String.fromCodePoint(0xfeff)}${CONFIGS.both}`],
-      ['Slack alone without a comma', withoutAComma(CONFIGS.slack)],
-      ['Discord alone without a comma', withoutAComma(CONFIGS.discord)],
-      ['both without a comma', withoutAComma(CONFIGS.both)],
-      ['Slack alone with a project under the alias discord', aliased],
-      [
-        'the same and a key the bridge does not know',
-        aliased.replace('  "defaults"', '  "colour": "blue",\n  "defaults"'),
-      ],
-      ['the same without a comma', withoutAComma(aliased)],
-      ['a list around a configuration of both', `[${CONFIGS.both}]`],
-      ['a file that holds nothing', ''],
-      ['both names with a space or a line end before their colons', '{ "slack" : {}, "discord"\n: {}, }'],
-      ['both names in quotes, one without a colon behind it', '{ "slack": {}, "discord" }'],
-      ['both names without quotes', '{ slack: {}, discord: {} }'],
-      ['both names in a text of a file that is no JSON', '{ "note": "slack: one, discord: two" '],
-      [
-        'one name as that of a member and the other inside a text, in a file that is no JSON',
-        `{ "slack": {}, "note": ${JSON.stringify('"discord": {}')} `,
-      ],
-    ];
-    const told: string[] = [];
-    for (const [what, config] of kinds) {
-      const { home } = machine(config);
-      const byInit = CHAT_SERVICES.map((service) =>
-        removeChatService(home, service).lines.includes(LINES.bothUnreadable),
-      );
-      assert.equal(byInit[0], byInit[1], what);
-
-      // A daemon runs: a form the command line does not refuse over the file is told of it.
-      const ran = await init(['--remove'], home, { daemon: async () => 4242 });
-      const byTheCommandLine = ran.err.includes(LINES.bothUnreadable);
-
-      assert.equal(byTheCommandLine, byInit[0], what);
-      assert.deepEqual(ran.seen.asked, byTheCommandLine ? [] : [home], what);
-      if (byTheCommandLine) told.push(what);
-    }
-    assert.deepEqual(told, [
-      'a configuration that names both and breaks a rule',
-      ...UNREADABLE.map(([what]) => what),
-      'both without a comma',
-      'the same without a comma',
-      'both names with a space or a line end before their colons',
-    ]);
-  });
-
-  it('a configuration that names one chat service or none and cannot be read is no such file, also where it is no JSON and where a text in it holds the name of the other: init --force looks for a daemon as on every machine, and init says that the machine is set up', async () => {
-    const others: readonly (readonly [what: string, config: string])[] = [
-      ['names Slack and breaks a rule', configOf({ slack: SLACK, colour: 'blue' })],
-      ['names Discord and breaks a rule', configOf({ discord: { ...DISCORD, channelId: 'general' } })],
-      ['names neither chat service', configOf({})],
-      [
-        'names Slack, and holds a section of Discord as the text of a key the bridge does not know',
-        configOf({ slack: SLACK, note: `"discord": ${JSON.stringify(DISCORD)}` }),
-      ],
-      [
-        'is half a file of both, cut before it names Discord',
-        CONFIGS.both.slice(0, CONFIGS.both.indexOf('"discord"')),
-      ],
-      [
-        'names Slack, is no JSON, and belongs to a machine that is named discord',
-        CONFIGS.slack.replace('"studio"', '"discord"').replace('},\n  "defaults"', '}\n  "defaults"'),
-      ],
-      ['is no JSON and names neither', '{ "machine": '],
-    ];
-    for (const [what, config] of others) {
-      const looked = machine(config);
-      assert.throws(() => readConfigFile(looked.config, { home: looked.home }, CHAT_SERVICES), what);
-      for (const service of CHAT_SERVICES) {
-        const { home, config: file } = machine(config);
-        const named = `${COMMAND[service]} --force`;
-
-        const forced = await init([...ARGS[service], '--force'], home, { daemon: async () => 4242 });
-        assert.deepEqual(forced.err, [LINES.beside(named, 4242), LINES.stopFirst], `${what}: ${named}`);
-        assert.deepEqual(forced.seen.asked, [home], `${what}: ${named}`);
-
-        const plain = await init(ARGS[service], home, { conversations: 'real' });
-        assert.deepEqual([plain.code, plain.err], [EXIT.ok, []], `${what}: ${COMMAND[service]}`);
-        assert.match(plain.said, /^이 머신은 이미 설정되어 있습니다\.\n/, `${what}: ${COMMAND[service]}`);
-        assert.equal(readFileSync(file, 'utf8'), config, what);
       }
     }
   });
@@ -891,7 +839,7 @@ describe('init --remove: takes a chat service away through the command line', { 
     it(`${named}: beside a daemon of the account says so, names service stop, removes nothing and loads nothing`, async () => {
       const { home, config } = machine(CONFIGS.both);
 
-      const ran = await init(args, home, { daemon: async () => 4242 });
+      const ran = await init(args, home, { daemon: async () => 4242, service: RUNS_4242 });
 
       assert.equal(ran.code, EXIT.failed);
       assert.deepEqual(ran.err, [LINES.beside(named, 4242), LINES.stopFirst]);
@@ -899,7 +847,7 @@ describe('init --remove: takes a chat service away through the command line', { 
       assert.equal(readFileSync(config, 'utf8'), CONFIGS.both);
     });
 
-    it(`${named}: prints what it is refused with to the error output, and exits with 1`, async () => {
+    it(`${named}: prints what it is refused with to the error output, and exits with 1, and tells nobody to stop a daemon for a removal the file alone refuses`, async () => {
       for (const what of ['none', service, other, 'brokenBoth'] as const) {
         const { home, configDir } = machine(CONFIGS[what]);
         /** What the configuration directory holds: its files with their text, or that it is not there. */
@@ -909,12 +857,16 @@ describe('init --remove: takes a chat service away through the command line', { 
             : ['no configuration directory'];
         const before = held();
 
-        const ran = await init(args, home);
+        const ran = await init(args, home, {
+          daemon: async () => assert.fail('a removal that changes nothing looks for no daemon'),
+        });
 
         assert.equal(ran.code, EXIT.failed, what);
         assert.deepEqual(ran.out, [], what);
-        assert.equal(ran.err.length, 1, what);
-        assert.match(ran.err[0] ?? '', /[가-힣]/, what);
+        // One line of the removal, and of a file that cannot be read the two lines of every form.
+        assert.equal(ran.err.length, what === 'brokenBoth' ? 2 : 1, what);
+        for (const line of ran.err) assert.match(line, /[가-힣]/, what);
+        assert.deepEqual(ran.seen.asked, [], what);
         assert.deepEqual(held(), before, what);
       }
     });
@@ -985,7 +937,7 @@ describe('init on a machine of both, run as a program', { timeout: 120_000 }, ()
     assert.deepEqual([first.code, first.stderr], [0, '']);
     assert.deepEqual(first.stdout.split('\n'), [
       'Discord에 아직 보내지 못한 메시지는 데몬이 다음에 시작할 때 어디에도 보내지 않고 버립니다.',
-      'Discord의 작업 스레드 기록은 90일 동안 남고, 같은 채널로 Discord를 다시 추가하면 그 스레드에서 이어갈 수 있습니다.',
+      'Discord의 작업 스레드 기록은 각 스레드를 마지막으로 쓴 날부터 90일 동안 남고, 같은 채널로 Discord를 다시 추가하면 그 스레드에서 이어갈 수 있습니다.',
       'config.json에서 Discord 항목을 뺐습니다.',
       '이전 설정은 config.json.bak으로 남겼습니다.',
       'discord.env는 그대로 두었습니다. 더 쓰지 않는다면 rm ~/.config/slack-agent-bridge/discord.env 명령으로 지우세요.',
@@ -1036,11 +988,51 @@ describe('init on a machine of both, run as a program', { timeout: 120_000 }, ()
     writeFileSync(join(stateDir, LOCK_FILE), lock, { mode: 0o600 });
   }
 
+  /**
+   * The command line run as the program by an entry file of the test's own, whose service
+   * manager is a stand-in that says the service runs this test process, which plays the daemon.
+   * Beside a daemon the command asks how the service stands, and no test may ask that of the
+   * real account.
+   */
+  function besideItsService(
+    args: readonly string[],
+    home: string,
+  ): Promise<{ code: number | null; stdout: string; stderr: string }> {
+    const entry = join(scratch(), 'entry.mjs');
+    writeFileSync(
+      entry,
+      [
+        `import { createCommands, processWiring, runAsProgram } from ${JSON.stringify(pathToFileURL(CLI).href)};`,
+        `const service = { status: async () => ({ loaded: true, running: true, pid: ${process.pid} }) };`,
+        'const wiring = { ...processWiring(), launchd: () => service, systemd: () => service };',
+        'await runAsProgram({ init: createCommands(wiring).init });',
+      ].join('\n'),
+    );
+    return new Promise((resolveRun) => {
+      const child = execFile(
+        process.execPath,
+        [entry, ...args],
+        {
+          env: { PATH: '/usr/bin:/bin', HOME: home, TMPDIR: join(home, 'tmp') },
+          cwd: home,
+          encoding: 'utf8',
+          timeout: 100_000,
+          killSignal: 'SIGKILL',
+        },
+        (error, stdout, stderr) => {
+          const status: unknown = error === null ? 0 : error.code;
+          resolveRun({ code: typeof status === 'number' ? status : null, stdout, stderr });
+        },
+      );
+      child.stdin?.end();
+    });
+  }
+
   it('init --remove while a daemon of the account runs: says so with its process id, names service stop, and removes nothing', async () => {
     const { home, config } = machine(CONFIGS.both);
     await daemonRuns(home);
 
-    assert.deepEqual(await program(['init', '--remove'], home), {
+    assert.deepEqual(await besideItsService(['init', '--remove'], home), {
       code: 1,
       stdout: '',
       stderr: [LINES.beside('init --remove', process.pid), LINES.stopFirst, ''].join('\n'),
@@ -1052,7 +1044,7 @@ describe('init on a machine of both, run as a program', { timeout: 120_000 }, ()
     const { home, configDir, config } = machine(CONFIGS.slack);
     await daemonRuns(home);
 
-    assert.deepEqual(await program(['init', '--discord'], home), {
+    assert.deepEqual(await besideItsService(['init', '--discord'], home), {
       code: 1,
       stdout: '',
       stderr: [LINES.beside('init --discord', process.pid), LINES.stopFirst, ''].join('\n'),
@@ -1061,7 +1053,7 @@ describe('init on a machine of both, run as a program', { timeout: 120_000 }, ()
     assert.deepEqual(readdirSync(configDir), ['config.json']);
   });
 
-  it('every form on a configuration of both that cannot be read, one that is JSON and one that lost a comma, while a daemon of the account runs: says the one line of such a file on the error output, exits with 1, tells nobody to stop the daemon and changes nothing', async () => {
+  it('every form on a configuration of both that cannot be read, one that is JSON and one that lost a comma, while a daemon of the account runs: says the two lines of such a file on the error output, exits with 1, tells nobody to stop the daemon and changes nothing', async () => {
     const withoutAComma = CONFIGS.both.replace('},\n  "discord"', '}\n  "discord"');
     for (const text of [CONFIGS.brokenBoth, withoutAComma]) {
       const { home, configDir, config } = machine(text);
@@ -1071,7 +1063,7 @@ describe('init on a machine of both, run as a program', { timeout: 120_000 }, ()
       for (const args of [['--force'], ['--discord', '--force'], [], ['--discord', '--remove']]) {
         assert.deepEqual(
           await program(['init', ...args], home),
-          { code: 1, stdout: '', stderr: `${LINES.bothUnreadable}\n` },
+          { code: 1, stdout: '', stderr: `${LINES.unreadable}\n${LINES.fromTheBeginning(args)}\n` },
           args.join(' '),
         );
       }

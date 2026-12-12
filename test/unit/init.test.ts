@@ -331,6 +331,12 @@ function configText(values: {
 `;
 }
 
+/**
+ * The configuration of a machine of Slack that was set up before, as `init` wrote it then: what
+ * a run with `force` starts over. It holds the places a new one holds, with a name of its own.
+ */
+const OLD_CONFIG = configText({ machine: 'earlier' });
+
 function modeOf(path: string): string {
   return (statSync(path).mode & 0o777).toString(8);
 }
@@ -648,47 +654,49 @@ describe('runInit: at the terminal', () => {
 // ----------------------------------------------------------------------------- step 1
 
 describe('runInit: step 1, already set up', () => {
-  it('says so, asks nothing and changes nothing when config.json exists', LIMIT, async () => {
-    const existing: readonly { what: string; make(files: Files): void }[] = [
-      { what: 'a configuration', make: (files) => place(files.config, configText({})) },
-      { what: 'a file that is no configuration', make: (files) => place(files.config, 'not json') },
-      { what: 'a directory', make: (files) => mkdirSync(files.config, { recursive: true }) },
-      {
-        what: 'a link that leads nowhere',
-        make: (files) => {
-          mkdirSync(files.dir, { recursive: true });
-          symlinkSync(join(files.dir, 'nowhere'), files.config);
+  it(
+    'says so, asks nothing and changes nothing when config.json holds a configuration of Slack',
+    LIMIT,
+    async () => {
+      const existing: readonly { what: string; make(files: Files): void }[] = [
+        { what: 'a configuration', make: (files) => place(files.config, configText({})) },
+        {
+          what: 'a configuration behind a link to a regular file',
+          make: (files) => {
+            place(join(files.dir, 'kept.json'), configText({}));
+            symlinkSync(join(files.dir, 'kept.json'), files.config);
+          },
         },
-      },
-      {
-        // Whether the setup could be written is only looked at for a run that goes on.
-        what: 'a configuration in a directory open to others, beside a directory where slack.env goes',
-        make: (files) => {
-          place(files.config, configText({}));
-          mkdirSync(files.slack);
-          chmodSync(files.dir, 0o755);
+        {
+          // Whether the setup could be written is only looked at for a run that goes on.
+          what: 'a configuration in a directory open to others, beside a directory where slack.env goes',
+          make: (files) => {
+            place(files.config, configText({}));
+            mkdirSync(files.slack);
+            chmodSync(files.dir, 0o755);
+          },
         },
-      },
-    ];
-    for (const { what, make } of existing) {
-      const m = machine({ answers: FRESH });
-      make(m.files);
-      const before = snapshot(m.home);
+      ];
+      for (const { what, make } of existing) {
+        const m = machine({ answers: FRESH });
+        make(m.files);
+        const before = snapshot(m.home);
 
-      const result = await runInit(m.deps);
+        const result = await runInit(m.deps);
 
-      assert.deepEqual(result, { outcome: 'already_configured' }, what);
-      assert.deepEqual(snapshot(m.home), before, what);
-      assert.deepEqual(m.asked, [], what);
-      assert.equal(m.botCalls.length + m.appCalls.length + m.pairCalls.length, 0, what);
-      assert.match(m.shown.join('\n'), /이미 설정/, what);
-      assert.match(m.shown.join('\n'), /--force/, what);
-    }
-  });
+        assert.deepEqual(result, { outcome: 'already_configured' }, what);
+        assert.deepEqual(snapshot(m.home), before, what);
+        assert.deepEqual(m.asked, [], what);
+        assert.equal(m.botCalls.length + m.appCalls.length + m.pairCalls.length, 0, what);
+        assert.match(m.shown.join('\n'), /이미 설정/, what);
+        assert.match(m.shown.join('\n'), /--force/, what);
+      }
+    },
+  );
 
   it('with force keeps the old file beside the new one as config.json.bak', LIMIT, async () => {
     const m = machine({ answers: FRESH, force: true });
-    const old = '{ "an": "old configuration, not even a valid one" }\n';
+    const old = OLD_CONFIG;
     place(m.files.config, old);
 
     const result = await runInit(m.deps);
@@ -710,25 +718,29 @@ describe('runInit: step 1, already set up', () => {
     LIMIT,
     async () => {
       const replaced = machine({ answers: FRESH, force: true });
-      place(replaced.files.config, 'the newer old one');
+      place(replaced.files.config, OLD_CONFIG);
       place(replaced.files.backup, 'the older old one');
       const fresh = machine({ answers: FRESH, force: true });
 
       await runInit(replaced.deps);
       const result = await runInit(fresh.deps);
 
-      assert.equal(readFileSync(replaced.files.backup, 'utf8'), 'the newer old one');
+      assert.equal(readFileSync(replaced.files.backup, 'utf8'), OLD_CONFIG);
+      assert.deepEqual(
+        readdirSync(replaced.files.dir).filter((name) => name.startsWith('config.json')),
+        ['config.json', 'config.json.bak'],
+        'the backup of the earlier run is gone, and nothing of it is left aside',
+      );
       assert.equal(result.outcome, 'configured');
       assert.equal(existsSync(fresh.files.backup), false);
       assert.equal(/config\.json\.bak/.test(fresh.shown.join('\n')), false);
     },
   );
 
-  describe('with force says after the line about the backup that the other projects of the old configuration are not in the new one, where the old one can be read and holds one', () => {
+  describe('with force says after the line about the backup which places of the old configuration the new one does not hold, and that they are in config.json.bak', () => {
     const BACKED_UP = '이전 설정은 config.json.bak으로 남겼습니다.';
-    const OTHER_PROJECTS =
-      '이전 설정에 있던 다른 프로젝트는 새 설정에 없습니다. ' +
-      '그 프로젝트들과 설정은 config.json.bak에 남아 있으니, project add 명령으로 다시 등록하세요.';
+    const dropped = (places: readonly string[]): string =>
+      `새 설정에 없는 이전 설정의 항목은 config.json.bak에 남아 있습니다: ${places.join(', ')}`;
     const NEXT_STEPS: readonly string[] = [
       '다음 단계: doctor 명령으로 이 머신을 점검하세요.',
       '그다음: deploy 명령으로 릴리스를 만드세요.',
@@ -755,79 +767,74 @@ describe('runInit: step 1, already set up', () => {
     const website = { path: '~/projects/website' };
 
     /** The new configuration holds the project `agent-scratch` in `~/agent-scratch`, and no other. */
-    const rows: readonly { what: string; old: string; says: boolean }[] = [
+    const rows: readonly { what: string; old: string; names: readonly string[] }[] = [
       {
         what: 'the old configuration holds a project more than the one of the conversation',
         old: withProjects({ 'agent-scratch': scratch, website }),
-        says: true,
+        names: ['projects.website'],
       },
       {
         what: 'the old configuration holds a project more, which is its default project',
         old: withProjects({ website, 'agent-scratch': scratch }),
-        says: true,
+        names: ['projects.website'],
       },
       {
         what: 'the old configuration holds several projects, none under the alias of the conversation',
         old: withProjects({ website, notes: { path: '~/notes' } }),
-        says: true,
+        names: ['projects.website', 'projects.notes'],
       },
       {
         // A project is known by its alias: the directory of the conversation had another one.
         what: 'the old configuration holds the directory of the conversation under another alias',
         old: withProjects({ scratch }),
-        says: true,
+        names: ['projects.scratch'],
+      },
+      {
+        what: 'the old configuration holds limits, a delay of the mention, an effort and a log channel',
+        old: withProjects(
+          { 'agent-scratch': scratch },
+          {
+            slack: { teamId: TEAM, ownerUserId: OWNER, logChannelId: 'C0000000001' },
+            agents: { claude: { model: MODEL, region: 'us-east-1', effort: 'high' } },
+            limits: { dailyTokenCap: 1_000_000 },
+            notify: { mentionAfterSec: 0 },
+          },
+        ),
+        names: ['slack.logChannelId', 'agents.claude.effort', 'limits', 'notify'],
       },
       {
         what: 'the old configuration holds the project of the conversation and no other',
         old: configText({}),
-        says: false,
+        names: [],
       },
       {
         what: 'the old configuration holds one project, under the alias of the conversation and in another directory',
         old: withProjects({ 'agent-scratch': { path: '~/elsewhere' } }),
-        says: false,
-      },
-      { what: 'the old configuration is no JSON', old: 'the old configuration', says: false },
-      {
-        what: 'the old configuration is half of one that holds a project more',
-        old: withProjects({ 'agent-scratch': scratch, website }).slice(0, -40),
-        says: false,
-      },
-      {
-        what: 'the old configuration is JSON with a project more, and no configuration',
-        old: `${JSON.stringify({ projects: { 'agent-scratch': scratch, website } })}\n`,
-        says: false,
-      },
-      {
-        what: 'the old configuration holds a project more and a key the bridge does not know',
-        old: withProjects({ 'agent-scratch': scratch, website }, { colour: 'blue' }),
-        says: false,
-      },
-      {
-        what: 'the old configuration holds a project more under an alias the configuration refuses',
-        old: withProjects({ 'agent-scratch': scratch, 'Web Site': website }),
-        says: false,
+        names: [],
       },
     ];
-    for (const { what, old, says } of rows) {
-      it(`${says ? 'says so' : 'says nothing of it'} where ${what}`, LIMIT, async () => {
-        const m = machine({ answers: FRESH, force: true });
-        place(m.files.config, old);
+    for (const { what, old, names } of rows) {
+      it(
+        `${names.length > 0 ? `names ${names.join(', ')}` : 'says no such line'} where ${what}`,
+        LIMIT,
+        async () => {
+          const m = machine({ answers: FRESH, force: true });
+          place(m.files.config, old);
 
-        const result = await runInit(m.deps);
+          const result = await runInit(m.deps);
 
-        assert.equal(result.outcome, 'configured');
-        // The line stands between the one about the backup and the next steps, or nowhere.
-        assert.deepEqual(m.shown.slice(m.shown.indexOf(BACKED_UP)), [
-          BACKED_UP,
-          ...(says ? [OTHER_PROJECTS] : []),
-          ...NEXT_STEPS,
-        ]);
-        assert.equal(m.shown.filter((line) => line === OTHER_PROJECTS).length, says ? 1 : 0);
-        // The new configuration holds the one project of the conversation, and the old one is kept.
-        assert.equal(readFileSync(m.files.config, 'utf8'), configText({}));
-        assert.equal(readFileSync(m.files.backup, 'utf8'), old);
-      });
+          assert.equal(result.outcome, 'configured');
+          // The line stands between the one about the backup and the next steps, or nowhere.
+          assert.deepEqual(m.shown.slice(m.shown.indexOf(BACKED_UP)), [
+            BACKED_UP,
+            ...(names.length > 0 ? [dropped(names)] : []),
+            ...NEXT_STEPS,
+          ]);
+          // The new configuration holds the one project of the conversation, and the old one is kept.
+          assert.equal(readFileSync(m.files.config, 'utf8'), configText({}));
+          assert.equal(readFileSync(m.files.backup, 'utf8'), old);
+        },
+      );
     }
 
     it(
@@ -840,21 +847,25 @@ describe('runInit: step 1, already set up', () => {
           const result = await runInit(m.deps);
 
           assert.equal(result.outcome, 'configured', `force=${force}`);
-          assert.equal(m.shown.includes(OTHER_PROJECTS), false, `force=${force}`);
+          assert.equal(
+            m.shown.some((line) => line.includes('config.json.bak')),
+            false,
+            `force=${force}`,
+          );
           assert.deepEqual(m.shown.slice(-4), NEXT_STEPS, `force=${force}`);
         }
       },
     );
 
     it(
-      'names a way that works: a project of the old configuration is registered again with the project command',
+      'names what is there to be had: a project the line names is registered again with the project command',
       LIMIT,
       async () => {
         const m = machine({ answers: FRESH, force: true });
         place(m.files.config, withProjects({ 'agent-scratch': scratch, website }));
         mkdirSync(join(m.home, 'projects', 'website'), { recursive: true });
         assert.equal((await runInit(m.deps)).outcome, 'configured');
-        assert.equal(m.shown.includes(OTHER_PROJECTS), true);
+        assert.equal(m.shown.includes(dropped(['projects.website'])), true);
 
         const added = addProject({ home: m.home, cwd: () => m.home }, '~/projects/website');
 
@@ -883,7 +894,7 @@ describe('runInit: step 1, already set up', () => {
           mkdirSync(join(m.home, name), { recursive: true });
         }
         assert.equal((await runInit(m.deps)).outcome, 'configured');
-        assert.equal(m.shown.includes(OTHER_PROJECTS), true);
+        assert.equal(m.shown.includes(dropped(['projects.website', 'projects.notes'])), true);
         /** The file `init` left: which file it is, its mode, the moment it was written and what it holds. */
         const kept = (): string => {
           const stat = statSync(m.files.backup);
@@ -1103,10 +1114,11 @@ describe('runInit: step 1, can it be written', () => {
     'names the place where something stands that is no regular file, asks nothing and ends as failed',
     LIMIT,
     async () => {
-      for (const name of ['slack.env', 'agent.env', 'config.json']) {
+      // What stands where config.json goes is judged before that: such a file is not replaced
+      // at all, which `test/unit/init-table.test.ts` holds.
+      for (const name of ['slack.env', 'agent.env']) {
         for (const { what, put } of NO_REGULAR_FILE) {
-          // Without `force`, whatever stands where config.json goes is a machine that is set up.
-          const m = machine({ answers: FRESH, force: name === 'config.json' });
+          const m = machine({ answers: FRESH });
           mkdirSync(m.files.dir, { recursive: true, mode: 0o700 });
           put(join(m.files.dir, name), m);
           const before = snapshot(m.home);
@@ -1122,8 +1134,8 @@ describe('runInit: step 1, can it be written', () => {
 
   it('names every such place in the one line', LIMIT, async () => {
     const m = machine({ answers: FRESH, force: true });
-    place(m.files.agent, `AWS_BEARER_TOKEN_BEDROCK=${KEY}\n`);
-    mkdirSync(m.files.config);
+    place(m.files.config, OLD_CONFIG);
+    mkdirSync(m.files.agent);
     mkdirSync(m.files.slack);
     const before = snapshot(m.home);
 
@@ -1133,7 +1145,7 @@ describe('runInit: step 1, can it be written', () => {
       m,
       result,
       before,
-      '설정 디렉터리(~/.config/slack-agent-bridge)의 slack.env, config.json 자리에 일반 파일이 아닌 것이 있습니다.',
+      '설정 디렉터리(~/.config/slack-agent-bridge)의 slack.env, agent.env 자리에 일반 파일이 아닌 것이 있습니다.',
       'two places',
     );
   });
@@ -3376,7 +3388,7 @@ describe('runInit: step 8, write', () => {
       // Whichever of the three cannot be written under its temporary name, no file has moved yet.
       for (const name of ['slack.env', 'agent.env', 'config.json']) {
         const m = machine({ answers: FRESH, force: true });
-        place(m.files.config, 'the old configuration');
+        place(m.files.config, OLD_CONFIG);
         block(join(m.files.dir, `${name}.tmp`));
         mkdirSync(m.files.project);
         const before = snapshot(m.home);
@@ -3393,7 +3405,7 @@ describe('runInit: step 8, write', () => {
 
   it('writes nothing when the old configuration cannot be moved aside', LIMIT, async () => {
     const m = machine({ answers: FRESH, force: true });
-    place(m.files.config, 'the old configuration');
+    place(m.files.config, OLD_CONFIG);
     block(m.files.backup);
     mkdirSync(m.files.project);
     const before = snapshot(m.home);
@@ -3411,7 +3423,7 @@ describe('runInit: step 8, write', () => {
       force: true,
       pair: meanwhile(() => block(m.files.slack)),
     });
-    place(m.files.config, 'the old configuration');
+    place(m.files.config, OLD_CONFIG);
     mkdirSync(m.files.project);
     const before = snapshot(m.home);
 
@@ -3433,7 +3445,7 @@ describe('runInit: step 8, write', () => {
         force,
         pair: meanwhile(() => block(m.files.agent)),
       });
-      if (force) place(m.files.config, 'the old configuration');
+      if (force) place(m.files.config, OLD_CONFIG);
 
       const result = await runInit(m.deps);
 
@@ -3444,10 +3456,18 @@ describe('runInit: step 8, write', () => {
       assert.deepEqual(loadSecrets(m.files.slack), { SLACK_BOT_TOKEN: BOT, SLACK_APP_TOKEN: APP }, label);
       assert.equal(existsSync(m.files.config), false, label);
       assert.equal(existsSync(m.files.backup), force, label);
-      if (force) assert.equal(readFileSync(m.files.backup, 'utf8'), 'the old configuration', label);
+      if (force) assert.equal(readFileSync(m.files.backup, 'utf8'), OLD_CONFIG, label);
       assert.deepEqual(temporaries(m.files), [], label);
-      assert.match(m.shown.at(-2) ?? '', /설정이 끝나지 않았습니다/, label);
-      assert.match(m.shown.at(-1) ?? '', /init을 다시 실행/, label);
+      // Where a configuration was written over, a line says where it is now.
+      assert.deepEqual(
+        m.shown.slice(force ? -3 : -2),
+        [
+          '설정이 끝나지 않았습니다.',
+          ...(force ? ['이전 설정은 config.json.bak에 있고, config.json은 없습니다.'] : []),
+          'init을 다시 실행하세요.',
+        ],
+        label,
+      );
       assert.equal(/doctor/.test(m.shown.join('\n')), false, label);
     }
   });
@@ -3496,18 +3516,26 @@ describe('runInit: step 8, write', () => {
     },
   );
 
-  it('does not replace a configuration that appeared while the person was answering', LIMIT, async () => {
-    const m = machine({
-      answers: FRESH,
-      pair: meanwhile(() => place(m.files.config, 'written by another run')),
-    });
+  it(
+    'does not replace a configuration of Slack that appeared while the person was answering: the machine is set up, and the two lines say so',
+    LIMIT,
+    async () => {
+      const m = machine({
+        answers: FRESH,
+        pair: meanwhile(() => place(m.files.config, OLD_CONFIG)),
+      });
 
-    const result = await runInit(m.deps);
+      const result = await runInit(m.deps);
 
-    assert.deepEqual(result, { outcome: 'already_configured' });
-    assert.deepEqual(readdirSync(m.files.dir), ['config.json']);
-    assert.equal(readFileSync(m.files.config, 'utf8'), 'written by another run');
-  });
+      assert.deepEqual(result, { outcome: 'already_configured' });
+      assert.deepEqual(m.shown.slice(-2), [
+        '이 머신은 이미 설정되어 있습니다.',
+        '다시 설정하려면 init --force를 실행하세요.',
+      ]);
+      assert.deepEqual(readdirSync(m.files.dir), ['config.json']);
+      assert.equal(readFileSync(m.files.config, 'utf8'), OLD_CONFIG);
+    },
+  );
 });
 
 // ----------------------------------------------------------------------------- rules
@@ -3520,7 +3548,7 @@ describe('runInit: no file is written before the end', () => {
   function setUpBefore(m: Machine): void {
     place(m.files.slack, `SLACK_BOT_TOKEN=${BOT}\nSLACK_APP_TOKEN=${APP}\n`);
     place(m.files.agent, `AWS_BEARER_TOKEN_BEDROCK=${KEY}\n`);
-    place(m.files.config, 'the old configuration');
+    place(m.files.config, OLD_CONFIG);
     mkdirSync(m.files.project, { mode: 0o700 });
   }
 

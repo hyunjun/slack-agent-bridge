@@ -60,8 +60,9 @@ const DENIED = { ...LIMIT, skip: NOTHING_DENIED };
 // ----------------------------------------------------------------------------- what the command says
 
 const NO_CONFIG = 'config.json 파일이 없습니다. 먼저 init 명령으로 이 머신을 설정해 주세요.';
+/** What every form says of a `config.json` that is there and cannot be read: `doctor` says what is wrong, and no form of `init` is named. */
 const unreadable = (why: string): string =>
-  `config.json을 설정으로 읽을 수 없습니다 (${why}). doctor 명령으로 원인을 확인해 고치거나 init --force로 다시 설정해 주세요.`;
+  `config.json을 설정으로 읽을 수 없습니다 (${why}). doctor 명령으로 원인을 확인해 고쳐 주세요.`;
 
 const NOT_A_DIRECTORY = '프로젝트 디렉터리가 없거나 디렉터리가 아닙니다.';
 const THROUGH_A_LINK = '프로젝트 디렉터리의 경로가 심볼릭 링크를 거칩니다. 실제 경로를 적어 주세요.';
@@ -2693,7 +2694,7 @@ describe('every form: a configuration that is not there or cannot be read as one
     {
       what: 'a symbolic link that leads nowhere',
       put: (file, home) => symlinkSync(join(home, 'nowhere.json'), file),
-      says: NO_CONFIG,
+      says: unreadable('일반 파일이 아님'),
     },
     { what: 'a directory', put: (file) => mkdirSync(file), says: unreadable('EISDIR') },
     {
@@ -2755,6 +2756,10 @@ describe('every form: a configuration that is not there or cannot be read as one
 
         assert.deepEqual(result, { outcome: 'refused', lines: [row.says] });
         assert.deepEqual(snapshot(m.home), before);
+        // Where something is there that cannot be read, no form of init is named: none starts
+        // such a machine over. Only where nothing is there does the line name the command that sets one up.
+        assert.equal(/\binit\b/.test(row.says), row.says === NO_CONFIG, row.says);
+        assert.doesNotMatch(row.says, /--force/);
       });
     }
   }

@@ -4,11 +4,14 @@
  * `runDiscordInit` sets one up for Discord ("The conversation for Discord", below). The two
  * share every step that concerns no chat service, and all the rules.
  *
- * A machine can have both chat services. On a machine that is set up for the other chat
- * service a conversation adds its own beside it, on a machine of both it starts its own over
- * with `force`, and `removeChatService` takes one of the two away ("A machine of the other
- * chat service, and of both", below). What stands before that section is said of a machine
- * without a configuration and of a machine of the conversation's own chat service.
+ * A machine can have both chat services, and what a run does is decided by what `config.json`
+ * holds ("What a run does, by what `config.json` holds", below). On a machine without a
+ * configuration a conversation sets the machine up. On a machine of the other chat service it
+ * adds its own beside it. With `force` it starts a machine of its own chat service over, and on
+ * a machine of both its own chat service alone. `removeChatService` takes one of the two away.
+ * And a `config.json` that is there and cannot be read as a configuration is changed by none
+ * of them. What stands before that section is said of a conversation that sets a machine up or
+ * starts it over.
  *
  * `runInit` ends with three files in the configuration directory (`bridgePaths(home).configDir`),
  * each readable by the owner only, in a directory only the owner can enter:
@@ -19,41 +22,28 @@
  *
  * # The conversation, in order
  *
- * 1. **Already set up? Can it be written?** When `config.json` exists and `force` is not set,
- *    `init` says so in two lines, changes nothing and ends as `already_configured`, unless the
- *    machine is one of the other chat service that the conversation adds its own to. The
- *    second line names the command that starts the machine over: `init --force`. On a machine
- *    whose configuration names Discord (`chatServiceOfFile`) and is none Slack is added to, it
- *    says that the machine is one of Discord and names `init --discord --force`: `init
- *    --force` would start that machine over for Slack. On a machine of both, the second line
- *    of either conversation says that the machine has both and names the two commands of the
- *    conversation's own chat service: the one that starts that chat service over and the one
- *    that takes it away (`init --force` and `init --remove`, `init --discord --force` and
- *    `init --discord --remove`). Where `config.json` names the sections of both and cannot be
- *    read as a configuration, no run changes anything, with `force` as without: it says so in
- *    one line and ends as `failed` ("A configuration of both that cannot be read", below).
- *    With `force` it starts the machine over, whichever one chat service the old
- *    configuration names; on a machine of both it starts the conversation's own chat service
- *    over and keeps the rest, as the section about such a machine says. Where it starts the
- *    machine over, the old file is kept beside the new one as `config.json.bak` when the new
- *    one is written. The new configuration holds the one project of the conversation (step 7),
- *    whatever the old one held. When the old one can be read as the daemon reads it
- *    (`readConfigFile`, as the configuration of either chat service) and holds a project under
- *    an alias the new one does not hold, a line after the one about the backup says that the
- *    other projects of the old configuration are not in the new one, where they are (in
- *    `config.json.bak`, with the settings they had), and that `project add` registers them
- *    again. The backup stays what it is while they are registered: the project command keeps a
- *    backup of its own under another name (`project.ts`). There is no such line where the old
- *    configuration holds no such project, or cannot be read.
+ * 1. **What is there? Can it be written?** What `config.json` is, one judgement tells
+ *    (`configFound` of `config.ts`), and the table below says what the run does with it. Where
+ *    nothing is there, the run sets the machine up, with `force` as without. Where the file
+ *    holds the conversation's own chat service alone and `force` is not set, `init` says so in
+ *    two lines, changes nothing and ends as `already_configured`; the second line names the
+ *    command that starts the machine over, `init --force`. With `force` it starts that machine
+ *    over. The old file is kept beside the new one as `config.json.bak` when the new one is
+ *    written. The new configuration holds what this conversation asked for and nothing else:
+ *    the one project of step 7, whatever the old one held, and no limit and no setting the
+ *    owner wrote beside them. Nothing of that is dropped without a word: a line after the one
+ *    about the backup names every place of the old configuration that the new one does not
+ *    hold ("What a run that starts over drops", below).
  *    A run that goes on makes sure now, before the first question, of what step 8 needs in order
  *    to write: the configuration directory exists or is made, and is closed to everybody but the
  *    owner; a file can be created in it, and is removed again; and where `slack.env`, `agent.env`
  *    and `config.json` go, nothing stands that is no regular file. That is judged as the reader
  *    of the file finds it: a directory, a named pipe, a device and a link to one of them are no
  *    regular file; a link to a regular file is that file, and a link that leads nowhere is
- *    nothing. When one of these does not hold, `init` says which, asks nothing and ends as
- *    `failed`. It does the same, and touches nothing, when the directory cannot even be looked
- *    into for `config.json`.
+ *    nothing where a secrets file goes. Where `config.json` goes such a link is a file that
+ *    cannot be read, and the run has ended over it by then. When one of these does not hold,
+ *    `init` says which, asks nothing and ends as `failed`. A run that does not go on makes sure
+ *    of nothing and touches nothing, not even the mode of the configuration directory.
  * 2. **Slack tokens.** When `slack.env` can be read (`loadSecrets`) and holds both tokens in
  *    their shapes, the person is asked whether to keep them (default yes); kept, the file is left
  *    untouched (step 8). Otherwise, or on a no, both are asked for without echo. A token of the
@@ -118,13 +108,16 @@
  *    that instead, as for the machine name (step 5). The project of `config.json` carries that
  *    alias, and `defaults.project` names it.
  * 8. **Write.** The configuration is checked with `parseConfig` exactly as the daemon will read
- *    it. Only then are the files written, each as a whole (a temporary file renamed over the
- *    target): the secrets files first, `config.json` last, so that a half-finished setup is never
- *    taken for a finished one. `slack.env` is not written when the two tokens of the conversation
- *    are the ones it holds, and `agent.env` is not written when its credential was kept: such a
- *    file is left untouched, with its other lines, its comments and its mode. `files` of the
- *    result holds the paths of the files that were written, in the order they took their places;
- *    a file that was left untouched and the backup of step 1 are not among them.
+ *    it. Then `init` looks again at what stands at `config.json`, which is minutes older than
+ *    step 1 by now, and writes only over what step 1 would have let it write over ("When a run
+ *    comes to write", below). Only then are the files written, each as a whole (a temporary file
+ *    renamed over the target): the secrets files first, `config.json` last, so that a
+ *    half-finished setup is never taken for a finished one. `slack.env` is not written when the
+ *    two tokens of the conversation are the ones it holds, and `agent.env` is not written when
+ *    its credential was kept: such a file is left untouched, with its other lines, its comments
+ *    and its mode. `files` of the result holds the paths of the files that were written, in the
+ *    order they took their places; a file that was left untouched and the backup of step 1 are
+ *    not among them.
  * 9. **Next steps.** Four lines, in the order the commands are run: `doctor`; then `deploy`,
  *    which makes the release; then `service install`, which registers the service and starts it;
  *    and, for trying things out from the working copy, `service install --dev`.
@@ -138,10 +131,8 @@
  * `discord.env` in the place of `slack.env`. The order differs in one thing: the machine name
  * comes first, because step D6 names the machine in the channel.
  *
- * - D1. **Already set up? Can it be written?** Step 1. The second line of a machine that is set
- *   up names `init --discord --force`, whichever one chat service its configuration names; of
- *   a machine of both it is the line of step 1 about such a machine, and a configuration of
- *   both that cannot be read gets the one line of step 1 about such a file.
+ * - D1. **What is there? Can it be written?** Step 1. The second line of a machine of Discord
+ *   alone that is set up names `init --discord --force`.
  * - D2. **Machine name.** Step 5. The name goes to chat in step D6, so a name that is a secret
  *   which a file of the setup holds now (the bot token of `discord.env`, the credential of
  *   `agent.env`) ends `init` as `failed` at once.
@@ -234,57 +225,72 @@
  * `init` writes to Discord in step D6 and nowhere else: the pairing reads, and its connection
  * is closed before the person is asked who the owner is (`adapters/discord-pairing.ts`).
  *
- * # A machine of the other chat service, and of both
+ * # What a run does, by what `config.json` holds
  *
- * What a run does is decided in step 1, by what `config.json` holds. "This" is the chat service
- * of the conversation and "the other" the other one. A configuration holds one of them alone,
- * or both, when it can be read as the daemon reads it (`parseConfig` for both chat services)
- * and holds those sections; what cannot be read so is one of the last two rows, by whether it
- * names the sections of both.
+ * "This" is the chat service of the conversation, or the one a removal is to take away, and
+ * "the other" the other one.
  *
- * | `config.json`                     | without `force`                     | with `force`                            | `removeChatService`              |
- * | --------------------------------- | ----------------------------------- | --------------------------------------- | -------------------------------- |
- * | is not there                      | sets the machine up                 | sets the machine up                     | refuses: nothing is set up       |
- * | holds this alone                  | says that the machine is set up     | starts the machine over                 | refuses: the only chat service   |
- * | holds the other alone             | **adds this beside the other**      | starts the machine over, for this alone | refuses: not set up for this     |
- * | holds both                        | says so, and names the two commands | **starts this over, leaves the other**  | **takes this away**              |
- * | cannot be read as one, names both | **changes nothing, and says so**    | **changes nothing, and says so**        | **changes nothing, and says so** |
- * | cannot be read as one, otherwise  | says that the machine is set up     | starts the machine over                 | refuses                          |
+ * | `config.json`                                  | without `force`                     | with `force`                         | `removeChatService`            |
+ * | ---------------------------------------------- | ----------------------------------- | ------------------------------------ | ------------------------------ |
+ * | is not there                                   | sets the machine up                 | sets the machine up                  | refuses: nothing is set up     |
+ * | holds this chat service alone                  | says that the machine is set up     | starts the machine over              | refuses: the only chat service |
+ * | holds the other chat service alone             | adds this beside the other          | refuses, and names the run that adds | refuses: not set up for this   |
+ * | holds both                                     | says so, and names the two commands | starts this over, leaves the other   | takes this away                |
+ * | is there and cannot be read as a configuration | changes nothing, and says so        | changes nothing, and says so         | changes nothing, and says so   |
  *
- * The rows and columns that are not in bold are the steps above, unchanged.
+ * **What is there** is told by one judgement, `configFound` of `config.ts`, which the command
+ * line asks as well: no run has a judgement of its own, and none guesses from the text of a
+ * file. Nothing is there where nothing stands under the name: no file, or a file in the place
+ * of a directory of the path. A configuration is what the daemon starts with (`parseConfig`
+ * for both chat services), and holds one chat service alone, or both. Everything else that
+ * stands there cannot be read as a configuration: a file the account cannot open, what is no
+ * regular file, a text that is no JSON, and JSON that breaks a rule of the configuration,
+ * whichever sections it names and whether it names any. A link that leads nowhere is no
+ * regular file: the configuration it leads to may be on a volume that is not mounted today,
+ * and a run that took the link for nothing would set a machine up in its place.
  *
- * **A configuration of both that cannot be read.** A slip of the hand is enough for one: in
- * the path of one project, in the name of a key, a comma that is missing. A conversation that
- * started such a machine over would set it up for its one chat service alone, and the section
- * of the other chat service, the name of the machine, its projects and its limits would be in
- * `config.json.bak` and nowhere else. So where `config.json` is there, names the sections of
- * both and cannot be read as a configuration, a run changes nothing, not even the mode of the
- * configuration directory, and says one line, the same with `force`, without it and for a
- * removal: that the `config.json` of this machine holds the entries of both and cannot be read
- * as a configuration, that nothing was changed, that `doctor` says what is wrong with it, and
- * to run the command again once that is repaired. The line speaks of what the file holds, and
- * not of what the machine is used for. A conversation ends as `failed`, and a removal as
- * `refused`.
+ * **A `config.json` that cannot be read is never replaced.** A slip of the hand is enough for
+ * one: in the path of one project, in the name of a key, a comma that is missing, a file whose
+ * owner changed. A run that started such a machine over would set it up for one chat service
+ * with one project; everything else the owner wrote would be in `config.json.bak` and nowhere
+ * else, and of a file the account cannot open that backup is one nobody can read either. So
+ * every run leaves such a file as it is, with `force` as without, and a removal as well. It
+ * changes nothing, not even the mode of the configuration directory, asks nothing and connects
+ * to nothing, says two lines, and ends as `failed` (a removal as `refused`). The first line says
+ * that `config.json` cannot be read as a configuration, that nothing was changed, that `doctor`
+ * says what is wrong with it, and to run the command again once that is repaired. Of a file the
+ * system does not let the account open it says that instead, with the code of the system in
+ * brackets, and names what is to be repaired: the owner and the permissions of the file. The
+ * second line says how a machine is set up from the beginning all the same: stop the daemon,
+ * move `config.json` away, and run the command that sets a machine up. It names the name to
+ * move it to, `config.json.broken`: a name no command of the bridge writes, where the names an
+ * owner reaches for, `config.json.bak` and `config.json.prev`, are written over by the next
+ * run of `init` or of the project command. A conversation names its own command, `init` or
+ * `init --discord`; a removal, which sets nothing up, names both. Neither line names a form
+ * with `--force`: none starts such a machine over.
+ * Where the configuration directory cannot even be looked into, whether a file is there
+ * cannot be told: the run says that the directory cannot be entered, in one line, a
+ * conversation adds that no file was written, and nothing is touched.
  *
- * Which sections a file names is told in two ways (`isBrokenBoth`). A file that is JSON names
- * the sections its object holds (`chatServicesOf`): a text in it, or a project of it, that
- * is called like a chat service names none. A file that is no JSON has no object to ask, and
- * what it was before the slip can only be guessed: it names a section where its text holds
- * the name of that section as the name of a member, in quotes and with a colon behind it
- * (`"slack":`, `"discord":`), wherever in the text that stands. The guess errs to the side on
- * which nothing is changed. A file of both that lost a comma or a brace, or that was cut off
- * behind its two sections, is left as it is, and so is a file of one chat service that is no
- * JSON and holds a project under the name of the other one, until it is JSON again. A name
- * inside a text, where JSON writes the quotes with a backslash, and a name without quotes
- * name nothing. A file that cannot be read at all (the account may not open it, or it is no
- * regular file) names nothing either, and nothing in it could: such a file is the last row.
+ * **`force` never replaces the other chat service.** On a machine whose `config.json` holds
+ * the other chat service alone, a conversation with `force` changes nothing and asks nothing,
+ * says two lines and ends as `failed`. The first says that the machine is set up for the other
+ * chat service and that nothing was changed, and names the run that adds: the same command
+ * without `--force`. The second says how an owner gets this chat service in the place of the
+ * other: add it, then take the other away with the `--remove` of the other's command. That
+ * way keeps the machine, with its name, its projects and its limits.
  *
- * A conversation that set a machine up from its first question on looks again when it comes
- * to write (step 8), at what has come to stand at `config.json` since step 1. A configuration
- * of both that cannot be read is left as it is there too, in the same line. And with `force`,
- * a configuration of both that the daemon reads, which step 1 would have kept, is not written
- * over either: the run says that the configuration has changed, as a run that keeps the
- * machine says it, and ends as `failed` with no file written.
+ * **When a run comes to write** (step 8), the answer of step 1 is minutes old, and the run
+ * looks again. A conversation that set a machine up from its first question (it found nothing,
+ * or with `force` its own chat service alone) writes where it finds nothing, and with `force`
+ * over a configuration of its own chat service alone. It writes over nothing else. A file that
+ * cannot be read gets the two lines of such a file. Without `force`, a configuration that
+ * holds this chat service, alone or beside the other, is a machine that is set up: the two
+ * lines of step 1. Every other configuration holds the other chat service, alone, or beside
+ * this one where the run has `force`, and is not written over: the run says that the
+ * configuration has changed, as a run that keeps the machine says it, and ends as `failed`
+ * with no file written; run again, the command does what the table says of the file that is
+ * there now.
  *
  * **Adding, and starting one over.** Such a run keeps the machine: its name, the agent, the
  * projects, the limits and the section of the other chat service stay what `config.json` has,
@@ -309,25 +315,57 @@
  *   a configuration out, and is checked as the daemon reads the configuration of a machine of
  *   both before any file is written.
  * - The configuration as it was is kept as `config.json.bak`: the file itself, under that name.
- *   The backup of an earlier run is gone only once the new configuration is in its place:
- *   until then it stands aside as `config.json.bak.old`.
  * - Nothing is written over a configuration that is no longer the one step 1 read, whether a
- *   project was registered meanwhile or the file was changed by hand: a line says that it
- *   has changed, and the run ends as `failed` with no file written.
+ *   project was registered meanwhile, the file was changed by hand or it cannot be read any
+ *   more: a line says that it has changed, and the run ends as `failed` with no file written.
  * - The last two lines name `doctor` and `service start`. The lines about `deploy` and
  *   `service install` are those of a machine that has no release and no service yet.
  *
- * **A file that cannot take its place.** The files are complete under their temporary names
- * before any of them moves, and the configuration as it was becomes `config.json.bak` before
- * the first new file takes its place, as in step 8. When a file cannot be prepared or cannot
- * take its place, the configuration goes back under its name and the backup of an earlier
- * run under its own, and the lines say exactly what is where: that no file was written, where
- * nothing took its place; or that the secrets file is the new one and `config.json` the
- * configuration as it was, with the command to run again; or, where the configuration could
- * not be put back either, that it is in `config.json.bak` and that there is no `config.json`,
- * with how to put it back by hand; and, where the backup of an earlier run could not go back
- * under its name, that it is in `config.json.bak.old`. In no case is a machine left without a
- * word that says where its configuration is.
+ * **What a run that starts over drops.** A machine that is started over holds what its
+ * conversation asked for, and a chat service that is started over on a machine of both holds
+ * in its section what its conversation found. What the old configuration held beyond that is
+ * not in the new one: the other projects, the settings of a project (`network`, `allowWrite`,
+ * `secretNames`, `instructions`), `limits`, `notify`, the effort of an agent, another agent,
+ * the log channel of Slack. A cap on the tokens of a day that the owner lowered would come
+ * back to its default without a word. So a line after the one about the backup names every
+ * place the old file holds and the new one does not, and says that it is in `config.json.bak`.
+ * A place is named as the file has it, by its keys from the top with a dot between them, and
+ * the highest key that is missing stands for all below it: `limits`, `notify`,
+ * `agents.claude.effort`, `slack.logChannelId`, `projects.<alias>` for a project the new
+ * configuration does not hold, `projects.<alias>.network` for a setting of a project it holds.
+ * The places stand in the order of the old file. The line names keys and never a value. A key
+ * is shown as a terminal shows it safely: letters, digits, `-` and `_`, cut after
+ * `PLACE_SHOWN` characters, and a `?` in the place of a key that holds anything else or that
+ * is a secret `init` knows, by its shape or from the conversation. There is no such line where
+ * the new configuration holds every place of the old one, and none for a run that adds.
+ *
+ * **The files of a run that writes over a configuration** take their places in one sequence,
+ * whichever run it is (`putInPlace`). Every file is complete under its temporary name before
+ * any of them moves. The backup of an earlier run steps aside as `config.json.bak.old`, the
+ * configuration as it was becomes `config.json.bak`, and then each file takes its place, the
+ * secrets files first and `config.json` last. The backup of the earlier run is gone only once
+ * the new configuration is in its place. When a file cannot be prepared or cannot take its
+ * place, the temporary files are removed, and what goes back depends on the run:
+ *
+ * - A run that keeps the machine puts the configuration back under its name, and the backup
+ *   of the earlier run under its own, and the lines say exactly what is where: that no file
+ *   was written, where nothing took its place; or that the secrets file is the new one and
+ *   `config.json` the configuration as it was, with the command to run again; or, where the
+ *   configuration could not be put back either, that it is in `config.json.bak` and that there
+ *   is no `config.json`, with how to put it back by hand.
+ * - A run that starts the machine over puts both back where no file took its place, and says
+ *   that no file was written. Where a secrets file took its place, the configuration as it was
+ *   stays `config.json.bak`: an old configuration never stands beside new secrets, and without
+ *   a `config.json` the half-written setup is taken for unfinished. The lines say that the
+ *   setup was not finished, that the configuration as it was is in `config.json.bak` and that
+ *   there is no `config.json`, and to run the command of the conversation again, without
+ *   `--force`. They say the same where no file took its place and the configuration could not
+ *   be put back under its name either.
+ * - Where the backup of an earlier run could not go back under its name, or stays aside
+ *   because the configuration keeps the name of the backup, a line says that it is in
+ *   `config.json.bak.old`.
+ *
+ * In no case is a machine left without a word that says where its configuration is.
  *
  * **Taking one away** (`removeChatService`) asks nothing. On a machine of both it writes
  * `config.json` without the section of the chat service, every other key as the file has it
@@ -337,20 +375,21 @@
  * chat service stays where it is. Its lines say, in this order: what becomes of what the chat
  * service left in the state file (what was still to be sent there is given up at the next
  * start of the daemon and sent nowhere; its task threads stay on record for as long as the
- * runner keeps a thread, `SESSION_RETENTION_MS`, and go on when the chat service is added
- * again with the same place); that the section was taken out; where the configuration as it
- * was is; that the secrets file stays, with the command that deletes it, where such a file is
- * there; and `doctor` and `service start`. It refuses in one line, and changes nothing, on a
- * machine without a configuration, on a machine that is not set up for that chat service, on
- * a machine that has no other one, where `config.json` cannot be read as a configuration, for
- * which the line names `doctor` (the line of every run where the file names the sections of
- * both, and a line of its own where it does not), and where the configuration directory
- * cannot be looked into. A file that cannot take its place is said as above. It never throws.
+ * runner keeps a thread, `SESSION_RETENTION_MS` from the last use of each thread and not from
+ * the removal, and go on when the chat service is added again with the same place); that the
+ * section was taken out; where the configuration as it was is; that the secrets file stays,
+ * with the command that deletes it, where such a file is there; and `doctor` and `service
+ * start`. It refuses in one line, and changes nothing, on a machine without a configuration,
+ * on a machine that is not set up for that chat service and on a machine that has no other
+ * one; where `config.json` cannot be read as a configuration it refuses in the lines of such a
+ * file. A file that cannot take its place is said as above. It never throws.
  *
- * None of the three is for a machine whose daemon runs: a daemon reads its configuration when
- * it starts, and one that holds the chat service of the conversation would be handed the
- * pairing message as a task. Whether a daemon runs is not looked at here. The caller makes
- * sure of it before it calls, as it does for `force` (the command line, `cli.ts`).
+ * No run that goes on is for a machine whose daemon runs: a daemon reads its configuration
+ * when it starts, and one that holds the chat service of the conversation would be handed the
+ * pairing message as a task. That holds on a machine without a `config.json` as well: a
+ * daemon that started before its configuration was moved away runs on. Whether a daemon runs
+ * is not looked at here. The caller makes sure of it before it calls, for every run that goes
+ * on to a conversation or to a removal (the command line, `cli.ts`).
  *
  * # Rules
  *
@@ -448,21 +487,18 @@ import { createSlackAdapter, SLACK_ERROR_CODES } from './adapters/slack.ts';
 import type { AppTokenAnswer, BotTokenAnswer, Manifest, SlackRefusal } from './adapters/slack-check.ts';
 import { requiredBotScopes, tokenShape } from './adapters/slack-check.ts';
 import { DISCORD_BOT_TOKEN, SECRETS_FILES } from './chat.ts';
-import type { ChatServiceName, Config } from './config.ts';
+import type { ChatServiceName, Config, ConfigFound, ConfigUnreadable } from './config.ts';
 import {
   AMBIGUOUS_ALIASES,
   aliasFromPath,
   bridgePaths,
   CHAT_SERVICES,
   ConfigError,
-  chatServiceOfFile,
-  chatServicesOf,
-  chatServicesOfFile,
+  configFound,
   isCredentialText,
   loadSecrets,
   parseConfig,
   RESERVED_ALIASES,
-  readConfigFile,
   readRegularFile,
 } from './config.ts';
 import type { PathIo } from './core/paths.ts';
@@ -626,7 +662,8 @@ const MACHINE_NAME_LENGTH = 40;
 const CONFIG_DIR_SHOWN = '~/.config/slack-agent-bridge';
 /**
  * For how many days the runner keeps the record of a thread that is at rest, as a line of
- * `removeChatService` names it: `SESSION_RETENTION_MS` of `core/sessions.ts`, in days.
+ * `removeChatService` names it: `SESSION_RETENTION_MS` of `core/sessions.ts`, in days. The
+ * runner counts them from the last use of the thread.
  */
 const THREADS_KEPT_DAYS = 90;
 
@@ -677,9 +714,14 @@ function otherThan(service: ChatServiceName): ChatServiceName {
   return service === 'slack' ? 'discord' : 'slack';
 }
 
+/** A command as the thing a sentence says to run: with the particle its last word takes. */
+function toRun(command: string): string {
+  return `${command}${command.endsWith('init') ? '을' : '를'}`;
+}
+
 /** The sentence that says to run a command again, the command as it was run. */
 function again(command: string): string {
-  return `${command}${command === 'init' ? '을' : '를'} 다시 실행하세요.`;
+  return `${toRun(command)} 다시 실행하세요.`;
 }
 
 /**
@@ -687,8 +729,14 @@ function again(command: string): string {
  * an identifier of the workspace or of a person: beyond its own words a line names only scopes
  * of the manifest, error codes the bridge knows, file names, the configuration directory by its
  * place below a home directory, the words the configuration takes for no alias, the two chat
- * services and the commands of `init`, and the pairing code. The one line that is not written
- * here is the bridge's own sentence about a directory it refuses to work in.
+ * services and the commands of `init`, the pairing code, and the places of a configuration by
+ * their keys (`droppedPlaces`). The one line that is not written here is the bridge's own
+ * sentence about a directory it refuses to work in.
+ *
+ * The lines about a `config.json` that cannot be read (`unreadable`, `cannotOpen`,
+ * `fromTheBeginning`) and about a machine of the other chat service (`otherStays`,
+ * `inPlaceOfOther`) the command line says as well, before this module is loaded: the sentences
+ * stand in both, and `test/unit/cli-table.test.ts` holds the two to one text.
  */
 const SAY = {
   unexpected: '예상하지 못한 오류로 설정을 중단합니다.',
@@ -703,9 +751,26 @@ const SAY = {
 
   alreadyConfigured: '이 머신은 이미 설정되어 있습니다.',
   useForce: '다시 설정하려면 init --force를 실행하세요.',
-  bothUnreadable:
-    'Slack과 Discord 항목이 함께 있는 이 머신의 config.json을 설정으로 읽을 수 없어 아무것도 바꾸지 않았습니다. ' +
+  unreadable:
+    'config.json을 설정으로 읽을 수 없어 아무것도 바꾸지 않았습니다. ' +
     'doctor 명령으로 원인을 확인해 고친 뒤 다시 실행해 주세요.',
+  cannotOpen: (code: string | undefined): string =>
+    `config.json 파일을 열 수 없어 아무것도 바꾸지 않았습니다${inBrackets(code)}. ` +
+    '파일의 소유자와 권한을 고친 뒤 다시 실행해 주세요.',
+  /** @param service The chat service of the conversation that says it; undefined for a removal, which names both commands. */
+  fromTheBeginning: (service: ChatServiceName | undefined): string => {
+    const commands =
+      service === undefined ? `${SHOWN.slack.command} 또는 ${SHOWN.discord.command}` : SHOWN[service].command;
+    return `설정을 버리고 처음부터 다시 하려면, 데몬을 멈추고 config.json을 config.json.broken으로 옮긴 뒤 ${toRun(commands)} 실행해 주세요.`;
+  },
+  otherStays: (service: ChatServiceName): string =>
+    `이 머신은 ${SHOWN[otherThan(service)].as} 설정되어 있어 아무것도 바꾸지 않았습니다. ` +
+    `${SHOWN[service].object} 더하려면 --force 없이 ${toRun(SHOWN[service].command)} 실행해 주세요.`,
+  inPlaceOfOther: (service: ChatServiceName): string => {
+    const other = SHOWN[otherThan(service)];
+    const { object } = SHOWN[service];
+    return `${other.name} 대신 ${object} 쓰려면 ${object} 더한 뒤 ${other.command} --remove로 ${other.object} 빼 주세요.`;
+  },
   bothForms: (service: ChatServiceName): string => {
     const { name, object, command } = SHOWN[service];
     return (
@@ -797,9 +862,8 @@ const SAY = {
   runAgain: 'init을 다시 실행하세요.',
   written: (names: readonly string[]): string => `설정 파일을 썼습니다: ${names.join(', ')}`,
   backedUp: '이전 설정은 config.json.bak으로 남겼습니다.',
-  otherProjects:
-    '이전 설정에 있던 다른 프로젝트는 새 설정에 없습니다. ' +
-    '그 프로젝트들과 설정은 config.json.bak에 남아 있으니, project add 명령으로 다시 등록하세요.',
+  dropped: (places: readonly string[]): string =>
+    `새 설정에 없는 이전 설정의 항목은 config.json.bak에 남아 있습니다: ${places.join(', ')}`,
   nextDoctor: '다음 단계: doctor 명령으로 이 머신을 점검하세요.',
   nextDeploy: '그다음: deploy 명령으로 릴리스를 만드세요.',
   nextService: '마지막으로: service install 명령으로 서비스를 등록하고 시작하세요.',
@@ -821,8 +885,6 @@ const SAY = {
  */
 const ON_REMOVAL = {
   notSetUp: '이 머신은 아직 설정되어 있지 않아 뺄 채팅 서비스가 없습니다.',
-  unreadable:
-    'config.json을 설정으로 읽을 수 없어 아무것도 바꾸지 않았습니다. doctor 명령으로 원인을 확인해 고쳐 주세요.',
   notConfigured: (service: ChatServiceName): string =>
     `이 머신에는 ${SHOWN[service].subject} 설정되어 있지 않습니다.`,
   onlyService: (service: ChatServiceName): string =>
@@ -832,7 +894,7 @@ const ON_REMOVAL = {
   threadsKept: (service: ChatServiceName): string => {
     const { name, object, samePlace } = SHOWN[service];
     return (
-      `${name}의 작업 스레드 기록은 ${THREADS_KEPT_DAYS}일 동안 남고, ` +
+      `${name}의 작업 스레드 기록은 각 스레드를 마지막으로 쓴 날부터 ${THREADS_KEPT_DAYS}일 동안 남고, ` +
       `${samePlace} ${object} 다시 추가하면 그 스레드에서 이어갈 수 있습니다.`
     );
   },
@@ -854,7 +916,6 @@ const ON_REMOVAL = {
  */
 const ON_DISCORD = {
   useForce: '다시 설정하려면 init --discord --force를 실행하세요.',
-  machineOfDiscord: 'Discord로 설정된 머신이니, 다시 설정하려면 init --discord --force를 실행하세요.',
 
   token: '봇 토큰 (Developer Portal의 Bot 페이지에서 받은 것, 입력은 화면에 보이지 않습니다):',
   tokenForm: '토큰에 공백이나 보이지 않는 문자, 또는 토큰에 쓰이지 않는 문자가 섞여 있습니다.',
@@ -2004,228 +2065,100 @@ function fileName(path: string): string {
   return path.slice(path.lastIndexOf('/') + 1);
 }
 
+/** The configuration of a machine that is set up, as a run reads it: what `configFound` found. */
+type Machine = Extract<ConfigFound, { is: 'configuration' }>;
+
 /**
- * Whether the configuration in `file` holds a project under another alias than `alias`. A file
- * that cannot be read as the daemon reads a configuration holds none that could be told.
+ * What a run says of a `config.json` that it does not read as a configuration ("A
+ * `config.json` that cannot be read is never replaced" in the header): that the file cannot be
+ * read, or that the account cannot open it, and how a machine is set up from the beginning all
+ * the same. Of a configuration directory that cannot be looked into it is the one line that
+ * says so.
+ *
+ * @param setsUp The chat service of the conversation that says it, whose command the second
+ *   line names; undefined for a removal, which sets nothing up and names both.
  */
-function holdsAnotherProject(file: string, home: string, alias: string): boolean {
-  try {
-    const projects = readConfigFile(file, { home }, CHAT_SERVICES).projects;
-    return Object.keys(projects).some((other) => other !== alias);
-  } catch {
-    return false;
-  }
+function whyNotRead(why: ConfigUnreadable, setsUp: ChatServiceName | undefined): string[] {
+  if (why.is === 'unseen') return [SAY.noAccess(why.code)];
+  const first = why.is === 'unopened' ? SAY.cannotOpen(why.code) : SAY.unreadable;
+  return [first, SAY.fromTheBeginning(setsUp)];
 }
 
 /**
- * Whether the text of a `config.json` that is no JSON names the section of a chat service: it
- * holds the name of the section as the name of a member, in quotes and with a colon behind it,
- * wherever in the text.
+ * What a conversation says of such a file, and how it ends: its lines, and `failed`. Nothing
+ * was changed, and the lines say so.
  */
-function namedInText(text: string, service: ChatServiceName): boolean {
-  return new RegExp(`"${service}"\\s*:`).test(text);
-}
-
-/**
- * Whether `config.json` names the sections of both chat services and cannot be read as a
- * configuration ("A configuration of both that cannot be read" in the header): the file no run
- * changes. A file that is JSON names the sections its object holds, and one that is no JSON
- * the sections its text names. What is not there or cannot be read at all is no such file.
- */
-function isBrokenBoth(file: string, home: string): boolean {
-  let text: string;
-  try {
-    text = readRegularFile(file);
-  } catch {
-    return false;
-  }
-  let json: unknown;
-  try {
-    json = JSON.parse(text.replace(/^\uFEFF/, ''));
-  } catch {
-    return CHAT_SERVICES.every((service) => namedInText(text, service));
-  }
-  if (chatServicesOf(json).length < 2) return false;
-  try {
-    parseConfig(json, { home }, CHAT_SERVICES);
-    return false;
-  } catch {
-    return true;
-  }
-}
-
-/**
- * What a conversation says of such a file, and how it ends: the one line every run has for it,
- * and `failed`. The configuration is as it was, and the line says so.
- */
-function leftAsItIs(talk: Talk): InitResult {
-  say(talk, SAY.bothUnreadable);
+function leftUnread(talk: Talk, why: ConfigUnreadable): InitResult {
+  for (const line of whyNotRead(why, talk.service)) say(talk, line);
+  // Whether the machine is set up cannot be told there: what can be said is that nothing was written.
+  if (why.is === 'unseen') say(talk, SAY.nothingWritten);
   return { outcome: 'failed' };
 }
 
 /**
  * What `init` says of a machine that is set up already, and how it ends: nothing was asked for
- * and nothing is changed. The second line names the command that starts the machine over for
- * the chat service of the conversation. The conversation for Slack does not send the owner of a
- * machine of Discord to `init --force`, which would start that machine over for Slack: it says
- * that the machine is one of Discord, and names the command of that chat service. On a machine
- * of both, either conversation names the two commands of its own chat service: the one that
- * starts that chat service over, and the one that takes it away. A configuration of both that
- * cannot be read is no machine those two commands work on: it gets the line of such a file,
- * and the run ends as `failed` (`leftAsItIs`).
+ * and nothing is changed. The second line names what the conversation's own command does to
+ * such a machine: on a machine of its chat service alone the command that starts the machine
+ * over, and on a machine of both the two commands of its chat service, the one that starts
+ * that chat service over and the one that takes it away.
+ *
+ * @param both Whether the configuration holds the other chat service as well.
  */
-function alreadySetUp(talk: Talk): InitResult {
-  if (isBrokenBoth(talk.files.config, talk.home)) return leftAsItIs(talk);
+function alreadySetUp(talk: Talk, both: boolean): InitResult {
   say(talk, SAY.alreadyConfigured);
-  if (chatServicesOfFile(talk.files.config).length > 1) say(talk, SAY.bothForms(talk.service));
-  else if (talk.service === 'discord') say(talk, ON_DISCORD.useForce);
-  else if (chatServiceOfFile(talk.files.config) === 'discord') say(talk, ON_DISCORD.machineOfDiscord);
-  else say(talk, SAY.useForce);
+  if (both) say(talk, SAY.bothForms(talk.service));
+  else say(talk, talk.service === 'discord' ? ON_DISCORD.useForce : SAY.useForce);
   return { outcome: 'already_configured' };
 }
 
 /**
- * Steps 8 and 9. The configuration is checked as text, parsed back the way the daemon reads the
- * file. Then every file is written whole under a temporary name, and only when all of them are
- * complete are they renamed into place: the secrets files first, `config.json` last.
- *
- * A file whose values the person kept is not written: it stays exactly as it is. `files` of the
- * result names the files that were written, in the order they took their places.
- *
- * With `force`, the old `config.json` becomes `config.json.bak` before the first new file takes
- * its place and not after the last, so that at no moment an old configuration stands beside new
- * secrets: while the new setup is half in place there is no `config.json` to take it for whole.
+ * What a conversation with `force` says on a machine of the other chat service alone, and how
+ * it ends ("`force` never replaces the other chat service" in the header): the two lines, and
+ * `failed`. Nothing was asked for and nothing is changed.
  */
-function write(talk: Talk, answers: Answers): InitResult {
-  const { files } = talk;
-  // A name that was typed before the key was known can still turn out to be that key.
-  if (answers.values.some((value) => isSecret(talk, value))) {
-    say(talk, SAY.secretInConfig);
-    say(talk, SAY.nothingWritten);
-    return { outcome: 'failed' };
-  }
-  const configText = `${JSON.stringify(answers.config, null, 2)}\n`;
-  try {
-    parseConfig(JSON.parse(configText), { home: talk.home }, [talk.service]);
-  } catch (error) {
-    if (!(error instanceof ConfigError)) throw error;
-    say(talk, SAY.invalid(error.issues.map((issue) => issue.key)));
-    say(talk, SAY.nothingWritten);
-    return { outcome: 'failed' };
-  }
-
-  // The files to write, in the order they take their places.
-  const contents: { file: string; text: string }[] = [];
-  if (answers.tokens !== undefined) {
-    contents.push({ file: files.chat, text: secretsText(answers.tokens) });
-  }
-  if (answers.key !== undefined) {
-    contents.push({ file: files.agent, text: secretsText([[BEDROCK_KEY, answers.key]]) });
-  }
-  contents.push({ file: files.config, text: configText });
-
-  // The answer of step 1 may be minutes old: a configuration that appeared since is not replaced
-  // unasked either.
-  const replaces = exists(files.config);
-  if (replaces && !talk.deps.force) return alreadySetUp(talk);
-  // And with `force`, one that names the sections of both by now is replaced by no run that set
-  // a machine up for one chat service: not the one that cannot be read, and not the one the
-  // daemon reads, which step 1 would have kept.
-  if (replaces && isBrokenBoth(files.config, talk.home)) return leftAsItIs(talk);
-  if (replaces && chatServicesOfFile(files.config).length > 1) {
-    say(talk, SAY.changed);
-    say(talk, SAY.nothingWritten);
-    return { outcome: 'failed' };
-  }
-
-  const staged: Staged[] = [];
-  let placed = 0;
-  let backedUp = false;
-  try {
-    mkdirSync(files.dir, { recursive: true, mode: 0o700 });
-    chmodSync(files.dir, 0o700);
-    for (const { file, text } of contents) staged.push(stage(file, text));
-    if (replaces) {
-      renameSync(files.config, files.backup);
-      backedUp = true;
-    }
-    for (const { file, temporary } of staged) {
-      renameSync(temporary, file);
-      placed += 1;
-    }
-  } catch (error) {
-    for (const { temporary } of staged.slice(placed)) removeQuietly(temporary);
-    let untouched = placed === 0;
-    if (untouched && backedUp) {
-      // Nothing new is in place yet: the old configuration goes back where it was.
-      try {
-        renameSync(files.backup, files.config);
-      } catch {
-        // It stays under its other name: a setup without `config.json` is taken for unfinished.
-        untouched = false;
-      }
-    }
-    say(talk, SAY.notWritten(systemCode(error)));
-    say(talk, untouched ? SAY.nothingWritten : SAY.halfWritten);
-    // There is no `config.json` now: the command of the conversation finishes the setup without --force.
-    if (!untouched) say(talk, talk.service === 'discord' ? ON_DISCORD.runAgain : SAY.runAgain);
-    return { outcome: 'failed' };
-  }
-  flushDirectory(files.dir);
-
-  const written = staged.map(({ file }) => file);
-  say(talk, SAY.written(written.map(fileName)));
-  if (backedUp) {
-    say(talk, SAY.backedUp);
-    // The new configuration holds the one project of the conversation, whatever the old one held.
-    if (holdsAnotherProject(files.backup, talk.home, answers.alias)) say(talk, SAY.otherProjects);
-  }
-  say(talk, SAY.nextDoctor);
-  say(talk, SAY.nextDeploy);
-  say(talk, SAY.nextService);
-  say(talk, SAY.nextDev);
-  return { outcome: 'configured', files: written };
+function otherStays(talk: Talk): InitResult {
+  say(talk, SAY.otherStays(talk.service));
+  say(talk, SAY.inPlaceOfOther(talk.service));
+  return { outcome: 'failed' };
 }
 
-// ----------------------------------------------------------------------------- a machine that is kept
+/** What a run says of a configuration that is no longer the one it may write over, and how it ends. */
+function hasChanged(talk: Talk): InitResult {
+  say(talk, SAY.changed);
+  say(talk, SAY.nothingWritten);
+  return { outcome: 'failed' };
+}
 
-/** The configuration of a machine that is set up, as a run reads it at its start. */
-type Machine = {
-  /** What `config.json` holds. */
-  text: string;
-  /** The text as JSON: every key as the file has it, in its order. */
-  json: Readonly<Record<string, unknown>>;
-  /** What the daemon makes of it: checked, as the configuration of the chat services it names. */
-  config: Config;
-};
+/** The longest key of a place that a line shows; a longer one is cut and ends in `…`. */
+const PLACE_SHOWN = 80;
 
 /**
- * The configuration in `file`, when it can be read as the daemon reads one: as the
- * configuration of one chat service or of both (`CHAT_SERVICES`). Undefined for what is not
- * there, cannot be read, is no regular file, is no JSON, or breaks a rule of the
- * configuration. The file is never waited for.
+ * One key of a place in `config.json` as a line may show it: a key of the configuration or an
+ * alias, which are written in letters, digits, `-` and `_`. A key that holds anything else is
+ * shown as a mark, and so is one that is a secret `init` knows: an alias that is shaped like a
+ * token is not repeated on the screen.
  */
-function machineAt(file: string, home: string): Machine | undefined {
-  try {
-    const text = readRegularFile(file);
-    const json: unknown = JSON.parse(text.replace(/^\uFEFF/, ''));
-    const config = parseConfig(json, { home }, CHAT_SERVICES);
-    // A configuration `parseConfig` takes is an object of JSON.
-    return { text, json: json as Record<string, unknown>, config };
-  } catch {
-    return undefined;
-  }
+function shownKey(talk: Talk, key: string): string {
+  if (!/^[A-Za-z0-9_-]+$/.test(key) || isSecret(talk, key)) return '?';
+  return key.length <= PLACE_SHOWN ? key : `${key.slice(0, PLACE_SHOWN - 1)}…`;
 }
 
 /**
- * Whether a conversation keeps the machine it finds, and works on the section of its own chat
- * service alone ("A machine of the other chat service, and of both" in the header): without
- * `force` it adds its chat service to a machine of the other one, and with `force` it starts
- * its chat service over on a machine of both.
+ * The places of a configuration that another one does not hold ("What a run that starts over
+ * drops" in the header): each by its keys from the top, with a dot between them, in the order
+ * of the file. The highest key that is missing stands for all below it. A place both hold is
+ * none, whatever its value is. Only keys are named, never a value.
+ *
+ * @param was The JSON of the configuration as it was.
+ * @param now The JSON that is written in its place.
  */
-function keeps(machine: Machine, service: ChatServiceName, force: boolean): boolean {
-  if (!Object.hasOwn(machine.config, otherThan(service))) return false;
-  return Object.hasOwn(machine.config, service) === force;
+function droppedPlaces(talk: Talk, was: unknown, now: unknown, above = ''): string[] {
+  if (!isRecord(was)) return [];
+  const held: Record<string, unknown> = isRecord(now) ? now : {};
+  return Object.entries(was).flatMap(([key, value]) => {
+    const place = `${above}${shownKey(talk, key)}`;
+    return Object.hasOwn(held, key) ? droppedPlaces(talk, value, held[key], `${place}.`) : [place];
+  });
 }
 
 /** A configuration as the text of `config.json`: laid out as `init` writes one. */
@@ -2274,7 +2207,7 @@ function withoutSection(
   return Object.fromEntries(Object.entries(json).filter(([key]) => key !== service));
 }
 
-/** Whether `config.json` holds what a run read of it at its start. A file that cannot be read does not. */
+/** Whether `config.json` holds what a run read of it. A file that cannot be read does not. */
 function holdsStill(file: string, text: string): boolean {
   try {
     return readRegularFile(file) === text;
@@ -2283,73 +2216,87 @@ function holdsStill(file: string, text: string): boolean {
   }
 }
 
-/** How putting the files of a run that keeps the machine in their places ended. */
+/** How putting the files of a run in their places ended. */
 type Placement =
-  /** Every file is in its place, and the configuration as it was is `config.json.bak`. */
+  /** Every file is in its place, and where the run wrote over a configuration, that one is `config.json.bak`. */
   | { is: 'placed'; written: string[] }
-  /** `config.json` no longer holds what the run read: nothing was written. */
+  /** `config.json` no longer holds what the run was to write over: nothing was written. */
   | { is: 'changed' }
   /**
    * A file could not be prepared or could not take its place. `placed` are the files that had
-   * taken theirs by then, `restored` says whether `config.json` is the configuration as it
-   * was (under its name, or never moved from it), and `earlierAside` whether the backup of an
-   * earlier run is left under the name it stepped aside to.
+   * taken theirs by then, `restored` says whether `config.json` is what it was before the run
+   * (the configuration as it was under its name or never moved from it, or nothing where
+   * nothing stood), and `earlierAside` whether the backup of an earlier run is left under the
+   * name it stepped aside to.
    */
   | { is: 'failed'; code: string | undefined; placed: string[]; restored: boolean; earlierAside: boolean };
 
 /**
- * Puts the files of a run that keeps the machine in their places, in the order they are given:
- * the secrets file of a chat service first, where the run writes one, and `config.json` last.
+ * Puts the files of a run in their places, in the order they are given: the secrets files
+ * first, where the run writes any, and `config.json` last. The one sequence of every run that
+ * writes ("The files of a run that writes over a configuration" in the header).
  *
- * Nothing is written where `config.json` is no longer what the run read at its start. Every
+ * Nothing is written where `config.json` is no longer what the run was to write over. Every
  * file is written whole under a temporary name, and only when all of them are complete does
  * the configuration as it was become `config.json.bak` and each file take its place. The
  * backup of an earlier run is not gone before that: until the new configuration is in its
  * place it stands aside as `config.json.bak.old`. When a step fails, the temporary files are
- * removed, the configuration goes back under its name, and the backup of the earlier run
- * under its own.
+ * removed, the configuration goes back under its name as `how.back` says, and the backup of
+ * the earlier run under its own where the configuration went back.
  *
- * @param close Whether the configuration directory is closed to everybody but the owner
- *   first: a run that writes a secrets file into it does that.
+ * @param how.over The text of the configuration the run writes over, which becomes the
+ *   backup; undefined where nothing stands at `config.json`, and nothing is backed up.
+ * @param how.dir What is done to the configuration directory first: `make` makes it and
+ *   closes it to everybody but the owner, as a run does that sets a machine up; `close` closes
+ *   it, as a run does that writes a secrets file into it; `leave` leaves it as it is.
+ * @param how.back When the configuration as it was goes back under its name after a step
+ *   failed: `always`, for a run that keeps the machine, or only where no file took its place
+ *   (`untouched`), for a run that starts the machine over, whose old configuration never
+ *   stands beside new secrets.
  */
 function putInPlace(
   files: SetupFiles,
-  machine: Machine,
   contents: readonly { file: string; text: string }[],
-  close: boolean,
+  how: { over: string | undefined; dir: 'make' | 'close' | 'leave'; back: 'always' | 'untouched' },
 ): Placement {
-  // What the run decided, it decided for the configuration it read: the answer of step 1 may be
-  // minutes old, and a project that was registered since must not be written away.
-  if (!holdsStill(files.config, machine.text)) return { is: 'changed' };
+  // What the run decided, it decided for the configuration it read: that answer may be minutes
+  // old, and a project that was registered since must not be written away.
+  if (how.over !== undefined && !holdsStill(files.config, how.over)) return { is: 'changed' };
   const aside = `${files.backup}.old`;
   const staged: Staged[] = [];
   let placed = 0;
   let backedUp = false;
   let earlierAside = false;
   try {
-    if (close) chmodSync(files.dir, 0o700);
+    if (how.dir === 'make') mkdirSync(files.dir, { recursive: true, mode: 0o700 });
+    if (how.dir !== 'leave') chmodSync(files.dir, 0o700);
     for (const { file, text } of contents) staged.push(stage(file, text));
-    // The backup of an earlier run steps aside. A directory in its place is no backup: it
-    // stays where it is, and the system refuses the rename over it.
-    if (lstatSync(files.backup, { throwIfNoEntry: false })?.isDirectory() === false) {
-      renameSync(files.backup, aside);
-      earlierAside = true;
+    if (how.over !== undefined) {
+      // The backup of an earlier run steps aside. A directory in its place is no backup: it
+      // stays where it is, and the system refuses the rename over it.
+      if (lstatSync(files.backup, { throwIfNoEntry: false })?.isDirectory() === false) {
+        renameSync(files.backup, aside);
+        earlierAside = true;
+      }
+      // Before the first new file takes its place and not after the last: while the new files
+      // are half in place, no configuration stands beside secrets that are not its own.
+      renameSync(files.config, files.backup);
+      backedUp = true;
     }
-    renameSync(files.config, files.backup);
-    backedUp = true;
     for (const { file, temporary } of staged) {
       renameSync(temporary, file);
       placed += 1;
     }
   } catch (error) {
     for (const { temporary } of staged.slice(placed)) removeQuietly(temporary);
-    let restored = true;
-    if (backedUp) {
+    let restored = !backedUp;
+    if (backedUp && (how.back === 'always' || placed === 0)) {
       // The new configuration is not in its place: the one that was goes back under its name.
       try {
         renameSync(files.backup, files.config);
+        restored = true;
       } catch {
-        restored = false;
+        // It stays under its other name, and the lines say where it is.
       }
     }
     if (earlierAside && restored) {
@@ -2376,8 +2323,92 @@ function putInPlace(
 }
 
 /**
- * What is said of files that are not all in their places ("A file that cannot take its place"
- * in the header): exactly what is where, and what to do.
+ * Steps 8 and 9 of a conversation that sets a machine up or starts it over. The configuration
+ * is checked as text, parsed back the way the daemon reads the file. Then the run looks again
+ * at what stands at `config.json` ("When a run comes to write" in the header), and puts its
+ * files in their places (`putInPlace`): the secrets files first, `config.json` last.
+ *
+ * A file whose values the person kept is not written: it stays exactly as it is. `files` of the
+ * result names the files that were written, in the order they took their places.
+ */
+function write(talk: Talk, answers: Answers): InitResult {
+  const { files } = talk;
+  // A name that was typed before the key was known can still turn out to be that key.
+  if (answers.values.some((value) => isSecret(talk, value))) {
+    say(talk, SAY.secretInConfig);
+    say(talk, SAY.nothingWritten);
+    return { outcome: 'failed' };
+  }
+  const configText = textOf(answers.config);
+  try {
+    parseConfig(JSON.parse(configText), { home: talk.home }, [talk.service]);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    say(talk, SAY.invalid(error.issues.map((issue) => issue.key)));
+    say(talk, SAY.nothingWritten);
+    return { outcome: 'failed' };
+  }
+
+  // The files to write, in the order they take their places.
+  const contents: { file: string; text: string }[] = [];
+  if (answers.tokens !== undefined) {
+    contents.push({ file: files.chat, text: secretsText(answers.tokens) });
+  }
+  if (answers.key !== undefined) {
+    contents.push({ file: files.agent, text: secretsText([[BEDROCK_KEY, answers.key]]) });
+  }
+  contents.push({ file: files.config, text: configText });
+
+  // The answer of step 1 may be minutes old. This run asked for a whole machine, and writes
+  // where nothing stands, or with `force` over a configuration of its own chat service alone.
+  const found = configFound(files.config, { home: talk.home });
+  if (found.is === 'unreadable') return leftUnread(talk, found.why);
+  let over: Machine | undefined;
+  if (found.is === 'configuration') {
+    const own = Object.hasOwn(found.config, talk.service);
+    const other = Object.hasOwn(found.config, otherThan(talk.service));
+    // A machine of this chat service that appeared meanwhile is set up, and is not replaced unasked.
+    if (own && !talk.deps.force) return alreadySetUp(talk, other);
+    // One that holds the other chat service is replaced by no run: run again, the command
+    // adds to it, or starts its own chat service over beside the other.
+    if (other) return hasChanged(talk);
+    over = found;
+  }
+
+  const placement = putInPlace(files, contents, { over: over?.text, dir: 'make', back: 'untouched' });
+  if (placement.is === 'changed') return hasChanged(talk);
+  if (placement.is === 'failed') {
+    const untouched = placement.placed.length === 0 && placement.restored;
+    say(talk, SAY.notWritten(placement.code));
+    say(talk, untouched ? SAY.nothingWritten : SAY.halfWritten);
+    // The configuration the run wrote over is not under its name any more: a line says where it is.
+    if (over !== undefined && !placement.restored) say(talk, SAY.configAside);
+    if (placement.earlierAside) say(talk, SAY.earlierAside);
+    // There is no `config.json` now: the command of the conversation finishes the setup without --force.
+    if (!untouched) say(talk, talk.service === 'discord' ? ON_DISCORD.runAgain : SAY.runAgain);
+    return { outcome: 'failed' };
+  }
+
+  say(talk, SAY.written(placement.written.map(fileName)));
+  if (over !== undefined) {
+    say(talk, SAY.backedUp);
+    // The new configuration holds what this conversation asked for, whatever the old one held.
+    const dropped = droppedPlaces(talk, over.json, answers.config);
+    if (dropped.length > 0) say(talk, SAY.dropped(dropped));
+  }
+  say(talk, SAY.nextDoctor);
+  say(talk, SAY.nextDeploy);
+  say(talk, SAY.nextService);
+  say(talk, SAY.nextDev);
+  return { outcome: 'configured', files: placement.written };
+}
+
+// ----------------------------------------------------------------------------- a machine that is kept
+
+/**
+ * What is said of the files of a run that keeps the machine when they are not all in their
+ * places ("The files of a run that writes over a configuration" in the header): exactly what
+ * is where, and what to do.
  *
  * @param command The command of the run, as it was run.
  */
@@ -2410,7 +2441,8 @@ function writeBeside(talk: Talk, machine: Machine, answers: ServiceAnswers): Ini
     say(talk, SAY.nothingWritten);
     return { outcome: 'failed' };
   }
-  const configText = textOf(withSection(machine.json, talk.service, answers.section));
+  const config = withSection(machine.json, talk.service, answers.section);
+  const configText = textOf(config);
   try {
     parseConfig(JSON.parse(configText), { home: talk.home }, CHAT_SERVICES);
   } catch (error) {
@@ -2423,7 +2455,7 @@ function writeBeside(talk: Talk, machine: Machine, answers: ServiceAnswers): Ini
     ...(answers.tokens === undefined ? [] : [{ file: files.chat, text: secretsText(answers.tokens) }]),
     { file: files.config, text: configText },
   ];
-  const placement = putInPlace(files, machine, contents, true);
+  const placement = putInPlace(files, contents, { over: machine.text, dir: 'close', back: 'always' });
   if (placement.is !== 'placed') {
     const command = `${SHOWN[talk.service].command}${talk.deps.force ? ' --force' : ''}`;
     for (const line of whyNotPlaced(placement, command)) say(talk, line);
@@ -2431,6 +2463,9 @@ function writeBeside(talk: Talk, machine: Machine, answers: ServiceAnswers): Ini
   }
   say(talk, SAY.written(placement.written.map(fileName)));
   say(talk, SAY.backedUp);
+  // A section that is started over holds what this conversation found, and nothing of what it held before.
+  const dropped = droppedPlaces(talk, machine.json, config);
+  if (dropped.length > 0) say(talk, SAY.dropped(dropped));
   say(talk, SAY.nextDoctor);
   say(talk, SAY.nextStart);
   return { outcome: 'configured', files: placement.written };
@@ -3224,7 +3259,8 @@ function setupFiles(home: string, service: ChatServiceName): SetupFiles {
 }
 
 /**
- * Step 1, the questions of one conversation, and steps 8 and 9.
+ * Step 1, the questions of one conversation, and steps 8 and 9: what a conversation does by
+ * what `config.json` holds ("What a run does, by what `config.json` holds" in the header).
  *
  * @param service The chat service the conversation sets the machine up for.
  * @param ask Everything that conversation asks to set a machine up.
@@ -3246,23 +3282,18 @@ async function converse<Deps extends CommonDeps>(
     keys: new Set(),
   };
   const { files } = talk;
-  let configured: boolean;
-  try {
-    configured = exists(files.config);
-  } catch (error) {
-    // Whether the machine is set up cannot be told, so nothing is touched.
-    say(talk, SAY.noAccess(systemCode(error)));
-    say(talk, SAY.nothingWritten);
-    return { outcome: 'failed' };
-  }
-  // What the file holds decides what the run does: the table of the header.
-  const machine = configured ? machineAt(files.config, talk.home) : undefined;
-  const kept = machine !== undefined && keeps(machine, service, deps.force) ? machine : undefined;
-  if (configured && !deps.force && kept === undefined) return alreadySetUp(talk);
-  // With `force` a machine is started over, but for a configuration of both that cannot be
-  // read: that one is left as it is, as it is without `force`, before anything is touched.
-  if (configured && isBrokenBoth(files.config, talk.home)) return leftAsItIs(talk);
-  // A run that keeps the machine writes no `agent.env`.
+  // What `config.json` is decides what the run does: the table of the header. A run that
+  // changes nothing ends here, before anything is touched.
+  const found = configFound(files.config, { home: talk.home });
+  if (found.is === 'unreadable') return leftUnread(talk, found.why);
+  const machine = found.is === 'configuration' ? found : undefined;
+  const own = machine !== undefined && Object.hasOwn(machine.config, service);
+  const other = machine !== undefined && Object.hasOwn(machine.config, otherThan(service));
+  if (own && !deps.force) return alreadySetUp(talk, other);
+  if (other && !own && deps.force) return otherStays(talk);
+  // Beside the other chat service a run keeps the machine: without `force` it adds its own
+  // chat service, and with `force` it starts its own over. Such a run writes no `agent.env`.
+  const kept = other ? machine : undefined;
   const written = kept === undefined ? [files.chat, files.agent, files.config] : [files.chat, files.config];
   if (!writable(talk, written)) {
     say(talk, SAY.nothingWritten);
@@ -3341,25 +3372,21 @@ function standsAt(path: string): boolean {
 
 function takeAway(home: string, service: ChatServiceName): RemoveResult {
   const files = setupFiles(home, service);
-  const refused = (line: string): RemoveResult => ({ outcome: 'refused', lines: [line] });
-  let configured: boolean;
-  try {
-    configured = exists(files.config);
-  } catch (error) {
-    // Whether the machine is set up cannot be told, so nothing is touched.
-    return refused(SAY.noAccess(systemCode(error)));
-  }
-  if (!configured) return refused(ON_REMOVAL.notSetUp);
-  const machine = machineAt(files.config, home);
-  if (machine === undefined) {
-    // The line of every run where the file names the sections of both, and the removal's own elsewhere.
-    return refused(isBrokenBoth(files.config, home) ? SAY.bothUnreadable : ON_REMOVAL.unreadable);
-  }
+  const refused = (...lines: string[]): RemoveResult => ({ outcome: 'refused', lines });
+  // What `config.json` is decides whether there is anything to take away: the table of the header.
+  const found = configFound(files.config, { home });
+  if (found.is === 'absent') return refused(ON_REMOVAL.notSetUp);
+  if (found.is === 'unreadable') return refused(...whyNotRead(found.why, undefined));
+  const machine = found;
   if (!Object.hasOwn(machine.config, service)) return refused(ON_REMOVAL.notConfigured(service));
   if (!Object.hasOwn(machine.config, otherThan(service))) return refused(ON_REMOVAL.onlyService(service));
   // What is left is a configuration of the other chat service: no rule relates the two sections.
   const text = textOf(withoutSection(machine.json, service));
-  const placement = putInPlace(files, machine, [{ file: files.config, text }], false);
+  const placement = putInPlace(files, [{ file: files.config, text }], {
+    over: machine.text,
+    dir: 'leave',
+    back: 'always',
+  });
   if (placement.is !== 'placed') {
     const lines = whyNotPlaced(placement, `${SHOWN[service].command} --remove`);
     const asItWas = placement.is === 'changed' || placement.restored;
@@ -3380,8 +3407,8 @@ function takeAway(home: string, service: ChatServiceName): RemoveResult {
 }
 
 /**
- * Take one chat service away from a machine of both. See "A machine of the other chat service,
- * and of both" in the header. It asks nothing, and never throws.
+ * Take one chat service away from a machine of both. See "Taking one away" in the header. It
+ * asks nothing, and never throws.
  *
  * @param home Home directory of the account.
  * @param service The chat service that is taken away.

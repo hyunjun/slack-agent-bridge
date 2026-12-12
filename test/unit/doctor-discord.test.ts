@@ -669,20 +669,20 @@ describe('the hints of a machine of Discord', () => {
     });
   });
 
-  it('name init on a machine of Slack, which init sets up, in the same two rows', async () => {
+  it('on a machine of Slack alone say the same of a key nobody can use and of a missing agent.env, and name no form of init: init changes nothing there, and init --force would start the whole machine over for one file', async () => {
     const ofSlack = (options: FixtureOptions): Fixture =>
       fixture({ config: slackConfig(), slackEnv: SLACK_ENV, ...options });
     assert.equal(
       (await check(ofSlack({ agentEnv: null }), 'secrets.agent')).hint,
-      `init 명령을 실행하거나 ${AGENT_FILE} 파일을 만들어 주세요.`,
+      `${AGENT_FILE} 파일을 만들어 주세요.`,
     );
     assert.equal(
       (await check(ofSlack({ agentEnv: UNSEEN_KEY }), 'secrets.agent')).hint,
-      `${AGENT_FILE} 파일의 그 줄을 고치거나 init --force로 키를 다시 넣어 주세요.`,
+      `${AGENT_FILE} 파일의 그 줄을 고쳐 주세요.`,
     );
   });
 
-  it('never name init, whatever is wrong with the machine: init --force would start it over for another chat service', async () => {
+  it('never name init, whatever is wrong with the machine: init would add Slack to it, and init --force changes nothing there', async () => {
     const open = (name: string) => (machine: Fixture) => chmodSync(join(machine.configDir, name), 0o644);
     const wrong: readonly (readonly [what: string, FixtureOptions, change?: (machine: Fixture) => void])[] = [
       ['no discord.env', { discordEnv: null }],
@@ -1982,7 +1982,7 @@ describe('the discord.channel check', () => {
   const BOTH_IDS = `${CONFIG_FILE_SHOWN} 파일의 discord.guildId와 discord.channelId를 확인해 주세요.`;
   const HIDDEN = '봇이 설정에 적힌 머신 채널을 볼 수 없습니다';
   const LET_IT_SEE =
-    '봇이 설정에 적힌 서버에 들어와 있는지 확인하고, 서버에서 봇이 그 채널을 볼 수 있게(View Channel) 해 주세요.';
+    '봇이 설정에 적힌 서버에 들어와 있는지 확인하고, 서버에서 봇이 그 채널을 볼 수 있게(View Channels) 해 주세요.';
   const NOT_KNOWN = 'Discord가 설정에 적힌 머신 채널을 모른다고 답했습니다';
   const ID_AND_SERVER = `${CONFIG_FILE_SHOWN} 파일의 discord.channelId를 확인해 주세요. ID가 맞다면 봇이 설정에 적힌 서버에 들어와 있는지 확인해 주세요.`;
 

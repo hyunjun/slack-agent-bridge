@@ -12,7 +12,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -439,7 +439,7 @@ describe('runDoctor on a machine of both chat services', () => {
     ]);
   });
 
-  it('names init in the hints of a machine of Slack alone as before: the same files there', async () => {
+  it('names init in no hint about a missing file on a machine of Slack alone either: init changes nothing on a machine that is set up, and the hints say what to do with the same files there', async () => {
     const { discord: _discord, ...slackAlone } = bothConfig();
     const hints: string[] = [];
     for (const options of [{ agentEnv: null }, { slackEnv: null }] as const) {
@@ -447,9 +447,101 @@ describe('runDoctor on a machine of both chat services', () => {
       for (const result of report.checks) if (result.hint !== undefined) hints.push(result.hint);
     }
     assert.deepEqual(hints, [
-      'init 명령을 실행하거나 ~/.config/slack-agent-bridge/agent.env 파일을 만들어 주세요.',
-      'init 명령을 실행하거나 ~/.config/slack-agent-bridge/slack.env 파일을 만들어 주세요.',
+      '~/.config/slack-agent-bridge/agent.env 파일을 만들어 주세요.',
+      '~/.config/slack-agent-bridge/slack.env 파일을 만들고 두 토큰을 넣어 주세요 (받는 방법: docs/setup-slack-app.md).',
     ]);
+  });
+
+  it('the hints that name init, machine by machine: a hint names a form of init only where that form does on that machine what the hint says', async () => {
+    const { discord: _discord, ...slackAlone } = bothConfig();
+    const { slack: _slack, ...discordAlone } = bothConfig();
+    const text = (config: unknown): string => JSON.stringify(config, null, 2);
+    /** A key of Bedrock with a zero-width space a paste brought along. */
+    const unseenKey = `AWS_BEARER_TOKEN_BEDROCK="${BEDROCK_KEY}${String.fromCodePoint(0x200b)}"\n`;
+    const wrongs: readonly (readonly [what: string, FixtureOptions])[] = [
+      ['nothing else is wrong', {}],
+      ['slack.env is not there', { slackEnv: null }],
+      ['agent.env is not there', { agentEnv: null }],
+      ['agent.env holds a key nobody can use', { agentEnv: unseenKey }],
+    ];
+    /** What stands at config.json, and the rows whose hint names a form of init there, by what else is wrong. */
+    const machines: readonly (readonly [
+      what: string,
+      put: (file: string) => void,
+      names: readonly (readonly (readonly [row: string, form: string])[])[],
+    ])[] = [
+      [
+        // `init` sets such a machine up, and writes both secrets files with it.
+        'nothing',
+        (file) => rmSync(file),
+        [
+          [['config', 'init']],
+          [
+            ['config', 'init'],
+            ['secrets.slack', 'init'],
+          ],
+          [['config', 'init']],
+          [['config', 'init']],
+        ],
+      ],
+      [
+        // `init` changes nothing there, and `init --force` starts the whole machine over: no hint sends an owner there for one file.
+        'a configuration of Slack alone',
+        (file) => writeFileSync(file, text(slackAlone)),
+        [[], [], [], []],
+      ],
+      // `init` adds Slack there, and `init --force` changes nothing.
+      [
+        'a configuration of Discord alone',
+        (file) => writeFileSync(file, text(discordAlone)),
+        [[], [], [], []],
+      ],
+      // `init` changes nothing there, and `init --force` starts Slack over and writes no agent.env.
+      ['a configuration of both', (file) => writeFileSync(file, text(bothConfig())), [[], [], [], []]],
+      // No form of init changes a file that cannot be read as a configuration.
+      [
+        'a configuration of Slack with a key the bridge does not know',
+        (file) => writeFileSync(file, text({ ...slackAlone, colour: 'blue' })),
+        [[], [], [], []],
+      ],
+      [
+        'a configuration of Slack that lost its last brace',
+        (file) => writeFileSync(file, text(slackAlone).slice(0, -1)),
+        [[], [], [], []],
+      ],
+      [
+        'a link that leads nowhere',
+        (file) => {
+          rmSync(file);
+          symlinkSync(join(file, '..', 'nowhere.json'), file);
+        },
+        [[], [], [], []],
+      ],
+      [
+        'a directory',
+        (file) => {
+          rmSync(file);
+          mkdirSync(file);
+        },
+        [[], [], [], []],
+      ],
+    ];
+    for (const [what, put, names] of machines) {
+      for (const [index, [wrong, options]] of wrongs.entries()) {
+        const machine = fixture(options);
+        put(join(machine.configDir, 'config.json'));
+
+        const report = await runDoctor(machine.deps);
+
+        const named = report.checks.flatMap((result) => {
+          const form = /\binit\b(?: --force)?/.exec(result.hint ?? '')?.[0];
+          return form === undefined ? [] : [[result.id, form]];
+        });
+        assert.deepEqual(named, names[index], `${what}; ${wrong}`);
+        // No other word of a result names it either.
+        for (const result of report.checks) assert.doesNotMatch(result.detail ?? '', /\binit\b/, what);
+      }
+    }
   });
 
   it('asks neither chat service in a run that must not use the network, and says so in the rows that would', async () => {

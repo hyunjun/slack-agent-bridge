@@ -66,7 +66,7 @@
  * nothing of Slack. Every other row is in every report, and says the same in each, but for
  * `health`, which names the chat services of the machine where it speaks of the daemon's
  * connections and has words of its own for the reasons the connection of Discord ends for, and
- * for two hints of `secrets.agent` (below).
+ * for one hint of `secrets.agent` (below).
  * Which chat services a machine has, the check `config` finds, and the rows of a chat service
  * stand behind it: they are the ones the configuration names, also where the configuration
  * breaks a rule (`chatServicesOfFile`). Where the file names none (it is not there, cannot be
@@ -75,13 +75,27 @@
  * Two more things hold of a machine with Discord. Whether the value of its token is one the
  * daemon can use, the row `secrets.discord` asks the judge the Discord adapter sends a token
  * by (`isSendableToken`), and has no judgement of its own: what the row passes, the daemon does
- * not refuse as no token. And no hint names `init`, which without an option is the
- * conversation for Slack (`init.ts`): on a machine of Discord alone it adds Slack, and `init
- * --force` starts that machine over for Slack alone; on a machine of both it changes nothing,
- * and `init --force` starts Slack over, which pairs its owner anew and writes no `agent.env`.
- * So the two hints of `secrets.agent` that name it on a machine of Slack alone say only what
- * to do with the file there, and so does the hint of `secrets.slack` about a file that is not
- * there on a machine of both.
+ * not refuse as no token. And no hint names `init` there ("The hints that name `init`",
+ * below).
+ *
+ * The hints that name `init`: a hint names a form of `init` only where that form does, on this
+ * machine, what the hint says, at no cost the hint does not name. `init` without an option is
+ * the conversation for Slack (`init.ts`). It sets a machine up where nothing stands in the
+ * place of `config.json`, the secrets files with it (`initSetsUp`); on a machine that is set up
+ * it changes nothing, or adds Slack. So two hints name `init`, on a machine without a
+ * `config.json` and nowhere else: the one for a `config.json` that is not there, and the one
+ * for a `slack.env` that is not there. No hint names `init --force`: on a machine of Slack
+ * alone it starts the whole machine over, and to start a machine over for one file, or for one
+ * key nobody can use, would drop what else its configuration holds. Everywhere else a hint
+ * says what to do with the file. On a machine of Discord alone `init` adds Slack, and
+ * `init --force` changes nothing: it never replaces the other chat service. On a machine of
+ * both `init` changes nothing, and `init --force` starts Slack over, which pairs its owner
+ * anew and writes no `agent.env`. And where `config.json` is there and cannot be read as a
+ * configuration, no form of `init` changes anything, whichever sections the file names. A
+ * link that leads nowhere is such a file: the reader finds no file behind it, and `init` sets
+ * no machine up over it. So whether nothing is there, the check `config` asks the judgement
+ * `init` decides by (`configFound`), and of such a link it says that no regular file stands
+ * there.
  *
  * The clock: the bridge does not carry out a message that reaches it more than 30 seconds after
  * it was sent, judged by this machine's clock (`LATE_MS` in `core/bridge.ts`). A clock that runs
@@ -144,10 +158,13 @@
  * whatever the service manager says, and says that the release is missing and that `deploy`
  * makes it. A definition that runs a file elsewhere (a working copy, `service install --dev`)
  * which is not there fails the check as well, and its hint is `service install`. Only then is a
- * service that is not loaded one to bring up: it only warns, and its hint says how. That is
- * `service start` where the service is installed, which loads it from its definition, and the
- * order of a first installation where it is not: `deploy` makes a release and starts nothing on
- * a machine without a service, `service install` then registers the service and starts it.
+ * service that is not loaded one to bring up: it only warns, and its hint says how. A service
+ * whose definition is installed is registered and not up, as it is after `service stop`: the
+ * row says that it is not up, in the words `service stop` has for a service it finds so, and
+ * the hint is `service start`, which loads it from its definition. Only of a machine without a
+ * definition does the row say that no service is registered, and the hint is the order of a
+ * first installation: `deploy` makes a release and starts nothing on a machine without a
+ * service, `service install` then registers the service and starts it.
  *
  * On Linux the service is one of the user manager of the account, and two things can stand
  * between it and a bridge that is always up. The user manager cannot be reached where the
@@ -309,6 +326,7 @@ import {
   ConfigError,
   chatServicesOf,
   chatServicesOfFile,
+  configFound,
   isCredentialText,
   loadSecrets,
   readConfigFile,
@@ -577,6 +595,11 @@ type Machine = {
    * names. A run that found none takes the machine for one of Slack (`servicesOf`).
    */
   chats?: readonly ChatServiceName[];
+  /**
+   * Whether nothing stands where `config.json` goes, once the check of the configuration found
+   * that: `init` sets such a machine up, and no other.
+   */
+  absent?: boolean;
   /** The two tokens of `slack.env`, once they have their shapes. */
   tokens?: { bot: string; app: string };
   /** The token of `discord.env`, once it is one the daemon sends. */
@@ -631,15 +654,15 @@ function servicesOf(machine: Machine): Chats {
 }
 
 /**
- * Whether a hint may name `init`, the command without an option, and `init --force`: on a
- * machine of Slack alone they set the machine up and start it over, `agent.env` with it. On a
- * machine of Discord alone `init` adds Slack and `init --force` starts the machine over for
- * Slack alone, and on a machine of both `init` changes nothing and `init --force` starts
- * Slack over and writes no `agent.env` (`init.ts`).
+ * Whether a hint may name `init`, the command without an option ("The hints that name `init`"
+ * in the header): where nothing stands in the place of `config.json`, it sets the machine up
+ * and writes the secrets files with it. On a machine that is set up it does nothing a hint
+ * could say: on one of Slack, alone or beside Discord, it changes nothing, and on one of
+ * Discord alone it adds Slack. And where `config.json` is there and cannot be read as a
+ * configuration, no form of `init` changes anything (`init.ts`).
  */
 function initSetsUp(machine: Machine): boolean {
-  const chats = servicesOf(machine);
-  return chats.length === 1 && chats[0] === 'slack';
+  return machine.absent === true;
 }
 
 /**
@@ -675,6 +698,8 @@ function checkConfig(machine: Machine): Outcome {
     if (!(error instanceof ConfigError)) throw error;
     // A configuration that breaks a rule still says which chat services the machine is meant for.
     machine.chats = chatServicesOfFile(file);
+    // Whether nothing is there, the judgement `init` decides by tells: it sets such a machine up.
+    machine.absent = configFound(file, { home }).is === 'absent';
     return unusableConfig(machine, error, file);
   }
   machine.config = config;
@@ -694,19 +719,21 @@ function unusableConfig(machine: Machine, error: ConfigError, file: string): Out
   const [first] = error.issues;
   if (error.issues.length === 1 && first?.key === '(file)') {
     const code = /^cannot be read \(([A-Za-z0-9_]+)\)$/.exec(first.message)?.[1];
-    if (code === 'ENOENT') {
+    if (code === 'ENOENT' && machine.absent === true) {
       return fail('config.json 파일이 없습니다.', 'init 명령으로 이 머신을 설정해 주세요.');
+    }
+    // No file was found and something stands there: a link that leads nowhere, which is no
+    // regular file. No form of `init` sets a machine up over it.
+    if (code === 'ENOENT' || first.message === 'is not a regular file') {
+      return fail(
+        'config.json 자리에 일반 파일이 아닌 것이 있습니다.',
+        `${file} 경로를 비우고 파일로 다시 만들어 주세요.`,
+      );
     }
     if (code !== undefined) {
       return fail(
         `config.json 파일을 읽을 수 없습니다 (${code}).`,
         `${file} 파일의 소유자와 권한을 확인해 주세요.`,
-      );
-    }
-    if (first.message === 'is not a regular file') {
-      return fail(
-        'config.json 자리에 일반 파일이 아닌 것이 있습니다.',
-        `${file} 경로를 비우고 파일로 다시 만들어 주세요.`,
       );
     }
     const place = /^is not valid JSON(?: \(line (\d+) column (\d+)\))?$/.exec(first.message);
@@ -899,9 +926,9 @@ function refusedEnvironment(error: unknown, file: string): Outcome {
 function checkAgentSecrets(machine: Machine): Outcome {
   const config = configOf(machine);
   const file = configFile(machine, 'agent.env');
-  // Where a hint may not name `init`, it says what to do with the file and no more.
-  const byInit = initSetsUp(machine);
-  const read = readSecrets(machine, file, byInit ? undefined : `${file} 파일을 만들어 주세요.`);
+  // The row is of a machine whose configuration was read, where `init` sets nothing up: the
+  // hint for a file that is not there says what to do with the file and no more.
+  const read = readSecrets(machine, file, `${file} 파일을 만들어 주세요.`);
   if (!read.ok) return read.outcome;
   let credential = true;
   for (const agent of AGENTS_RUN) {
@@ -924,9 +951,7 @@ function checkAgentSecrets(machine: Machine): Outcome {
   if (unwritten !== undefined) {
     return fail(
       `agent.env 파일의 ${unwritten} 값에 공백이나 보이지 않는 문자, 또는 키에 쓰이지 않는 문자가 섞여 있습니다.`,
-      byInit
-        ? `${file} 파일의 그 줄을 고치거나 init --force로 키를 다시 넣어 주세요.`
-        : `${file} 파일의 그 줄을 고쳐 주세요.`,
+      `${file} 파일의 그 줄을 고쳐 주세요.`,
     );
   }
   if (credential) return ok(file);
@@ -1226,13 +1251,14 @@ async function checkService(machine: Machine): Promise<Outcome> {
     const program = installedOn(deps);
     return (
       definitionProblem(deps, program) ??
-      warn(
-        '서비스가 등록되어 있지 않습니다.',
-        // An installed service is loaded again from its definition; without one there is nothing to load.
-        program === undefined
-          ? '먼저 deploy로 릴리스를 만들고, 그다음 service install로 서비스를 등록해 시작해 주세요.'
-          : 'service start로 서비스를 시작해 주세요.',
-      )
+      // An installed service is registered and not up, and is loaded again from its definition;
+      // without a definition none is registered, and there is nothing to load.
+      (program === undefined
+        ? warn(
+            '서비스가 등록되어 있지 않습니다.',
+            '먼저 deploy로 릴리스를 만들고, 그다음 service install로 서비스를 등록해 시작해 주세요.',
+          )
+        : warn('서비스가 올라와 있지 않습니다.', 'service start로 서비스를 시작해 주세요.'))
     );
   }
   if (status.loaded !== true || typeof status.running !== 'boolean') {
@@ -2168,7 +2194,7 @@ async function checkDiscordChannel(machine: Machine): Promise<Outcome> {
     if (channel?.ok === false && problem === 'not_visible') {
       return fail(
         `봇이 설정에 적힌 머신 채널을 볼 수 없습니다${numbersOf(channel)}.`,
-        '봇이 설정에 적힌 서버에 들어와 있는지 확인하고, 서버에서 봇이 그 채널을 볼 수 있게(View Channel) 해 주세요.',
+        '봇이 설정에 적힌 서버에 들어와 있는지 확인하고, 서버에서 봇이 그 채널을 볼 수 있게(View Channels) 해 주세요.',
       );
     }
     if (channel?.ok === false && problem === 'not_found') {

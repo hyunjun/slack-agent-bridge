@@ -1,8 +1,8 @@
 /**
  * The project command on a machine whose configuration names Discord: every form reads that
  * configuration as the daemon does, a form that writes keeps the section `discord` as it found
- * it, and of such a configuration that breaks a rule no form names `init --force`. Everything
- * else about the command is held by `test/unit/project.test.ts`.
+ * it, and of such a configuration that breaks a rule every form names `doctor` and no form of
+ * `init`. Everything else about the command is held by `test/unit/project.test.ts`.
  */
 
 import assert from 'node:assert/strict';
@@ -69,11 +69,8 @@ const CONFIG = `{
 `;
 
 const BACKED_UP = '이전 설정은 config.json.prev로 남겼습니다.';
-/** What every form says of a configuration it cannot read, on a machine `init` can set up again. */
+/** What every form says of a configuration it cannot read, whichever sections the file holds: no form of `init` starts such a machine over. */
 const unreadable = (why: string): string =>
-  `config.json을 설정으로 읽을 수 없습니다 (${why}). doctor 명령으로 원인을 확인해 고치거나 init --force로 다시 설정해 주세요.`;
-/** What it says where the file holds the section of Discord, alone or beside the one of Slack: `init --force` would start over for Slack alone. */
-const unreadableOfDiscord = (why: string): string =>
   `config.json을 설정으로 읽을 수 없습니다 (${why}). doctor 명령으로 원인을 확인해 고쳐 주세요.`;
 
 type Machine = { home: string; dir: string; file: string; backup: string; deps: ProjectDeps };
@@ -222,7 +219,7 @@ describe('the project command on a machine of Discord', () => {
   });
 
   it(
-    'works on no configuration that breaks a rule of its chat service: a wrong id, another key in the section, two keys with one id, a section of Slack beside it that breaks a rule, neither section; and names init --force only where the file holds no section of Discord',
+    'works on no configuration that breaks a rule of its chat service: a wrong id, another key in the section, two keys with one id, a section of Slack beside it that breaks a rule, neither section; and names doctor alone, whichever sections the file holds',
     LIMIT,
     () => {
       const json = (): Record<string, Record<string, unknown>> => JSON.parse(CONFIG);
@@ -239,7 +236,7 @@ describe('the project command on a machine of Discord', () => {
             section.channelId = 'general';
           }),
           1,
-          unreadableOfDiscord,
+          unreadable,
         ],
         [
           'a missing id',
@@ -247,7 +244,7 @@ describe('the project command on a machine of Discord', () => {
             delete section.applicationId;
           }),
           1,
-          unreadableOfDiscord,
+          unreadable,
         ],
         [
           'another key in the section',
@@ -255,7 +252,7 @@ describe('the project command on a machine of Discord', () => {
             section.logChannelId = MACHINE_CHANNEL;
           }),
           1,
-          unreadableOfDiscord,
+          unreadable,
         ],
         [
           'an owner that has the id of the application',
@@ -263,13 +260,13 @@ describe('the project command on a machine of Discord', () => {
             section.ownerUserId = APPLICATION;
           }),
           1,
-          unreadableOfDiscord,
+          unreadable,
         ],
         [
           'both sections, the one of Slack without its owner',
           `${JSON.stringify({ ...json(), slack: { teamId: 'T0000000001' } })}\n`,
           1,
-          unreadableOfDiscord,
+          unreadable,
         ],
         ['neither section', `${JSON.stringify({ ...json(), discord: undefined })}\n`, 1, unreadable],
       ];
@@ -288,6 +285,7 @@ describe('the project command on a machine of Discord', () => {
             { outcome: 'refused', lines: [line(`규칙에 맞지 않는 항목 ${problems}건`)] },
             what,
           );
+          assert.doesNotMatch(result.lines.join('\n'), /init/, what);
         }
         assert.equal(readFileSync(m.file, 'utf8'), text, what);
         assert.deepEqual(readdirSync(m.dir).sort(), ['agent.env', 'config.json', 'discord.env'], what);

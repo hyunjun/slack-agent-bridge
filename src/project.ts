@@ -11,9 +11,10 @@
  * (`bridgePaths(home).configDir`) and writes that file and `config.json.prev` beside it; on the
  * way it makes two temporary files and gives an older backup another name ("Writing" below).
  * It reads and writes nothing else of the bridge: no secrets file, no state file, not the lock
- * of the daemon, and not `config.json.bak`, in which `init --force` keeps the configuration it
- * replaced. It uses no network and no Slack. To judge a directory it looks at the file system
- * and changes nothing there: no directory is created, changed or removed.
+ * of the daemon, and not `config.json.bak`, in which `init` keeps the configuration as it was
+ * before a run that wrote over it. It uses no network and no Slack. To judge a directory it
+ * looks at the file system and changes nothing there: no directory is created, changed or
+ * removed.
  *
  * # What every form does first
  *
@@ -21,13 +22,14 @@
  * waited for (`readRegularFile`), parsed as JSON and checked with `parseConfig`, as the
  * configuration of whichever chat services it names: one, or both. The section of a chat
  * service, `slack` or `discord`, is nothing a form works on: every form leaves each section it
- * finds as it found it. Where there is no file, the form says so and names `init`. Where what
- * is there cannot be read as a configuration (it cannot be opened, is no regular file, is no
- * JSON, or breaks a rule of the configuration), the form says which of these it is and names
- * `doctor`, which says what is wrong, and `init --force`. It names `doctor` alone where the
- * file that breaks a rule holds the section of Discord, alone or beside the one of Slack
- * (`chatServicesOf`): `init` sets a machine up for Slack, and `init --force` would start that
- * machine over for Slack alone. Nothing is changed in either case.
+ * finds as it found it. Where nothing is there, the form says so and names `init`, which sets
+ * such a machine up. Where what is there cannot be read as a configuration (it cannot be
+ * opened, is no regular file, is no JSON, or breaks a rule of the configuration), the form says
+ * which of these it is and names `doctor`, which says what is wrong, and nothing else: such a
+ * file is repaired by hand, and no form of `init` starts such a machine over, whichever
+ * sections the file holds (`init.ts`). A link that leads nowhere is no regular file: `init`
+ * sets no machine up over it, and whether nothing is there is asked of the judgement `init`
+ * decides by (`configFound`). Nothing is changed in either case.
  *
  * # `addProject`: `project add <directory> [alias]`
  *
@@ -199,10 +201,11 @@
  * backup is not gone before the new configuration is in its place: until then it stands aside
  * as `config.json.prev.old`.
  *
- * The backup has a name of its own. `config.json.bak` is the file in which `init --force` keeps
- * the configuration it replaced, with the other projects of that configuration and their
- * settings, and it is the only copy of them: no form reads it, writes it, renames it or removes
- * it, however many commands follow an `init --force`.
+ * The backup has a name of its own. `config.json.bak` is the file in which `init` keeps the
+ * configuration as it was before a run that wrote over it. Where `init --force` started a
+ * machine over, it is the only copy of what the new configuration does not hold: the other
+ * projects of the old one, their settings and its limits. No form reads it, writes it, renames
+ * it or removes it, however many commands follow such a run.
  *
  * # What holds for every form
  *
@@ -248,7 +251,7 @@ import {
   bridgePaths,
   CHAT_SERVICES,
   ConfigError,
-  chatServicesOf,
+  configFound,
   NotRegularFileError,
   parseConfig,
   RESERVED_ALIASES,
@@ -295,11 +298,8 @@ const SAY = {
   unexpected: (name: string): string => `예상하지 못한 오류로 명령을 끝내지 못했습니다 (${name}).`,
 
   noConfig: 'config.json 파일이 없습니다. 먼저 init 명령으로 이 머신을 설정해 주세요.',
+  /** What is there is repaired by hand: no form of `init` starts such a machine over, so none is named. */
   unreadable: (why: string): string =>
-    `config.json을 설정으로 읽을 수 없습니다 (${why}). ` +
-    'doctor 명령으로 원인을 확인해 고치거나 init --force로 다시 설정해 주세요.',
-  /** The same of a machine `init` cannot set up again: what to do is to repair the file. */
-  unreadableByHand: (why: string): string =>
     `config.json을 설정으로 읽을 수 없습니다 (${why}). doctor 명령으로 원인을 확인해 고쳐 주세요.`,
   notAFile: '일반 파일이 아님',
   notJson: 'JSON이 아님',
@@ -441,8 +441,12 @@ function readConfiguration(home: string): Configuration | { line: string } {
   } catch (error) {
     if (error instanceof NotRegularFileError) return { line: SAY.unreadable(SAY.notAFile) };
     const code = systemCode(error);
-    // Nothing is there, also where a link leads nowhere: the machine is not set up.
-    if (code === 'ENOENT') return { line: SAY.noConfig };
+    if (code === 'ENOENT') {
+      // Nothing is there: the machine is not set up, and `init` sets it up. Behind a link that
+      // leads nowhere no file is found either, and `init` sets no machine up over the link.
+      const absent = configFound(file, { home }).is === 'absent';
+      return { line: absent ? SAY.noConfig : SAY.unreadable(SAY.notAFile) };
+    }
     return { line: SAY.unreadable(code ?? errorName(error)) };
   }
   let json: unknown;
@@ -456,11 +460,7 @@ function readConfiguration(home: string): Configuration | { line: string } {
     config = parseConfig(json, { home }, CHAT_SERVICES);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
-    const why = SAY.brokenRules(error.issues.length);
-    // `init --force` starts a machine over for Slack alone: the line names it only where the
-    // file holds the section of no other chat service.
-    const byInit = chatServicesOf(json).every((service) => service === 'slack');
-    return { line: byInit ? SAY.unreadable(why) : SAY.unreadableByHand(why) };
+    return { line: SAY.unreadable(SAY.brokenRules(error.issues.length)) };
   }
   // A configuration `parseConfig` takes is an object, and so is what it holds under `projects`.
   return { file, text, json: json as Record<string, unknown>, config };

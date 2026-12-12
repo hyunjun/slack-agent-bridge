@@ -189,8 +189,9 @@ const ENDLESS: readonly (readonly [name: string, put: (path: string) => void])[]
 /**
  * One command line of the program in `root`, run through `main` in a process of its own with a
  * time limit. A command that waits for a file ends with that process, and the test fails
- * instead of holding the suite for ever. The commands are given no part of the machine: one
- * that comes as far as to ask for a part ends with a line that names a `TypeError`.
+ * instead of holding the suite for ever. The commands are given no part of the machine but the
+ * look for a daemon, which finds none: one that comes as far as to ask for another part ends
+ * with a line that names a `TypeError`.
  */
 function mainElsewhere(
   root: string,
@@ -210,7 +211,7 @@ function mainElsewhere(
     '  root,',
     "  platform: 'linux',",
     '};',
-    'const code = await main(io, createCommands({ modules: {} }));',
+    'const code = await main(io, createCommands({ modules: {}, daemon: async () => undefined }));',
     'process.stdout.write(JSON.stringify({ code, out, err }));',
   ].join('\n');
   const output = execFileSync(process.execPath, ['--input-type=module', '--eval', script, root, ...argv], {
@@ -2272,7 +2273,7 @@ describe('doctor', { timeout: 30_000 }, () => {
     assert.deepEqual(await saidOfService(home), ['✔ 서비스: 실행 중 (pid 4242)']);
   });
 
-  it('fails the service check for a service that is installed, not loaded and without a release to run, names deploy, and names service start once the release is there', async () => {
+  it('fails the service check for a service that is installed, not loaded and without a release to run, names deploy, and once the release is there says that the service is not up and names service start', async () => {
     const home = homeWithService(releaseEntry);
     const stopped: ServiceStatus = { loaded: false };
 
@@ -2281,8 +2282,9 @@ describe('doctor', { timeout: 30_000 }, () => {
       '  deploy로 릴리스를 만들어 주세요.',
     ]);
     withRelease(home);
+    // The words are the ones `service stop` has for a service it finds so.
     assert.deepEqual(await saidOfService(home, stopped), [
-      '⚠ 서비스: 서비스가 등록되어 있지 않습니다.',
+      '⚠ 서비스: 서비스가 올라와 있지 않습니다.',
       '  service start로 서비스를 시작해 주세요.',
     ]);
   });
@@ -2523,7 +2525,10 @@ describe('init', { timeout: 30_000 }, () => {
 
   /**
    * Run `init` with modules that record what they were given; `runInit` ends as the test says.
+   * The home of these runs holds no `config.json`: the conversation sets a machine up.
    * @param daemon What is found of a daemon of the account; none runs unless the test says so.
+   * @param service How the service of the account stands, for a test that lets a daemon run:
+   *   the command asks the service manager whether the service runs that daemon.
    */
   const initWith = async (
     args: readonly string[],
@@ -2531,6 +2536,7 @@ describe('init', { timeout: 30_000 }, () => {
     fields: Partial<CliIo> = {},
     onClose: () => void = () => {},
     daemon: () => Promise<number | undefined> = async () => undefined,
+    service?: ServiceStatus,
   ) => {
     const seen: Seen = {
       deps: [],
@@ -2556,6 +2562,7 @@ describe('init', { timeout: 30_000 }, () => {
     const result = await runReal(
       ['init', ...args],
       testWiring({
+        ...(service === undefined ? {} : { launchd: stubLaunchd({ status: service }).launchd }),
         daemon(home) {
           seen.asked.push(home);
           return daemon();
@@ -2625,21 +2632,17 @@ describe('init', { timeout: 30_000 }, () => {
     assert.equal((await initWith(['--force'])).seen.deps[0]?.force, true);
   });
 
-  it('asks whether a daemon of the account runs before it replaces a configuration, and at no other time', async () => {
-    const plain = await initWith([], undefined, { env: { HOME: '/home/user' } }, undefined, () =>
-      assert.fail('a conversation that replaces nothing does not ask about the daemon'),
-    );
-    assert.equal(plain.code, EXIT.ok);
-    assert.deepEqual(plain.seen.asked, []);
-
-    const forced = await initWith(['--force'], undefined, { env: { HOME: '/home/user' } });
-    assert.equal(forced.code, EXIT.ok);
-    assert.deepEqual(forced.seen.asked, ['/home/user'], 'once, for the home of the account');
-    assert.deepEqual(forced.seen.order, ['runInit', 'close'], 'no daemon runs: the conversation is held');
-    assert.deepEqual([forced.out, forced.err], [[], []]);
+  it('asks whether a daemon of the account runs before a conversation that sets a machine up begins, with --force and without', async () => {
+    for (const args of [[], ['--force']]) {
+      const ran = await initWith(args, undefined, { env: { HOME: '/home/user' } });
+      assert.equal(ran.code, EXIT.ok, args.join(' '));
+      assert.deepEqual(ran.seen.asked, ['/home/user'], 'once, for the home of the account');
+      assert.deepEqual(ran.seen.order, ['runInit', 'close'], 'no daemon runs: the conversation is held');
+      assert.deepEqual([ran.out, ran.err], [[], []], args.join(' '));
+    }
   });
 
-  describe('--force beside a daemon of the account: says so, names service stop, asks nothing and exits with 1', () => {
+  describe('--force beside a daemon of the account that the service runs: says so, names service stop, asks nothing and exits with 1', () => {
     for (const pid of [4242, 1, 2 ** 31 - 1]) {
       it(`a daemon runs as process ${pid}`, async () => {
         const { code, seen, out, err } = await initWith(
@@ -2648,6 +2651,7 @@ describe('init', { timeout: 30_000 }, () => {
           {},
           undefined,
           async () => pid,
+          { loaded: true, running: true, pid },
         );
         assert.equal(code, EXIT.failed);
         assert.deepEqual(err, [
@@ -2669,6 +2673,7 @@ describe('init', { timeout: 30_000 }, () => {
         { root: scratch() },
         undefined,
         async () => 4242,
+        { loaded: true, running: true, pid: 4242 },
       );
       assert.equal(code, EXIT.failed);
       assert.match(err[0] ?? '', /^데몬이 실행 중이어서 /);
@@ -8418,7 +8423,7 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
     return { code: await closed, stdout, stderr };
   };
 
-  it('init --force while a daemon of the account runs: says so with its process id, names service stop, asks nothing and exits with 1', async () => {
+  it('init --force while a daemon of the account runs that the service runs: says so with its process id, names service stop, asks nothing and exits with 1', async () => {
     const home = scratch();
     const { stateDir } = bridgePaths(home);
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
@@ -8426,16 +8431,50 @@ describe('the file run as a program', { timeout: 120_000 }, () => {
     const bootId = (await createProcessPort().bootId()) ?? null;
     const lock = `${JSON.stringify({ pid: process.pid, bootId, startedAt: '2026-01-01T00:00:00.000Z' })}\n`;
     writeFileSync(join(stateDir, LOCK_FILE), lock, { mode: 0o600 });
-
-    assert.deepEqual(await programWithoutInput(['init', '--force'], { HOME: home }), {
-      code: 1,
-      stdout: '',
-      stderr: [
-        `데몬이 실행 중이어서 init --force를 시작하지 않았습니다 (pid ${process.pid}).`,
-        'service stop으로 데몬을 멈춘 뒤 다시 실행해 주세요.',
-        '',
+    // The program is the command line run by an entry file of the test's own, whose service
+    // manager is a stand-in that says the service runs that process: beside a daemon the command
+    // asks how the service stands, and no test may ask that of the real account.
+    const entry = join(scratch(), 'entry.mjs');
+    writeFileSync(
+      entry,
+      [
+        `import { createCommands, processWiring, runAsProgram } from ${JSON.stringify(pathToFileURL(CLI).href)};`,
+        `const service = { status: async () => ({ loaded: true, running: true, pid: ${process.pid} }) };`,
+        'const wiring = { ...processWiring(), launchd: () => service, systemd: () => service };',
+        'await runAsProgram({ init: createCommands(wiring).init });',
       ].join('\n'),
+    );
+    const child = spawn(process.execPath, [entry, 'init', '--force'], {
+      env: { PATH: '/usr/bin:/bin', HOME: home },
+      cwd: scratch(),
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
+    children.push(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const code = await new Promise<number | null>((resolveClosed, reject) => {
+      child.once('error', reject);
+      child.once('close', resolveClosed);
+    });
+
+    assert.deepEqual(
+      { code, stdout, stderr },
+      {
+        code: 1,
+        stdout: '',
+        stderr: [
+          `데몬이 실행 중이어서 init --force를 시작하지 않았습니다 (pid ${process.pid}).`,
+          'service stop으로 데몬을 멈춘 뒤 다시 실행해 주세요.',
+          '',
+        ].join('\n'),
+      },
+    );
     assert.equal(readFileSync(join(stateDir, LOCK_FILE), 'utf8'), lock, 'the lock is not taken');
     assert.deepEqual(readdirOf(stateDir), [LOCK_FILE]);
     assert.deepEqual(readdirOf(home), ['.local'], 'nothing of a setup was begun');

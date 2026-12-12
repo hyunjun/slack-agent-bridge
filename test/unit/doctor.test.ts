@@ -481,6 +481,24 @@ describe('the config check', () => {
     assert.match(result.hint ?? '', /init/);
   });
 
+  it('fails for a link that leads nowhere in the place of config.json, says that no regular file stands there and names no form of init: none sets a machine up over the link', async () => {
+    const machine = fixture({ config: null });
+    const file = join(machine.configDir, 'config.json');
+    symlinkSync(join(machine.home, 'a volume that is not mounted', 'config.json'), file);
+
+    const result = await check(machine, 'config');
+
+    assert.deepEqual(
+      [result.status, result.detail, result.hint],
+      [
+        'fail',
+        'config.json 자리에 일반 파일이 아닌 것이 있습니다.',
+        '~/.config/slack-agent-bridge/config.json 경로를 비우고 파일로 다시 만들어 주세요.',
+      ],
+    );
+    assert.equal(lstatSync(file).isSymbolicLink(), true, 'the link is as it was');
+  });
+
   it('fails for a file that is no JSON, and says where', async () => {
     const result = await check(fixture({ config: '{\n  "machine": {,\n}' }), 'config');
     assert.equal(result.status, 'fail');
@@ -674,7 +692,70 @@ describe('the secrets.slack check', () => {
     const result = await check(fixture({ slackEnv: null }), 'secrets.slack');
     assert.equal(result.status, 'fail');
     assert.match(result.detail ?? '', /slack\.env 파일이 없습니다/);
-    assert.match(result.hint ?? '', /init/);
+    assert.match(result.hint ?? '', /~\/\.config\/slack-agent-bridge\/slack\.env 파일을 만들/);
+  });
+
+  it('names init for a missing file only on a machine without config.json, which init sets up: on a machine of Slack that is set up init changes nothing, and the hint says what to put into the file', async () => {
+    const without = await check(fixture({ config: null, slackEnv: null }), 'secrets.slack');
+    assert.equal(
+      without.hint,
+      'init 명령을 실행하거나 ~/.config/slack-agent-bridge/slack.env 파일을 만들어 주세요.',
+    );
+    const setUp = await check(fixture({ slackEnv: null }), 'secrets.slack');
+    assert.equal(
+      setUp.hint,
+      '~/.config/slack-agent-bridge/slack.env 파일을 만들고 두 토큰을 넣어 주세요 (받는 방법: docs/setup-slack-app.md).',
+    );
+  });
+
+  it('names no form of init where config.json is there and cannot be read: no form of init changes such a machine, so the hint says what to put into the file', async () => {
+    const PUT =
+      '~/.config/slack-agent-bridge/slack.env 파일을 만들고 두 토큰을 넣어 주세요 (받는 방법: docs/setup-slack-app.md).';
+    const unreadable: readonly (readonly [what: string, config: string, put?: (file: string) => void])[] = [
+      [
+        'a configuration of Slack with a key the bridge does not know',
+        JSON.stringify(validConfig({ colour: 'blue' })),
+      ],
+      [
+        'a configuration of Slack whose default project is not registered',
+        JSON.stringify(validConfig({ defaults: { agent: 'claude', project: 'missing' } })),
+      ],
+      ['a configuration that names neither chat service', JSON.stringify(validConfig({ slack: undefined }))],
+      ['a file that is no JSON', JSON.stringify(validConfig()).slice(0, -10)],
+      ['a file that holds nothing', ''],
+      [
+        'a directory',
+        '',
+        (file) => {
+          rmSync(file);
+          mkdirSync(file);
+        },
+      ],
+      [
+        'a link that leads nowhere',
+        '',
+        (file) => {
+          rmSync(file);
+          symlinkSync(join(dirname(file), 'nowhere.json'), file);
+        },
+      ],
+    ];
+    for (const [what, config, put] of unreadable) {
+      const machine = fixture({ config, slackEnv: null });
+      put?.(join(machine.configDir, 'config.json'));
+      const report = await runDoctor(machine.deps);
+      assert.equal(resultOf(report, 'config').status, 'fail', what);
+      const result = resultOf(report, 'secrets.slack');
+      assert.deepEqual(
+        [result.status, result.detail, result.hint],
+        ['fail', 'slack.env 파일이 없습니다.', PUT],
+        what,
+      );
+      // No row of such a machine names a form of init, whatever else is wrong with it.
+      for (const row of report.checks) {
+        assert.doesNotMatch(`${row.detail} ${row.hint}`, /\binit\b/, `${what}: ${row.id}`);
+      }
+    }
   });
 
   for (const refusal of UNREADABLE_SECRETS) {
@@ -740,7 +821,8 @@ describe('the secrets.agent check', () => {
         `agent.env 파일의 ${name} 값에 공백이나 보이지 않는 문자, 또는 키에 쓰이지 않는 문자가 섞여 있습니다.`,
         label,
       );
-      assert.match(result.hint ?? '', /init --force/, label);
+      // The hint says what to do with the file, and sends nobody to start the machine over for it.
+      assert.equal(result.hint, '~/.config/slack-agent-bridge/agent.env 파일의 그 줄을 고쳐 주세요.', label);
       assert.equal(JSON.stringify(result).includes(BEDROCK_KEY), false, 'the value is not repeated');
     }
     // A variable that is no credential may hold what it likes.
@@ -792,10 +874,11 @@ describe('the secrets.agent check', () => {
     }
   });
 
-  it('fails when the file is missing', async () => {
+  it('fails when the file is missing, and says to make the file: the row is of a machine that is set up, where init changes nothing', async () => {
     const result = await check(fixture({ agentEnv: null }), 'secrets.agent');
     assert.equal(result.status, 'fail');
     assert.match(result.detail ?? '', /agent\.env 파일이 없습니다/);
+    assert.equal(result.hint, '~/.config/slack-agent-bridge/agent.env 파일을 만들어 주세요.');
   });
 
   for (const refusal of UNREADABLE_SECRETS) {
@@ -1315,6 +1398,7 @@ describe('the service check', () => {
     const rows: readonly (readonly [ServiceStatus, CheckStatus, RegExp])[] = [
       [{ loaded: true, running: true, pid: PID }, 'ok', /pid 4242/],
       [{ loaded: true, running: true }, 'ok', /실행 중/],
+      // No definition is installed on the machine of this test.
       [{ loaded: false }, 'warn', /등록되어 있지 않습니다/],
       [
         { loaded: true, running: false, lastExitCode: 1 },
@@ -1344,20 +1428,27 @@ describe('the service check', () => {
     assert.match(stopped.hint ?? '', /service restart/);
   });
 
-  it('names service start where the service is installed and not loaded: its definition is there to load it from', async () => {
+  it('says of a service that is installed and not loaded that it is not up, in the words service stop has for it, and names service start: its definition is there to load it from', async () => {
     const machine = fixture({ installed: NODE, deps: { service: serviceOf({ loaded: false }) } });
     const installed = await check(machine, 'service');
     assert.deepEqual(installed, {
       id: 'service',
       title: installed.title,
       status: 'warn',
-      detail: '서비스가 등록되어 있지 않습니다.',
+      detail: '서비스가 올라와 있지 않습니다.',
       hint: 'service start로 서비스를 시작해 주세요.',
     });
-    // The hint alone tells it from a machine without a service: what was found reads the same.
+  });
+
+  it('says that no service is registered only of a machine without a definition, and names the order of a first installation there', async () => {
     const never = await check(fixture({ deps: { service: serviceOf({ loaded: false }) } }), 'service');
-    assert.notEqual(never.hint, installed.hint);
-    assert.deepEqual({ ...never, hint: installed.hint }, installed);
+    assert.deepEqual(never, {
+      id: 'service',
+      title: never.title,
+      status: 'warn',
+      detail: '서비스가 등록되어 있지 않습니다.',
+      hint: '먼저 deploy로 릴리스를 만들고, 그다음 service install로 서비스를 등록해 시작해 주세요.',
+    });
   });
 
   /** What launchd can say of a service whose definition is installed, and what the check makes of it. */
@@ -2051,7 +2142,7 @@ describe('on Linux', () => {
           NOT_LOADED,
           true,
           'warn',
-          '서비스가 등록되어 있지 않습니다.',
+          '서비스가 올라와 있지 않습니다.',
           'service start로 서비스를 시작해 주세요.',
         ],
         [

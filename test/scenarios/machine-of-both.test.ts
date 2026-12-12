@@ -1382,6 +1382,95 @@ describe('A chat service is taken out of the configuration, and put back', SUITE
     assertApart(world);
   });
 
+  it('Started as a machine of Discord alone after a crash with a turn on each, the bridge tells Discord of its turn; what was left to say on Slack is given up without a word in either chat, its task rests, and when Slack is back the old thread goes on.', async () => {
+    const world = await machineOfBoth({ limits: { maxRunningTurns: 2 } });
+    const { slack, discord } = world;
+    const agent = worker();
+    world.driver.script(agent.script);
+    const here = await discord.owner.dm(PAGES);
+    const there = await slack.owner.dm(NOTES);
+    await world.catchUp();
+    await world.crash();
+    const before = slack.chat.calls().length;
+    const shown = world.transcript(there);
+
+    world.configure(['discord']);
+    assert.deepEqual(world.configured, ['discord']);
+    await world.start();
+    await world.catchUp();
+
+    // The one chat service that is left is told of its own turn, once.
+    assert.deepEqual(
+      at(world, here, -1).card,
+      discord.renderer.withMention(
+        discord.renderer.restartCard(world.session(here).id, { cut: true, undelivered: 0 }),
+        discord.owner.userId,
+      ),
+      world.transcript(here),
+    );
+    assert.equal(world.mentions(here), 1);
+    // What was to be said on Slack is tried by the chat service that is left, refused there
+    // before any request, and given up: a line in the log for each, and no word in either chat.
+    assert.equal(slack.chat.calls().length, before);
+    assert.equal(world.transcript(there), shown);
+    assert.deepEqual(
+      discord.chat
+        .calls()
+        .filter((call) => conversationOf(call) === there.ref.channel)
+        .map((call) => [call.method, call.error?.code]),
+      [
+        ['post', 'rejected'],
+        ['update', 'rejected'],
+      ],
+      'the adapter of Discord takes no place of Slack',
+    );
+    assert.deepEqual(world.store.listPendingPosts(), []);
+    assert.deepEqual(
+      world.log
+        .filter((line) => line.level !== 'info')
+        .map((line) => [line.level, line.message, line.fields?.code, line.fields?.channel]),
+      [
+        ['warn', 'outbox: an item was given up', 'rejected', there.ref.channel],
+        ['warn', 'outbox: an item was given up', 'rejected', there.ref.channel],
+      ],
+    );
+    // The task of Slack is settled like any other: at rest, with no turn open and its conversation kept.
+    const rested = world.session(there);
+    assert.deepEqual(
+      [rested.phase, rested.turnOpen, rested.activityTs, typeof rested.agentSessionId],
+      ['dormant', undefined, undefined, 'string'],
+    );
+    assert.equal(slack.connected, false);
+    await assert.rejects(slack.owner.reply(there, FOLLOW_UP), /the bridge takes no events of slack now/);
+
+    // A machine of one chat service again: its status names no chat service, and lists nothing at rest.
+    const status = await discord.owner.dm('!status');
+    await world.catchUp();
+    assert.deepEqual(entries(at(world, status, -1)), []);
+    assert.doesNotMatch(at(world, status, -1).text, /Slack|Discord/);
+
+    // Slack is put back with the same app: the old thread is its own again, and goes on.
+    await world.stop();
+    world.configure(['slack', 'discord']);
+    await world.start();
+    await world.catchUp();
+    assert.deepEqual(world.configured, ['slack', 'discord']);
+    await slack.owner.reply(there, FOLLOW_UP);
+    await world.catchUp();
+    assert.equal(world.session(there).phase, 'running', world.transcript(there));
+    assert.equal(
+      agentOf(world, there).spec.resume,
+      rested.agentSessionId,
+      'the conversation the record kept is resumed',
+    );
+    agent.finish();
+    await world.catchUp();
+    assert.equal(at(world, there, -1).text, answerTo(FOLLOW_UP), world.transcript(there));
+    // The words that were given up are gone: no notice of the restart ever stands in that thread.
+    assert.equal(world.mentions(there), 0);
+    assertApart(world);
+  });
+
   it('Started as a machine of Discord alone and then with both again, Slack does not speak in the machine channel that Discord left under the key of a machine of one, and has its own place again with the next direct message of its owner.', async () => {
     const world = await machineOfBoth();
     const { slack, discord } = world;

@@ -19,6 +19,9 @@
  *
  * Which sections a file holds, `chatServicesOf` tells: every one of them, also where the file
  * breaks a rule. `chatServiceOf` tells the one chat service of a file that holds one section.
+ * And what stands where the `config.json` of a machine goes, `configFound` tells the commands
+ * that set a machine up: nothing, something that cannot be read as a configuration, with why,
+ * or a configuration of one chat service or of both.
  *
  * Path checks here are lexical: they compare expanded absolute paths segment by segment when the
  * configuration is validated. Resolving symbolic links at run time belongs to `core/paths.ts`.
@@ -39,7 +42,7 @@
  */
 
 import type { Stats } from 'node:fs';
-import { closeSync, constants, fstatSync, openSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, statSync } from 'node:fs';
 
 import { z } from 'zod';
 
@@ -997,6 +1000,129 @@ export function chatServicesOfFile(file: string): ChatServiceName[] {
     return chatServicesOf(JSON.parse(readRegularFile(file).replace(/^\uFEFF/, '')));
   } catch {
     return [];
+  }
+}
+
+/** Why what stands where a `config.json` goes cannot be read as a configuration (`configFound`). */
+export type ConfigUnreadable =
+  /**
+   * The directory the file would stand in cannot be looked into: whether a file is there
+   * cannot be told. `code` is the system's own, where it gave one.
+   */
+  | { is: 'unseen'; code: string | undefined }
+  /** A file is there and the system does not let the account open or read it. `code` is the system's own. */
+  | { is: 'unopened'; code: string | undefined }
+  /**
+   * No regular file: a directory, a named pipe, a device, a socket, a link to one of them, a
+   * link that leads back to itself, or a link that leads nowhere.
+   */
+  | { is: 'not_a_file' }
+  /** A file whose text is no JSON. */
+  | { is: 'not_json' }
+  /** JSON that breaks a rule of the configuration: every issue `parseConfig` names, by its key. */
+  | { is: 'breaks_rules'; issues: readonly ConfigIssue[] };
+
+/** What stands where the `config.json` of a machine goes (`configFound`). */
+export type ConfigFound =
+  /** Nothing: no file and no link under the name, or a file in the place of a directory of the path. */
+  | { is: 'absent' }
+  /** Something that cannot be read as a configuration, or a place nobody can look at. */
+  | { is: 'unreadable'; why: ConfigUnreadable }
+  /** A configuration, as the daemon reads the configuration of a machine. */
+  | {
+      is: 'configuration';
+      /** The chat services it holds a section for, in the order of `CHAT_SERVICES`: one, or both. */
+      services: ChatServiceName[];
+      /** What the file holds. */
+      text: string;
+      /** The text as JSON: every key as the file has it, in its order. */
+      json: Readonly<Record<string, unknown>>;
+      /** What the daemon makes of it: checked, with defaults applied and absolute paths. */
+      config: Config;
+    };
+
+/**
+ * What stands where the `config.json` of a machine goes: nothing, something that cannot be
+ * read as a configuration, or a configuration. It is the one judgement of that for the commands
+ * that set a machine up: the command line, the conversations of `init` and the removal of a
+ * chat service decide by it what a run does, and none of them has a judgement of its own.
+ * `doctor` and `project` ask it whether nothing is there, before they name `init` for a
+ * machine that is not set up: `init` sets a machine up only where this says that nothing is
+ * there.
+ *
+ * A configuration is what the daemon starts with: a regular file the account can open, whose
+ * text is JSON (a byte order mark at the start is tolerated) and breaks no rule, read as the
+ * configuration of a machine of either chat service or of both (`parseConfig` for
+ * `CHAT_SERVICES`). Everything else that stands there cannot be read as one, and the answer
+ * says why.
+ *
+ * Nothing is there where nothing stands under the name: where there is no file, and where a
+ * file stands in the place of a directory of the path. A link that leads nowhere is not
+ * nothing. A reader finds no file behind it, and it stands there all the same: somebody put it
+ * there, and what it leads to may be back tomorrow, on a volume that is not mounted today. It
+ * is no regular file, and cannot be read as a configuration. A directory that cannot be looked
+ * into is none of that: whether a file is there cannot be told, which is said as its own
+ * reason for not reading one.
+ *
+ * It reads and changes nothing, never waits for the file, and repeats no value of it: of a file
+ * that breaks a rule it names the keys. It throws a plain `Error` when `env.home` is no
+ * absolute path, as `readConfigFile` does, and nothing else.
+ */
+export function configFound(file: string, env: ConfigEnv): ConfigFound {
+  normalizeHome(env.home);
+  const unreadable = (why: ConfigUnreadable): ConfigFound => ({ is: 'unreadable', why });
+  let text: string;
+  try {
+    text = readRegularFile(file);
+  } catch (error) {
+    if (error instanceof NotRegularFileError) return unreadable({ is: 'not_a_file' });
+    const said: unknown = (error as NodeJS.ErrnoException).code;
+    const code = typeof said === 'string' && /^[A-Z][A-Z0-9_]{0,39}$/.test(said) ? said : undefined;
+    // No file was found: nothing stands under the name, or a link that leads nowhere does.
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return standsUnder(file) ? unreadable({ is: 'not_a_file' }) : { is: 'absent' };
+    }
+    // The system refuses to read a directory, and to follow a link that leads back to itself.
+    if (code === 'EISDIR' || code === 'ELOOP') return unreadable({ is: 'not_a_file' });
+    try {
+      lstatSync(file);
+    } catch {
+      return unreadable({ is: 'unseen', code });
+    }
+    return unreadable({ is: 'unopened', code });
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(text.replace(/^\uFEFF/, ''));
+  } catch {
+    return unreadable({ is: 'not_json' });
+  }
+  try {
+    const config = parseConfig(json, env, CHAT_SERVICES);
+    // A configuration `parseConfig` takes is an object of JSON.
+    return {
+      is: 'configuration',
+      services: chatServicesOf(json),
+      text,
+      json: json as Record<string, unknown>,
+      config,
+    };
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return unreadable({ is: 'breaks_rules', issues: error.issues });
+  }
+}
+
+/**
+ * Whether anything stands under a name where a reader found no file: a link that leads nowhere
+ * does. The name itself is looked at and no link is followed. Where the look fails, a file
+ * stands in the place of a directory of the path, and nothing can stand below it.
+ */
+function standsUnder(file: string): boolean {
+  try {
+    return lstatSync(file, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return false;
   }
 }
 

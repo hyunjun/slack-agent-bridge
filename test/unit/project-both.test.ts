@@ -1,8 +1,8 @@
 /**
  * The project command on a machine whose configuration names both chat services: every form
  * reads that configuration as the daemon does, a form that writes keeps both sections as it
- * found them, and of such a configuration that breaks a rule no form names `init --force`,
- * which would start the machine over for one chat service alone. Everything else about the
+ * found them, and of such a configuration that breaks a rule every form names `doctor` and
+ * no form of `init`: none starts such a machine over. Everything else about the
  * command is held by `test/unit/project.test.ts`, and a machine of Discord alone by
  * `test/unit/project-discord.test.ts`.
  */
@@ -207,7 +207,7 @@ describe('the project command on a machine of both chat services', () => {
   });
 
   it(
-    'works on no configuration of both that breaks a rule of either section, and names no init --force: it would start the machine over for one chat service alone',
+    'works on no configuration of both that breaks a rule of either section, and names doctor alone: no form of init starts such a machine over',
     LIMIT,
     () => {
       const withSections = (change: (config: Record<string, Record<string, unknown>>) => void): string => {
