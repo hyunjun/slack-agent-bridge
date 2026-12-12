@@ -70,19 +70,31 @@ node src/cli.ts init --discord
    썼는지 보여 주고, 맞으면 **그때 화면에 나온 세 자리 확인 번호**를 입력하게 합니다(아니면 `n`). 미리 쳐 둔
    입력으로는 확인되지 않습니다. 5분 안에 코드가 오지 않으면 끝납니다.
 5. **확인.** 봇이 코드 글에 👀를 달고, 그 글에 `머신 연결`이라는 스레드를 열어 한 줄을 씁니다. 권한이 빠져 있으면
-   어떤 권한인지 알려 주고 아무것도 쓰지 않습니다.
+   어떤 권한인지 알려 주고 끝납니다(설정 파일은 쓰지 않습니다).
 6. **Bedrock 키·리전·모델, 첫 프로젝트.** Slack으로 설정할 때와 같습니다.
 
 끝나면 `~/.config/slack-agent-bridge/`에 `config.json`, `discord.env`, `agent.env`가 생깁니다(본인만 읽을 수 있는
 권한). 이어서 `doctor` → `deploy` → `service install` 순서는 Slack과 같습니다.
 
-- 다시 설정하려면 `init --discord --force`를 씁니다(데몬이 돌고 있으면 먼저 `service stop`). 토큰은 실행할 때마다
-  다시 묻습니다. 잃어버렸으면 `Reset Token`으로 새로 받습니다.
-- Discord로 설정된 머신에서 `--discord` 없이 `init --force`를 하면 Slack으로 새로 설정합니다.
-- Slack과 함께 쓰는 머신에서는 `init --discord --force`를 쓰지 않습니다. 머신이 Discord 하나로 다시 설정됩니다.
-- 실패하거나 중간에 그만둔 실행은 파일을 쓰지 않습니다. 다만 확인 단계에서 단 반응이나 스레드는 서버에 남을 수
-  있고, 다음 실행은 새 코드를 다시 써야 합니다.
-- 한 번 실행할 때마다 Discord가 하루 1,000번 허용하는 접속 시작을 한 번 씁니다.
+- 다시 설정하려면 `init --discord --force`를 씁니다(데몬이 돌고 있으면 먼저 `service stop`). Discord로만 설정된 머신은
+  머신 이름부터 처음처럼 다시 묻고, 새 설정에 없는 이전 항목을 한 줄로 알려 줍니다. 토큰은 실행할 때마다 다시
+  묻습니다. 잃어버렸으면 `Reset Token`으로 새로 받습니다. 끝나면 `doctor` → `service start`입니다(릴리스와 서비스가
+  이미 있는 머신에서는 `init`이 안내하는 `deploy`, `service install`은 하지 않아도 됩니다).
+- Discord로만 설정된 머신에서 `--discord` 없이 `init`을 하면 Discord는 그대로 두고 Slack을 더합니다. `init --force`는
+  아무것도 바꾸지 않고, `--force` 없이 실행하라고 알려 줍니다.
+- Slack으로만 설정된 머신에서 `init --discord`를 하면 Discord를 **더합니다**. 머신 이름과 6번(Bedrock, 프로젝트)은 묻지
+  않고 2~5번만 거칩니다. 데몬을 먼저 멈추고(`service stop`), 끝나면 `doctor` → `service start`입니다. `--force`를
+  붙이면 아무것도 바꾸지 않습니다. Slack 대신 Discord만 쓰려면 Discord를 더한 뒤 `init --remove`로 Slack을 뺍니다.
+- Slack과 함께 쓰는 머신에서 `init --discord --force`는 Discord 설정만 다시 합니다(Slack 설정과 프로젝트는 그대로).
+  Discord를 빼려면 `init --discord --remove`를 씁니다.
+- `config.json`이 있는데 설정으로 읽을 수 없으면 어느 머신에서든 아무것도 바꾸지 않고, `doctor`로 원인을 확인해 고친
+  뒤 다시 실행하라고 알려 줍니다([README](../README.md)의 "`config.json`을 읽을 수 없을 때").
+- 실패하거나 중간에 그만둔 실행은 설정 파일을 쓰지 않습니다(마지막에 파일을 쓰다 실패한 드문 경우에는 `init`이
+  무엇이 쓰였는지 알려 줍니다). 다만 확인 단계에서 단 반응이나 스레드는 서버에 남을 수 있고, 다음 실행은 새 코드를
+  다시 써야 합니다.
+- 페어링까지 간 실행은 Discord가 하루 1,000번 허용하는 접속 시작을 한 번 씁니다. 그 전에 끝난 실행(데몬이나 릴리스
+  때문에 거절된 실행, 이미 설정된 머신, 읽을 수 없는 `config.json`, Slack으로만 설정된 머신에서의 `--force`,
+  `--remove`)은 쓰지 않습니다.
 
 ## 직접 파일을 만들 때
 
@@ -93,7 +105,8 @@ node src/cli.ts init --discord
 DISCORD_BOT_TOKEN=...
 ```
 
-`config.json`에는 `slack` 대신 `discord` 항목을 둡니다. 네 값 모두 Discord의 ID입니다(개발자 모드를 켜면 서버,
+`config.json`에는 `slack` 대신 `discord` 항목을 둡니다(Slack과 함께 쓰는 머신에서는 `slack` 항목 옆에 둡니다). 네 값
+모두 Discord의 ID입니다(개발자 모드를 켜면 서버,
 채널, 사용자를 길게 눌러 복사할 수 있고, 애플리케이션 ID는 General Information에 있습니다).
 
 ```json
@@ -105,5 +118,10 @@ DISCORD_BOT_TOKEN=...
 }
 ```
 
+## 토큰이 노출되거나 거절됐을 때
+
 토큰은 저장소에 커밋하지 않습니다. 노출됐다면 `Reset Token`으로 재발급하고 파일을 고칩니다. 브리지는 토큰이
-거절되면 원인을 남기고 멈췄다가, 파일을 고치면 서비스 관리자의 재시작으로 스스로 올라옵니다.
+거절되면 원인을 남기고 멈췄다가, 파일을 고치면 서비스 관리자의 재시작으로 스스로 올라옵니다. Slack과 함께 쓰는
+머신에서는 멈추지 않고 Slack으로 계속 돌며, 파일을 고치면 재시작 없이 데몬의 다음 시도(길어도 5분 뒤)에 Discord에
+다시 연결합니다. 실제 Discord가 토큰을 리셋할 때 열려 있던 접속을 바로 끊는지는 아직 확인하지 않았습니다: 파일을
+고치고 5분이 지나도 Discord에서 답이 없으면 `service restart`를 합니다.

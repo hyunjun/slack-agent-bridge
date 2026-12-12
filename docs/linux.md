@@ -121,7 +121,8 @@ bwrap --ro-bind / / --unshare-net --unshare-pid --proc /proc --dev /dev --cap-dr
 ## 4. 설정하고 서비스로 등록하기
 
 머신마다 Slack 앱이 하나씩 필요합니다([Slack 앱 만들기](setup-slack-app.md)). 다른 머신의 토큰을 같이 쓰면 두 데몬이
-이벤트를 나눠 받습니다.
+이벤트를 나눠 받습니다. Discord로 설정하려면(실험 단계) [Discord 봇 만들기](setup-discord-app.md)를 따라 봇을 만들고
+아래의 `init` 대신 `init --discord`를 실행합니다.
 
 ```bash
 npm ci
@@ -142,16 +143,18 @@ node src/cli.ts service status
   로그아웃하면 멈춥니다. `doctor`의 "부팅 시 시작" 항목이 지금 상태를 말해 줍니다. `service uninstall`은 lingering을
   그대로 둡니다.
 - **직접 실행한 브리지(`node src/cli.ts run`)가 떠 있으면 먼저 멈춥니다.** 그 브리지가 도는 동안에는
-  `service install`, `service start`, `service restart`가 아무것도 바꾸지 않고 그렇게 알려 줍니다. `deploy`는 그것을
-  살피지 않으니, 서비스가 이미 설치된 머신에서 직접 실행한 브리지를 띄운 채 배포하지 마세요(새 버전이 연결되기를
-  기다리다 되돌립니다).
+  `service install`, `service start`, `service restart`가 아무것도 바꾸지 않고 그렇게 알려 줍니다. `init`도
+  같습니다(이미 설정된 머신이라 바꿀 것이 없을 때는 이미 설정되어 있다고만 합니다). `deploy`는 그것을 살피지 않으니,
+  서비스가 이미 설치된 머신에서 직접 실행한 브리지를 띄운 채 배포하지 마세요. 서비스가 올라와 있으면 새 버전이
+  연결되기를 기다리다 되돌리고, `service stop`으로 멈춰 둔 서비스면 릴리스만 바꾸고 서비스가 멈춰 있다고 알려 줍니다.
 - **`su`나 `sudo -u`로 들어온 셸**에서는 그 계정의 사용자 관리자에 닿지 못할 수 있습니다(그 계정으로 로그인한 세션이
   없고 lingering도 꺼져 있을 때). 그러면 `service` 명령이 한 줄로 그렇게 말하고 끝납니다. 그 계정으로 직접 로그인하거나
   lingering을 켠 뒤 다시 실행합니다.
 - **`deploy`의 CI 확인**: `gh`가 없는 서버에서는 GitHub 공개 API에 자격증명 없이 묻습니다(주소당 시간에 60번까지).
   비공개 저장소는 `gh`를 설치해 로그인하거나 `deploy --no-ci-check`를 씁니다.
 - `service stop`으로 멈춘 서비스는 사용자 관리자가 다시 시작될 때(부팅, 로그인) 다시 올라옵니다. `service restart`는
-  멈춰 있던 서비스도 시작합니다.
+  멈춰 있던 서비스도 시작합니다. 멈춰 있는 동안 `doctor`의 `서비스` 항목은 `서비스가 올라와 있지 않습니다.`라고 하고,
+  서비스 정의가 없는 머신에서만 `서비스가 등록되어 있지 않습니다.`라고 합니다.
 - systemd가 없는 Linux(컨테이너 등)에서는 `service` 명령이 그렇게 말하고 끝납니다. `tmux` 같은 데서
   `node src/cli.ts run`으로 직접 실행합니다.
 
