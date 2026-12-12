@@ -2,8 +2,9 @@
  * Whether a release reads a configuration of both chat services (`readsBothChatServices` of
  * `src/release.ts`): the judgement a deploy makes of the release it would go back to, by the
  * version its package gives itself. And the mark itself: the package of this repository gives
- * itself the version from which a release reads both, in every place that holds it. Everything
- * else about a release is held by `test/unit/release.test.ts`.
+ * itself one version in every place that holds it, and that version is the one from which a
+ * release reads both or a later one. Everything else about a release is held by
+ * `test/unit/release.test.ts`.
  */
 
 import assert from 'node:assert/strict';
@@ -157,15 +158,25 @@ describe('the version of this package', () => {
     packages?: Record<string, { version?: unknown }>;
   };
 
-  it('is the one from which a release reads a configuration of both chat services, in package.json and in the two places of package-lock.json', () => {
-    assert.equal(manifest.version, READS_BOTH_FROM);
-    assert.equal(lock.version, READS_BOTH_FROM);
-    assert.equal(lock.packages?.['']?.version, READS_BOTH_FROM);
+  it('is one version of three numbers, the same in package.json and in the two places of package-lock.json', () => {
+    assert.match(String(manifest.version), /^\d+\.\d+\.\d+$/);
+    assert.equal(lock.version, manifest.version);
+    assert.equal(lock.packages?.['']?.version, manifest.version);
+  });
+
+  it('is the one from which a release reads a configuration of both chat services, or a later one, and never an earlier one', () => {
+    const numbers = (version: unknown): number[] => String(version).split('.').map(Number);
+    const [has, needs] = [numbers(manifest.version), numbers(READS_BOTH_FROM)];
+    const differs = needs.findIndex((needed, place) => has[place] !== needed);
+    assert.ok(
+      differs === -1 || (has[differs] ?? 0) > (needs[differs] ?? 0),
+      `${manifest.version} is earlier than ${READS_BOTH_FROM}`,
+    );
   });
 
   it('is told by the judgement of this working copy, whose reader takes both sections: the mark says what the code does', () => {
     assert.equal(readsBothChatServices(ROOT), true);
-    assert.ok(bridgeVersion(ROOT).startsWith(`${READS_BOTH_FROM}+`), bridgeVersion(ROOT));
+    assert.ok(bridgeVersion(ROOT).startsWith(`${manifest.version}+`), bridgeVersion(ROOT));
     const both = {
       machine: { name: 'mbp' },
       slack: { teamId: 'T0000000001', ownerUserId: 'U0000000001' },
